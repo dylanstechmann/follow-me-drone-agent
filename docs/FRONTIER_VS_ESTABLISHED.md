@@ -1,6 +1,6 @@
 # Frontier versus established evidence
 
-**Evidence date: 2026-11-27.**
+**Evidence date: 2026-11-28.**
 
 This boundary records what agent-run checks actually reproduced in the offline software environment. It does not turn simulation into flight evidence, and no owner review is recorded.
 
@@ -27,3 +27,71 @@ These results establish only the named replay and regression behavior in the tes
 ## Update when evidence changes
 
 Update this document whenever new evidence changes one of these boundaries. Record the date, exact command or procedure, software revision, fixture or dataset identity, environment, measured result, and limitations. Move an item into **Established** only when the cited result has actually been reproduced; otherwise keep it in **Frontier / not established** with the remaining gap. Never infer hardware, flight, outdoor, SITL, or real-world privacy evidence from these offline software checks.
+
+## Update — synthetic survey and replay-input diagnostics (2026-11-27, agent-run)
+
+The working-tree continuation is based on HEAD
+`899bd26c291334e9c159efd3bb17937e96ceec7c`. It retains
+`examples/bunker-corridor-survey.gpx`, whose SHA-256 is
+`e2c24b83bff41d9d713852874418d272c7e90fcc0307f36ce7dda60701346d22`.
+Every coordinate and timestamp is invented: this is not a flight, real route,
+person, or place. `.gitignore` still excludes `*.gpx` and `*.trace.json`; its
+only GPX exception is the exact declared path
+`!/examples/bunker-corridor-survey.gpx`.
+
+The accidentally removed replay input handler and its nine parameterized cases
+were restored. Missing files, invalid UTF-8, and malformed JSON again produce a
+diagnostic on standard error and exit 2 in text, `--json`, and `--outages`
+modes. `src/follow_me/replay.py` and `tests/test_replay.py` otherwise match
+HEAD, preserving the newer outage and Forget behavior.
+
+Fresh checks in the repository's existing virtual environment and installed
+Node.js produced:
+
+- `.venv/bin/python -m pytest -q`: **445 passed**.
+- `node --test "tests/js/*.test.mjs"`: **28 passed, 0 failed**.
+- `PYTHONPATH=src .venv/bin/python -m follow_me.docs_sync --check`: passed.
+- `PYTHONPATH=src .venv/bin/python -m follow_me.recording examples/bunker-corridor-survey.gpx`: parsed **10 fixes, 0 skipped**, then produced a **9 s, 901.9 m** synthetic track sampled every **0.5 s**, with **9.5 s degraded**. All fixes used the default accuracy guess; these are simulation outputs, not site or vehicle measurements.
+- `PYTHONPATH=src .venv/bin/python -m follow_me.replay --outages examples/replay.example.json`: retained one **104-tick** synthetic outage from **3.5 through 55.0 s**, recovering at **55.5 s in tracking**.
+
+No browser check was run or required for this continuation. The parser and
+offline simulation establish only deterministic handling of the declared
+synthetic bytes and the existing synthetic JSON log. They establish no real
+survey privacy, corridor accessibility, hardware performance, flight safety,
+flight readiness, SITL validation, or outdoor-operation evidence. No network,
+hardware, flight, commit, push, installation, deployment, or owner review
+occurred.
+
+
+## Update — versioned synthetic survey trace receipt (2026-11-28, agent-run)
+
+On unchanged HEAD `899bd26c291334e9c159efd3bb17937e96ceec7c`, the fixed invented
+fixture's receipt advanced to `follow-me-synthetic-survey-receipt/2`. The fixture
+pin, CRLF normalization, 4,096-byte bound, and rejection of other inputs remain.
+The new trace SHA-256 is computed over the complete in-memory trace using compact
+sorted-key JSON with `allow_nan=False`; emitted output remains aggregate-only.
+
+The reproduced receipt has trace SHA-256
+`be08325f83cfb019deeb311ed0ea3dbd7684b2dd2d6fd0dcbed61ddd43a73582`, 19 samples,
+a 3.79–5.05 m band, minimum/median/maximum distances of 4.42/252.12/489.8 m,
+0.0526 in-band share, 0.0 too-close share, 9.5 seconds degraded, and no
+return-home request. Separate CLI processes produced byte-identical 1,276-byte
+stdout. Tests independently recompute the digest and every field, mutate
+settings/results/ticks to check digest sensitivity, recursively reject
+route/tick-shaped fields, and retain tamper, CRLF, and oversize cases.
+
+Fresh offline evidence:
+
+- `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q tests/test_survey_example.py tests/test_recording.py tests/test_sim.py`: **85 passed**.
+- `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q`: **453 passed**.
+- `node --test "tests/js/*.test.mjs"`: **28 passed, 0 failed**.
+- Two `PYTHONPATH=src .venv/bin/python -m follow_me.survey_receipt` processes: byte-identical stdout and the digest above.
+- `PYTHONPATH=src .venv/bin/python -m follow_me.docs_sync --check` and `git diff --check`: passed.
+
+**The distances are sampled 2D point-model diagnostics, not physical clearance
+or flight safety.** This establishes deterministic handling and digesting of the
+one fixed invented fixture, not vehicle clearance, corridor accessibility,
+flight readiness, real-world privacy, or safety. The trace digest is safe only
+for that fixture and must not be expanded to private GPX. No controller or
+kinematics changed, and no score or pass/fail judgment was added. No network,
+hardware, real flight, staging, commit, push, deployment, or owner review occurred.

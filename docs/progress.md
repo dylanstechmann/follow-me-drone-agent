@@ -739,17 +739,20 @@ Working loop: plan (write it here), do it (code plus tests), commit and push, re
 - Final verification found and fixed a fallback-specific bug: activating the SVG view after scrubbing used to reset the drawing to frame zero while telemetry stayed on the selected frame. Viewer restoration now reapplies the selected frame, with a mocked-viewer regression test.
 - Caveat: an interactive browser check could not be run in this environment because the configured Playwright Chrome executable is absent. Syntax checks, unit tests, link/import checks, both static builds, and a direct vendored-Pyodide custom non-waterproof run pass; visual/browser behavior still needs a browser check before publication. No commit, push, deployment, owner review, or hardware test was performed.
 
-## Offline replay outage analysis (2026-11-26)
+## Iteration 44 plan: offline replay outage report (2026-11-26)
 
-The plan is to compare missing and recovered estimates in a synthetic log, group consecutive missing samples, and check the output against known timestamp boundaries and each observed mode change.
+- Preserve the uncommitted independent 3D scenario core, viewer, tests, documentation, and untracked files; reconcile the outage-report patch with them rather than replacing those edits.
+- Add a replay `--outages` JSON report that validates finite, nondecreasing timestamps before replay, groups consecutive missing-estimate ticks, and records the preceding estimate, sampled fallback transitions, recovery estimate/mode, startup loss, and outages still open at end of log.
+- Reject simultaneous `--json` and `--outages`; cover the shipped synthetic example, startup/recovery/open outages, invalid times, and conflicting formats with focused tests.
+- Merge the replay command and limitations into the existing scenario-aware documentation, then run the full Python and JavaScript suites, generated-docs check, and synthetic outage example. Consider a narrow existing-scenario browser smoke check only if the repository's Playwright setup and a browser are already available. No commit, push, deployment, hardware, or SITL flight action.
 
-The implementation adds `--outages` to the offline replay CLI. Regression cases cover the shipped trace, a log that starts and ends with a missing estimate, and invalid timestamps. The default text and website trace formats keep their existing entry points.
+## Iteration 44 result: offline replay outage report (done: 406 Python and 26 JavaScript tests pass)
 
-## Offline replay input diagnostics (2026-11-26)
+- `follow_me.replay --outages` emits `follow-me-outages/1` JSON. It validates every timestamp as finite and nondecreasing before calling the stateful replay, then groups each consecutive missing-estimate interval with its last preceding estimate time, first/last missing sample, missing-tick count, sampled mode transitions, and first recovered estimate time/mode. Startup loss and an open end-of-log outage use explicit `null` boundaries; degraded recovery counts as an estimate.
+- The CLI rejects `--json` combined with `--outages`. Five focused tests cover the complete fallback sequence in the existing synthetic example, startup/recovery/open intervals, invalid times before replay, empty logs, and conflicting formats.
+- Focused scenario baselines remained green: 80 Python tests (`test_scenario.py` plus `test_website.py`) and 11 JavaScript scenario tests. Focused replay tests passed 18 tests. The final full run passed 406 Python and 26 JavaScript tests; `follow_me.docs_sync --check` passed, and the synthetic example reported one 104-tick outage from 3.5 through 55.0 s, recovery at 55.5 s in tracking, and dead-reckoning/hold/return-home transitions at 3.5/8.5/53.5 s.
+- Merged the command and sampling/privacy limitations into the existing scenario-aware project records without replacing the uncommitted 3D work. No browser smoke harness was added and no interactive WebGL/browser check was run because the repo's direct environment has no locally resolvable Playwright package or browser executable. No commit, push, deployment, owner review, hardware, or SITL flight action was performed.
 
-Plan: report missing files, invalid UTF-8 and malformed JSON through the replay CLI's existing error exit. Check the text, trace and outage modes with temporary synthetic inputs.
-
-The three modes report the input path and the reason it could not be loaded on standard error and exit with code 2. The regression cases check missing files, invalid bytes and a JSON syntax error with a line and column.
 
 ## Iteration 45 plan: offline synthetic handoff export (2026-11-26)
 
@@ -765,6 +768,7 @@ The three modes report the input path and the reason it could not be loaded on s
 - The offline `report` and `convert` CLI commands require explicit output paths. Conversion to `synthetic-aerial-handoffs/1` requires an explicit synthetic `--due-minute`, uses tested ceiling seconds-to-minutes conversion, and emits only consumer-schema fields. It omits prerequisites and evidence timestamps, keeps `evidence_recorded=false`, and rejects unsupported report fields, changed safety/privacy labels, follow traces, malformed times, and false physical interpretations.
 - The documented `soccer_land` example wrote a 980-byte report and 381-byte consumer document under ignored `_site/`; release at 15.3 s became minute 1 with deadline minute 1. No aerial repository file was edited, imported, or used as a runtime dependency.
 - Verification passed 28 focused export tests, 126 focused export/scenario/replay/website tests, the full 434-test Python suite, all 26 JavaScript tests, `follow_me.docs_sync --check`, and the deterministic export example. No commit, push, deployment, owner review, hardware, SITL, or flight action was performed.
+
 
 ## Replay file privacy, 2026-11-27
 
@@ -799,3 +803,114 @@ To repeat the basic check, save a copy of the built site's data/replay-example.j
 - The evidence boundary now distinguishes reproduced offline software behavior from hardware, flight safety/autonomy, real routes, outdoor operation, SITL/hardware validation, and privacy outside synthetic fixtures. None of those frontier items is claimed.
 - Post-reconciliation validation used an index-only checkout, excluding all unstaged local differences: 443 Python tests and 28 JavaScript tests passed, generated docs were current, and both offline browser checks retained the previously recorded loopback-only outcomes.
 - Fresh `origin/main` history was fetched and merged without rebase, force, or reset. The selected revision was committed to `main`, pushed non-force/fast-forward-only, and checked with `git ls-remote origin main` so the remote SHA equals local HEAD. Unrelated local scenario/handoff/privacy differences and generated `_site/` output are intentionally excluded from publication.
+
+
+## Iteration 47 plan: synthetic survey fixture and replay-input regression restoration (2026-11-27)
+
+- Preserve the existing survey, replay-outage, scenario, handoff, and Forget work and the unchanged synthetic GPX fixture; make no commit, push, install, network, hardware, or flight action.
+- Apply only the prepared `.gitignore` exception for the declared synthetic fixture, retaining the broad GPX/trace exclusions. Restore the accidentally removed replay input-error exit-2 behavior and nine regression cases, plus incidental Markdown executable-bit changes only.
+- Run the repository virtual-environment Python suite, JavaScript suite, generated-docs check, synthetic survey parser and offline replay checks, and diff checks. Record fresh counts, fixture SHA-256, and synthetic/privacy boundaries; no browser check is required.
+
+## Iteration 47 result: synthetic survey fixture and replay-input restoration (done: 445 Python and 28 JavaScript tests pass)
+
+- The existing fixture remained byte-identical, with SHA-256 `e2c24b83bff41d9d713852874418d272c7e90fcc0307f36ce7dda60701346d22`. `git apply --exclude=examples/bunker-corridor-survey.gpx` applied only the exact-path `.gitignore` exception; `*.gpx` and `*.trace.json` remain broadly excluded.
+- Restored the replay loader's `OSError`/`ValueError` diagnostic and exit 2, plus all nine parameterized missing-file, invalid-UTF-8, and malformed-JSON cases across text, `--json`, and `--outages`. Both replay files now match HEAD, so newer outage and Forget work is unchanged. Reverted only the four incidental Markdown executable-bit changes.
+- Fresh `.venv/bin/python -m pytest -q` passed **445 tests**; `node --test "tests/js/*.test.mjs"` passed **28 tests**; `PYTHONPATH=src .venv/bin/python -m follow_me.docs_sync --check` passed.
+- The survey command parsed **10 fixes with 0 skipped** and offline simulation produced a **9 s, 901.9 m** synthetic track sampled every **0.5 s**, with **9.5 s degraded** and all fixes using the default accuracy guess. The existing replay example still reported one **104-tick** outage from **3.5 through 55.0 s**, recovering at **55.5 s in tracking**.
+- These are agent-run synthetic parser/simulation results only. No real route or site, browser, network, hardware, flight, SITL, commit, push, installation, deployment, or owner review was involved.
+
+## Iteration 48 plan: summary receipt for the invented survey (2026-11-28)
+
+- Build an offline JSON receipt from the fixed synthetic corridor fixture through
+  the existing parser and simulator. Require the known fixture hash before parsing
+  and export only aggregate replay statistics.
+- Cover reproducibility and tampered input in pytest. Use the managed project dev
+  service for runtime verification when Docker is available.
+
+## Iteration 48 preparation: summary receipt for the invented survey (2026-11-28)
+
+- Prepared a patch with the deterministic aggregate receipt, pin rejection
+  case, CRLF portability case, and a note about sampled mode durations.
+- The host launcher reported that Docker CLI is unavailable. The pytest
+  regression cases await a managed project dev run.
+
+## Iteration 49 plan: versioned trace receipt for the invented survey (2026-11-28)
+
+- Preserve every existing uncommitted survey-replay, scenario, handoff, and replay change. Edit only the survey receipt, its focused tests, and the requested evidence documents; do not stage, commit, push, access the network, or touch hardware or flight behavior.
+- Upgrade the fixed-fixture aggregate receipt to `follow-me-synthetic-survey-receipt/2`. Hash the complete in-memory trace with compact sorted-key JSON and `allow_nan=False`; include the existing trace settings, complete aggregate distance/mode summary, and explicit sample count without exporting ticks, routes, coordinates, filenames, paths, readings, or absolute timestamps.
+- Independently recompute every receipt field in tests, compare separate CLI processes byte for byte, mutate settings and results to prove digest sensitivity, recursively reject tick/route-shaped fields, and retain CRLF, tamper, and oversize rejection.
+- Run focused survey/recording/simulation tests, full Python and JavaScript suites when feasible, generated-docs check, deterministic CLI smoke, and `git diff --check`. Record actual counts, digest, and the sampled 2D point-model diagnostic limitation; do not extend this receipt to private GPX.
+
+
+## Iteration 49 result: versioned trace receipt for the invented survey (2026-11-28)
+
+- `follow_me.survey_receipt` now emits `follow-me-synthetic-survey-receipt/2`. It retains the sole-fixture LF-normalized SHA-256 pin, 4,096-byte input bound, and rejection of all other inputs. The new `trace_sha256` covers the complete in-memory trace using compact sorted-key JSON with `allow_nan=False`; only the digest and aggregate receipt fields leave the process.
+- The receipt includes the complete trace settings (0.5 s sampling, follow geometry/margin, 5 s dead-reckoning and 50 s return-home fallback, and placeholder 10 m/s and 90 degree/s motion limits), explicit 19-sample count, 3.79–5.05 m band, 4.42/252.12/489.8 m minimum/median/maximum distances, 0.0526 in-band share, 0.0 too-close share, 9.5 s degraded, and `return_home_requested=false`. **These distances are sampled 2D point-model diagnostics, not physical clearance or flight safety.** No controller, kinematics, score, or pass/fail rule changed.
+- Tests independently reconstruct the fixture trace, canonical digest, and every emitted field; require byte-identical output from separate CLI processes; prove changed settings, summary results, and an internal tick each change the digest; recursively reject tick/route/coordinate/path/timestamp-shaped output; and retain tamper, CRLF, and oversize rejection.
+- Fresh checks passed 85 focused survey/recording/simulation tests, the full 453-test Python suite, and all 28 JavaScript tests. Two CLI processes returned identical 1,276-byte stdout with trace SHA-256 `be08325f83cfb019deeb311ed0ea3dbd7684b2dd2d6fd0dcbed61ddd43a73582`. `follow_me.docs_sync --check` and `git diff --check` passed.
+- The digest and receipt remain safe only for the fixed invented fixture. Do not expand them to private GPX. No real route/site, network, hardware, flight, SITL, commit, push, deployment, staging, or owner review occurred.
+
+## Iteration 50 result: real CRLF canonicalization for the survey receipt (2026-11-28)
+
+- Inspection found that the prepared receipt and its test helpers used no-op `LF -> LF` replacements. The receipt now performs `CRLF -> LF` before hashing and parsing, and the tests construct actual CRLF bytes with `LF -> CRLF` replacement.
+- LF, CRLF, and mixed LF/CRLF inputs produce the same reviewed receipt. A bare CR, including one in an otherwise mixed-ending file, is rejected explicitly rather than silently reinterpreted. The policy is documented in [survey-replay.md](survey-replay.md).
+- Fresh checks passed 14 focused survey tests, the full 457-test Python suite, all 28 JavaScript tests, and generated-docs validation. Two independent CLI processes produced byte-identical 1,276-byte stdout. The LF fixture SHA-256 remains `e2c24b83bff41d9d713852874418d272c7e90fcc0307f36ce7dda60701346d22`, trace SHA-256 remains `be08325f83cfb019deeb311ed0ea3dbd7684b2dd2d6fd0dcbed61ddd43a73582`, and receipt stdout SHA-256 remains `6be4cf94785f865b84f008bccf9c9bd20b970fb8af8fdb189c709c87b5a9e272`.
+- Existing work was preserved. No staging, commit, push, network, hardware, flight, deployment, or owner review occurred.
+
+## Iteration 51 plan for archived survey receipts (2026-11-28)
+
+Add an offline comparison between an archived receipt and a fresh replay of the
+pinned, invented GPX. Exercise success and drift through the CLI and check that
+the input receipt stays byte-identical after verification.
+
+The AI agent tested the patch in a scratch copy. Verification accepted the
+generated receipt in LF, CRLF and mixed forms. It rejected a bare CR, an edited
+sample count, a truncated or extended file, invalid UTF-8 and an absent file.
+An unwritten FIFO returned an error immediately. The full Python suite
+passed 466 tests, the JavaScript suite passed 28, and generated docs
+passed the consistency check. The generated receipt's SHA-256 remains
+`6be4cf94785f865b84f008bccf9c9bd20b970fb8af8fdb189c709c87b5a9e272`.
+
+## Iteration 52 plan: aggregate survey evidence manifest (2026-11-28)
+
+Add an opt-in `--evidence-out PATH` to the fixed-fixture survey receipt so a
+downstream consumer can carry aggregate provenance without any location data.
+Emit `follow-me-synthetic-survey-evidence/1` with the fixture ID, receipt and
+trace digests, sample and distance aggregates, mode durations, synthetic flag,
+and explicit boundaries that the artifact is not survey control, gate
+acceptance, or flight evidence. Keep the default receipt on standard output
+byte-identical when the flag is absent. Write only a new regular file, fail
+closed if the destination exists, and bound the payload. Cover deterministic
+bytes, the receipt digest cross-check, privacy-field absence, flag-absence
+identity, and destination refusal in pytest. Document a later wave that may
+attach the manifest as synthetic provenance for OCE BW-005 and BW-021 without
+resolving any BG gate or claiming survey acceptance.
+
+## Iteration 52 result: aggregate survey evidence manifest (2026-11-28)
+
+- `follow_me.survey_receipt --evidence-out PATH` now writes
+  `follow-me-synthetic-survey-evidence/1`. It carries `fixture_id`,
+  `receipt_sha256` (SHA-256 of the exact default receipt text, so it equals the
+  pinned stdout digest), `trace_sha256`, `sample_count`, `sample_interval_s`,
+  `fixes`, `skipped`, `duration_s`, `path_m`, `band_m`, minimum/median/maximum
+  distance, in-band and too-close shares, `return_home_requested`,
+  `seconds_in_mode`, `degraded_s`, `accuracy_from`, `synthetic: true`, and
+  `boundaries` with `not_survey_control`, `not_gate_acceptance`, and
+  `not_flight_evidence` all true.
+- The manifest contains no ticks, coordinates, route or world data, filenames,
+  relative or absolute paths, or absolute timestamps. The destination is opened
+  exclusively, must be a new regular file, and the payload is bounded at 16 KiB;
+  an existing destination is refused and left unchanged. The receipt printed to
+  standard output is byte-identical with or without the flag.
+- The agent-run manifest was 856 bytes with SHA-256
+  `e75cb33acd935201ad55d92549a81b07e7c70f14111c198fe1cb1ad7e2efe973`.
+  The default 1,276-byte receipt digest remains
+  `6be4cf94785f865b84f008bccf9c9bd20b970fb8af8fdb189c709c87b5a9e272`.
+- Focused survey tests (30), the full Python suite (473), the JavaScript
+  suite (28), generated docs, and deterministic CLI checks passed. A later wave
+  may let
+  `aerial-workload-study` attach the manifest as synthetic provenance for OCE
+  BW-005 and BW-021; that would not resolve any BG gate and would not claim
+  survey control, acceptance, or flight evidence.
+- Existing work was preserved. No staging, commit, push, network, hardware,
+  flight, deployment, or owner review occurred.

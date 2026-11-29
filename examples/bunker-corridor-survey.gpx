@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="bunker-corridor-survey (synthetic)" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>Bunker corridor survey (synthetic)</name>
+    <desc>Synthetic subsurface-corridor survey track invented for offline replay review. Not a flight, not a real route, no hardware, no real place.</desc>
+  </metadata>
+  <trk>
+    <name>corridor-pass-1</name>
+    <trkseg>
+      <trkpt lat="0.00000" lon="0.00000"><time>2026-11-27T00:00:00Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00090"><time>2026-11-27T00:00:01Z</time></trkpt>
+      <trkpt lat="0.00005" lon="0.00180"><time>2026-11-27T00:00:02Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00270"><time>2026-11-27T00:00:03Z</time></trkpt>
+      <trkpt lat="-0.00005" lon="0.00360"><time>2026-11-27T00:00:04Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00450"><time>2026-11-27T00:00:05Z</time></trkpt>
+      <trkpt lat="0.00005" lon="0.00360"><time>2026-11-27T00:00:06Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00270"><time>2026-11-27T00:00:07Z</time></trkpt>
+      <trkpt lat="-0.00005" lon="0.00180"><time>2026-11-27T00:00:08Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00090"><time>2026-11-27T00:00:09Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

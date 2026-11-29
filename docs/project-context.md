@@ -183,11 +183,12 @@ PYTHONPATH=src python3 -m follow_me.docs_sync --check  # fail if any table is st
 PYTHONPATH=src python3 -m follow_me.replay examples/replay.example.json
 PYTHONPATH=src python3 -m follow_me.group_order        # print the group-order tables
 PYTHONPATH=src python3 -m follow_me.replay --json examples/replay.example.json  # trace for the website
-PYTHONPATH=src python3 -m follow_me.replay --outages examples/replay.example.json  # estimate gaps and recovery
+PYTHONPATH=src python3 -m follow_me.replay --outages examples/replay.example.json  # offline outage report
 PYTHONPATH=src python3 -m follow_me.handoff report TRACE.trace.json --output REPORT.json  # offline synthetic source report
 PYTHONPATH=src python3 -m follow_me.handoff convert REPORT.json --output HANDOFFS.json --due-minute 1  # explicit synthetic deadline
 PYTHONPATH=src python3 -m follow_me.recording ~/walk.gpx  # simulate following a recording; keep it outside the repo
 PYTHONPATH=src python3 -m follow_me.recording ~/android.gpx ~/iphone.gpx  # the same walk on two phones
+PYTHONPATH=src python3 -m follow_me.recording examples/bunker-corridor-survey.gpx  # declared synthetic survey only
 node --test "tests/js/*.test.mjs"                     # JavaScript tests (detector, rider and scenario helpers)
 node tools/detect_bench.mjs _site/assets/vendor        # time the person detector (needs a build made with --vendor)
 python3 tools/detector_recall.py prepare _site/recall-check  # then open it in a browser and run analyse: how far the detector sees
@@ -246,6 +247,7 @@ Start here, then follow the question you have.
 - [camera.md](camera.md): the camera source, the person detector, its licence, speed and privacy.
 - [safety.md](safety.md): the safety plan that must be met before flight.
 - [privacy-and-rules.md](privacy-and-rules.md): privacy, consent and the rules to verify.
+- [survey-replay.md](survey-replay.md): reviewing a synthetic site-survey track offline under the privacy rules.
 - [sensors-and-companion.md](sensors-and-companion.md): sensors and the companion device.
 - [companion-tiers.md](companion-tiers.md): the phone and tag decision and the rule for extra devices.
 - [pcb-plan.md](pcb-plan.md): the tag board plan.

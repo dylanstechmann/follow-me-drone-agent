@@ -114,12 +114,6 @@ After the owner's "ok", the agent pushed iterations 37 to 39 and re-checked the 
 
 - **Iteration 40:** 37 of the 41 undated or stale prices were seen on sellers' pages on 2026-10-27, so 47 of 51 sourced prices are now dated within 12 months. The Raspberry Pi 5 4 GB costs $110, not $70. The ESC gate driver the model prices was out of stock at LCSC, and its cheaper second source is no longer listed there. The bare M9N and known-brand 2207 motors cost more. Pass 10 is $239.66 to $544.96 per drone, and the bench kit with a made tag still fits $100, at $69.13 to $99.20.
 
-## Offline replay diagnostics (2026-11-26)
-
-An AI coding agent added a report for missing estimates in synthetic logs. Each outage records the adjacent estimate times and the fallback modes that appeared at the sampled ticks.
-
-Codex added diagnostics for input files the replay CLI cannot open, decode or parse.
-
 ## Standing instructions from the owner
 
 - Work in plan, do and record cycles, and keep going until told to stop. Each plan goes in [progress.md](progress.md) before the work.
@@ -136,6 +130,12 @@ A second AI coding wave connected that core to the static site. `follow_me.websi
 
 The result is a visualization of simplified synthetic kinematics only. Nothing has flown; no drone, tentacle, gripper, or waterproof hardware exists or has been tested; it is not PX4/ArduPilot SITL and has no realistic fluid or contact physics. The full validation after integration was 401 Python tests and 26 JavaScript tests passing, generated-docs and whitespace checks passing, both non-vendored and fully vendored/rendered site builds succeeding, and a direct vendored-Pyodide custom non-waterproof run returning the expected stopped result. No commit, push, deployment, owner review, or hardware action was performed.
 
+## Phase 18: offline replay outage diagnostics (iteration 44, 2026-11-26)
+
+At the owner's request to reconcile the replay outage-report update with the uncommitted scenario work, an AI coding agent added a replay command that groups intervals without a fused estimate and reports sampled fallback and recovery modes. It validates finite, nondecreasing timestamps before replay and covers startup loss, recovery, end-of-log outages, and conflicting output formats with synthetic tests. The independent 3D scenario implementation and its privacy and synthetic-only framing remain intact.
+Runtime verification passed 406 Python tests and 26 JavaScript tests, generated-docs checks, and the synthetic outage example. Interactive WebGL/browser checks remained unrun in the direct repo environment. No commit, push, deployment, owner review, hardware, or SITL flight action was performed.
+
+
 ## Phase 19: offline synthetic handoff export (iteration 45, 2026-11-26)
 
 At the owner's request, an AI coding agent preserved the uncommitted scenario and replay-outage work and added a separate offline handoff report plus conversion CLI. It reads existing synthetic retrieval traces, uses anonymous IDs and deterministic relative-minute conversion, and targets the read-only `synthetic-aerial-handoffs/1` consumer contract without importing or editing the aerial repository. Because the source traces contain no deadlines, prerequisites, or evidence-receipt events, conversion requires an explicit synthetic deadline and never fabricates the other fields. Script phases, grasp, and completion are not physical validation, real delivery, inspection acceptance, or flight readiness.
@@ -147,3 +147,9 @@ The 28 focused export tests, 126 focused export/scenario/replay/website tests, f
 The bounded portfolio follow-up required an offline repeat with the real Python-enabled GPX worker active. The first new browser regression failed because Forget reloaded the page and terminated the worker before parsing completed. An AI agent added generation-checked local import callbacks and an in-place reset only for that active-worker case, preserving the existing reload behavior checked by the original JSON reproducer. The worker's absent-second-recording value was also corrected so Pyodide 314 receives Python `None` rather than `JsNull`.
 
 The final Chromium run triggered Forget before a delayed real Pyodide parse completed, waited for a nonempty worker trace, and verified that only the four built-ins remained. Valid two-tick stepping and malformed-JSON rejection remained green. The original replay reproducer passed with 55 local static GET requests; the extended worker check recorded 66 local static GET requests across 33 unique paths, no unexpected requests or sockets, and no page errors. All 434 Python tests and 28 JavaScript tests passed, as did generated-docs and diff checks. Fixtures were static and synthetic; no real route, external request, hardware, SITL, flight, commit, push, deployment, or owner review occurred.
+
+## Phase 21: synthetic survey replay and restored input diagnostics (iteration 47, 2026-11-27)
+
+An AI coding agent preserved the survey, outage, scenario, handoff, and Forget work while applying only the prepared `.gitignore` exception for the already-present synthetic bunker-corridor GPX. Its SHA-256 remained `e2c24b83bff41d9d713852874418d272c7e90fcc0307f36ce7dda60701346d22`; all coordinates and timestamps are invented. The broad real-GPX and trace exclusions remain in force.
+
+Inspection confirmed that the local batch had removed the replay CLI's graceful input-file handling and nine missing-file, invalid-UTF-8, and malformed-JSON cases. Both were restored without changing outage or Forget behavior. Fresh offline checks passed 445 Python tests, 28 JavaScript tests, generated-docs validation, GPX parsing and simulation, and the synthetic replay outage example. No browser, network, hardware, flight, commit, push, installation, deployment, or owner review occurred.
