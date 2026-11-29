@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="bunker-corridor-gap-survey (synthetic)" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>Bunker corridor gap survey (synthetic)</name>
+    <desc>Synthetic subsurface-corridor survey track with intentional dropped and corrupt telemetry points invented for offline missing-coverage replay testing. Not a flight, not a real route, no hardware, no real place.</desc>
+  </metadata>
+  <trk>
+    <name>corridor-pass-gap-1</name>
+    <trkseg>
+      <trkpt lat="0.00000" lon="0.00000"><time>2026-11-29T00:00:00Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00090"><time>2026-11-29T00:00:01Z</time></trkpt>
+      <trkpt lat="0.00005" lon="0.00180"><time>2026-11-29T00:00:02Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00270"><time>corrupt-timestamp</time></trkpt>
+      <trkpt lat="91.00000" lon="0.00360"><time>2026-11-29T00:00:04Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00450"><time>2026-11-29T00:00:05Z</time></trkpt>
+      <trkpt lat="0.00005" lon="0.00360"><time>2026-11-29T00:00:06Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00270"><time>2026-11-29T00:00:06Z</time></trkpt>
+      <trkpt lat="-0.00005" lon="0.00180"><time>2026-11-29T00:00:08Z</time></trkpt>
+      <trkpt lat="0.00000" lon="0.00090"><time>2026-11-29T00:00:09Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

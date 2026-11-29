@@ -12,8 +12,10 @@ places.json
 # Recorded tracks and the traces made from them hold a real route
 *.gpx
 *.trace.json
-# This exact fixture contains invented coordinates and timestamps.
+# These exact fixtures contain invented coordinates and timestamps.
 !/examples/bunker-corridor-survey.gpx
+!/examples/bunker-corridor-gap-survey.gpx
+!/examples/farm-screenhouse-yard-survey.gpx
 
 # Built website (python -m follow_me.website)
 _site/

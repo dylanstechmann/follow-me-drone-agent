@@ -19,9 +19,9 @@ import math
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-from follow_me.scenario import SCENARIO_FORMAT
+from follow_me.scenario import PRESET_IDS, SCENARIO_FORMAT, trace_scenario
 
 REPORT_FORMAT = "follow-me-synthetic-handoffs/1"  # SECRETS-GUARD-IGNORE: public format ID
 AERIAL_SCHEMA = "synthetic-aerial-handoffs/1"
@@ -108,13 +108,8 @@ def _matching(events: list[dict[str, Any]], kind: str, phase: str) -> list[dict[
     ]
 
 
-def build_report(trace: dict[str, Any]) -> dict[str, Any]:
-    """Build a privacy-reduced synthetic report from one retrieval trace.
-
-    The initial approach event supports readiness. A release event supports a
-    synthetic handoff; without one, the job has no handoff. Existing traces have
-    no prerequisite or evidence-receipt events, so neither is synthesized.
-    """
+def _extract_retrieval_timing(trace: dict[str, Any]) -> tuple[float, float | None, str]:
+    """Validate one object-only retrieval trace and return (ready_s, release_s, sha256)."""
     _object(trace, "scenario trace")
     if trace.get("format") != SCENARIO_FORMAT:
         raise ValueError(f"scenario trace format must be {SCENARIO_FORMAT}")
@@ -143,7 +138,7 @@ def build_report(trace: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("duplicate release or complete events are ambiguous")
 
     ready_s = _seconds(approaches[0]["t_s"], "approach")
-    handoffs: list[dict[str, Any]] = []
+    release_s: float | None = None
     if releases:
         release_s = _seconds(releases[0]["t_s"], "release")
         if len(completions) != 1:
@@ -153,11 +148,6 @@ def build_report(trace: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("approach, release, and complete events must be ordered")
         if summary.get("success") is not True or summary.get("released") is not True:
             raise ValueError("release events must agree with the synthetic scenario summary")
-        handoffs.append({
-            "job_id": "job-01",
-            "completed_s": release_s,
-            "evidence_recorded": False,
-        })
     else:
         if completions:
             raise ValueError("a complete event without a release is not a handoff")
@@ -165,6 +155,25 @@ def build_report(trace: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("a trace without release must be an incomplete retrieval")
 
     source_hash = hashlib.sha256(_canonical_bytes(trace)).hexdigest()
+    return ready_s, release_s, source_hash
+
+
+def build_report(trace: dict[str, Any]) -> dict[str, Any]:
+    """Build a privacy-reduced synthetic report from one retrieval trace.
+
+    The initial approach event supports readiness. A release event supports a
+    synthetic handoff; without one, the job has no handoff. Existing traces have
+    no prerequisite or evidence-receipt events, so neither is synthesized.
+    """
+    ready_s, release_s, source_hash = _extract_retrieval_timing(trace)
+    handoffs: list[dict[str, Any]] = []
+    if release_s is not None:
+        handoffs.append({
+            "job_id": "job-01",
+            "completed_s": release_s,
+            "evidence_recorded": False,
+        })
+
     return {
         "format": REPORT_FORMAT,
         "synthetic": True,
@@ -285,6 +294,89 @@ def convert_report(report: dict[str, Any], *, due_minute: int) -> dict[str, Any]
     return {"schema": AERIAL_SCHEMA, "scenarios": scenarios}
 
 
+def _nonneg_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_MINUTE:
+        raise ValueError(f"{name} must be an integer between 0 and {MAX_MINUTE}")
+    return value
+
+
+def batch_convert_traces(
+    traces: Sequence[dict[str, Any]],
+    *,
+    due_minute: int,
+    scenario_id: str = "inspection-batch-01",
+    sequential: bool = False,
+    stagger_minutes: int = 0,
+    due_step_minutes: int | None = None,
+    job_prefix: str = "job",
+    controls_flight: bool = False,
+) -> dict[str, Any]:
+    """Convert multiple synthetic retrieval traces into one multi-job consumer document.
+
+    Emits strict ``synthetic-aerial-handoffs/1`` JSON (for ``aerial-workload-study/audit.py``).
+    Every emitted handoff keeps ``evidence_recorded: false`` and no ``evidence_minute``.
+    ``controls_flight`` must remain False; this is offline synthetic review-queue data only.
+    """
+    if controls_flight is not False:
+        raise ValueError("controls_flight must remain false for offline synthetic handoffs")
+    if not traces:
+        raise ValueError("batch conversion requires at least one retrieval trace")
+    scenario_name = _identifier(scenario_id, "scenario_id")
+    prefix = _identifier(job_prefix, "job_prefix")
+    base_due = _nonneg_int(due_minute, "due_minute")
+    stagger = _nonneg_int(stagger_minutes, "stagger_minutes")
+    step = stagger if due_step_minutes is None else _nonneg_int(due_step_minutes, "due_step_minutes")
+    if not isinstance(sequential, bool):
+        raise ValueError("sequential must be a boolean")
+
+    jobs: list[dict[str, Any]] = []
+    handoffs: list[dict[str, Any]] = []
+    previous_job_id: str | None = None
+    for index, trace in enumerate(traces, start=1):
+        ready_s, release_s, _ = _extract_retrieval_timing(trace)
+        job_id = _identifier(f"{prefix}-{index:02d}", f"job {index} id")
+        offset_min = (index - 1) * stagger
+        ready_minute = _minute(ready_s, f"job {index} ready_s") + offset_min
+        if ready_minute > MAX_MINUTE:
+            raise ValueError(f"job {index} ready_minute exceeds the consumer minute limit")
+        job_due = base_due + (index - 1) * step
+        if job_due > MAX_MINUTE:
+            raise ValueError(f"job {index} due_minute exceeds the consumer minute limit")
+        if job_due < ready_minute:
+            raise ValueError(f"job {index} due_minute cannot precede ready_minute")
+
+        job_entry: dict[str, Any] = {
+            "id": job_id,
+            "ready_minute": ready_minute,
+            "due_minute": job_due,
+        }
+        if sequential and previous_job_id is not None:
+            job_entry["depends_on"] = [previous_job_id]
+        jobs.append(job_entry)
+
+        if release_s is not None:
+            completed_minute = _minute(release_s, f"job {index} completed_s") + offset_min
+            if completed_minute > MAX_MINUTE:
+                raise ValueError(f"job {index} completed_minute exceeds the consumer minute limit")
+            if completed_minute < ready_minute:
+                raise ValueError("converted handoff completion cannot precede readiness")
+            handoffs.append({
+                "job_id": job_id,
+                "completed_minute": completed_minute,
+                "evidence_recorded": False,
+            })
+        previous_job_id = job_id
+
+    return {
+        "schema": AERIAL_SCHEMA,
+        "scenarios": [{
+            "id": scenario_name,
+            "jobs": jobs,
+            "handoffs": handoffs,
+        }],
+    }
+
+
 def _load(path: str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -295,10 +387,47 @@ def main(argv: list[str] | None = None) -> int:
     report_parser = subcommands.add_parser("report", help="write a synthetic source report")
     report_parser.add_argument("trace", help="follow-me-scenario-v1 JSON trace")
     report_parser.add_argument("--output", required=True, help="explicit report output path")
+
     convert_parser = subcommands.add_parser("convert", help="write aerial-schema JSON")
     convert_parser.add_argument("report", help="follow-me-synthetic-handoffs/1 JSON report")
     convert_parser.add_argument("--output", required=True, help="explicit consumer output path")
     convert_parser.add_argument("--due-minute", required=True, type=int, help="synthetic deadline")
+
+    batch_parser = subcommands.add_parser(
+        "batch-convert",
+        help="write multi-job synthetic-aerial-handoffs/1 JSON from traces or retrieval presets",
+    )
+    batch_parser.add_argument(
+        "traces", nargs="*", help="follow-me-scenario-v1 retrieval JSON trace files",
+    )
+    batch_parser.add_argument(
+        "--presets", nargs="+", choices=PRESET_IDS,
+        help="built-in retrieval scenario preset IDs to run offline and batch-export",
+    )
+    batch_parser.add_argument("--output", required=True, help="explicit consumer output path")
+    batch_parser.add_argument(
+        "--due-minute", required=True, type=int, help="base synthetic deadline minute",
+    )
+    batch_parser.add_argument(
+        "--scenario-id", default="inspection-batch-01",
+        help="anonymous consumer scenario ID (default: inspection-batch-01)",
+    )
+    batch_parser.add_argument(
+        "--sequential", action="store_true",
+        help="add explicit depends_on chaining across the exported jobs in order",
+    )
+    batch_parser.add_argument(
+        "--stagger-minutes", type=int, default=0,
+        help="relative minute offset increment between consecutive jobs (default: 0)",
+    )
+    batch_parser.add_argument(
+        "--due-step-minutes", type=int, default=None,
+        help="deadline increment per job in minutes (defaults to --stagger-minutes)",
+    )
+    batch_parser.add_argument(
+        "--job-prefix", default="job",
+        help="anonymous job ID prefix (default: job -> job-01, job-02, ...)",
+    )
     try:
         args = parser.parse_args(argv)
     except SystemExit as error:
@@ -307,8 +436,26 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "report":
             document = build_report(_load(args.trace))
-        else:
+        elif args.command == "convert":
             document = convert_report(_load(args.report), due_minute=args.due_minute)
+        else:
+            if bool(args.traces) == bool(args.presets):
+                raise ValueError("batch-convert requires either trace files or --presets, not both")
+            loaded_traces = (
+                [trace_scenario(preset_id) for preset_id in args.presets]
+                if args.presets
+                else [_load(path) for path in args.traces]
+            )
+            document = batch_convert_traces(
+                loaded_traces,
+                due_minute=args.due_minute,
+                scenario_id=args.scenario_id,
+                sequential=args.sequential,
+                stagger_minutes=args.stagger_minutes,
+                due_step_minutes=args.due_step_minutes,
+                job_prefix=args.job_prefix,
+                controls_flight=False,
+            )
         encoded = json_bytes(document)
         Path(args.output).write_bytes(encoded)
     except (KeyError, OSError, OverflowError, TypeError, ValueError) as error:

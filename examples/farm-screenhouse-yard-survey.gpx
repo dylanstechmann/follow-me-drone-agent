@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="farm-screenhouse-yard-survey (synthetic)" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>Farm screenhouse and dry-yard perimeter survey (synthetic)</name>
+    <desc>Synthetic above-ground rural-agriculture screenhouse and dry-yard perimeter survey track invented for rural-florida-agriculture and humanoid-robotics shared-yard offline replay awareness. Purely synthetic local offset coordinates; not a flight, not a real route, no hardware, no real place.</desc>
+  </metadata>
+  <trk>
+    <name>screenhouse-dry-yard-loop-1</name>
+    <trkseg>
+      <trkpt lat="0.00000" lon="0.00000"><time>2026-11-29T01:00:00Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00018"><time>2026-11-29T01:00:02Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00036"><time>2026-11-29T01:00:04Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00018" lon="0.00036"><time>2026-11-29T01:00:06Z</time><extensions><accuracy>3.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00036" lon="0.00036"><time>2026-11-29T01:00:08Z</time><extensions><accuracy>3.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00036" lon="0.00018"><time>2026-11-29T01:00:10Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00036" lon="0.00000"><time>2026-11-29T01:00:12Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00018" lon="0.00000"><time>2026-11-29T01:00:14Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00000"><time>2026-11-29T01:00:16Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

@@ -914,3 +914,13 @@ resolving any BG gate or claiming survey acceptance.
   survey control, acceptance, or flight evidence.
 - Existing work was preserved. No staging, commit, push, network, hardware,
   flight, deployment, or owner review occurred.
+
+## 2026-11-29 downstream survey manifest verification
+
+- Plan an offline check of an archived downstream aggregate against a replay of the pinned fixture.
+- Added `--check-evidence` to compare every byte of the canonical aggregate
+  after line-ending normalization. The agent-run check matched the manifest
+  archived by the aerial workload study. Its freshly generated counterpart
+  also passed the aerial adapter against the two-package excerpt and full OCE
+  result. The 474 Python tests, 28 JavaScript tests and generated-docs check
+  passed on the isolated source copy.

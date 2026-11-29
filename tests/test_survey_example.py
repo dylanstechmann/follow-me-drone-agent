@@ -396,3 +396,23 @@ def test_evidence_out_and_check_are_mutually_exclusive(tmp_path):
             "--evidence-out", str(tmp_path / "evidence.json"),
         ])
     assert exc.value.code == 2
+
+
+def test_downstream_evidence_archive_check(tmp_path, capsys):
+    dest = tmp_path / "survey-evidence.json"
+    assert survey_receipt.main(["--evidence-out", str(dest)]) == 0
+    capsys.readouterr()
+    original = dest.read_bytes()
+    for payload in (original, original.replace(b"\n", b"\r\n", 1)):
+        dest.write_bytes(payload)
+        assert survey_receipt.main(["--check-evidence", str(dest)]) == 0
+        assert "manifest matches" in capsys.readouterr().out
+        assert dest.read_bytes() == payload
+    for change in (b'"fixes": 11', b'"unknown": 10'):
+        drift = original.replace(b'"fixes": 10', change)
+        assert drift != original
+        dest.write_bytes(drift)
+        assert survey_receipt.main(["--check-evidence", str(dest)]) == 1
+        result = capsys.readouterr()
+        assert result.out == "" and "manifest differs" in result.err
+        assert dest.read_bytes() == drift
