@@ -924,3 +924,22 @@ resolving any BG gate or claiming survey acceptance.
   also passed the aerial adapter against the two-package excerpt and full OCE
   result. The 474 Python tests, 28 JavaScript tests and generated-docs check
   passed on the isolated source copy.
+
+## 2026-11-30 gap-distribution survey fixtures (clustered vs spread skips)
+
+- Plan: add two additive synthetic gap fixtures that replay to identical
+  aggregate gap counts with different skip distributions, keep them out of the
+  consumer-pinned fleet registry, and document that aggregate counts alone
+  cannot localize or confirm unlocated coverage gaps.
+- Added `examples/bunker-corridor-gap-cluster-survey.gpx` (one contiguous
+  two-point loss) and `examples/bunker-corridor-gap-spread-survey.gpx` (two
+  isolated losses with a two-second sampling step), pinned in a new additive
+  `GAP_DISTRIBUTION_FIXTURES` registry in `follow_me.survey_receipt`. Both
+  replay to `fixes: 10`, `skipped: 2`, `gap_count_over_threshold: 1` and
+  `max_inter_fix_gap_s: 3.0`, carry `has_unlocated_skips: true`, and are never
+  confirmed. The `FIXTURES` fleet registry, the fleet document, and the three
+  existing fixture receipts, manifests, and coverage summaries stay
+  byte-identical; the downstream `humanoid-robotics` fleet audit accepted the
+  regenerated fleet document with no blockers.
+- The 9 new focused tests brought the full Python suite to 503 passed; the
+  JavaScript suite passed 28. This work was agent-run.

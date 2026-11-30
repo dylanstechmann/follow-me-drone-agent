@@ -16,6 +16,8 @@ places.json
 !/examples/bunker-corridor-survey.gpx
 !/examples/bunker-corridor-gap-survey.gpx
 !/examples/farm-screenhouse-yard-survey.gpx
+!/examples/bunker-corridor-gap-cluster-survey.gpx
+!/examples/bunker-corridor-gap-spread-survey.gpx
 
 # Built website (python -m follow_me.website)
 _site/

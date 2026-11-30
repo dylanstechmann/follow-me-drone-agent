@@ -59,13 +59,34 @@ FIXTURES: dict[str, FixtureSpec] = {
         domain_target="agriculture-yard",
     ),
 }
-FIXTURE_NAMES = tuple(FIXTURES)
+# Additive gap-distribution fixtures exercised through the receipt/coverage CLI
+# and tests. They are deliberately not part of FIXTURES, which stays the fleet
+# registry that downstream consumers (humanoid-robotics audit-fleet) pin to
+# exactly the three fixture IDs above.
+GAP_DISTRIBUTION_FIXTURES: dict[str, FixtureSpec] = {
+    "bunker-corridor-gap-cluster": FixtureSpec(
+        name="bunker-corridor-gap-cluster",
+        fixture_id="bunker-corridor-gap-cluster-survey",
+        filename="bunker-corridor-gap-cluster-survey.gpx",
+        sha256_lf="e48584eeb2f36e14e537f976922e56b5b9d517f22753cad34f0b258360ec5fda",
+        domain_target="bunker-construction",
+    ),
+    "bunker-corridor-gap-spread": FixtureSpec(
+        name="bunker-corridor-gap-spread",
+        fixture_id="bunker-corridor-gap-spread-survey",
+        filename="bunker-corridor-gap-spread-survey.gpx",
+        sha256_lf="35d8008ddc0ea45fa601b1d3c5af14c731a5176fdb7f2bc9034cf6e8b595630a",
+        domain_target="bunker-construction",
+    ),
+}
+ALL_FIXTURES: dict[str, FixtureSpec] = {**FIXTURES, **GAP_DISTRIBUTION_FIXTURES}
+FIXTURE_NAMES = tuple(ALL_FIXTURES)
 
 
 def _fixture_spec(fixture: str = DEFAULT_FIXTURE) -> FixtureSpec:
-    if fixture not in FIXTURES:
+    if fixture not in ALL_FIXTURES:
         raise ValueError(f"unknown synthetic survey fixture: {fixture!r}")
-    return FIXTURES[fixture]
+    return ALL_FIXTURES[fixture]
 
 
 def _fixture_path(spec: FixtureSpec) -> Path:
