@@ -248,6 +248,7 @@ Start here, then follow the question you have.
 - [safety.md](safety.md): the safety plan that must be met before flight.
 - [privacy-and-rules.md](privacy-and-rules.md): privacy, consent and the rules to verify.
 - [survey-replay.md](survey-replay.md): reviewing a synthetic site-survey track offline under the privacy rules.
+- [fleet-survey.md](fleet-survey.md): aggregate-only multi-vehicle fleet coverage over the three pinned survey fixtures.
 - [sensors-and-companion.md](sensors-and-companion.md): sensors and the companion device.
 - [companion-tiers.md](companion-tiers.md): the phone and tag decision and the rule for extra devices.
 - [pcb-plan.md](pcb-plan.md): the tag board plan.
