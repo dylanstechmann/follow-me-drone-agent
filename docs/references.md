@@ -64,6 +64,10 @@ Settlement-002 multi-site cross-repo ledger ([settlement-002.md](settlement-002.
 
 - The owner's separate `habitat-resource-sandbox` project defines the synthetic 7-site `settlement-scenario/2` and `settlement-contribution/2` contract and supplies the vendored `examples/settlement-002/scenario.json` (`settlement-002`, 2026-12-01). `follow_me.settlement_multisite` validates against the vendored local file, formats the unprinted CAD/BOM fabrication-bay handoff manifest (`follow-me-drone-agent/parts-fab-handoff/1`) targeting `open-construction-equipment`'s `fabrication_bay_time` service, and does not import sibling repository code at runtime.
 
+Settlement-003 operations and longevity cross-repo contract ([settlement-003.md](settlement-003.md)):
+
+- The owner's separate `habitat-resource-sandbox` project defines the synthetic 9-site `settlement-operations-scenario/1` and `operations-contribution/1` contract and supplies the byte-exact vendored `examples/settlement-003/scenario.json` and `src/follow_me/settlement_operations.py` (`settlement-003`, 2026-12-01). `follow_me.settlement_ops` validates against the vendored local files and does not import sibling repository code at runtime. The scenario's hallmarks vocabulary cites López-Otín et al. (2023), *Hallmarks of aging: An expanding universe*, Cell 186(2):243–278, doi:10.1016/j.cell.2022.11.001 (`follow-me-drone-agent` emits `longevity_links: []` with an explanatory `longevity_note`).
+
 Fabrication readiness and headless previews ([fabrication-readiness.md](fabrication-readiness.md)):
 
 - PrusaSlicer 2.7.2 (Ubuntu 24.04 package `2.7.2+dfsg-1build2`, AGPL-3.0-only), used headlessly for R2 filament-mass and print-time estimates: https://github.com/prusa3d/PrusaSlicer
