@@ -74,6 +74,7 @@ The independent `scenario.py` path is `preset/sandbox config -> deterministic z-
 | `scenario.py` | Independent deterministic 3D retrieval/follow presets, sandbox settings, mission phases, water/capability checks, separate onboard/external camera poses, events and summaries. Simplified synthetic kinematics, not SITL or a hardware claim. | `test_scenario.py` |
 | `handoff.py` | Offline privacy-reduced synthetic retrieval handoff reports and conversion to the version-1 aerial handoff/evidence consumer schema. Requires an explicit deadline and output path; never infers evidence receipts, prerequisites, delivery, inspection, readiness, or physical grasp. | `test_handoff.py` |
 | `settlement.py` | Privacy-reduced sortie-to-settlement telemetry summary helper (GPX/replay durations, track span, and `bom/catalog.json` 4S 1500 mAh battery-charge estimate) and deterministic `settlement-001` (`settlement-contribution/1`) emitter and checker. Synthetic bookkeeping only. | `test_settlement.py` |
+| `settlement_multisite.py` | Multi-site `settlement-002` (`settlement-contribution/2`) 7-site fleet scaling emitter, unprinted CAD/BOM fabrication-bay parts handoff manifest (`follow-me-drone-agent/parts-fab-handoff/1`), and deterministic checker. Synthetic bookkeeping only. | `test_settlement_multisite.py` |
 | `camera_view.py` | One camera box at a time through a council kept between frames, for the website's camera page (run in the browser by Pyodide). | `test_camera_view.py` |
 | `recording.py` | Reads a GPX recording as offsets and seconds from its first fix, dropping coordinates and dates, and runs it through the simulation. Two recordings of the same walk run as phone and tag, with a check of their reported accuracy. Writes no files. | `test_recording.py` |
 | `bom.py` | The cost and supply model: materials, catalog, passes, price dates, minimum orders, and the cost per drone for a number of drones. | `test_bom.py` |
@@ -193,6 +194,9 @@ PYTHONPATH=src python3 -m follow_me.recording examples/bunker-corridor-survey.gp
 PYTHONPATH=src python3 -B -m follow_me.settlement telemetry  # sortie-to-settlement telemetry summary
 PYTHONPATH=src python3 -B -m follow_me.settlement emit --out examples/settlement-001/contribution.json  # emit settlement-001 contribution
 PYTHONPATH=src python3 -B -m follow_me.settlement check examples/settlement-001/contribution.json  # verify deterministic bytes
+PYTHONPATH=src python3 -B -m follow_me.settlement_multisite parts-handoff --out examples/settlement-002/parts-fab-handoff.json  # emit unprinted parts fabrication handoff
+PYTHONPATH=src python3 -B -m follow_me.settlement_multisite emit --out examples/settlement-002/contribution.json  # emit 7-site settlement-002 contribution
+PYTHONPATH=src python3 -B -m follow_me.settlement_multisite check  # verify settlement-002 deterministic bytes
 node --test "tests/js/*.test.mjs"                     # JavaScript tests (detector, rider and scenario helpers)
 node tools/detect_bench.mjs _site/assets/vendor        # time the person detector (needs a build made with --vendor)
 python3 tools/detector_recall.py prepare _site/recall-check  # then open it in a browser and run analyse: how far the detector sees
@@ -254,6 +258,7 @@ Start here, then follow the question you have.
 - [survey-replay.md](survey-replay.md): reviewing a synthetic site-survey track offline under the privacy rules.
 - [fleet-survey.md](fleet-survey.md): aggregate-only multi-vehicle fleet coverage over the three pinned survey fixtures.
 - [settlement-001.md](settlement-001.md): synthetic `settlement-001` sortie telemetry summary, `drone-ops` contribution ledger, CLI commands, and pinned SHA-256 digests.
+- [settlement-002.md](settlement-002.md): synthetic 7-site `settlement-002` multi-site contribution, printable-parts fabrication handoff manifest (`parts-fab-handoff.json`), CLI commands, and pinned SHA-256 digests.
 - [sensors-and-companion.md](sensors-and-companion.md): sensors and the companion device.
 - [companion-tiers.md](companion-tiers.md): the phone and tag decision and the rule for extra devices.
 - [pcb-plan.md](pcb-plan.md): the tag board plan.

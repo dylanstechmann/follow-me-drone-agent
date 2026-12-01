@@ -59,3 +59,7 @@ Offline handoff export ([scenarios.md](scenarios.md)):
 Settlement-001 cross-repo ledger ([settlement-001.md](settlement-001.md)):
 
 - The owner's separate `habitat-resource-sandbox` project defines the synthetic `settlement-scenario/1` and `settlement-contribution/1` contract and supplies the vendored `examples/settlement-001/scenario.json` (`settlement-001`, 2026-12-01). `follow_me.settlement` validates against the vendored local file and does not import sibling repository code at runtime.
+
+Settlement-002 multi-site cross-repo ledger ([settlement-002.md](settlement-002.md)):
+
+- The owner's separate `habitat-resource-sandbox` project defines the synthetic 7-site `settlement-scenario/2` and `settlement-contribution/2` contract and supplies the vendored `examples/settlement-002/scenario.json` (`settlement-002`, 2026-12-01). `follow_me.settlement_multisite` validates against the vendored local file, formats the unprinted CAD/BOM fabrication-bay handoff manifest (`follow-me-drone-agent/parts-fab-handoff/1`) targeting `open-construction-equipment`'s `fabrication_bay_time` service, and does not import sibling repository code at runtime.

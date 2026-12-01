@@ -1,0 +1,632 @@
+{
+  "dependencies": [
+    {
+      "on_repo": "aerial-workload-study",
+      "reason": "Consumes synthetic-aerial-handoffs/1 and follow-me-synthetic-survey-evidence/1 manifests for multi-site aerial task scheduling and coverage-gap auditing."
+    },
+    {
+      "on_repo": "habitat-resource-sandbox",
+      "reason": "Provides the 7-site electrical utility bus ledger for battery charging and hosts the settlement-002 contract validator and multi-site balance aggregator."
+    },
+    {
+      "on_repo": "open-construction-equipment",
+      "reason": "Provides shared fabrication-yard workshop capacity (fabrication_bay_time consuming examples/settlement-002/parts-fab-handoff.json) and future equipment_maintenance for unprinted airframe/CAD spares (BG-001..015 unresolved)."
+    },
+    {
+      "on_repo": "rural-florida-agriculture",
+      "reason": "Target domain for synthetic farm-screenhouse-yard-survey.gpx perimeter inspection replay across applicable atmospheric sites."
+    },
+    {
+      "on_repo": "humanoid-robotics",
+      "reason": "Downstream consumer of fleet_survey.py 3-vehicle aggregate coverage and shared-yard awareness declared in farm-screenhouse-yard-survey.gpx."
+    }
+  ],
+  "gates": [
+    "Owner review and approval of synthetic settlement-002 multi-site contribution, fleet sortie scaling assumptions, battery-charge placeholders, and parts-fab-handoff.json estimates pending (no owner review recorded).",
+    "BG-001..015 remain UNRESOLVED (human authority required) and sustainability remains not_assessed across all 7 modeled sites.",
+    "All 4 OpenSCAD printable parts in cad/parts.json (flex_test_bars, fit_gauge, thrust_stand, tag_enclosure) remain status: unprinted and untested; no filament mass or print duration has been measured on hardware.",
+    "No flight code, autopilot adapter, PX4/ArduPilot SITL validation, bench thrust-stand power measurement, or hardware build exists; nothing has flown and no real-flight safety, regulatory approval, or hardware readiness is claimed.",
+    "Safety plan gates in docs/safety.md (SITL, autopilot-enforced geofence, bench-tested manual kill path, bystander clearance, rider consent, and human review of hardware changes) remain open.",
+    "Physical environment boundaries remain enforced: moon-subsurface, earth-underwater, and satellite-platform are not_applicable for open-air 4S multirotors; mars-subsurface is restricted to indoor pressurized corridors only; orbital-station requires a ducted Astrobee-style 6-DOF free-flyer redesign; deep-space-ship remains deferred.",
+    "Unlocated telemetry skips in gap survey fixtures remain unconfirmed; aggregate counts never localize missing coverage or authorize physical operation."
+  ],
+  "generated_by": "PYTHONPATH=src python3 -B -m follow_me.settlement_multisite emit --out examples/settlement-002/contribution.json",
+  "repo": "follow-me-drone-agent",
+  "scenario_id": "settlement-002",
+  "scenario_sha256": "6ea84242c01b3dfdb44ce62723e6de99651c0ccab531f7f120cfd0ea1b35e9ea",
+  "schema": "settlement-contribution/2",
+  "services": [
+    {
+      "counterpart_zone": "farm",
+      "description": "Synthetic offline replay of farm screenhouse-yard perimeter and subsurface bunker-corridor aerial optical/telemetry inspection sorties (farm-screenhouse-yard-survey.gpx, bunker-corridor-survey.gpx, and fleet_survey.py), scaled across applicable atmospheric sites in settlement-002; software-fixture bookkeeping only, no real flight.",
+      "direction": "provides",
+      "service_id": "aerial_inspection",
+      "status": "derived"
+    },
+    {
+      "counterpart_zone": "drone-ops",
+      "description": "Needs aerial workload auditing, multi-site sortie dispatch scheduling, and coverage-gap evidence review from aerial-workload-study over exported synthetic-aerial-handoffs/1 and survey evidence manifests.",
+      "direction": "needs",
+      "service_id": "aerial_task_scheduling",
+      "status": "derived"
+    },
+    {
+      "counterpart_zone": "fabrication-yard",
+      "description": "Needs shared workshop 3D-printing and fabrication bay capacity from open-construction-equipment as itemized in examples/settlement-002/parts-fab-handoff.json (23.9946 h over 30 days = 0.79982 h/day, 0.400403 kg filament with 1.2x waste across all 4 unprinted OpenSCAD cad/ parts plus 3 unprinted BOM airframe parts).",
+      "direction": "needs",
+      "service_id": "fabrication_bay_time",
+      "status": "declared_assumption"
+    },
+    {
+      "counterpart_zone": "fabrication-yard",
+      "description": "Needs mechanical, motor/bearing, ESC, and airframe bench inspection and repair support once prototype hardware exists (synthetic planning only).",
+      "direction": "needs",
+      "service_id": "equipment_maintenance",
+      "status": "planned"
+    },
+    {
+      "counterpart_zone": "life-support",
+      "description": "Needs daily electrical utility bus power for 4S 1500 mAh LiPo balance charging across applicable/limited atmospheric sites (battery_4s1500 and charger_4s_balance in bom/catalog.json); water demand is not_assessed.",
+      "direction": "needs",
+      "service_id": "power_and_water_utilities",
+      "status": "declared_assumption"
+    }
+  ],
+  "site_profiles": [
+    {
+      "applicability": "applicable",
+      "applicability_note": "Terrestrial 1.0 g subsurface/surface-adjacent enclosed atmosphere: full 5-inch 4S multirotor envelope modeled at an illustrative 12 sorties/day * 10 min/pack = 120.0 min/day declared assumption (anchored alongside the 1.5 min/day pinned GPX fixture baseline, narrowing the 180 min/day aerial-workload-study gap).",
+      "resources": [
+        {
+          "basis": "Battery recharge demand for 120 flight min/day (12 synthetic full packs) using battery_4s1500 (4S 1500 mAh LiPo = 22.2 Wh at 14.8 V nominal; 80% usable = 17.76 Wh/pack) and 85% charger_4s_balance efficiency = 250.729412 Wh/day (0.250729 kWh/day); unmeasured placeholder (vs 0.003134 kWh/day for the 1.5 min/day pinned fixture baseline).",
+          "direction": "demand",
+          "resource": "electricity_kwh_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.250729
+        },
+        {
+          "basis": "follow-me-drone-agent models electric quadcopter software, CAD prints, and BOM parts only; operational water consumption is not modeled or imputed.",
+          "direction": "demand",
+          "resource": "water_l_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+          "direction": "demand",
+          "resource": "floor_area_m2",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Illustrative operator oversight for 12 synthetic sorties/day: 6 min/sortie preflight safety check, attended LiPo charge check, and offline replay review (72 min) plus 1:1 flight supervision (120 min) = 3.2 h/day; no field flights have occurred.",
+          "direction": "demand",
+          "resource": "crew_hours_per_day",
+          "source_ref": "docs/safety.md; docs/sensors-and-companion.md; docs/survey-replay.md",
+          "status": "declared_assumption",
+          "value": 3.2
+        },
+        {
+          "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+          "direction": "demand",
+          "resource": "robot_hours_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Illustrative settlement-002 multi-sortie comparative scenario assumption for earth-subsurface (narrowing the 180 min/day aerial-workload-study gap): 12 synthetic sorties/day * 10 min/pack (battery_4s1500 reference endurance) = 120 min/day (anchored alongside the 1.5 min/day [90 s] pinned GPX/replay baseline across farm-screenhouse-yard, bunker-corridor, bunker-corridor-gap, and replay.example). Synthetic comparative scenario parameter only, not a real owner fleet-size plan.",
+          "direction": "supply",
+          "resource": "drone_flight_minutes_per_day",
+          "source_ref": "bom/catalog.json; examples/farm-screenhouse-yard-survey.gpx; examples/bunker-corridor-survey.gpx; examples/bunker-corridor-gap-survey.gpx; examples/replay.example.json",
+          "status": "declared_assumption",
+          "value": 120.0
+        },
+        {
+          "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+          "direction": "demand",
+          "resource": "oxygen_kg_per_day",
+          "source_ref": "bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "30-day amortized filament demand for Earth subsurface/yard qualification and airframe spares from examples/settlement-002/parts-fab-handoff.json: 0.123669 kg across all 4 unprinted OpenSCAD cad/ parts + 0.21 kg across 3 unprinted bom/catalog.json airframe items = 0.333669 kg nominal (0.400403 kg with 1.2x catalog waste_high) / 30 days = 0.013347 kg/day; unprinted and unmeasured placeholder.",
+          "direction": "demand",
+          "resource": "consumables_kg_per_day",
+          "source_ref": "examples/settlement-002/parts-fab-handoff.json; cad/parts.json; bom/catalog.json",
+          "status": "declared_assumption",
+          "value": 0.013347
+        },
+        {
+          "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+          "direction": "demand",
+          "resource": "food_kcal_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        }
+      ],
+      "site_id": "earth-subsurface"
+    },
+    {
+      "applicability": "not_applicable",
+      "applicability_note": "External subsea water column is incompatible with an open-air 4S multirotor (no waterproof hull, subsea thrusters, or ROV hardware exists; scenario.py explicitly stops non-waterproof vehicles at water), and pressurized seabed chambers are unsuitable for open-prop quadcopter flight (0.0 min/day).",
+      "resources": [
+        {
+          "basis": "0.0 kWh/day LiPo charging demand at earth-underwater: open-air 4S multirotor operations are not applicable.",
+          "direction": "demand",
+          "resource": "electricity_kwh_per_day",
+          "source_ref": "docs/scenarios.md; bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "follow-me-drone-agent models electric quadcopter software, CAD prints, and BOM parts only; operational water consumption is not modeled or imputed.",
+          "direction": "demand",
+          "resource": "water_l_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+          "direction": "demand",
+          "resource": "floor_area_m2",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 h/day multirotor flight supervision at earth-underwater: no open-air multirotor sorties are scheduled.",
+          "direction": "demand",
+          "resource": "crew_hours_per_day",
+          "source_ref": "docs/scenarios.md; bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+          "direction": "demand",
+          "resource": "robot_hours_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 min/day aerial multirotor supply at earth-underwater: underwater subsea environment is physically incompatible with an open-air non-waterproof 4S multirotor.",
+          "direction": "supply",
+          "resource": "drone_flight_minutes_per_day",
+          "source_ref": "docs/scenarios.md; bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+          "direction": "demand",
+          "resource": "oxygen_kg_per_day",
+          "source_ref": "bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 kg/day multirotor filament consumables at earth-underwater: parts-fab-handoff.json applies only to sites where atmospheric multirotor flight is applicable or pressurized-corridor limited.",
+          "direction": "demand",
+          "resource": "consumables_kg_per_day",
+          "source_ref": "examples/settlement-002/parts-fab-handoff.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+          "direction": "demand",
+          "resource": "food_kcal_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        }
+      ],
+      "site_id": "earth-underwater"
+    },
+    {
+      "applicability": "limited_envelope",
+      "applicability_note": "Indoor pressurized habitat corridors only: pinned synthetic corridor/replay baseline (1.5 min/day derived from GPX/replay fixtures). Exterior Martian thin CO2 atmosphere (~6 mbar) is explicitly out of scope for a 5-inch 4S open-air multirotor without a low-density coaxial rotorcraft redesign; 0.38 g hover-power scaling is unmeasured.",
+      "resources": [
+        {
+          "basis": "Battery recharge demand for 1.5 indoor pressurized corridor min/day (4 synthetic sorties) using battery_4s1500 (17.76 Wh usable/pack, 10 min/pack terrestrial reference, 85% charger_4s_balance efficiency) = 3.134118 Wh/day (0.003134 kWh/day); 0.38 g hover-power reduction is unmeasured and conservatively not credited.",
+          "direction": "demand",
+          "resource": "electricity_kwh_per_day",
+          "source_ref": "bom/catalog.json; examples/farm-screenhouse-yard-survey.gpx; examples/bunker-corridor-survey.gpx; examples/bunker-corridor-gap-survey.gpx; examples/replay.example.json",
+          "status": "declared_assumption",
+          "value": 0.003134
+        },
+        {
+          "basis": "follow-me-drone-agent models electric quadcopter software, CAD prints, and BOM parts only; operational water consumption is not modeled or imputed.",
+          "direction": "demand",
+          "resource": "water_l_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+          "direction": "demand",
+          "resource": "floor_area_m2",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Illustrative indoor corridor operator oversight for 4 synthetic sorties/day: 6 min/sortie preflight/charge/review plus 1:1 flight supervision (1.5 min) = 0.425 h/day; no field or pressurized-corridor flights have occurred.",
+          "direction": "demand",
+          "resource": "crew_hours_per_day",
+          "source_ref": "docs/safety.md; docs/sensors-and-companion.md; docs/survey-replay.md",
+          "status": "declared_assumption",
+          "value": 0.425
+        },
+        {
+          "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+          "direction": "demand",
+          "resource": "robot_hours_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Indoor pressurized habitat corridor envelope only (exterior Martian ~6 mbar thin CO2 atmosphere is physically out of scope for a 5-inch 4S multirotor): pinned synthetic fixture baseline at 1 sortie/day per fixture = farm-screenhouse-yard (16 s) + bunker-corridor (9 s) + bunker-corridor-gap (9 s, 3 unlocated skips) + replay.example (56 s) = 90 s/day (1.5 min/day).",
+          "direction": "supply",
+          "resource": "drone_flight_minutes_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx; examples/bunker-corridor-survey.gpx; examples/bunker-corridor-gap-survey.gpx; examples/replay.example.json",
+          "status": "derived",
+          "value": 1.5
+        },
+        {
+          "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+          "direction": "demand",
+          "resource": "oxygen_kg_per_day",
+          "source_ref": "bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "30-day amortized filament demand for Mars indoor pressurized corridor bench/airframe spares from examples/settlement-002/parts-fab-handoff.json: 0.123669 kg across all 4 unprinted OpenSCAD cad/ parts + 0.21 kg across 3 unprinted bom/catalog.json airframe items = 0.333669 kg nominal (0.400403 kg with 1.2x catalog waste_high) / 30 days = 0.013347 kg/day; unprinted and unmeasured placeholder.",
+          "direction": "demand",
+          "resource": "consumables_kg_per_day",
+          "source_ref": "examples/settlement-002/parts-fab-handoff.json; cad/parts.json; bom/catalog.json",
+          "status": "declared_assumption",
+          "value": 0.013347
+        },
+        {
+          "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+          "direction": "demand",
+          "resource": "food_kcal_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        }
+      ],
+      "site_id": "mars-subsurface"
+    },
+    {
+      "applicability": "not_applicable",
+      "applicability_note": "External lunar surface is hard vacuum with no aerodynamic lift for rotorcraft, and the miniature 9 m2 pressurized lunar subsurface fixture is unsuitable for open-prop 5-inch 4S multirotor flights (0.0 min/day).",
+      "resources": [
+        {
+          "basis": "0.0 kWh/day LiPo charging demand at moon-subsurface: open-air 4S multirotor operations are not applicable.",
+          "direction": "demand",
+          "resource": "electricity_kwh_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "follow-me-drone-agent models electric quadcopter software, CAD prints, and BOM parts only; operational water consumption is not modeled or imputed.",
+          "direction": "demand",
+          "resource": "water_l_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+          "direction": "demand",
+          "resource": "floor_area_m2",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 h/day multirotor flight supervision at moon-subsurface: no open-air multirotor sorties are scheduled.",
+          "direction": "demand",
+          "resource": "crew_hours_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+          "direction": "demand",
+          "resource": "robot_hours_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 min/day aerial multirotor supply at moon-subsurface: external lunar vacuum provides zero aerodynamic lift for an open-air 4S multirotor.",
+          "direction": "supply",
+          "resource": "drone_flight_minutes_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+          "direction": "demand",
+          "resource": "oxygen_kg_per_day",
+          "source_ref": "bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 kg/day multirotor filament consumables at moon-subsurface: parts-fab-handoff.json applies only to sites where atmospheric multirotor flight is applicable or pressurized-corridor limited.",
+          "direction": "demand",
+          "resource": "consumables_kg_per_day",
+          "source_ref": "examples/settlement-002/parts-fab-handoff.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+          "direction": "demand",
+          "resource": "food_kcal_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        }
+      ],
+      "site_id": "moon-subsurface"
+    },
+    {
+      "applicability": "limited_envelope",
+      "applicability_note": "Internal pressurized microgravity free-flyer boundary: open-prop 4S multirotor prop-wash and exposed 5-inch blades are physically incompatible with zero-g cabin flight without a ducted Astrobee-style 6-DOF impeller redesign (0.0 min/day current multirotor supply; follow/fusion software concepts only).",
+      "resources": [
+        {
+          "basis": "0.0 kWh/day charging demand for the current 4S multirotor baseline in pressurized microgravity (0.0 min/day active multirotor sorties without ducted free-flyer redesign).",
+          "direction": "demand",
+          "resource": "electricity_kwh_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "follow-me-drone-agent models electric quadcopter software, CAD prints, and BOM parts only; operational water consumption is not modeled or imputed.",
+          "direction": "demand",
+          "resource": "water_l_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+          "direction": "demand",
+          "resource": "floor_area_m2",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 h/day multirotor flight oversight on orbital-station while open-prop 4S sorties remain disabled pending ducted Astrobee-style 6-DOF free-flyer redesign.",
+          "direction": "demand",
+          "resource": "crew_hours_per_day",
+          "source_ref": "docs/safety.md; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+          "direction": "demand",
+          "resource": "robot_hours_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Open-prop 4S multirotor (motor_2207 + props_5in) is incompatible with pressurized microgravity cabins due to prop-wash translation/attitude divergence and crew safety hazards; contributes 0.0 min/day unless redesigned into a ducted Astrobee-style 6-DOF free-flyer not modeled in this repository.",
+          "direction": "supply",
+          "resource": "drone_flight_minutes_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+          "direction": "demand",
+          "resource": "oxygen_kg_per_day",
+          "source_ref": "bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "A microgravity ducted impeller free-flyer chassis, shroud, and nozzle BOM is not designed in cad/ or bom/; orbital-station consumables are not imputed.",
+          "direction": "demand",
+          "resource": "consumables_kg_per_day",
+          "source_ref": "cad/parts.json; bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+          "direction": "demand",
+          "resource": "food_kcal_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        }
+      ],
+      "site_id": "orbital-station"
+    },
+    {
+      "applicability": "not_applicable",
+      "applicability_note": "Uncrewed or periodically tended orbital satellite platform operates in external vacuum and microgravity with no aerodynamic flight volume or onsite operator for an open-air 4S multirotor (0.0 min/day).",
+      "resources": [
+        {
+          "basis": "0.0 kWh/day LiPo charging demand at satellite-platform: open-air 4S multirotor operations are not applicable.",
+          "direction": "demand",
+          "resource": "electricity_kwh_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "follow-me-drone-agent models electric quadcopter software, CAD prints, and BOM parts only; operational water consumption is not modeled or imputed.",
+          "direction": "demand",
+          "resource": "water_l_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+          "direction": "demand",
+          "resource": "floor_area_m2",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 h/day multirotor flight supervision at satellite-platform: no open-air multirotor sorties are scheduled.",
+          "direction": "demand",
+          "resource": "crew_hours_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+          "direction": "demand",
+          "resource": "robot_hours_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 min/day aerial multirotor supply at satellite-platform: uncrewed vacuum and microgravity satellite platform cannot support an aerodynamic 4S multirotor.",
+          "direction": "supply",
+          "resource": "drone_flight_minutes_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+          "direction": "demand",
+          "resource": "oxygen_kg_per_day",
+          "source_ref": "bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "0.0 kg/day multirotor filament consumables at satellite-platform: parts-fab-handoff.json applies only to sites where atmospheric multirotor flight is applicable or pressurized-corridor limited.",
+          "direction": "demand",
+          "resource": "consumables_kg_per_day",
+          "source_ref": "examples/settlement-002/parts-fab-handoff.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.0
+        },
+        {
+          "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+          "direction": "demand",
+          "resource": "food_kcal_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        }
+      ],
+      "site_id": "satellite-platform"
+    },
+    {
+      "applicability": "applicable",
+      "applicability_note": "High-altitude 1.0 g atmospheric wind-and-condensation envelope: wind-constrained aerodynamic sorties modeled at 6 synthetic sorties/day * 10 min/pack = 60.0 min/day declared assumption (50% duty-cycle derating vs earth-subsurface for gust windows and altitude margin; no wind-tunnel or altitude bench curves exist).",
+      "resources": [
+        {
+          "basis": "Battery recharge demand for 60 flight min/day (6 synthetic full packs) using battery_4s1500 (4S 1500 mAh LiPo = 22.2 Wh at 14.8 V nominal; 80% usable = 17.76 Wh/pack) and 85% charger_4s_balance efficiency = 125.364706 Wh/day (0.125365 kWh/day); unmeasured placeholder (vs 0.003134 kWh/day for the 1.5 min/day pinned fixture baseline).",
+          "direction": "demand",
+          "resource": "electricity_kwh_per_day",
+          "source_ref": "bom/catalog.json; examples/settlement-002/scenario.json",
+          "status": "declared_assumption",
+          "value": 0.125365
+        },
+        {
+          "basis": "follow-me-drone-agent models electric quadcopter software, CAD prints, and BOM parts only; operational water consumption is not modeled or imputed.",
+          "direction": "demand",
+          "resource": "water_l_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+          "direction": "demand",
+          "resource": "floor_area_m2",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Illustrative operator oversight for 6 synthetic sorties/day: 6 min/sortie preflight safety check, attended LiPo charge check, and offline replay review (36 min) plus 1:1 flight supervision (60 min) = 1.6 h/day; no field flights have occurred.",
+          "direction": "demand",
+          "resource": "crew_hours_per_day",
+          "source_ref": "docs/safety.md; docs/sensors-and-companion.md; docs/survey-replay.md",
+          "status": "declared_assumption",
+          "value": 1.6
+        },
+        {
+          "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+          "direction": "demand",
+          "resource": "robot_hours_per_day",
+          "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "Illustrative settlement-002 multi-sortie comparative scenario assumption for sky-island wind-constrained high-altitude aerodynamic windows: 6 synthetic sorties/day * 10 min/pack (battery_4s1500 reference endurance) = 60 min/day (anchored alongside the 1.5 min/day [90 s] pinned GPX/replay baseline across farm-screenhouse-yard, bunker-corridor, bunker-corridor-gap, and replay.example). Synthetic comparative scenario parameter only, not a real owner fleet-size plan.",
+          "direction": "supply",
+          "resource": "drone_flight_minutes_per_day",
+          "source_ref": "bom/catalog.json; examples/farm-screenhouse-yard-survey.gpx; examples/bunker-corridor-survey.gpx; examples/bunker-corridor-gap-survey.gpx; examples/replay.example.json",
+          "status": "declared_assumption",
+          "value": 60.0
+        },
+        {
+          "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+          "direction": "demand",
+          "resource": "oxygen_kg_per_day",
+          "source_ref": "bom/catalog.json",
+          "status": "not_assessed",
+          "value": null
+        },
+        {
+          "basis": "30-day amortized filament demand for high-altitude sky-island qualification and airframe spares from examples/settlement-002/parts-fab-handoff.json: 0.123669 kg across all 4 unprinted OpenSCAD cad/ parts + 0.21 kg across 3 unprinted bom/catalog.json airframe items = 0.333669 kg nominal (0.400403 kg with 1.2x catalog waste_high) / 30 days = 0.013347 kg/day; unprinted and unmeasured placeholder.",
+          "direction": "demand",
+          "resource": "consumables_kg_per_day",
+          "source_ref": "examples/settlement-002/parts-fab-handoff.json; cad/parts.json; bom/catalog.json",
+          "status": "declared_assumption",
+          "value": 0.013347
+        },
+        {
+          "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+          "direction": "demand",
+          "resource": "food_kcal_per_day",
+          "source_ref": "docs/project-context.md",
+          "status": "not_assessed",
+          "value": null
+        }
+      ],
+      "site_id": "sky-island"
+    }
+  ],
+  "synthetic": true,
+  "zone_id": "drone-ops"
+}
