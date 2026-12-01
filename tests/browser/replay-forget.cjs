@@ -135,6 +135,23 @@ const server = createServer(async (req, res) => {
     assert.match(await page.locator("#log-note").textContent(), /Could not read/);
     await forget();
 
+    // A simulation trace the follow view cannot draw must be diagnosed, not loaded.
+    const badSim = {
+      format: "follow-me-trace/1",
+      kind: "simulation",
+      summary: { band_m: [5, 3], seconds_in_mode: { tracking: 10 }, in_band_share: 1 },
+      ticks: [{
+        t: 0, mode: "tracking", readings: [],
+        command: { yaw: 0, forward: 0, climb: 0 },
+        world: { distance: 4.4, rider: [0, 0], drone: [0, 4.4, 0] },
+      }],
+    };
+    await upload("#file-input", `${marker}-bad-sim.json`, JSON.stringify(badSim), "application/json");
+    await page.waitForFunction(() => document.querySelector("#log-note").classList.contains("error"));
+    assert.equal(await options.count(), 4);
+    assert.match(await page.locator("#log-note").textContent(), /follow band/);
+    await forget();
+
     const build = JSON.parse(await readFile(resolve(root, "data/build.json"), "utf8"));
     assert.equal(build.python, true, "The offline fixture build must include Pyodide");
     await upload("#gpx-input", `${marker}.gpx`, gpx, "application/gpx+xml");
@@ -158,10 +175,11 @@ const server = createServer(async (req, res) => {
     assert.deepEqual(pageErrors, []);
     const receipt = {
       browser: browser.version(),
-      fixtures: "Static synthetic two-tick JSON, malformed JSON, and three-fix fake GPX at 0,0",
+      fixtures: "Static synthetic two-tick JSON, malformed JSON, malformed simulation trace, and three-fix fake GPX at 0,0",
       validLoadedAndStepped: true,
       malformedRejected: true,
-      forgetRestoredFourBuiltIns: 3,
+      malformedSimulationRejected: true,
+      forgetRestoredFourBuiltIns: 4,
       pythonWorkerRunningBeforeForget: true,
       pythonWorkerFinishedAfterForget: true,
       importedTraceRemainedAbsent: true,

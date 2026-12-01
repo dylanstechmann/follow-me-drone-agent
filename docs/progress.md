@@ -924,3 +924,52 @@ resolving any BG gate or claiming survey acceptance.
   also passed the aerial adapter against the two-package excerpt and full OCE
   result. The 474 Python tests, 28 JavaScript tests and generated-docs check
   passed on the isolated source copy.
+
+### Prepared replay validation port (2026-11-30)
+
+- Restore complete local file-selection validation and detailed trace-structure diagnostics from the earlier portfolio branch, while retaining the newer worker generation and Forget behavior. Rejected selections invalidate older imports. Forget can still stop a worker whose result is stale.
+- Simulation traces are checked against the structure the follow view draws: the summary needs an ordered two-number follow band, finite per-mode seconds and a finite follow share, and every tick needs a world with a finite distance, a two-number rider, a drone east/north/heading and, when present, a two-number second-phone position. A malformed simulation import now shows a diagnostic instead of replacing the current replay and crashing the follow view.
+- Local playback and synthetic traces only. Run the Python and JavaScript suites and the browser Forget regression in the reserved project service to verify file handling and browser behavior. This work was agent-run.
+
+## 2026-11-30 gap-distribution survey fixtures (clustered vs spread skips)
+
+- Plan: add two additive synthetic gap fixtures that replay to identical
+  aggregate gap counts with different skip distributions, keep them out of the
+  consumer-pinned fleet registry, and document that aggregate counts alone
+  cannot localize or confirm unlocated coverage gaps.
+- Added `examples/bunker-corridor-gap-cluster-survey.gpx` (one contiguous
+  two-point loss) and `examples/bunker-corridor-gap-spread-survey.gpx` (two
+  isolated losses with a two-second sampling step), pinned in a new additive
+  `GAP_DISTRIBUTION_FIXTURES` registry in `follow_me.survey_receipt`. Both
+  replay to `fixes: 10`, `skipped: 2`, `gap_count_over_threshold: 1` and
+  `max_inter_fix_gap_s: 3.0`, carry `has_unlocated_skips: true`, and are never
+  confirmed. The `FIXTURES` fleet registry, the fleet document, and the three
+  existing fixture receipts, manifests, and coverage summaries stay
+  byte-identical; the downstream `humanoid-robotics` fleet audit accepted the
+  regenerated fleet document with no blockers.
+- The 9 new focused tests brought the full Python suite to 503 passed; the
+  JavaScript suite passed 35. This work was agent-run.
+
+## 2026-12-01 farm screenhouse yard gap fixture and replay-port verification
+
+- Plan: verify the prepared replay-validation port in the browser, add one
+  additive agriculture-yard coverage-gap fixture without disturbing the
+  consumer-pinned fleet registry, and keep the pinned receipt and manifest
+  byte-identical.
+- Verified the port end to end: the 7 focused and 35 full JavaScript tests, the
+  full Python suite, and the offline Chromium Forget regression passed,
+  including a malformed simulation trace (`band_m` `[5, 3]`) rejected with the
+  follow-band diagnostic before it could replace the current replay. `_site`
+  was rebuilt with vendored assets from the local cache; no network install,
+  hardware, flight, or owner review was involved.
+- Added `examples/farm-screenhouse-yard-gap-survey.gpx` (one contiguous
+  two-point telemetry loss on a screenhouse yard loop) pinned in the additive
+  `GAP_DISTRIBUTION_FIXTURES` registry with domain target `agriculture-yard`.
+  It replays to `fixes: 11`, `skipped: 2`, `max_inter_fix_gap_s: 3.0` and
+  `gap_count_over_threshold: 1`, carries `has_unlocated_skips: true`, stays
+  unconfirmed, and exposes no per-skip location information.
+- The `FIXTURES` fleet registry still holds exactly three entries; the fleet
+  document, the pinned 1,276-byte default receipt, the 856-byte evidence
+  manifest, and the three existing fixture digests are unchanged. The 8 new
+  focused tests brought the full Python suite to 511 passed; the JavaScript
+  suite passed 35. This work was agent-run.

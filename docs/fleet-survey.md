@@ -47,3 +47,40 @@ unlocated-gap survey into a confirmed one.
 **The fleet document is aggregate simulation bookkeeping.** It is not survey
 control, physical coverage, flight evidence, fleet-autonomy validation, or
 authorization for any real operation.
+
+## Gap-distribution fixtures: identical aggregate counts, different skip distributions
+
+Two additive synthetic fixtures exercise the coverage-gap summary without
+joining the fleet document:
+
+- `bunker-corridor-gap-cluster-survey.gpx`: two adjacent dropped points, one
+  contiguous loss, leaving a single 3.0 s inter-fix gap.
+- `bunker-corridor-gap-spread-survey.gpx`: two separated dropped points with a
+  two-second sampling step, two isolated losses, leaving a 3.0 s gap at one
+  place and a 2.0 s gap at another.
+
+Both fixtures replay to the same aggregate gap counts under the default
+2-second threshold: `fixes: 10`, `skipped: 2`, `gap_count_over_threshold: 1`,
+and `max_inter_fix_gap_s: 3.0`. Their underlying inter-fix gap vectors differ
+(`[1, 1, 1, 3, 1, 1, 1, 1, 1]` versus `[1, 1, 1, 3, 1, 2, 1, 1, 1]`), but the
+receipt, evidence manifest, and coverage summary expose only the aggregate
+counts: no gap vector, no per-skip entries, and no skip locations. An aggregate
+count therefore cannot localize a gap or tell a single contiguous loss from
+spread losses, and both surveys carry `has_unlocated_skips: true`, so neither
+is ever marked confirmed.
+
+The two fixtures are deliberately not part of the fleet document. The
+`FIXTURES` registry stays at the three pinned fixtures above, so the fleet
+document and the downstream `humanoid-robotics` fleet audit (which expects
+`synthetic-vehicle-01` through `synthetic-vehicle-03` for exactly those three
+fixture IDs) are unchanged. Replay the new fixtures through the same receipt
+and coverage commands:
+
+```sh
+PYTHONPATH=src python3 -m follow_me.survey_receipt --fixture bunker-corridor-gap-cluster --coverage-out cluster-coverage.json
+PYTHONPATH=src python3 -m follow_me.survey_receipt --fixture bunker-corridor-gap-spread --coverage-out spread-coverage.json
+```
+
+**The same limitation applies to the fleet document**: equal `skipped` or
+`gap_count_over_threshold` totals across surveys do not show where missing
+coverage is, and never upgrade an unlocated-gap survey to confirmed.

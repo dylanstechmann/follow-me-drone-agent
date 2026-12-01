@@ -148,6 +148,9 @@ def test_every_local_link_and_import_resolves(site):
     for script in (site / "assets").glob("*.js"):
         for name in re.findall(r'from "\./([\w.-]+)"', script.read_text(encoding="utf-8")):
             assert (site / "assets" / name).is_file(), f"{script.name} imports missing {name}"
+    # The replay viewer's validation helpers live in their own module; a rename must fail here.
+    assert (site / "assets" / "replay-files.js").is_file()
+    assert 'from "./replay-files.js"' in (site / "assets" / "replay.js").read_text(encoding="utf-8")
 
 
 def test_site_has_no_email_or_phone_like_text(site):
