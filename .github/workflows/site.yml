@@ -34,8 +34,12 @@ jobs:
           node-version: 24
       - name: JavaScript tests
         run: node --test "tests/js/*.test.mjs"
-      - name: Build the website, with its pinned libraries and the rendered parts
-        run: PYTHONPATH=src python3 -m follow_me.website _site --vendor --render-parts
+      - name: Install pinned fabrication tools (PrusaSlicer and Blender)
+        run: bash tools/install_fab_tools.sh --profile ubuntu-24.04
+      - name: Build the website, with pinned libraries, rendered parts, and Blender previews
+        run: PYTHONPATH=src python3 -m follow_me.website _site --vendor --render-parts --render-previews
+      - name: Verify fabrication readiness report against rendered STLs and PrusaSlicer
+        run: PYTHONPATH=src python3 -m follow_me.fabrication report --stl-dir _site/parts --slice --check
       - name: Upload the website
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5

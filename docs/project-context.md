@@ -264,6 +264,7 @@ Start here, then follow the question you have.
 - [pcb-plan.md](pcb-plan.md): the tag board plan.
 - [motors-plan.md](motors-plan.md): the motor research plan.
 - [3d-printing.md](3d-printing.md): materials, parts and tests for printed parts.
+- [fabrication-readiness.md](fabrication-readiness.md): R0–R5 readiness ladder, pinned PrusaSlicer/Blender tooling, STL geometry checks, catalog discrepancy flags, hole-gauge suggestions, and local print measurement records.
 
 **Cost and supply**
 

@@ -1,0 +1,52 @@
+{
+  "disclaimer": "AI-assisted personal hobby and learning tool lockfile for fabrication-001. Exact apt package versions apply to Ubuntu 24.04 (this dev environment and GitHub Actions ubuntu-24.04). The shared .agent-containers image uses Debian bookworm with opt-in WITH_FAB_TOOLS=1 and carries older distro package versions; Blender turntable previews are build-time visual assets and are not byte-pinned across OS releases.",
+  "openscad_wasm": {
+    "license": "GPL-2.0-or-later",
+    "package": "openscad-wasm-prebuilt",
+    "pinned_in": "src/follow_me/website.py",
+    "upstream_openscad": "2025.01.19",
+    "version": "1.2.0"
+  },
+  "profiles": {
+    "debian-bookworm": {
+      "apt_packages": {
+        "blender": "distro-default",
+        "prusa-slicer": "distro-default",
+        "python3-numpy": "distro-default"
+      },
+      "notes": "Opt-in WITH_FAB_TOOLS=1 in .agent-containers/image/Dockerfile (node:24-bookworm). Versions differ from Ubuntu 24.04; do not expect byte-identical Blender PNGs across OS releases.",
+      "pin_mode": "opt_in_distro"
+    },
+    "ubuntu-24.04": {
+      "apt_packages": {
+        "blender": "4.0.2+dfsg-1ubuntu8",
+        "prusa-slicer": "2.7.2+dfsg-1build2",
+        "python3-numpy": "1:1.26.4+ds-6ubuntu1"
+      },
+      "notes": "Exact Ubuntu 24.04 (Noble) apt versions used in local verification and .github/workflows/site.yml. python3-numpy is required by Blender's built-in io_scene_gltf2 GLB exporter when installed with --no-install-recommends. Official blender.org downloads return HTTP 403 to automated fetches, so Ubuntu apt is the pinned source.",
+      "pin_mode": "exact_apt"
+    }
+  },
+  "schema": "follow-me-drone-agent/fab-tools-lock/1",
+  "tools": {
+    "blender": {
+      "binary": "blender",
+      "license": "GPL-2.0-or-later",
+      "packages": [
+        "blender",
+        "python3-numpy"
+      ],
+      "purpose": "Headless Cycles CPU turntable PNG previews and GLB exports for printable CAD parts at site build time (not committed).",
+      "upstream_url": "https://www.blender.org/"
+    },
+    "prusa-slicer": {
+      "binary": "prusa-slicer",
+      "license": "AGPL-3.0-only",
+      "packages": [
+        "prusa-slicer"
+      ],
+      "purpose": "Headless CLI slicing to produce labelled filament gram and print-time estimates (R2) for printable CAD parts.",
+      "upstream_url": "https://github.com/prusa3d/PrusaSlicer"
+    }
+  }
+}

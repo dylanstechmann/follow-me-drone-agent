@@ -228,7 +228,18 @@ def test_parts_data_lists_each_part_with_its_source(site):
         assert part["params"] and part["status"] == "unprinted"
     stand = next(p for p in data["parts"] if p["id"] == "thrust_stand")
     assert stand["catalog"] == {"id": "thrust_stand_make", "name": stand["catalog"]["name"], "grams": 80.0, "material": "PLA"}
-    assert data["viewer"] is False and data["openscad"] is False
+    assert stand["readiness"]["level"] == "R2"
+    assert stand["readiness"]["r2_slicer"]["kind"] == "slicer_estimate"
+    assert stand["readiness"]["r5_released"] is False
+    assert stand["glb"] is None and stand["preview_png"] is None  # needs --render-previews
+    assert data["readiness_meta"]["max_automated_level"] == "R2"
+    assert data["readiness_meta"]["r5_manual_only"] is True
+    assert data["viewer"] is False and data["openscad"] is False and data["previews"] is False
+    assert (site / "assets" / "parts-readiness.js").is_file()
+    parts_html = (site / "parts.html").read_text(encoding="utf-8")
+    assert 'id="record-print-form"' in parts_html
+    assert 'id="toggle-overhangs"' in parts_html
+    assert 'id="toggle-bed"' in parts_html
 
 
 def _fake_package(files):

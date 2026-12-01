@@ -973,3 +973,45 @@ resolving any BG gate or claiming survey acceptance.
   manifest, and the three existing fixture digests are unchanged. The 8 new
   focused tests brought the full Python suite to 511 passed; the JavaScript
   suite passed 35. This work was agent-run.
+
+## 2026-12-01 fabrication-001 readiness checker, pinned slicer/Blender tooling, and parts page upgrades
+
+- Plan: implement the approved `fabrication-001` wave (Steps 1–3) on local branch
+  `agy/fabrication-001` (nothing pushed): pin PrusaSlicer and Blender tooling
+  (`fabrication/tools.lock.json`, `tools/install_fab_tools.sh`, opt-in
+  `WITH_FAB_TOOLS` in `.agent-containers/image/Dockerfile`, CI workflow updates),
+  add a pure-stdlib `follow_me.fabrication` R0–R5 readiness checker with generic
+  assumed printer profile, blank measurement template, non-automatic hole-gauge
+  suggestions, and catalog discrepancy flags, upgrade `site/parts.html` with
+  readiness badges, assumed printer-bed outline, live overhang shading, and a
+  local-only "Record a print" form, and add build-time headless Blender turntable
+  PNGs and GLB exports.
+- Toolchain pinning: installed and verified Ubuntu 24.04 apt packages
+  `prusa-slicer=2.7.2+dfsg-1build2`, `blender=4.0.2+dfsg-1ubuntu8`, and
+  `python3-numpy=1:1.26.4+ds-6ubuntu1` (needed by Blender's `io_scene_gltf2`
+  under `--no-install-recommends`), locked in `fabrication/tools.lock.json` and
+  `tools/install_fab_tools.sh`, and wired into `.github/workflows/site.yml`.
+- Readiness checker (`src/follow_me/fabrication.py`, stdlib only): generated and
+  byte-pinned `fabrication/readiness.json` (`17,884` bytes, SHA-256
+  `a2236f6a29098979b5ff26821ad4c0e4786116e09ecec57a19e41122d44460de`). All four
+  parts reach `R2` (`Slicer estimate`) under the labelled assumed generic profile
+  (`220 × 220 × 250 mm`, `0.4 mm` nozzle, PLA/PETG); `R3`/`R4` require owner
+  measurement files in `fabrication/measurements/` (currently empty because
+  nothing has been printed) and `R5` is strictly manual owner release only.
+  Real findings flagged: `thrust_stand` (`36.16 g PETG`, `176.1 min` vs kept
+  `80 g PLA` catalog estimate, `60.07 mm²` counterbore overhangs) and
+  `tag_enclosure` (`13.33 g PLA`, `79.9 min` vs kept `25 g PLA` catalog estimate,
+  `17.1 mm²` USB bridge overhang, `1.2 mm` lid-lip perimeter advisory).
+- Browser UI and headless Blender previews: added `site/assets/parts-readiness.js`,
+  live `analyzeMesh` overhang/bed-fit checks in `site/assets/stl.js`, 3D printer
+  bed outline and red overhang vertex shading in `site/assets/parts.js`,
+  accessible post-interaction validation on the local-only Record a Print form,
+  and `tools/render_blender_previews.py` (`--render-previews` in
+  `follow_me.website`, build-time only, not committed).
+- Verification: `cad/parts.json`, `bom/catalog.json`, `settlement-001`, and
+  `settlement-002` byte pins remain untouched. Full Python suite `545 passed`,
+  JavaScript suite `37 passed`, `docs_sync --check` clean, `.agent-containers`
+  `18 passed`, and offline headless Chromium regressions
+  (`tests/browser/parts-readiness.cjs` and `tests/browser/replay-forget.cjs`)
+  passed with zero errors or external requests. This work was agent-run; no part
+  has been printed, tested, or reviewed by the owner.

@@ -11,7 +11,7 @@ A static website for the project on GitHub Pages: https://dylanstechmann.github.
 | `costs.html` | Each pass's core cost, minimum-order cash and shares; cost per drone by number of drones; price freshness; single-supplier parts | The cost model in `src/follow_me/bom.py`, reading `bom/` |
 | `camera.html` | A person detector in the visitor's browser, on their camera or a photo. Only the person holding the printed marker is followed; everything else is blurred before it is drawn. The repo's follow logic says what the drone would do. | YOLOX-Nano in onnxruntime-web, js-aruco2 for the marker, and `follow_me.camera_view` run by Pyodide ([camera.md](camera.md)) |
 | `scenario.html` | An interactive 3D/SVG field lab for six synthetic follow and retrieval presets, custom target/setting/surface/waterproof/mass settings, playback, two camera modes, telemetry and event navigation | Six deterministic traces from `follow_me.scenario`, generated at build time; custom settings run the same module in a same-origin Pyodide worker ([scenarios.md](scenarios.md)) |
-| `parts.html` | Each printable part in 3D, with sliders that re-render it in the browser, its print card, and STL and OpenSCAD downloads | `cad/*.scad` and `cad/parts.json` through `src/follow_me/parts.py`, with STLs rendered at build time |
+| `parts.html` | Each printable part in 3D with readiness badges (R0–R5), an assumed 220 × 220 mm printer-bed outline, live overhang shading (> 45°), sliders that re-render in the browser, PrusaSlicer R2 estimates alongside catalog estimates, build-time headless Blender turntable PNG/GLB previews, STL/OpenSCAD downloads, and a local-only "Record a print" measurement JSON generator | `cad/*.scad`, `cad/parts.json`, and `fabrication/readiness.json` through `src/follow_me/parts.py`, `src/follow_me/fabrication.py`, and `src/follow_me/website.py`, with STLs and Blender previews rendered at build time |
 
 The replay viewer can also open a trace file the visitor makes from their own log. The file is read in the browser and is not uploaded anywhere:
 
@@ -31,7 +31,8 @@ It can also open a GPX recording from a GPS-logging app, or two recordings of th
 
 ```
 PYTHONPATH=src python3 -m follow_me.website          # build into _site/ (ignored by git)
-PYTHONPATH=src python3 -m follow_me.website --render-parts   # also fetch the libraries and render the parts
+PYTHONPATH=src python3 -m follow_me.website --render-parts   # also fetch the libraries and render the STLs
+PYTHONPATH=src python3 -m follow_me.website --render-previews  # also render headless Blender turntable PNGs and GLBs
 python3 -m http.server -d _site 8000                 # preview at http://localhost:8000
 ```
 
@@ -41,7 +42,7 @@ python3 -m http.server -d _site 8000                 # preview at http://localho
 - The workflow in [.github/workflows/site.yml](../.github/workflows/site.yml) runs the tests and builds the site, with the libraries and the rendered parts, on every push and pull request. On `main` it publishes the site to GitHub Pages. The data is regenerated at every build, so the published site cannot fall behind the repo, and nothing generated is committed.
 - **Pages** was turned on on 2026-10-26, with the owner's agreement, with source "GitHub Actions" (Settings, Pages). Turning it off unpublishes the site, and the deploy step then fails while the tests still run. The upload action skips hidden files, so `.nojekyll` is not published; it is not needed, because Pages does not run Jekyll on Actions deploys.
 - `tests/js/` holds the JavaScript tests, run with `node --test "tests/js/*.test.mjs"` locally and in CI. They cover the person detector's decoding in `site/assets/detector.js`, rider selection/cropping, and the scenario page's pure configuration, timeline, description, validation and formatting helpers.
-- `tests/js/replay-imports.test.mjs` deterministically checks that Forget invalidates a pending worker completion and that a later import receives a fresh generation. `tests/browser/replay-forget.cjs` is the offline Chromium integration check for valid/malformed JSON and a real Pyodide GPX completion racing Forget. It uses only static synthetic fixtures and a loopback static server. Run it against a cached vendored build with `PW_CORE=/path/to/playwright-core CHROME=/path/to/chrome node tests/browser/replay-forget.cjs _site _site/replay-forget-receipt.json`; the receipt records every request and input hash.
+- `tests/js/replay-imports.test.mjs` deterministically checks that Forget invalidates a pending worker completion and that a later import receives a fresh generation. `tests/browser/replay-forget.cjs` is the offline Chromium integration check for valid/malformed JSON and a real Pyodide GPX completion racing Forget. `tests/browser/parts-readiness.cjs` is the offline Chromium check for `parts.html` (3D viewer bed outline, live OpenSCAD-WASM slider overhang updates, readiness badges, Blender turntable preview, and local-only Record a Print form validation with zero uploads). Run either against a cached vendored build with `PW_CORE=/path/to/playwright-core CHROME=/path/to/chrome node tests/browser/replay-forget.cjs _site _site/replay-forget-receipt.json` or `node tests/browser/parts-readiness.cjs _site`.
 - `tests/test_website.py` builds the site and checks that the data matches the model and the replay, every local link and import resolves, the honesty statements are on every page, there is no email-like or phone-like text, and no place data or coordinates are shipped.
 
 ## Rules for the site

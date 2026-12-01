@@ -1,0 +1,548 @@
+{
+  "disclaimer": "AI-assisted personal hobby and learning fabrication readiness report. Tools can set only R0-R2; R2 slicer grams and minutes are estimates from an assumed generic printer profile. R3-R4 require owner-recorded physical measurement files, and R5 (Released) can never be set by any tool or agent. None of these parts is a flight part.",
+  "hole_suggestions": {
+    "auto_applied": false,
+    "note": "Print fit_gauge.scad first and record the sliding-fit clearances in fabrication/measurements/fit_gauge.json to unlock suggested hole sizes for thrust_stand (bolt_d, motor_screw_d) and tag_enclosure (fit, M2 screw_pilot). Suggestions are never applied automatically.",
+    "status": "waiting_for_fit_gauge_measurement",
+    "suggestions": []
+  },
+  "level_definitions": [
+    {
+      "level": "R0",
+      "meaning": "The OpenSCAD file exists and its Customizer parameters validate.",
+      "name": "Designed",
+      "set_by": "tool"
+    },
+    {
+      "level": "R1",
+      "meaning": "The STL mesh is closed/manifold, fits the printer bed, and thin walls and overhangs are flagged.",
+      "name": "Geometry checked",
+      "set_by": "tool"
+    },
+    {
+      "level": "R2",
+      "meaning": "Grams and print minutes come from PrusaSlicer using a labelled assumed profile (estimates, not measurements).",
+      "name": "Slicer estimate",
+      "set_by": "tool"
+    },
+    {
+      "level": "R3",
+      "meaning": "An owner-created measurement file records date, printer, material, measured grams, and measured minutes.",
+      "name": "Printed",
+      "set_by": "owner"
+    },
+    {
+      "level": "R4",
+      "meaning": "An owner-created measurement file records a passing result for the test on the part's print card.",
+      "name": "Tested",
+      "set_by": "owner"
+    },
+    {
+      "level": "R5",
+      "meaning": "Released by the owner by hand only. No tool, agent, or measurement file can ever set R5.",
+      "name": "Released",
+      "set_by": "owner_manual_only"
+    }
+  ],
+  "max_automated_level": "R2",
+  "parts": [
+    {
+      "card_status": "unprinted",
+      "catalog_comparison": null,
+      "file": "cad/flex_test_bars.scad",
+      "gate": "Before any printed part is trusted",
+      "geometry": {
+        "bed_margin_mm": [
+          140.0,
+          180.0,
+          246.0
+        ],
+        "closed_manifold": true,
+        "degenerate_triangles": 0,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 0.0,
+        "min_z_mm": 0.0,
+        "non_manifold_edges": 0,
+        "open_edges": 0,
+        "overhang_area_mm2": 0.0,
+        "overhang_flagged": false,
+        "overhang_share_pct": 0.0,
+        "overhang_threshold_deg": 45.0,
+        "overhang_triangles": 0,
+        "signed_volume_positive": true,
+        "size_mm": [
+          80.0,
+          40.0,
+          4.0
+        ],
+        "solid_mass_g": {
+          "PETG": 12.18,
+          "PLA": 11.89
+        },
+        "stl_sha256": "c9cbdb95c0eeb719cfd6abc4756fd218c79b6f83fd01156ef194bd992463bacf",
+        "triangles": 132,
+        "volume_cm3": 9.588
+      },
+      "id": "flex_test_bars",
+      "level": "R2",
+      "level_name": "Slicer estimate",
+      "measurement": null,
+      "param_count": 5,
+      "r0_designed": {
+        "param_count": 5,
+        "passed": true,
+        "scad_sha256": "7687e7e3262a73f9314b8707810903777396333f7b90eaf517cb49dc83b9ad0d"
+      },
+      "r1_geometry": {
+        "checked": true,
+        "flags": [],
+        "passed": true
+      },
+      "r2_slicer": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "disclaimer": "Slicer estimate from the labelled generic printer profile; not weighed or timed on physical hardware.",
+        "estimated_grams": 7.47,
+        "estimated_minutes": 40.0,
+        "estimated_seconds": 2402,
+        "estimated_time_label": "40m 2s",
+        "filament_cm3": 6.03,
+        "filament_mm": 2506.1,
+        "infill_pct": 20,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PLA",
+        "material_basis": "primary material named on print card (The material under test: PLA, PETG or another)",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 3
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "thin_walls": {
+        "advisories": [],
+        "checked_features": [
+          {
+            "feature": "thickness",
+            "source": "cad/flex_test_bars.scad:param",
+            "status": "ok",
+            "thickness_mm": 4.0
+          }
+        ],
+        "errors": [],
+        "flagged": false,
+        "min_wall_mm": 0.8,
+        "recommended_perimeter_width_mm": 1.35
+      },
+      "title": "Test bars for a break test"
+    },
+    {
+      "card_status": "unprinted",
+      "catalog_comparison": null,
+      "file": "cad/fit_gauge.scad",
+      "gate": "Before the thrust stand and the tag case",
+      "geometry": {
+        "bed_margin_mm": [
+          172.0,
+          181.0,
+          247.0
+        ],
+        "closed_manifold": true,
+        "degenerate_triangles": 0,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 0.0,
+        "min_z_mm": 0.0,
+        "non_manifold_edges": 0,
+        "open_edges": 0,
+        "overhang_area_mm2": 0.0,
+        "overhang_flagged": false,
+        "overhang_share_pct": 0.0,
+        "overhang_threshold_deg": 45.0,
+        "overhang_triangles": 0,
+        "signed_volume_positive": true,
+        "size_mm": [
+          48.0,
+          39.0,
+          3.0
+        ],
+        "solid_mass_g": {
+          "PETG": 6.48,
+          "PLA": 6.32
+        },
+        "stl_sha256": "c81c511d3ebb17b4563d18b48067d7ec4a03f6a8828685d34c791d7b9e65a8bd",
+        "triangles": 3468,
+        "volume_cm3": 5.101
+      },
+      "id": "fit_gauge",
+      "level": "R2",
+      "level_name": "Slicer estimate",
+      "measurement": null,
+      "param_count": 4,
+      "r0_designed": {
+        "param_count": 4,
+        "passed": true,
+        "scad_sha256": "4cacf053a02d3b079136b3c267937d1bff68a382a86e683be97028c6d626e8c0"
+      },
+      "r1_geometry": {
+        "checked": true,
+        "flags": [],
+        "passed": true
+      },
+      "r2_slicer": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "disclaimer": "Slicer estimate from the labelled generic printer profile; not weighed or timed on physical hardware.",
+        "estimated_grams": 4.68,
+        "estimated_minutes": 38.2,
+        "estimated_seconds": 2292,
+        "estimated_time_label": "38m 12s",
+        "filament_cm3": 3.78,
+        "filament_mm": 1569.9,
+        "infill_pct": 20,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PLA",
+        "material_basis": "assumed default material (PLA); print card leaves material open (The material the other parts will be printed in)",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 3
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "thin_walls": {
+        "advisories": [],
+        "checked_features": [
+          {
+            "feature": "thickness",
+            "source": "cad/fit_gauge.scad:param",
+            "status": "ok",
+            "thickness_mm": 3.0
+          }
+        ],
+        "errors": [],
+        "flagged": false,
+        "min_wall_mm": 0.8,
+        "recommended_perimeter_width_mm": 1.35
+      },
+      "title": "Hole-size gauge for M2 to M4 screws"
+    },
+    {
+      "card_status": "unprinted",
+      "catalog_comparison": {
+        "catalog_estimate_kept": true,
+        "catalog_grams": 80.0,
+        "catalog_item": "thrust_stand_make",
+        "catalog_material": "PLA",
+        "catalog_name": "Thrust stand for motor tests (printed base, arm and mount)",
+        "delta_grams": -43.84,
+        "delta_pct": -54.8,
+        "flag_reasons": [
+          "Catalog estimate (80 g PLA) exceeds 100% solid STL mass (~55.04 g PLA).",
+          "Slicer estimate (36.16 g PETG) is 54.8% below the parts catalog estimate (80 g PLA).",
+          "Print card specifies PETG, while bom/catalog.json costs thrust_stand_make in PLA."
+        ],
+        "flagged": true,
+        "policy": "Keep bom/catalog.json estimate alongside slicer estimate until a real printed weight is recorded.",
+        "slicer_grams": 36.16,
+        "slicer_material": "PETG",
+        "solid_max_grams_in_catalog_material": 55.04
+      },
+      "file": "cad/thrust_stand.scad",
+      "gate": "Gate 4, the bench",
+      "geometry": {
+        "bed_margin_mm": [
+          117.0,
+          140.0,
+          230.0
+        ],
+        "closed_manifold": true,
+        "degenerate_triangles": 0,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 90.0,
+        "min_z_mm": 0.0,
+        "non_manifold_edges": 0,
+        "open_edges": 0,
+        "overhang_area_mm2": 60.07,
+        "overhang_flagged": true,
+        "overhang_share_pct": 0.51,
+        "overhang_threshold_deg": 45.0,
+        "overhang_triangles": 160,
+        "signed_volume_positive": true,
+        "size_mm": [
+          103.0,
+          80.0,
+          20.0
+        ],
+        "solid_mass_g": {
+          "PETG": 56.37,
+          "PLA": 55.04
+        },
+        "stl_sha256": "7304828227c37f8365d184caed91302514cde4304d3fbbee269461d108f5bf6e",
+        "triangles": 2540,
+        "volume_cm3": 44.388
+      },
+      "id": "thrust_stand",
+      "level": "R2",
+      "level_name": "Slicer estimate",
+      "measurement": null,
+      "param_count": 13,
+      "r0_designed": {
+        "param_count": 13,
+        "passed": true,
+        "scad_sha256": "57b8d50468865c255da7916beb7450f2cdaea20ea25a86e116eedb99ff333308"
+      },
+      "r1_geometry": {
+        "checked": true,
+        "flags": [
+          "Unsupported overhang area 60.07 mm² (160 triangles, max 90.0° from vertical, threshold 45.0°)."
+        ],
+        "passed": true
+      },
+      "r2_slicer": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "disclaimer": "Slicer estimate from the labelled generic printer profile; not weighed or timed on physical hardware.",
+        "estimated_grams": 36.16,
+        "estimated_minutes": 176.1,
+        "estimated_seconds": 10564,
+        "estimated_time_label": "2h 56m 4s",
+        "filament_cm3": 28.47,
+        "filament_mm": 11837.9,
+        "infill_pct": 40,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PETG",
+        "material_basis": "primary material named on print card (PETG, which takes vibration better than PLA)",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 4
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "thin_walls": {
+        "advisories": [],
+        "checked_features": [
+          {
+            "feature": "plate_t",
+            "source": "cad/thrust_stand.scad:param",
+            "status": "ok",
+            "thickness_mm": 7.0
+          },
+          {
+            "feature": "base_h",
+            "source": "cad/thrust_stand.scad:param",
+            "status": "ok",
+            "thickness_mm": 20.0
+          },
+          {
+            "feature": "motor_plate_ribs",
+            "source": "Motor plate stiffening ribs (rib_w = 3.0 mm in thrust_stand.scad)",
+            "status": "ok",
+            "thickness_mm": 3.0
+          },
+          {
+            "feature": "clamp_tab_thickness",
+            "source": "Base clamping tab thickness (tab_t = 6.0 mm in thrust_stand.scad)",
+            "status": "ok",
+            "thickness_mm": 6.0
+          }
+        ],
+        "errors": [],
+        "flagged": false,
+        "min_wall_mm": 0.8,
+        "recommended_perimeter_width_mm": 1.8
+      },
+      "title": "Thrust-stand jig"
+    },
+    {
+      "card_status": "unprinted",
+      "catalog_comparison": {
+        "catalog_estimate_kept": true,
+        "catalog_grams": 25.0,
+        "catalog_item": "tag_enclosure_printed",
+        "catalog_material": "PLA",
+        "catalog_name": "Printed tag enclosure, from materials",
+        "delta_grams": -11.67,
+        "delta_pct": -46.7,
+        "flag_reasons": [
+          "Catalog estimate (25 g PLA) exceeds 100% solid STL mass (~14.41 g PLA).",
+          "Slicer estimate (13.33 g PLA) is 46.7% below the parts catalog estimate (25 g PLA)."
+        ],
+        "flagged": true,
+        "policy": "Keep bom/catalog.json estimate alongside slicer estimate until a real printed weight is recorded.",
+        "slicer_grams": 13.33,
+        "slicer_material": "PLA",
+        "solid_max_grams_in_catalog_material": 14.41
+      },
+      "file": "cad/tag_enclosure.scad",
+      "gate": "Gate 4, the bench, once a tag board exists",
+      "geometry": {
+        "bed_margin_mm": [
+          169.4,
+          128.8,
+          234.3
+        ],
+        "closed_manifold": true,
+        "degenerate_triangles": 0,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 90.0,
+        "min_z_mm": 0.0,
+        "non_manifold_edges": 0,
+        "open_edges": 0,
+        "overhang_area_mm2": 17.1,
+        "overhang_flagged": true,
+        "overhang_share_pct": 0.16,
+        "overhang_threshold_deg": 45.0,
+        "overhang_triangles": 2,
+        "signed_volume_positive": true,
+        "size_mm": [
+          50.6,
+          91.2,
+          15.7
+        ],
+        "solid_mass_g": {
+          "PETG": 14.75,
+          "PLA": 14.41
+        },
+        "stl_sha256": "6b4f57f0275de77821f9242389122a079da64b9586a33144435b83424a9ce8e6",
+        "triangles": 2204,
+        "volume_cm3": 11.618
+      },
+      "id": "tag_enclosure",
+      "level": "R2",
+      "level_name": "Slicer estimate",
+      "measurement": null,
+      "param_count": 14,
+      "r0_designed": {
+        "param_count": 14,
+        "passed": true,
+        "scad_sha256": "4e073a72b590c674a8c2659fd853aeb2c37f49c7b7a69fb66f9c6144e5788db3"
+      },
+      "r1_geometry": {
+        "checked": true,
+        "flags": [
+          "Unsupported overhang area 17.1 mm² (2 triangles, max 90.0° from vertical, threshold 45.0°).",
+          "lid_lip_thickness (1.2 mm) is below 3 walls x 0.45 mm (1.35 mm); prints with fewer perimeters"
+        ],
+        "passed": true
+      },
+      "r2_slicer": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "disclaimer": "Slicer estimate from the labelled generic printer profile; not weighed or timed on physical hardware.",
+        "estimated_grams": 13.33,
+        "estimated_minutes": 79.9,
+        "estimated_seconds": 4793,
+        "estimated_time_label": "1h 19m 53s",
+        "filament_cm3": 10.75,
+        "filament_mm": 4470.3,
+        "infill_pct": 20,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PLA",
+        "material_basis": "primary material named on print card (PLA indoors, PETG outdoors (PLA softens in a hot car or a warm pocket))",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 3
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "thin_walls": {
+        "advisories": [
+          "lid_lip_thickness (1.2 mm) is below 3 walls x 0.45 mm (1.35 mm); prints with fewer perimeters"
+        ],
+        "checked_features": [
+          {
+            "feature": "wall",
+            "source": "cad/tag_enclosure.scad:param",
+            "status": "ok",
+            "thickness_mm": 1.8
+          },
+          {
+            "feature": "floor_t",
+            "source": "cad/tag_enclosure.scad:param",
+            "status": "ok",
+            "thickness_mm": 1.6
+          },
+          {
+            "feature": "lid_t",
+            "source": "cad/tag_enclosure.scad:param",
+            "status": "ok",
+            "thickness_mm": 1.6
+          },
+          {
+            "feature": "lid_lip_thickness",
+            "source": "Lid alignment lip ring (1.2 mm radial width in tag_enclosure.scad)",
+            "status": "advisory_below_card_perimeters",
+            "thickness_mm": 1.2
+          },
+          {
+            "feature": "strap_ear_thickness",
+            "source": "Strap ear thickness (ear_t = 3.5 mm in tag_enclosure.scad)",
+            "status": "ok",
+            "thickness_mm": 3.5
+          }
+        ],
+        "errors": [],
+        "flagged": true,
+        "min_wall_mm": 0.8,
+        "recommended_perimeter_width_mm": 1.35
+      },
+      "title": "Case for the rider's tag"
+    }
+  ],
+  "printer_profile": {
+    "assumed": true,
+    "assumption_note": "Generic desktop FDM printer placeholder used because exact FAU engineering building and IEEE club printer models (bed size, nozzle, filament rules) have not been recorded yet. Replace or override this profile once real lab printer specs are measured.",
+    "bed_mm": [
+      220,
+      220,
+      250
+    ],
+    "min_wall_mm": 0.8,
+    "name": "Generic desktop FDM printer (assumed)",
+    "nozzle_mm": 0.4,
+    "overhang_threshold_deg": 45.0,
+    "profile_id": "generic-fdm-220-0.4mm"
+  },
+  "r5_manual_only": true,
+  "schema": "follow-me-drone-agent/fabrication-readiness/1",
+  "summary": {
+    "catalog_discrepancies": [
+      "thrust_stand",
+      "tag_enclosure"
+    ],
+    "level_counts": {
+      "R0": 0,
+      "R1": 0,
+      "R2": 4,
+      "R3": 0,
+      "R4": 0,
+      "R5": 0
+    },
+    "overhang_flagged_parts": [
+      "thrust_stand",
+      "tag_enclosure"
+    ],
+    "part_count": 4,
+    "printed_count": 0,
+    "released_count": 0,
+    "tested_count": 0
+  },
+  "toolchain_lock": {
+    "openscad_wasm": "1.2.0",
+    "ubuntu_24_04_apt": {
+      "blender": "4.0.2+dfsg-1ubuntu8",
+      "prusa-slicer": "2.7.2+dfsg-1build2",
+      "python3-numpy": "1:1.26.4+ds-6ubuntu1"
+    }
+  }
+}

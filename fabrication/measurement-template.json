@@ -1,0 +1,31 @@
+{
+  "disclaimer": "Blank owner measurement template for R3 (Printed) and R4 (Tested). Fill in after printing and testing a real part, save as fabrication/measurements/<part_id>.json, and run `PYTHONPATH=src python3 -m follow_me.fabrication report`. Never include personal names, email addresses, or phone numbers (roles only). R5 (Released) cannot be set by this file or any tool.",
+  "hole_gauge_results": {
+    "M2": null,
+    "M2.5": null,
+    "M3": null,
+    "M4": null
+  },
+  "notes": "",
+  "part_id": "",
+  "printed": {
+    "date": "YYYY-MM-DD",
+    "infill_pct": 20,
+    "layer_mm": 0.2,
+    "material": "PLA",
+    "measured_grams": null,
+    "measured_minutes": null,
+    "nozzle_mm": 0.4,
+    "parameter_overrides": {},
+    "printer": "",
+    "walls": 3
+  },
+  "recorded_by_role": "owner",
+  "schema": "follow-me-drone-agent/print-measurement/1",
+  "test": {
+    "completed": false,
+    "date": null,
+    "notes": "",
+    "passed": null
+  }
+}

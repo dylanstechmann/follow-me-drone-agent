@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Printable parts · Follow-me drone</title>
-  <meta name="description" content="Adjustable OpenSCAD parts for the follow-me drone's bench stage, shown in 3D in the browser, with STL downloads. Unprinted and untested.">
+  <meta name="description" content="Adjustable OpenSCAD parts for the follow-me drone's bench stage, shown in 3D in the browser with readiness checks, printer-bed fit, overhang shading, STL/GLB downloads, and a local print-measurement form. Unprinted and untested.">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script>try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
@@ -31,9 +31,9 @@
   <main>
     <section>
       <h1>Printable parts</h1>
-      <p class="lede">Adjustable models for the bench stage, written in OpenSCAD, for any desktop FDM printer. Move the sliders to fit your hardware, check the result in 3D, and download the STL for the slicer.</p>
+      <p class="lede">Adjustable models for the bench stage, written in OpenSCAD, for any desktop FDM printer. Move the sliders to fit your hardware, check bed fit and overhangs in 3D, and download the STL for the slicer.</p>
       <div class="notice" role="note">
-        <p><strong>None of these has been printed or tested.</strong> They are first designs by AI coding agents. Print the hole gauge and the test bars first, check every fit, and do each part's test before relying on it. None of them is a flight part.</p>
+        <p><strong>None of these has been printed or tested.</strong> They are first designs by AI coding agents. Tools can only check R0–R2 (design, geometry, and slicer estimates); R3–R4 come only from measurements you record, and R5 (Released) is owner-manual only. Print the hole gauge and test bars first. None of these is a flight part.</p>
       </div>
     </section>
 
@@ -42,40 +42,224 @@
     <section class="grid-2 parts-grid">
       <div class="card">
         <div class="viewer" id="viewer" role="img" aria-label="3D view of the selected part. Drag to turn it, scroll or pinch to zoom."></div>
-        <p class="message" id="render-status"></p>
+        <div class="viewer-bar">
+          <ul class="legend" id="viewer-legend" aria-label="3D viewer colour key">
+            <li><span class="key key-printable" aria-hidden="true"></span>Printable face</li>
+            <li><span class="key key-overhang" aria-hidden="true"></span>Overhang (&gt; 45°)</li>
+            <li><span class="key-line key-bed" aria-hidden="true"></span>Assumed 220 × 220 mm bed</li>
+          </ul>
+          <div class="controls viewer-toggles">
+            <label class="check-inline"><input type="checkbox" id="toggle-bed" checked>Show printer bed</label>
+            <label class="check-inline"><input type="checkbox" id="toggle-overhangs" checked>Highlight overhangs</label>
+          </div>
+        </div>
+        <p class="message" id="render-status" role="status"></p>
+        <p class="small muted" id="geometry-live-status" aria-live="polite"></p>
         <div class="controls" style="margin-top: 10px">
           <button class="btn" type="button" id="download-stl" disabled>Download STL</button>
           <button class="btn" type="button" id="download-scad">Download OpenSCAD source</button>
+          <a class="btn" id="download-glb" hidden download>Download GLB</a>
           <button class="btn" type="button" id="reset-view">Reset view</button>
         </div>
       </div>
       <div class="card" id="part-card" aria-live="polite"></div>
     </section>
 
-    <section class="card">
-      <h2>Adjust</h2>
+    <section class="card" aria-labelledby="adjust-heading">
+      <h2 id="adjust-heading">Adjust</h2>
       <p class="small muted" id="params-note"></p>
-      <form id="params" class="params" onsubmit="return false"></form>
+      <form id="params" class="params" aria-labelledby="adjust-heading" onsubmit="return false"></form>
       <div class="controls" style="margin-top: 12px">
         <button class="btn" type="button" id="reset-params">Back to the defaults</button>
       </div>
+    </section>
+
+    <section class="card" id="turntable-section" aria-labelledby="turntable-heading" hidden>
+      <h2 id="turntable-heading">Headless Blender turntable preview</h2>
+      <p class="small muted">Generated at site build time with headless Blender (Cycles CPU) from the default OpenSCAD STL. Visual reference only — not committed to git, and not a substitute for inspecting overhangs or slicing on your printer.</p>
+      <figure class="turntable-figure">
+        <img id="turntable-img" width="640" height="480" loading="lazy" alt="Headless Blender studio render of the selected part">
+        <figcaption class="small muted" id="turntable-caption"></figcaption>
+      </figure>
+    </section>
+
+    <section class="card" aria-labelledby="record-heading">
+      <h2 id="record-heading">Record a print (R3 / R4)</h2>
+      <p class="small muted">After printing and weighing <strong id="record-part-label">this part</strong>, fill out this form to download a measurement JSON file for <code>fabrication/measurements/</code>. <strong>Nothing is uploaded</strong> — the file is generated entirely inside your browser. Use roles only (no personal names, email addresses, or phone numbers). R5 (Released) cannot be set by this form.</p>
+      <form id="record-print-form" class="record-form" aria-labelledby="record-heading" novalidate>
+        <fieldset class="record-fieldset">
+          <legend>Print run (promotes part to R3 · Printed)</legend>
+          <div class="field-grid">
+            <div class="field">
+              <label for="rec-role">Role <span aria-hidden="true">*</span></label>
+              <span id="rec-role-hint" class="hint">Role only (for example: owner, ieee-member). No personal names or contact info.</span>
+              <input type="text" id="rec-role" name="recorded_by_role" value="owner" required autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="rec-role-hint" data-error="rec-role-error">
+              <div id="rec-role-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a role without emails or phone numbers.</div>
+            </div>
+            <div class="field">
+              <label for="rec-date">Print date <span aria-hidden="true">*</span></label>
+              <span id="rec-date-hint" class="hint">Format: YYYY-MM-DD</span>
+              <input type="date" id="rec-date" name="date" required aria-describedby="rec-date-hint" data-error="rec-date-error">
+              <div id="rec-date-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a valid print date (YYYY-MM-DD).</div>
+            </div>
+            <div class="field">
+              <label for="rec-printer">Printer <span aria-hidden="true">*</span></label>
+              <span id="rec-printer-hint" class="hint">Model and lab (for example: Prusa MK4, FAU engineering)</span>
+              <input type="text" id="rec-printer" name="printer" required autocomplete="off" aria-describedby="rec-printer-hint" data-error="rec-printer-error">
+              <div id="rec-printer-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter the printer model used (no contact info).</div>
+            </div>
+            <div class="field">
+              <label for="rec-grams">Measured weight (g) <span aria-hidden="true">*</span></label>
+              <span id="rec-grams-hint" class="hint">Weighed on a scale after removing skirt/brim (greater than 0)</span>
+              <input type="text" id="rec-grams" name="measured_grams" inputmode="decimal" required pattern="^\s*\d+(\.\d+)?\s*$" autocomplete="off" aria-describedby="rec-grams-hint" data-error="rec-grams-error">
+              <div id="rec-grams-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a positive weight in grams (for example 13.5).</div>
+            </div>
+            <div class="field">
+              <label for="rec-minutes">Measured print time (min) <span aria-hidden="true">*</span></label>
+              <span id="rec-minutes-hint" class="hint">Total elapsed minutes from start to finished part</span>
+              <input type="text" id="rec-minutes" name="measured_minutes" inputmode="decimal" required pattern="^\s*\d+(\.\d+)?\s*$" autocomplete="off" aria-describedby="rec-minutes-hint" data-error="rec-minutes-error">
+              <div id="rec-minutes-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a positive print duration in minutes (for example 82).</div>
+            </div>
+          </div>
+
+          <fieldset class="radio-group" aria-describedby="rec-material-hint">
+            <legend>Material <span aria-hidden="true">*</span></legend>
+            <span id="rec-material-hint" class="hint">Filament used for this print</span>
+            <div class="radio-row">
+              <label class="radio-option"><input type="radio" name="material" value="PLA" checked>PLA</label>
+              <label class="radio-option"><input type="radio" name="material" value="PETG">PETG</label>
+              <label class="radio-option"><input type="radio" name="material" value="TPU">TPU</label>
+              <label class="radio-option"><input type="radio" name="material" value="ASA">ASA</label>
+              <label class="radio-option"><input type="radio" name="material" value="Other">Other</label>
+            </div>
+            <div class="field" id="rec-material-other-wrap" hidden>
+              <label for="rec-material-other">Other material name</label>
+              <input type="text" id="rec-material-other" name="material_other" autocomplete="off" data-error="rec-material-other-error">
+              <div id="rec-material-other-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter the filament material name.</div>
+            </div>
+          </fieldset>
+
+          <details class="record-settings">
+            <summary>Print settings used (pre-filled from print card)</summary>
+            <div class="field-grid" style="margin-top: 10px">
+              <div class="field">
+                <label for="rec-layer">Layer height (mm)</label>
+                <input type="text" id="rec-layer" name="layer_mm" inputmode="decimal" value="0.2" autocomplete="off" data-error="rec-layer-error">
+                <div id="rec-layer-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a positive layer height in mm.</div>
+              </div>
+              <div class="field">
+                <label for="rec-walls">Walls (perimeters)</label>
+                <input type="text" id="rec-walls" name="walls" inputmode="numeric" value="3" autocomplete="off" data-error="rec-walls-error">
+                <div id="rec-walls-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a whole number of walls.</div>
+              </div>
+              <div class="field">
+                <label for="rec-infill">Infill (%)</label>
+                <input type="text" id="rec-infill" name="infill_pct" inputmode="numeric" value="20" autocomplete="off" data-error="rec-infill-error">
+                <div id="rec-infill-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter an infill percentage from 0 to 100.</div>
+              </div>
+              <div class="field">
+                <label for="rec-nozzle">Nozzle diameter (mm)</label>
+                <input type="text" id="rec-nozzle" name="nozzle_mm" inputmode="decimal" value="0.4" autocomplete="off" data-error="rec-nozzle-error">
+                <div id="rec-nozzle-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a positive nozzle size in mm.</div>
+              </div>
+            </div>
+          </details>
+        </fieldset>
+
+        <fieldset class="record-fieldset" id="rec-holes-fieldset" hidden>
+          <legend>Hole-size gauge clearances (optional · unlocks suggestions for other parts)</legend>
+          <p class="small muted">Enter the extra clearance (mm, 0 to 1.5) from the first column where each screw slid in without forcing. Suggestions are never applied automatically.</p>
+          <div class="field-grid">
+            <div class="field">
+              <label for="rec-hole-M2">M2 clearance (mm)</label>
+              <input type="text" id="rec-hole-M2" name="hole_M2" inputmode="decimal" autocomplete="off" data-error="rec-hole-M2-error">
+              <div id="rec-hole-M2-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter 0 to 1.5 mm or leave blank.</div>
+            </div>
+            <div class="field">
+              <label for="rec-hole-M25">M2.5 clearance (mm)</label>
+              <input type="text" id="rec-hole-M25" name="hole_M2.5" inputmode="decimal" autocomplete="off" data-error="rec-hole-M25-error">
+              <div id="rec-hole-M25-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter 0 to 1.5 mm or leave blank.</div>
+            </div>
+            <div class="field">
+              <label for="rec-hole-M3">M3 clearance (mm)</label>
+              <input type="text" id="rec-hole-M3" name="hole_M3" inputmode="decimal" autocomplete="off" data-error="rec-hole-M3-error">
+              <div id="rec-hole-M3-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter 0 to 1.5 mm or leave blank.</div>
+            </div>
+            <div class="field">
+              <label for="rec-hole-M4">M4 clearance (mm)</label>
+              <input type="text" id="rec-hole-M4" name="hole_M4" inputmode="decimal" autocomplete="off" data-error="rec-hole-M4-error">
+              <div id="rec-hole-M4-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter 0 to 1.5 mm or leave blank.</div>
+            </div>
+          </div>
+          <div id="rec-hole-suggestions-preview" class="small muted" aria-live="polite"></div>
+        </fieldset>
+
+        <fieldset class="record-fieldset">
+          <legend>Print-card test (optional · passing promotes part to R4 · Tested)</legend>
+          <label class="check-inline">
+            <input type="checkbox" id="rec-test-completed" name="test_completed" aria-expanded="false" aria-controls="rec-test-fields">
+            I completed the test listed on this part's print card
+          </label>
+          <div id="rec-test-fields" hidden style="margin-top: 10px">
+            <fieldset class="radio-group">
+              <legend>Test outcome <span aria-hidden="true">*</span></legend>
+              <div class="radio-row">
+                <label class="radio-option"><input type="radio" name="test_passed" value="pass">Pass (promotes to R4)</label>
+                <label class="radio-option"><input type="radio" name="test_passed" value="fail">Fail (stays at R3)</label>
+              </div>
+              <div id="rec-test-passed-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Select Pass or Fail for the completed test.</div>
+            </fieldset>
+            <div class="field-grid">
+              <div class="field">
+                <label for="rec-test-date">Test date <span aria-hidden="true">*</span></label>
+                <span id="rec-test-date-hint" class="hint">Format: YYYY-MM-DD</span>
+                <input type="date" id="rec-test-date" name="test_date" aria-describedby="rec-test-date-hint" data-error="rec-test-date-error">
+                <div id="rec-test-date-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Enter a valid test date (YYYY-MM-DD).</div>
+              </div>
+              <div class="field field-wide">
+                <label for="rec-test-notes">Test observations <span aria-hidden="true">*</span></label>
+                <span id="rec-test-notes-hint" class="hint">Record break force, fit check, cracks, or thermal check from the print card.</span>
+                <textarea id="rec-test-notes" name="test_notes" rows="2" aria-describedby="rec-test-notes-hint" data-error="rec-test-notes-error"></textarea>
+                <div id="rec-test-notes-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Describe the test result (no emails or phone numbers).</div>
+              </div>
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="field">
+          <label for="rec-notes">General notes (optional)</label>
+          <span id="rec-notes-hint" class="hint">Any print anomalies, bed adhesion, or slicer adjustments (roles only, no personal contact info).</span>
+          <textarea id="rec-notes" name="notes" rows="2" aria-describedby="rec-notes-hint" data-error="rec-notes-error"></textarea>
+          <div id="rec-notes-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Remove any email address or phone number from the notes.</div>
+        </div>
+
+        <div class="controls" style="margin-top: 12px">
+          <button class="btn btn-primary" type="submit" id="record-submit">Download measurement JSON</button>
+          <button class="btn" type="reset" id="record-reset">Clear form</button>
+        </div>
+        <p class="message" id="record-status" role="status"></p>
+        <details id="record-preview-wrap" hidden>
+          <summary>Preview generated JSON</summary>
+          <pre id="record-preview"></pre>
+        </details>
+      </form>
     </section>
 
     <section class="grid-2">
       <div class="card">
         <h2>Before you print</h2>
         <ul class="small" style="padding-left: 1.1em; margin: 0">
-          <li>Print the hole gauge first, and set the hole sizes in the other parts from it.</li>
+          <li>Print the hole gauge first, and record its clearances to get suggested hole sizes for the other parts.</li>
           <li>Print the test bars in each material you plan to use, and break them.</li>
-          <li>Weigh each print and note its print time. Those numbers replace the guesses in the parts catalog, which drive the cost model.</li>
+          <li>Weigh each print and note its print time. Catalog estimates stay alongside slicer estimates until real measurements replace them.</li>
           <li>Keep anything near a spinning prop guarded, and never leave a charging battery alone.</li>
         </ul>
         <p class="small muted" style="margin-top: 10px">More in <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/3d-printing.md">the 3D printing notes</a>.</p>
       </div>
       <div class="card">
         <h2>How these are made</h2>
-        <p class="small">Each part is an OpenSCAD file in <a href="https://github.com/dylanstechmann/follow-me-drone-agent/tree/main/cad">cad/</a> with a print card. The STL files on this page were rendered when the site was built, with OpenSCAD 2025.01.19 compiled to WebAssembly and its Manifold geometry engine. When you move a slider, that same OpenSCAD runs inside your browser, so nothing is sent anywhere.</p>
-        <p class="small muted">The 3D view uses <a href="https://threejs.org/">three.js</a> (MIT licence). OpenSCAD is free software under the GPL, version 2 or later; this site serves an unmodified build of <a href="https://github.com/lorenzowritescode/openscad-wasm">openscad-wasm</a> with its <a href="assets/vendor/openscad/COPYING">licence</a>, and OpenSCAD's own source is at <a href="https://github.com/openscad/openscad">github.com/openscad/openscad</a>.</p>
+        <p class="small">Each part is an OpenSCAD file in <a href="https://github.com/dylanstechmann/follow-me-drone-agent/tree/main/cad">cad/</a> with a print card. The STL files on this page were rendered when the site was built, with OpenSCAD 2025.01.19 compiled to WebAssembly and its Manifold geometry engine. When you move a slider, that same OpenSCAD runs inside your browser and re-evaluates printer-bed fit and overhangs locally, so nothing is sent anywhere.</p>
+        <p class="small muted">The 3D view uses <a href="https://threejs.org/">three.js</a> (MIT licence). OpenSCAD is free software under the GPL, version 2 or later; this site serves an unmodified build of <a href="https://github.com/lorenzowritescode/openscad-wasm">openscad-wasm</a> with its <a href="assets/vendor/openscad/COPYING">licence</a>, and OpenSCAD's own source is at <a href="https://github.com/openscad/openscad">github.com/openscad/openscad</a>. R2 slicer estimates use PrusaSlicer (AGPL-3.0-only) and build-time turntable previews use headless Blender (GPL-2.0-or-later).</p>
       </div>
     </section>
   </main>

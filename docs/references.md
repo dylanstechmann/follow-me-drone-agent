@@ -63,3 +63,8 @@ Settlement-001 cross-repo ledger ([settlement-001.md](settlement-001.md)):
 Settlement-002 multi-site cross-repo ledger ([settlement-002.md](settlement-002.md)):
 
 - The owner's separate `habitat-resource-sandbox` project defines the synthetic 7-site `settlement-scenario/2` and `settlement-contribution/2` contract and supplies the vendored `examples/settlement-002/scenario.json` (`settlement-002`, 2026-12-01). `follow_me.settlement_multisite` validates against the vendored local file, formats the unprinted CAD/BOM fabrication-bay handoff manifest (`follow-me-drone-agent/parts-fab-handoff/1`) targeting `open-construction-equipment`'s `fabrication_bay_time` service, and does not import sibling repository code at runtime.
+
+Fabrication readiness and headless previews ([fabrication-readiness.md](fabrication-readiness.md)):
+
+- PrusaSlicer 2.7.2 (Ubuntu 24.04 package `2.7.2+dfsg-1build2`, AGPL-3.0-only), used headlessly for R2 filament-mass and print-time estimates: https://github.com/prusa3d/PrusaSlicer
+- Blender 4.0.2 (Ubuntu 24.04 package `4.0.2+dfsg-1ubuntu8`, GPL-2.0-or-later), used headlessly with Cycles CPU and its built-in glTF 2.0 exporter for build-time turntable PNG previews and GLB models: https://www.blender.org/
