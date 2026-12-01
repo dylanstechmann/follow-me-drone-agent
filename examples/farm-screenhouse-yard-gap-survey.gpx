@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="farm-screenhouse-yard-gap-survey (synthetic)" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>Farm screenhouse yard gap survey (synthetic)</name>
+    <desc>Synthetic above-ground rural-florida-agriculture screenhouse yard perimeter survey track with two adjacent dropped telemetry points invented for offline missing-coverage replay testing in the agriculture-yard domain. One contiguous loss; purely synthetic local offset coordinates; not a flight, not a real route, no hardware, no real place.</desc>
+  </metadata>
+  <trk>
+    <name>screenhouse-yard-gap-pass-1</name>
+    <trkseg>
+      <trkpt lat="0.00000" lon="0.00000"><time>2026-12-01T00:00:00Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00018"><time>2026-12-01T00:00:01Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00036"><time>2026-12-01T00:00:02Z</time><extensions><accuracy>3.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00018" lon="0.00036"><time>2026-12-01T00:00:03Z</time><extensions><accuracy>3.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00036" lon="0.00036"><time>2026-12-01T00:00:04Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00036" lon="0.00018"><time>corrupt-timestamp</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="91.00000" lon="0.00000"><time>2026-12-01T00:00:06Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00018" lon="0.00000"><time>2026-12-01T00:00:07Z</time><extensions><accuracy>3.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00000"><time>2026-12-01T00:00:08Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00018"><time>2026-12-01T00:00:09Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00000" lon="0.00036"><time>2026-12-01T00:00:10Z</time><extensions><accuracy>3.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00018" lon="0.00036"><time>2026-12-01T00:00:11Z</time><extensions><accuracy>3.5</accuracy></extensions></trkpt>
+      <trkpt lat="0.00036" lon="0.00036"><time>2026-12-01T00:00:12Z</time><extensions><accuracy>2.5</accuracy></extensions></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

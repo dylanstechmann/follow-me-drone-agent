@@ -64,3 +64,9 @@ python3 -m http.server -d _site 8000                 # preview at http://localho
 1. Write it in `site/` with the same header, footer and honesty lines as the other pages.
 2. If it needs data, add a function in `src/follow_me/website.py` that writes it under `data/`, computed by the tested modules rather than in JavaScript.
 3. Add the page to `PAGES` in `tests/test_website.py`, build, preview, and look at it at phone width and in both themes before committing.
+
+Local replay imports validate the entire file selection and check required trace
+structure before replacing the current replay, including simulation summaries
+(ordered follow band, finite per-mode seconds and follow share) and per-tick
+simulated worlds. These checks concern offline viewer input handling in the
+local replay viewer.

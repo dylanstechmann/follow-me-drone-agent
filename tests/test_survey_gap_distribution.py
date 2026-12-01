@@ -23,6 +23,7 @@ EXAMPLES = ROOT / "examples"
 
 CLUSTER = "bunker-corridor-gap-cluster"
 SPREAD = "bunker-corridor-gap-spread"
+FARM_GAP = "farm-screenhouse-yard-gap"
 CLUSTER_FILENAME = "bunker-corridor-gap-cluster-survey.gpx"
 SPREAD_FILENAME = "bunker-corridor-gap-spread-survey.gpx"
 CLUSTER_SHA256_LF = "e48584eeb2f36e14e537f976922e56b5b9d517f22753cad34f0b258360ec5fda"
@@ -170,7 +171,7 @@ def test_fleet_document_still_pins_only_the_three_original_fixtures():
         "bunker-corridor", "bunker-corridor-gap", "farm-screenhouse-yard",
     }
     assert tuple(survey_receipt.ALL_FIXTURES) == tuple(survey_receipt.FIXTURE_NAMES)
-    assert set(survey_receipt.GAP_DISTRIBUTION_FIXTURES) == {CLUSTER, SPREAD}
+    assert set(survey_receipt.GAP_DISTRIBUTION_FIXTURES) == {CLUSTER, SPREAD, FARM_GAP}
 
 
 def test_gitignore_carries_explicit_exceptions_for_the_new_fixtures():

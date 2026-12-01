@@ -78,6 +78,13 @@ GAP_DISTRIBUTION_FIXTURES: dict[str, FixtureSpec] = {
         sha256_lf="35d8008ddc0ea45fa601b1d3c5af14c731a5176fdb7f2bc9034cf6e8b595630a",
         domain_target="bunker-construction",
     ),
+    "farm-screenhouse-yard-gap": FixtureSpec(
+        name="farm-screenhouse-yard-gap",
+        fixture_id="farm-screenhouse-yard-gap-survey",
+        filename="farm-screenhouse-yard-gap-survey.gpx",
+        sha256_lf="54a8e3baabcdcc99a813410fe4e4c8e394c34808549d35d6b13c8df43757365c",
+        domain_target="agriculture-yard",
+    ),
 }
 ALL_FIXTURES: dict[str, FixtureSpec] = {**FIXTURES, **GAP_DISTRIBUTION_FIXTURES}
 FIXTURE_NAMES = tuple(ALL_FIXTURES)

@@ -4,8 +4,7 @@
 // recording is simulated by that same Python, run in this tab by replay-worker.js.
 import { clear, fetchJSON, fixed, h, ImportRace, initPage, makeTooltip, MODES, modeInfo, niceMax, percent, signed, sourceInfo, svg } from "./common.js";
 
-const TRACE_FORMAT = "follow-me-trace/1";
-const MAKE_TRACE = "PYTHONPATH=src python3 -m follow_me.replay --json LOG.json > trace.json";
+import { replayFileKind, traceProblem } from "./replay-files.js";
 const SIM_CMD = "PYTHONPATH=src python3 -m follow_me.recording --json RECORDING.gpx > recording.trace.json";
 const W = 640; // plot viewBox width
 
@@ -39,21 +38,6 @@ const state = { trace: null, index: 0, timer: null, frame: null, layer: null, pl
 const importRace = new ImportRace();
 
 // ---- loading -------------------------------------------------------------
-
-function problemWith(data) {
-  if (!data || typeof data !== "object") return "This file is not a replay trace.";
-  if (data.format !== TRACE_FORMAT) {
-    if (Array.isArray(data.ticks)) return `This looks like a raw log, not a trace. Make a trace first: ${MAKE_TRACE}`;
-    return `This file is not a replay trace (expected format ${TRACE_FORMAT}).`;
-  }
-  if (!Array.isArray(data.ticks) || data.ticks.length === 0) return "This trace has no ticks.";
-  for (const tick of data.ticks) {
-    if (typeof tick.t !== "number" || !Array.isArray(tick.readings) || typeof tick.mode !== "string") {
-      return "This trace has a tick without t, readings or mode.";
-    }
-  }
-  return null;
-}
 
 function showMessage(text, isError = false) {
   els.note.textContent = text;
@@ -95,7 +79,7 @@ function openFile(file) {
       showMessage(`Could not read ${file.name}: ${error.message}`, true);
       return;
     }
-    const problem = problemWith(data);
+    const problem = traceProblem(data);
     if (problem) {
       showMessage(problem, true);
       return;
@@ -165,15 +149,6 @@ async function openRecording(files) {
     showMessage(`This build of the site has no Python runtime. The command line gives the same trace: ${SIM_CMD}`, true);
     return;
   }
-  if (files.length > 2) {
-    showMessage("Open one recording, or two of the same walk from two phones.", true);
-    return;
-  }
-  const big = files.find((f) => f.size > 50e6);
-  if (big) {
-    showMessage(`${big.name} is over 50 MB, more than a recording should need.`, true);
-    return;
-  }
   const file = files[0];
   const name = files.map((f) => f.name).join(" and ");
   let texts;
@@ -206,7 +181,7 @@ async function openRecording(files) {
       return;
     }
     const data = JSON.parse(msg.trace);
-    const problem = problemWith(data);
+    const problem = traceProblem(data);
     if (problem) {
       showMessage(problem, true);
       return;
@@ -218,7 +193,7 @@ async function openRecording(files) {
 }
 
 function forgetFiles() {
-  const workerActive = activeWorkerGeneration !== 0 && importRace.isCurrent(activeWorkerGeneration);
+  const workerActive = activeWorkerGeneration !== 0;
   importRace.forget();
   activeWorkerGeneration = 0;
   if (!workerActive) {
@@ -246,10 +221,19 @@ function forgetFiles() {
   }
 }
 
-function openAny(files) {
-  const gpx = files.filter((f) => /\.gpx$/i.test(f.name));
-  if (gpx.length) openRecording(gpx);
-  else if (files[0]) openFile(files[0]);
+function openAny(files, recordingPicker = false) {
+  let kind;
+  try {
+    kind = replayFileKind(files, recordingPicker);
+  } catch (error) {
+    // A rejected newer selection must not be replaced by an older worker result.
+    importRace.begin();
+    els.forget.hidden = false;
+    showMessage(error.message, true);
+    return;
+  }
+  if (kind === "recording") openRecording(files);
+  else if (kind === "trace") openFile(files[0]);
 }
 
 // ---- the top-down plot ---------------------------------------------------
@@ -966,7 +950,7 @@ function wire() {
     els.file.value = "";
   });
   els.gpx.addEventListener("change", () => {
-    if (els.gpx.files && els.gpx.files.length) openRecording([...els.gpx.files]);
+    if (els.gpx.files && els.gpx.files.length) openAny([...els.gpx.files], true);
     els.gpx.value = "";
   });
   window.addEventListener("hashchange", () => {
