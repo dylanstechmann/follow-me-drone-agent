@@ -55,3 +55,7 @@ Rules and places (found by agent web searches on 2026-10-26, not confirmed with 
 Offline handoff export ([scenarios.md](scenarios.md)):
 
 - The owner's separate `aerial-workload-study` project supplies the read-only `synthetic-aerial-handoffs/1` JSON Schema and README consumer semantics, reviewed on 2026-11-26. The exporter records that versioned contract but does not import code, read schema files, or depend on a sibling path at runtime.
+
+Settlement-001 cross-repo ledger ([settlement-001.md](settlement-001.md)):
+
+- The owner's separate `habitat-resource-sandbox` project defines the synthetic `settlement-scenario/1` and `settlement-contribution/1` contract and supplies the vendored `examples/settlement-001/scenario.json` (`settlement-001`, 2026-12-01). `follow_me.settlement` validates against the vendored local file and does not import sibling repository code at runtime.

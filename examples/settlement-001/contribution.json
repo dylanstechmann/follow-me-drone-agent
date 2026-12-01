@@ -1,0 +1,150 @@
+{
+  "dependencies": [
+    {
+      "on_repo": "aerial-workload-study",
+      "reason": "Consumes synthetic-aerial-handoffs/1 and follow-me-synthetic-survey-evidence/1 manifests for aerial task scheduling and coverage-gap auditing."
+    },
+    {
+      "on_repo": "habitat-resource-sandbox",
+      "reason": "Provides the shared electrical utility bus ledger for battery charging and hosts the settlement-001 contract validator and balance aggregator."
+    },
+    {
+      "on_repo": "open-construction-equipment",
+      "reason": "Provides shared fabrication-yard workshop capacity and maintenance support for airframe, guard, mount, and motor spares (BG-001..015 unresolved)."
+    },
+    {
+      "on_repo": "rural-florida-agriculture",
+      "reason": "Target domain for synthetic farm-screenhouse-yard-survey.gpx perimeter inspection replay."
+    },
+    {
+      "on_repo": "humanoid-robotics",
+      "reason": "Downstream consumer of fleet_survey.py 3-vehicle aggregate coverage and shared-yard awareness declared in farm-screenhouse-yard-survey.gpx."
+    }
+  ],
+  "gates": [
+    "Owner review and approval of synthetic settlement-001 contribution, sortie cadence, and battery-charge assumptions pending (no owner review recorded).",
+    "BG-001..015 remain UNRESOLVED (human authority required) and sustainability remains not_assessed.",
+    "No flight code, autopilot adapter, PX4/ArduPilot SITL validation, bench thrust-stand power measurement, or hardware build exists; nothing has flown and no real-flight safety, regulatory approval, or hardware readiness is claimed.",
+    "Safety plan gates in docs/safety.md (SITL, autopilot-enforced geofence, bench-tested manual kill path, bystander clearance, rider consent, and human review of hardware changes) remain open.",
+    "Unlocated telemetry skips in gap survey fixtures remain unconfirmed; aggregate counts never localize missing coverage or authorize physical operation."
+  ],
+  "generated_by": "PYTHONPATH=src python3 -B -m follow_me.settlement emit --out examples/settlement-001/contribution.json",
+  "repo": "follow-me-drone-agent",
+  "resources": [
+    {
+      "basis": "Battery recharge demand for 1.5 flight min/day (4 synthetic sorties) using battery_4s1500 (4S 1500 mAh LiPo = 22.2 Wh at 14.8 V nominal; 80% usable = 17.76 Wh/pack), illustrative 10 min/pack endurance (106.56 W avg draw), and 85% charger_4s_balance efficiency = 3.134118 Wh/day (0.003134 kWh/day); unmeasured placeholder.",
+      "direction": "demand",
+      "resource": "electricity_kwh_per_day",
+      "source_ref": "bom/catalog.json; examples/farm-screenhouse-yard-survey.gpx; examples/bunker-corridor-survey.gpx; examples/bunker-corridor-gap-survey.gpx; examples/replay.example.json",
+      "status": "declared_assumption",
+      "value": 0.003134
+    },
+    {
+      "basis": "follow-me-drone-agent models electric quadcopter software and BOM parts only; operational water consumption is not modeled or imputed.",
+      "direction": "demand",
+      "resource": "water_l_per_day",
+      "source_ref": "docs/project-context.md",
+      "status": "not_assessed",
+      "value": null
+    },
+    {
+      "basis": "Repository models bench components and synthetic local-offset tracks without a landing-pad, hangar, or charging-bay floor-area sizing fixture; not imputed.",
+      "direction": "demand",
+      "resource": "floor_area_m2",
+      "source_ref": "docs/project-context.md",
+      "status": "not_assessed",
+      "value": null
+    },
+    {
+      "basis": "Illustrative operator oversight for 4 synthetic sorties/day: 6 min/sortie preflight safety check, attended LiPo charge check, and offline replay review plus 1:1 flight supervision (1.5 min) = 0.425 h/day; no field flights have occurred.",
+      "direction": "demand",
+      "resource": "crew_hours_per_day",
+      "source_ref": "docs/safety.md; docs/sensors-and-companion.md; docs/survey-replay.md",
+      "status": "declared_assumption",
+      "value": 0.425
+    },
+    {
+      "basis": "examples/farm-screenhouse-yard-survey.gpx notes shared-yard replay awareness with humanoid-robotics, but follow-me-drone-agent does not allocate robot labor hours; not imputed.",
+      "direction": "demand",
+      "resource": "robot_hours_per_day",
+      "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+      "status": "not_assessed",
+      "value": null
+    },
+    {
+      "basis": "Synthetic daily aerial flight duration summed from pinned repo fixtures via follow_me.settlement telemetry helper at 1 sortie/day per pinned fixture (single synthetic fixture cycle, not scaled to a fleet): farm-screenhouse-yard (16 s, 160.121 m, span 56.611 m) + bunker-corridor (9 s, 901.915 m) + bunker-corridor-gap (9 s, 901.503 m, 3 unlocated skips) + replay.example (56 s, 113 ticks) = 90 s/day (1.5 min/day).",
+      "direction": "supply",
+      "resource": "drone_flight_minutes_per_day",
+      "source_ref": "examples/farm-screenhouse-yard-survey.gpx; examples/bunker-corridor-survey.gpx; examples/bunker-corridor-gap-survey.gpx; examples/replay.example.json",
+      "status": "derived",
+      "value": 1.5
+    },
+    {
+      "basis": "Electric quadcopter model uses LiPo packs (battery_4s1500) and does not model oxygen consumption or crew metabolic O2; not imputed.",
+      "direction": "demand",
+      "resource": "oxygen_kg_per_day",
+      "source_ref": "bom/catalog.json",
+      "status": "not_assessed",
+      "value": null
+    },
+    {
+      "basis": "bom/catalog.json lists one-time printed part masses (150 g PETG frame, 30 g PETG prop guards, 30 g PLA camera mount, 25 g PLA tag case) and 5-inch props without crash, wear, or daily replacement-rate data (docs/project-context.md notes failures and crashes are omitted); daily consumable mass is not imputed.",
+      "direction": "demand",
+      "resource": "consumables_kg_per_day",
+      "source_ref": "bom/catalog.json; docs/project-context.md",
+      "status": "not_assessed",
+      "value": null
+    },
+    {
+      "basis": "follow-me-drone-agent does not model crew food calories or agricultural yield; not imputed.",
+      "direction": "demand",
+      "resource": "food_kcal_per_day",
+      "source_ref": "docs/project-context.md",
+      "status": "not_assessed",
+      "value": null
+    }
+  ],
+  "scenario_id": "settlement-001",
+  "scenario_sha256": "7f0afd3e4553a3ba2560fba8256aba6ba68c4c8fb0c75b495e51cb2317f73e00",
+  "schema": "settlement-contribution/1",
+  "services": [
+    {
+      "counterpart_zone": "farm",
+      "description": "Synthetic offline replay of farm screenhouse-yard perimeter and subsurface bunker-corridor aerial optical/telemetry inspection sorties (farm-screenhouse-yard-survey.gpx, bunker-corridor-survey.gpx, and fleet_survey.py); software-fixture bookkeeping only, no real flight.",
+      "direction": "provides",
+      "service_id": "aerial_inspection",
+      "status": "derived"
+    },
+    {
+      "counterpart_zone": "drone-ops",
+      "description": "Needs aerial workload auditing, sortie dispatch scheduling, and coverage-gap evidence review from aerial-workload-study over exported synthetic-aerial-handoffs/1 and survey evidence manifests.",
+      "direction": "needs",
+      "service_id": "aerial_task_scheduling",
+      "status": "derived"
+    },
+    {
+      "counterpart_zone": "fabrication-yard",
+      "description": "Needs shared workshop 3D-printing and fabrication capacity for PETG/PLA airframe, propeller-guard, camera-mount, and tag-enclosure spares plus DIY motor tooling (cad/ and bom/ designs are unprinted and untested).",
+      "direction": "needs",
+      "service_id": "fabrication_bay_time",
+      "status": "planned"
+    },
+    {
+      "counterpart_zone": "fabrication-yard",
+      "description": "Needs mechanical, motor/bearing, ESC, and airframe bench inspection and repair support once prototype hardware exists (synthetic planning only).",
+      "direction": "needs",
+      "service_id": "equipment_maintenance",
+      "status": "planned"
+    },
+    {
+      "counterpart_zone": "life-support",
+      "description": "Needs daily electrical utility bus power for 4S 1500 mAh LiPo balance charging (battery_4s1500 and charger_4s_balance in bom/catalog.json); water demand is not_assessed.",
+      "direction": "needs",
+      "service_id": "power_and_water_utilities",
+      "status": "declared_assumption"
+    }
+  ],
+  "site": "earth-subsurface",
+  "synthetic": true,
+  "zone_id": "drone-ops"
+}
