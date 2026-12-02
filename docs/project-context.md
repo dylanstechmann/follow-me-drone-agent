@@ -210,6 +210,9 @@ PYTHONPATH=src python3 -B -m follow_me.settlement_005 emit-spares-coupling-v2 --
 PYTHONPATH=src python3 -B -m follow_me.settlement_005 emit-r3-worksheets --out examples/settlement-005/r3-calibration-worksheets.json  # emit blank non-authorizing R3 calibration worksheets
 PYTHONPATH=src python3 -B -m follow_me.settlement_005 emit-settlement-005 --out examples/settlement-005/operations-contribution.json  # emit settlement-005 operations contribution
 PYTHONPATH=src python3 -B -m follow_me.settlement_005 check  # verify settlement-005 deterministic bytes and pins
+PYTHONPATH=src python3 -B -m follow_me.r3_tolerance_analyzer emit --out examples/settlement-006/r3-tolerance-and-weather-analysis.json  # emit settlement-006 R3 tolerance & weather analysis
+PYTHONPATH=src python3 -B -m follow_me.settlement_006 emit-settlement-006 --out examples/settlement-006/operations-contribution.json  # emit settlement-006 operations contribution v4
+PYTHONPATH=src python3 -B -m follow_me.settlement_006 check  # verify settlement-006 deterministic bytes and pins
 node --test "tests/js/*.test.mjs"                     # JavaScript tests (detector, rider and scenario helpers)
 node tools/detect_bench.mjs _site/assets/vendor        # time the person detector (needs a build made with --vendor)
 python3 tools/detector_recall.py prepare _site/recall-check  # then open it in a browser and run analyse: how far the detector sees
@@ -275,6 +278,7 @@ Start here, then follow the question you have.
 - [settlement-003.md](settlement-003.md): synthetic 9-site `settlement-003` `drone-ops` operations contribution (`operations-contribution/1`), `R0` atmospheric site capabilities and tasks, CLI commands, and pinned SHA-256 digests.
 - [settlement-004.md](settlement-004.md): synthetic 9-site `settlement-004` `drone-ops` operations contribution (`operations-contribution/2`), unprinted spares-fabrication (`drone_airframe_and_mount_spares`) and rural-Florida midday solar charging (`11:30–12:30`, `1 kW`, `6 kWh/wk`) coupling (`spares-fab-coupling.json`), CLI commands, and pinned SHA-256 digests.
 - [settlement-005.md](settlement-005.md): synthetic 9-site, 14-repo `settlement-005` `drone-ops` operations contribution (`operations-contribution/3`), reconciled spares-fabrication & midday solar coupling v2 (`spares-fab-coupling-v2.json`), owner-ready blank non-authorizing R3 calibration intake worksheets (`r3-calibration-worksheets.json`), CLI commands, and pinned SHA-256 digests.
+- [settlement-006.md](settlement-006.md): synthetic 9-site, 14-repo `settlement-006` `drone-ops` operations contribution (`operations-contribution/4`), R3 benchtop tolerance envelopes, offline dry-run measurement validator, solid-STL mass/DFM proofs, Florida Day-2 convective storm (`12:00–19:00`) charging/scouting coupling (`r3-tolerance-and-weather-analysis.json`), CLI commands, and pinned SHA-256 digests.
 - [sensors-and-companion.md](sensors-and-companion.md): sensors and the companion device.
 - [companion-tiers.md](companion-tiers.md): the phone and tag decision and the rule for extra devices.
 - [pcb-plan.md](pcb-plan.md): the tag board plan.
