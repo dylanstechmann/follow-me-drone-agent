@@ -1,0 +1,405 @@
+{
+  "approaches": [
+    "gene_editing",
+    "cell_replacement",
+    "tissue_engineering",
+    "organ_replacement_or_perfusion",
+    "in_vitro_models",
+    "pharmacological",
+    "education_training"
+  ],
+  "base_scenario": {
+    "allocation_bytes": 475173,
+    "allocation_path": "examples/settlement-004/allocation/allocation.json",
+    "allocation_sha256": "2ac77b6595e4fc3edaa0bf9a10736ccd14cf9977479bf31e48377c2fe329f90f",
+    "deep_space_ledgers_bytes": 49884,
+    "deep_space_ledgers_path": "examples/settlement-004/deep-space-ship-ledgers-v2.json",
+    "deep_space_ledgers_sha256": "a454387f3a9640b0a123eab80d4943db8b4a233a339245838b4953b2645945d9",
+    "scenario_bytes": 12094,
+    "scenario_id": "settlement-004",
+    "scenario_path": "examples/settlement-004/scenario.json",
+    "sha256": "a6294aebab8d506ac3039c3cfb3256060952581cf8ce54d9908264246b12846b"
+  },
+  "contributing_repos": [
+    "aerial-workload-study",
+    "anagen",
+    "artificial-womb-models",
+    "base-editing-evidence",
+    "bioprinting-workbench",
+    "follow-me-drone-agent",
+    "geroscience-compound-atlas",
+    "habitat-resource-sandbox",
+    "humanoid-robotics",
+    "iris-color-without-contacts",
+    "open-construction-equipment",
+    "regen-workbench",
+    "rural-florida-agriculture",
+    "uniStemCourseSimulators"
+  ],
+  "disclaimer": "AI-assisted personal hobby and learning operations and longevity scenario (settlement-005) extending settlement-004 across 9 sites (retaining deep-space-ship as comparative_transit_ledger via 5/5 synthetic physical ledgers in examples/settlement-004/deep-space-ship-ledgers-v2.json) and 14 active repositories across 10 zones, with 6 pruned settlement-004 repositories recorded read-only in retired_repos, strict live-dependency enforcement, non-overclaiming evidence_depth checks, and required owner_review_status on every longevity link. All quantities, task hours, performer capacities, physical ledgers, and longevity links are synthetic and illustrative. BG-001..015 remain UNRESOLVED, sustainability remains not_assessed, physical_flight_ready remains false, and habitability_assessed remains false. No flight, clinical, wet-lab protocol, therapeutic, habitation, life-support, agronomic, fabrication, or construction readiness is claimed.",
+  "evidence_depth_grades": [
+    "E4_human_or_lifespan",
+    "E3_in_vivo_model",
+    "E2_target_engagement",
+    "E1_in_vitro_or_correlative",
+    "E0_hypothesis_or_slogan",
+    "in_silico_or_synthetic_only",
+    "curriculum_only"
+  ],
+  "evidence_levels": [
+    "literature_evidence_only",
+    "in_silico_model",
+    "synthetic_fixture"
+  ],
+  "hallmarks": [
+    "genomic_instability",
+    "telomere_attrition",
+    "epigenetic_alterations",
+    "loss_of_proteostasis",
+    "disabled_macroautophagy",
+    "deregulated_nutrient_sensing",
+    "mitochondrial_dysfunction",
+    "cellular_senescence",
+    "stem_cell_exhaustion",
+    "altered_intercellular_communication",
+    "chronic_inflammation",
+    "dysbiosis"
+  ],
+  "hallmarks_citation": "López-Otín et al. (2023), Hallmarks of aging: An expanding universe, Cell 186(2):243-278, doi:10.1016/j.cell.2022.11.001",
+  "horizon": "week",
+  "owner_review_statuses": [
+    "reviewed_with_claim_limits",
+    "pending",
+    "not_applicable_synthetic_or_curriculum"
+  ],
+  "performer_classes": [
+    "crew",
+    "humanoid",
+    "drone",
+    "construction_equipment",
+    "fabrication_bay",
+    "software_agent"
+  ],
+  "readiness": [
+    "R0",
+    "R1",
+    "R2",
+    "R3",
+    "R4",
+    "R5",
+    "software"
+  ],
+  "retired_repos": [
+    {
+      "frozen_settlement_004_bytes": 9265,
+      "frozen_settlement_004_contribution_path": "examples/settlement-004/contributions/open-perfusion-rig.json",
+      "frozen_settlement_004_sha256": "a50b03113959c6033e813b6f4c171716190829548a0f278ee26f8c3a8d589580",
+      "repo": "open-perfusion-rig",
+      "retirement_reason": "Pruned locally and on GitHub between settlement-004 and settlement-005; frozen settlement-004 contribution retained read-only for audit lineage.",
+      "zone_id": "bio-lab"
+    },
+    {
+      "frozen_settlement_004_bytes": 9350,
+      "frozen_settlement_004_contribution_path": "examples/settlement-004/contributions/organoid-oxygen-lab.json",
+      "frozen_settlement_004_sha256": "3147d836a0aef432347e1a23a6fd1fa7e875bb5560171696b8260488e21d0b86",
+      "repo": "organoid-oxygen-lab",
+      "retirement_reason": "Pruned locally and on GitHub between settlement-004 and settlement-005; frozen settlement-004 contribution retained read-only for audit lineage.",
+      "zone_id": "bio-lab"
+    },
+    {
+      "frozen_settlement_004_bytes": 12791,
+      "frozen_settlement_004_contribution_path": "examples/settlement-004/contributions/organoid-phenotyping.json",
+      "frozen_settlement_004_sha256": "62a76184b31ba1552f7a9b09fca99365114577cd5f29a495c0cb818317b7790b",
+      "repo": "organoid-phenotyping",
+      "retirement_reason": "Pruned locally and on GitHub between settlement-004 and settlement-005; frozen settlement-004 contribution retained read-only for audit lineage.",
+      "zone_id": "bio-lab"
+    },
+    {
+      "frozen_settlement_004_bytes": 6399,
+      "frozen_settlement_004_contribution_path": "examples/settlement-004/contributions/regen-benchmark-kit.json",
+      "frozen_settlement_004_sha256": "8d6a4569e6ba2920aae448b6cbd07e8c84f9631263a8b33e09bd08d21ec0b65a",
+      "repo": "regen-benchmark-kit",
+      "retirement_reason": "Pruned locally and on GitHub between settlement-004 and settlement-005; frozen settlement-004 contribution retained read-only for audit lineage.",
+      "zone_id": "medical-research"
+    },
+    {
+      "frozen_settlement_004_bytes": 9854,
+      "frozen_settlement_004_contribution_path": "examples/settlement-004/contributions/senescence-module-score.json",
+      "frozen_settlement_004_sha256": "7d3cf133718dfc19dda35f8263be750958628f06ab9c3105079653fe4c693a24",
+      "repo": "senescence-module-score",
+      "retirement_reason": "Pruned locally and on GitHub between settlement-004 and settlement-005; frozen settlement-004 contribution retained read-only for audit lineage.",
+      "zone_id": "medical-research"
+    },
+    {
+      "frozen_settlement_004_bytes": 6702,
+      "frozen_settlement_004_contribution_path": "examples/settlement-004/contributions/senolytic-likeness-screen.json",
+      "frozen_settlement_004_sha256": "1d221852f696529d7c8e3921076be5a00437751c6ef661a691899627f6306139",
+      "repo": "senolytic-likeness-screen",
+      "retirement_reason": "Pruned locally and on GitHub between settlement-004 and settlement-005; frozen settlement-004 contribution retained read-only for audit lineage.",
+      "zone_id": "medical-research"
+    }
+  ],
+  "safety_classes": [
+    "S0_software_only",
+    "S1_supervised_low_risk",
+    "S2_human_in_loop",
+    "S3_crew_judgement_only"
+  ],
+  "scenario_id": "settlement-005",
+  "schema": "settlement-operations-scenario/3",
+  "sites": [
+    {
+      "atmosphere_mode": "terrestrial_subsurface_enclosed",
+      "gravity_g": 1.0,
+      "resupply_mode": "local_and_surface_optional",
+      "site_id": "earth-subsurface",
+      "source_fixture": "examples/subsurface-profiles.json",
+      "tier": "priority_integrated",
+      "title": "Earth Subsurface Bunker"
+    },
+    {
+      "atmosphere_mode": "pressurized_vacuum_external",
+      "gravity_g": 0.165,
+      "resupply_mode": "periodic_orbital_resupply",
+      "site_id": "moon-subsurface",
+      "source_fixture": "examples/subsurface-profiles.json",
+      "tier": "priority_integrated",
+      "title": "Moon Subsurface Habitat"
+    },
+    {
+      "atmosphere_mode": "pressurized_thin_co2_external",
+      "gravity_g": 0.38,
+      "resupply_mode": "infrequent_transfer_window",
+      "site_id": "mars-subsurface",
+      "source_fixture": "examples/subsurface-profiles.json",
+      "tier": "priority_integrated",
+      "title": "Mars Subsurface Habitat"
+    },
+    {
+      "atmosphere_mode": "pressurized_subsea_umbilical",
+      "gravity_g": 1.0,
+      "resupply_mode": "surface_umbilical_interruptible",
+      "site_id": "earth-underwater",
+      "source_fixture": "scenarios.json",
+      "tier": "comparative_exploration",
+      "title": "Earth Underwater Habitat"
+    },
+    {
+      "atmosphere_mode": "pressurized_microgravity",
+      "gravity_g": 0.0,
+      "resupply_mode": "periodic_cargo_vehicle",
+      "site_id": "orbital-station",
+      "source_fixture": "examples/iss-like-station-resource-exploration.json",
+      "tier": "comparative_exploration",
+      "title": "ISS-Like Orbital Station"
+    },
+    {
+      "atmosphere_mode": "uncrewed_or_tended_microgravity",
+      "gravity_g": 0.0,
+      "resupply_mode": "eclipse_cycling_minimal_resupply",
+      "site_id": "satellite-platform",
+      "source_fixture": "examples/satellite-platform-resource-exploration.json",
+      "tier": "comparative_exploration",
+      "title": "Uncrewed / Tended Satellite Platform"
+    },
+    {
+      "atmosphere_mode": "high_altitude_wind_condensation",
+      "gravity_g": 1.0,
+      "resupply_mode": "wind_and_condensation_intermittent",
+      "site_id": "sky-island",
+      "source_fixture": "examples/sky-island-resource-exploration.json",
+      "tier": "comparative_exploration",
+      "title": "High-Altitude Sky Island"
+    },
+    {
+      "atmosphere_mode": "open_air_humid_subtropical",
+      "gravity_g": 1.0,
+      "resupply_mode": "local_road_and_regional_supply",
+      "site_id": "earth-surface-rural-florida",
+      "source_fixture": "rural-florida-agriculture/examples/settlement-003/farm-operations-tasks.json",
+      "tier": "terrestrial_field_site",
+      "title": "Rural Florida Surface Farm Field Site"
+    },
+    {
+      "atmosphere_mode": "closed_cabin_microgravity",
+      "boundary_ref": "examples/spaceship-concept-boundary.json",
+      "gravity_g": 0.0,
+      "resupply_mode": "tanked_zero_isru_discrete_docking",
+      "site_id": "deep-space-ship",
+      "source_fixture": "examples/settlement-004/deep-space-ship-ledgers-v2.json",
+      "tier": "comparative_transit_ledger",
+      "title": "Deep-Space Transit Habitat (Comparative 5/5 Ledger)"
+    }
+  ],
+  "skills": [
+    {
+      "description": "Bulk excavation, haulage, spoil handling, and heavy earthworks.",
+      "skill_id": "earthmoving_bulk"
+    },
+    {
+      "description": "Surface leveling, pad preparation, slope shaping, and subgrade finishing.",
+      "skill_id": "grading"
+    },
+    {
+      "description": "Utility trench excavation, backfilling, and conduit corridor preparation.",
+      "skill_id": "trenching"
+    },
+    {
+      "description": "Heavy rigging, hoisting, loader/crane lifts, and structural placement.",
+      "skill_id": "lifting_heavy"
+    },
+    {
+      "description": "Site-to-site and intra-zone transfer of bulk materials, pallets, spares, and inert cargo.",
+      "skill_id": "material_transport"
+    },
+    {
+      "description": "General mechanical handling, panel access, valve or latch actuation, and filter swaps.",
+      "skill_id": "manipulation_general"
+    },
+    {
+      "description": "Precision benchtop assembly, fixture positioning, and delicate cassette or sample handling.",
+      "skill_id": "fine_manipulation_bench"
+    },
+    {
+      "description": "Pipetting, media transfer, reagent preparation, perfusion-loop priming, and metered fluid servicing.",
+      "skill_id": "liquid_handling"
+    },
+    {
+      "description": "Aseptic hood workflows, sterile transfer, contamination control, and bio-lab hygiene procedures.",
+      "skill_id": "sterile_technique"
+    },
+    {
+      "description": "Operating diagnostic analyzers, microscopes, leak detectors, environmental monitors, and test benches.",
+      "skill_id": "instrument_operation"
+    },
+    {
+      "description": "Planned autonomous or supervised wide-area aerial mapping, photogrammetry, and corridor survey flights.",
+      "skill_id": "aerial_survey"
+    },
+    {
+      "description": "Targeted close-range aerial visual and telemetry inspection of roofs, perimeters, screenhouses, and yards.",
+      "skill_id": "aerial_spot_inspection"
+    },
+    {
+      "description": "Visual and sensor-assisted crop canopy inspection, stress detection, and greenhouse or field scouting.",
+      "skill_id": "crop_scouting"
+    },
+    {
+      "description": "Seeding, transplanting, pruning, harvesting, and post-harvest packhouse handling.",
+      "skill_id": "planting_harvesting"
+    },
+    {
+      "description": "Inspection, flushing, emitter/valve servicing, and maintenance of farm and habitat water-delivery lines.",
+      "skill_id": "irrigation_maintenance"
+    },
+    {
+      "description": "Preventive and corrective mechanical, electrical, hydraulic, scrubber, and thermal-loop maintenance.",
+      "skill_id": "machine_maintenance"
+    },
+    {
+      "description": "3D printing, additive part fabrication, post-processing, and dimensional verification.",
+      "skill_id": "additive_fabrication"
+    },
+    {
+      "description": "Subtractive machining, metal cutting, welding, and structural fabrication-bay work.",
+      "skill_id": "machining_welding"
+    },
+    {
+      "description": "External suited EVA or microgravity-tethered servicing of orbital and satellite structures and utilities.",
+      "skill_id": "eva_microgravity_servicing"
+    },
+    {
+      "description": "Evidence-catalog curation, telemetry/QC auditing, SHA-256 provenance verification, and human-gate review.",
+      "skill_id": "data_review_evidence"
+    },
+    {
+      "description": "Multi-zone dispatch scheduling, maintenance interval planning, and workload coordination.",
+      "skill_id": "scheduling_planning"
+    },
+    {
+      "description": "Interactive STEM course delivery, simulator exercises, and operator safety or procedure training.",
+      "skill_id": "teaching_training"
+    }
+  ],
+  "statuses": [
+    "declared_assumption",
+    "derived",
+    "evidence_only"
+  ],
+  "zones": [
+    {
+      "repos": [
+        "habitat-resource-sandbox"
+      ],
+      "title": "Life Support & Utilities",
+      "zone_id": "life-support"
+    },
+    {
+      "repos": [
+        "rural-florida-agriculture"
+      ],
+      "title": "Controlled-Environment Farm",
+      "zone_id": "farm"
+    },
+    {
+      "repos": [
+        "open-construction-equipment"
+      ],
+      "title": "Fabrication & Construction Yard",
+      "zone_id": "fabrication-yard"
+    },
+    {
+      "repos": [
+        "humanoid-robotics"
+      ],
+      "title": "Humanoid Robotics Bay",
+      "zone_id": "robotics-bay"
+    },
+    {
+      "repos": [
+        "follow-me-drone-agent",
+        "aerial-workload-study"
+      ],
+      "title": "Aerial & Drone Operations",
+      "zone_id": "drone-ops"
+    },
+    {
+      "repos": [
+        "bioprinting-workbench"
+      ],
+      "title": "Biofabrication & Organoid Lab",
+      "zone_id": "bio-lab"
+    },
+    {
+      "repos": [
+        "base-editing-evidence"
+      ],
+      "title": "Gene-Editing Evidence Desk",
+      "zone_id": "gene-editing-evidence"
+    },
+    {
+      "repos": [
+        "anagen",
+        "geroscience-compound-atlas",
+        "iris-color-without-contacts",
+        "regen-workbench"
+      ],
+      "title": "Medical & Regenerative Research",
+      "zone_id": "medical-research"
+    },
+    {
+      "repos": [
+        "artificial-womb-models"
+      ],
+      "title": "Neonatal & Perfusion Support Research",
+      "zone_id": "neonatal-support-research"
+    },
+    {
+      "repos": [
+        "uniStemCourseSimulators"
+      ],
+      "title": "STEM Training & Simulation Center",
+      "zone_id": "training-center"
+    }
+  ]
+}
