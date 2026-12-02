@@ -77,6 +77,8 @@ The independent `scenario.py` path is `preset/sandbox config -> deterministic z-
 | `settlement_multisite.py` | Multi-site `settlement-002` (`settlement-contribution/2`) 7-site fleet scaling emitter, unprinted CAD/BOM fabrication-bay parts handoff manifest (`follow-me-drone-agent/parts-fab-handoff/1`), and deterministic checker. Synthetic bookkeeping only. | `test_settlement_multisite.py` |
 | `settlement_operations.py` | Byte-exact vendored `settlement-003` (`operations-contribution/1`) contract schema, helper, and validator module from `habitat-resource-sandbox`. Pure standard-library validation only. | `test_settlement_operations.py` |
 | `settlement_ops.py` | Deterministic `settlement-003` (`operations-contribution/1`) emitter (`emit-settlement-003`) and checker (`check`) for `drone-ops` weekly `R0` capabilities and tasks across atmospheric sites. Synthetic bookkeeping only. | `test_settlement_operations.py` |
+| `settlement_004_contract.py` | Byte-exact vendored `settlement-004` (`operations-contribution/2`) contract schema, helper, and validator module from `habitat-resource-sandbox`. Pure standard-library validation only. | `test_settlement_004.py` |
+| `settlement_004.py` | Deterministic `settlement-004` spares-fabrication and midday solar charging coupling emitter (`emit-spares-coupling`), `operations-contribution/2` emitter (`emit-settlement-004`), and checker (`check`) for `drone-ops` weekly `R0` capabilities and tasks (including recurring `additive_fabrication` airframe/mount spare printing). Synthetic bookkeeping only. | `test_settlement_004.py` |
 | `camera_view.py` | One camera box at a time through a council kept between frames, for the website's camera page (run in the browser by Pyodide). | `test_camera_view.py` |
 | `recording.py` | Reads a GPX recording as offsets and seconds from its first fix, dropping coordinates and dates, and runs it through the simulation. Two recordings of the same walk run as phone and tag, with a check of their reported accuracy. Writes no files. | `test_recording.py` |
 | `bom.py` | The cost and supply model: materials, catalog, passes, price dates, minimum orders, and the cost per drone for a number of drones. | `test_bom.py` |
@@ -201,6 +203,9 @@ PYTHONPATH=src python3 -B -m follow_me.settlement_multisite emit --out examples/
 PYTHONPATH=src python3 -B -m follow_me.settlement_multisite check  # verify settlement-002 deterministic bytes
 PYTHONPATH=src python3 -B -m follow_me.settlement_ops emit-settlement-003 --out examples/settlement-003/operations-contribution.json  # emit settlement-003 operations contribution
 PYTHONPATH=src python3 -B -m follow_me.settlement_ops check  # verify settlement-003 deterministic bytes and pins
+PYTHONPATH=src python3 -B -m follow_me.settlement_004 emit-spares-coupling --out examples/settlement-004/spares-fab-coupling.json  # emit settlement-004 spares-fab & solar charging coupling
+PYTHONPATH=src python3 -B -m follow_me.settlement_004 emit-settlement-004 --out examples/settlement-004/operations-contribution.json  # emit settlement-004 operations contribution
+PYTHONPATH=src python3 -B -m follow_me.settlement_004 check  # verify settlement-004 deterministic bytes and pins
 node --test "tests/js/*.test.mjs"                     # JavaScript tests (detector, rider and scenario helpers)
 node tools/detect_bench.mjs _site/assets/vendor        # time the person detector (needs a build made with --vendor)
 python3 tools/detector_recall.py prepare _site/recall-check  # then open it in a browser and run analyse: how far the detector sees
@@ -264,6 +269,7 @@ Start here, then follow the question you have.
 - [settlement-001.md](settlement-001.md): synthetic `settlement-001` sortie telemetry summary, `drone-ops` contribution ledger, CLI commands, and pinned SHA-256 digests.
 - [settlement-002.md](settlement-002.md): synthetic 7-site `settlement-002` multi-site contribution, printable-parts fabrication handoff manifest (`parts-fab-handoff.json`), CLI commands, and pinned SHA-256 digests.
 - [settlement-003.md](settlement-003.md): synthetic 9-site `settlement-003` `drone-ops` operations contribution (`operations-contribution/1`), `R0` atmospheric site capabilities and tasks, CLI commands, and pinned SHA-256 digests.
+- [settlement-004.md](settlement-004.md): synthetic 9-site `settlement-004` `drone-ops` operations contribution (`operations-contribution/2`), unprinted spares-fabrication (`drone_airframe_and_mount_spares`) and rural-Florida midday solar charging (`11:30–12:30`, `1 kW`, `6 kWh/wk`) coupling (`spares-fab-coupling.json`), CLI commands, and pinned SHA-256 digests.
 - [sensors-and-companion.md](sensors-and-companion.md): sensors and the companion device.
 - [companion-tiers.md](companion-tiers.md): the phone and tag decision and the rule for extra devices.
 - [pcb-plan.md](pcb-plan.md): the tag board plan.
