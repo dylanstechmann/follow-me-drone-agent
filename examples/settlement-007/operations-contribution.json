@@ -1,0 +1,190 @@
+{
+  "capabilities": [
+    {
+      "capability_id": "follow-me-drone-agent:drone-earth-subsurface",
+      "hours_per_week": "14",
+      "max_safety_class": "S1_supervised_low_risk",
+      "performer_class": "drone",
+      "readiness": "R0",
+      "site_ids": [
+        "earth-subsurface"
+      ],
+      "skills": [
+        "aerial_spot_inspection",
+        "aerial_survey",
+        "crop_scouting"
+      ],
+      "source_ref": "examples/settlement-002/contribution.json",
+      "status": "derived"
+    },
+    {
+      "capability_id": "follow-me-drone-agent:drone-earth-surface-rural-florida",
+      "hours_per_week": "12",
+      "max_safety_class": "S1_supervised_low_risk",
+      "performer_class": "drone",
+      "readiness": "R0",
+      "site_ids": [
+        "earth-surface-rural-florida"
+      ],
+      "skills": [
+        "aerial_spot_inspection",
+        "aerial_survey",
+        "crop_scouting"
+      ],
+      "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+      "status": "declared_assumption"
+    },
+    {
+      "capability_id": "follow-me-drone-agent:drone-mars-subsurface",
+      "hours_per_week": "0",
+      "max_safety_class": "S1_supervised_low_risk",
+      "performer_class": "drone",
+      "readiness": "R0",
+      "site_ids": [
+        "mars-subsurface"
+      ],
+      "skills": [
+        "aerial_spot_inspection",
+        "aerial_survey",
+        "crop_scouting"
+      ],
+      "source_ref": "examples/settlement-002/contribution.json",
+      "status": "declared_assumption"
+    },
+    {
+      "capability_id": "follow-me-drone-agent:drone-sky-island",
+      "hours_per_week": "7",
+      "max_safety_class": "S1_supervised_low_risk",
+      "performer_class": "drone",
+      "readiness": "R0",
+      "site_ids": [
+        "sky-island"
+      ],
+      "skills": [
+        "aerial_spot_inspection",
+        "aerial_survey",
+        "crop_scouting"
+      ],
+      "source_ref": "examples/settlement-002/contribution.json",
+      "status": "derived"
+    }
+  ],
+  "dependencies": [
+    {
+      "on_repo": "aerial-workload-study",
+      "reason": "Shares the drone-ops zone for multi-site aerial sortie dispatch scheduling, 3-day consecutive post-storm recovery queue auditing, 16-orbit/day LEO sunlit schedule verification, and coverage-gap review."
+    },
+    {
+      "on_repo": "habitat-resource-sandbox",
+      "reason": "Hosts the canonical settlement-007 scenario contract, validator, crew capacity ledger, and electrical utility power assumptions for LiPo battery charging."
+    },
+    {
+      "on_repo": "humanoid-robotics",
+      "reason": "Potential supervised ground assistance for S1/S2 battery-charging bay handling, airframe checks, and shared-yard coordination alongside human crew."
+    },
+    {
+      "on_repo": "open-construction-equipment",
+      "reason": "Provides fabrication_bay additive_fabrication capacity (slot category drone_airframe_and_mount_spares / WO-DRN-001 on BAY-FAB-01, 3.5 h/wk budget vs 3.019618 h/wk recurring demand = 0.480382 h/wk headroom) and workshop maintenance for unprinted CAD/airframe spares verified in examples/settlement-007/r3-spc-batch-and-lip-trade.json."
+    },
+    {
+      "on_repo": "rural-florida-agriculture",
+      "reason": "Primary terrestrial field-site (earth-surface-rural-florida) consumer of supervised aerial sorties and host of the midday dry-yard-drone-pad solar charging block (11:30-12:30 nominal; clipped to 11:30-12:00 pre-storm window on Day-2 12:00-19:00 convective outage with 0.5 kWh >= 0.250729 kWh margin)."
+    },
+    {
+      "on_repo": "uniStemCourseSimulators",
+      "reason": "Operator safety, pre-flight check, and synthetic drone-operations procedure training simulations."
+    }
+  ],
+  "disclaimer": "AI-assisted personal hobby and learning operations contribution for follow-me-drone-agent (settlement-007, 14-repo active portfolio, zone: drone-ops, primary tie-break policy prefer_non_humanoid_stationary_first). All drone performer capacities, recurring airframe/mount spare-printing hours (3.019618 h/wk within OCE WO-DRN-001 3.5 h/wk slot, 0.480382 h/wk headroom), deterministic multi-print R3 SPC dry-run batch harness results (N in {5, 10, 30} across all 4 OpenSCAD parts and 4 regimes = 48 batches / 720 samples evaluated through follow_me.r3_tolerance_analyzer.evaluate_candidate_measurement with 100% fail-closed adversarial rejection across PII, r5_released=true, over-solid-STL-mass, and host path leaks), and the 15-row quantitative tag_enclosure lip-thickness (1.20-1.40 mm) x extrusion-width (0.40, 0.42, 0.45 mm) trade table vs board_l=45, board_w=30 mm and the 14.40632 g PLA solid-STL ceiling (auto_applied=false, cad_file_modified=false) in examples/settlement-007/r3-spc-batch-and-lip-trade.json, together with weekly maintenance, pre-flight, and spot-inspection task hours, are synthetic and illustrative simulation/R0 concepts only (agent-run; no owner review is recorded). No flight code, autopilot adapter, PX4/ArduPilot SITL validation, bench thrust-stand power measurement, or flying hardware exists; nothing has flown, all printable CAD and BOM parts remain unprinted (r3_printed=false, r4_tested=false, r5_released=false, owner_measurement_pending=true), and no autonomous outdoor flight, safety, regulatory, fabrication, or hardware readiness is claimed. BG-001..015 remain UNRESOLVED, sustainability remains not_assessed, physical_flight_ready remains false, habitability_assessed remains false, and deep-space-ship is explicitly excluded from atmospheric flight, multirotor capabilities, and drone spare-printing tasks (vacuum exterior and closed pressurized microgravity cabin).",
+  "gates": [
+    "Owner review and approval of synthetic settlement-007 operations contribution (operations-contribution/5), seeded R3 multi-print SPC batch harness (48 batches / 720 samples, 100% fail-closed adversarial rejection across 180/180 adversarial samples), and 15-row tag_enclosure lip-thickness x extrusion-width trade table in examples/settlement-007/r3-spc-batch-and-lip-trade.json pending (AI-assisted personal hobby and learning prototype; no owner review recorded).",
+    "BG-001..015 remain UNRESOLVED (human authority required), sustainability remains not_assessed across all 9 settlement-007 sites, physical_flight_ready remains false, and habitability_assessed remains false.",
+    "No flight code, autopilot adapter, PX4/ArduPilot SITL validation, bench thrust-stand power measurement, or flying hardware exists; nothing has flown and no autonomous outdoor flight, real-flight safety, regulatory approval, fabrication, or hardware readiness is claimed.",
+    "Safety plan gates in docs/safety.md (SITL, autopilot-enforced geofence, bench-tested manual kill path, bystander clearance, rider consent, attended LiPo charging in fire-retardant lipo_bag containers, and human review of hardware changes) remain open.",
+    "All four OpenSCAD printable parts in cad/parts.json remain status: unprinted (R2 PrusaSlicer estimates only under assumed profile generic-fdm-220-0.4mm; r3_printed=false, r4_tested=false, r5_released=false, owner_measurement_pending=true; cad/tag_enclosure.scad remains unmodified with auto_applied=false and cad_file_modified=false across all 15 lip-thickness x extrusion-width trade rows vs the 14.40632 g PLA solid-STL ceiling), and the three bom/catalog.json printed airframe/mount items remain unmodeled and unprinted.",
+    "Physical environment boundaries remain enforced: vacuum sites (moon-subsurface, satellite-platform), subsea earth-underwater, microgravity orbital-station, and comparative_transit_ledger deep-space-ship (vacuum exterior / enclosed pressurized microgravity cabin) are excluded from atmospheric flight, multirotor drone capabilities, commissioning kits, and spare-printing tasks; mars-subsurface carries an explicit 0 h/week R0 exploratory entry pending a thin-CO2 rotorcraft redesign.",
+    "Primary settlement-007 allocation tie-break policy is prefer_non_humanoid_stationary_first (with standard retained read-only for legacy comparison); all 6 pruned settlement-004 repositories are recorded read-only in scenario.retired_repos and zero retired dependencies are declared."
+  ],
+  "generated_by": "PYTHONPATH=src python3 -B -m follow_me.settlement_007 emit-settlement-007 --out examples/settlement-007/operations-contribution.json",
+  "longevity_links": [],
+  "longevity_note": "follow-me-drone-agent models synthetic follow-control, offline survey-replay bookkeeping, BOM/cost analysis, unprinted OpenSCAD/airframe R3 SPC tolerance dry-run batches, and quantitative tag_enclosure lip-clearance trade tables for aerial drone operations rather than biological aging hallmarks directly; longevity evidence links with evidence_depth grades, owner_review_status annotations, optional virtual_cell_tool_hooks capped strictly at in_silico_or_synthetic_only, and non-authorizing owner-s3-adjudication-worksheet/1 packets are authored in the active bio-lab, gene-editing-evidence, medical-research, neonatal-support-research, and training-center repositories.",
+  "repo": "follow-me-drone-agent",
+  "scenario_id": "settlement-007",
+  "scenario_sha256": "c116fd948ed6bd31aa4b4f4145330ab20ae06b77cb656273a021050c145ab475",
+  "schema": "operations-contribution/5",
+  "tasks": [
+    {
+      "hours_per_week": "3.019618",
+      "longevity_hallmarks": [],
+      "required_skills": [
+        "additive_fabrication"
+      ],
+      "safety_class": "S1_supervised_low_risk",
+      "site_ids": [
+        "earth-subsurface",
+        "earth-surface-rural-florida",
+        "sky-island"
+      ],
+      "source_ref": "examples/settlement-007/r3-spc-batch-and-lip-trade.json",
+      "status": "derived",
+      "task_id": "follow-me-drone-agent:airframe-and-mount-spare-printing",
+      "title": "Supervised FDM 3D printing of unprinted drone airframe, mount, and bench-qualification spares (OCE WO-DRN-001 drone_airframe_and_mount_spares)",
+      "zone_id": "drone-ops"
+    },
+    {
+      "hours_per_week": "3",
+      "longevity_hallmarks": [],
+      "required_skills": [
+        "machine_maintenance"
+      ],
+      "safety_class": "S2_human_in_loop",
+      "site_ids": [
+        "earth-subsurface",
+        "earth-surface-rural-florida",
+        "sky-island"
+      ],
+      "source_ref": "bom/catalog.json",
+      "status": "declared_assumption",
+      "task_id": "follow-me-drone-agent:battery-and-propeller-maintenance",
+      "title": "4S LiPo battery balance-charging, storage inspection, and 5-inch propeller maintenance",
+      "zone_id": "drone-ops"
+    },
+    {
+      "hours_per_week": "3.5",
+      "longevity_hallmarks": [],
+      "required_skills": [
+        "instrument_operation"
+      ],
+      "safety_class": "S1_supervised_low_risk",
+      "site_ids": [
+        "earth-subsurface",
+        "earth-surface-rural-florida",
+        "sky-island"
+      ],
+      "source_ref": "docs/safety.md",
+      "status": "declared_assumption",
+      "task_id": "follow-me-drone-agent:preflight-airframe-sensor-checks",
+      "title": "Pre-flight airframe, companion GNSS/camera sensor, and kill-switch checks",
+      "zone_id": "drone-ops"
+    },
+    {
+      "hours_per_week": "3",
+      "longevity_hallmarks": [],
+      "required_skills": [
+        "aerial_spot_inspection"
+      ],
+      "safety_class": "S1_supervised_low_risk",
+      "site_ids": [
+        "earth-subsurface",
+        "earth-surface-rural-florida",
+        "sky-island"
+      ],
+      "source_ref": "examples/farm-screenhouse-yard-survey.gpx",
+      "status": "declared_assumption",
+      "task_id": "follow-me-drone-agent:surface-perimeter-spot-inspection",
+      "title": "Supervised surface perimeter, solar-array, and yard aerial spot-inspection",
+      "zone_id": "drone-ops"
+    }
+  ],
+  "zone_id": "drone-ops"
+}
