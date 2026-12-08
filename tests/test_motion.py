@@ -136,3 +136,169 @@ def test_without_a_pose_the_commands_are_as_before():
         new = Council().tick(readings, Conditions(), now=t)
         old = Council(feed_forward=False).tick(readings, Conditions(), now=t)
         assert new.command == old.command and new.feed == 0.0
+
+
+def test_predicted_estimate_is_accurate_and_read_only():
+    tracker = RiderTracker(max_gap_s=5.0)
+    drone = Pose(0.0, 0.0, 0.0)
+    assert tracker.predicted_estimate(0.0, drone) is None
+
+    for t in range(15):
+        tracker.step(float(t), drone, seen_from(drone, 2.0 * t, 10.0 + 3.0 * t, variance=1.0))
+
+    # Snapshot internal filter state before read-only predictions.
+    before_axes = [(a.pos, a.vel, a.p00, a.p01, a.p11) for a in tracker._axes]
+    before_meta = (tracker._now, tracker._measured)
+
+    # Predict 1.0 s ahead at a rotated drone pose facing east (90 deg).
+    rotated_drone = Pose(10.0, 20.0, 90.0)
+    pred_now = tracker.predicted_estimate(14.0, rotated_drone)
+    pred_later = tracker.predicted_estimate(15.0, rotated_drone)
+    assert pred_now is not None and pred_later is not None
+
+    # Expected rider at t=15: east=30, north=55 -> relative to drone(10, 20): de=20, dn=35.
+    # Facing east: forward=de=20, left=dn=35.
+    assert pred_later.x == pytest.approx(20.0, abs=0.4)
+    assert pred_later.y == pytest.approx(35.0, abs=0.4)
+    assert pred_later.variance > pred_now.variance
+
+    # Internal state must be completely untouched.
+    after_axes = [(a.pos, a.vel, a.p00, a.p01, a.p11) for a in tracker._axes]
+    assert after_axes == before_axes
+    assert (tracker._now, tracker._measured) == before_meta
+
+    # Beyond max_gap_s returns None; non-finite or earlier timestamps raise ValueError.
+    assert tracker.predicted_estimate(20.0, drone) is None
+    with pytest.raises(ValueError, match="finite"):
+        tracker.predicted_estimate(float("nan"), drone)
+    with pytest.raises(ValueError, match="precede"):
+        tracker.predicted_estimate(13.0, drone)
+
+
+def test_follow_filtered_reduces_noisy_gnss_path_jitter():
+    from follow_me.replay import trace_settings
+    from follow_me.sim import RiderFix, simulate
+
+    fixes = [RiderFix(float(k), 0.0, 20.0, 3.0) for k in range(121)]
+
+    def path_len(ticks):
+        return sum(
+            math.hypot(b.drone.east - a.drone.east, b.drone.north - a.drone.north)
+            for a, b in zip(ticks, ticks[1:])
+        )
+
+    raw_council = Council()
+    filt_council = Council(follow_filtered=True)
+    assert "follow_filtered" not in trace_settings(raw_council)
+    assert trace_settings(filt_council)["follow_filtered"] is True
+
+    raw_ticks = simulate(fixes, council=Council(), noise_m=3.0, seed=1)
+    filt_ticks = simulate(fixes, council=Council(follow_filtered=True), noise_m=3.0, seed=1)
+    assert path_len(filt_ticks) < path_len(raw_ticks)
+    assert min(s.distance for s in filt_ticks if s.t >= 10.0) >= 4.0
+
+
+def test_close_approach_camera_gate_blocks_forward_without_camera_and_allows_backoff():
+    from follow_me.replay import trace_settings
+
+    with pytest.raises(ValueError, match="close_approach_camera_gate_m"):
+        Council(close_approach_camera_gate_m=0.0)
+    with pytest.raises(ValueError, match="close_approach_camera_gate_m"):
+        Council(close_approach_camera_gate_m=-2.0)
+
+    gated = Council(margin_sigmas=0.0, close_approach_camera_gate_m=8.0)
+    assert trace_settings(gated)["close_approach_camera_gate_m"] == 8.0
+    assert "close_approach_camera_gate_m" not in trace_settings(Council())
+
+    # Inside gate (7 m, outside follow band far edge 5.05 m so controller wants forward > 0)
+    # with GNSS only: forward approach is blocked, yaw still works to point camera at rider.
+    gnss_only = [Reading("phone_gnss", Estimate(7.0, 1.5, 1.0))]
+    blocked = gated.tick(gnss_only, Conditions(), now=0.0)
+    assert blocked.command.forward == 0.0
+    assert blocked.command.yaw != 0.0
+
+    # With a kept camera reading agreeing at (7.0, 1.5): gate opens and forward approach works.
+    with_cam = [
+        Reading("phone_gnss", Estimate(7.0, 1.5, 1.0)),
+        Reading("camera", Estimate(7.0, 1.5, 1.0)),
+    ]
+    opened = gated.tick(with_cam, Conditions(), now=0.5)
+    assert opened.command.forward > 0.0
+
+    # If too close (2.0 m) without camera, backing away (forward < 0) is NEVER blocked.
+    too_close = [Reading("phone_gnss", Estimate(2.0, 0.0, 1.0))]
+    backoff = gated.tick(too_close, Conditions(), now=1.0)
+    assert backoff.command.forward < 0.0
+
+    # With follow_filtered=True, Kalman overshoot above gate must NOT bypass close-approach gate
+    # when the raw fused estimate is already inside close_approach_camera_gate_m.
+    filt_gated = Council(
+        margin_sigmas=0.0,
+        feed_forward=False,
+        follow_filtered=True,
+        close_approach_camera_gate_m=8.0,
+    )
+    p0 = Pose(0.0, 0.0, 0.0)
+    for t in range(5):
+        filt_gated.tick([Reading("phone_gnss", Estimate(8.0 + 1.5 * t, 0.0, 1.0))], Conditions(), now=float(t), pose=p0)
+    bypass_attempt = filt_gated.tick(
+        [Reading("phone_gnss", Estimate(7.5, 0.0, 1.0))],
+        Conditions(),
+        now=5.0,
+        pose=p0,
+    )
+    assert filt_gated.tracker.predicted_estimate(5.0, p0).range > 8.0
+    assert bypass_attempt.estimate.range == pytest.approx(7.5)
+    assert bypass_attempt.command.forward == 0.0
+
+
+def test_follow_filtered_recovers_after_sudden_stop_and_u_turn():
+    from follow_me.sim import DroneState, RiderFix, simulate
+
+    # Rider runs north at 5 m/s then stops abruptly at t=20; filtered controller must back off cleanly.
+    stop_fixes = []
+    y = 10.0
+    for t in range(41):
+        stop_fixes.append(RiderFix(float(t), 0.0, y, 1.0))
+        if t < 20:
+            y += 5.0
+    stop_ticks = simulate(stop_fixes, council=Council(follow_filtered=True), start=DroneState(0.0, 0.0, 0.0))
+    assert min(s.distance for s in stop_ticks) > 3.5
+    assert stop_ticks[-1].distance > 6.0
+
+    # Rider runs north at 5 m/s then reverses 180 deg south at t=20; drone backs away without collision.
+    uturn_fixes = []
+    y = 10.0
+    for t in range(41):
+        uturn_fixes.append(RiderFix(float(t), 0.0, y, 1.0))
+        y += 5.0 if t < 20 else -5.0
+    raw_u = simulate(uturn_fixes, council=Council(), start=DroneState(0.0, 0.0, 0.0))
+    flt_u = simulate(uturn_fixes, council=Council(follow_filtered=True), start=DroneState(0.0, 0.0, 0.0))
+    assert min(s.distance for s in flt_u) >= min(s.distance for s in raw_u) - 0.1
+
+
+def test_camera_false_positive_bystander_injection_is_opt_in_and_rejected_by_fusion():
+    from follow_me.sim import Camera, DroneState, RiderFix, simulate
+
+    with pytest.raises(ValueError, match="false_positive_rate"):
+        Camera(false_positive_rate=1.5)
+    with pytest.raises(ValueError, match="false_positive_offset_m"):
+        Camera(false_positive_offset_m=(float("nan"), 0.0))
+
+    # Two consenting companion tracks agree on rider at (0, 12); injected synthetic bystander
+    # camera false-positive laterally offset by (4, 9) must be rejected by the fusion gate.
+    fixes = [RiderFix(float(t), 0.0, 12.0, 1.0) for t in range(21)]
+    start = DroneState(0.0, 0.0, 0.0)
+    cam = Camera(false_positive_rate=1.0, false_positive_offset_m=(4.0, 9.0), seed=7)
+    ticks = simulate(fixes, second=fixes, start=start, camera=cam)
+
+    cam_statuses = [
+        state
+        for tick in ticks
+        for r, state in zip(tick.readings, tick.result.fusion.status)
+        if r.source == "camera"
+    ]
+    assert len(cam_statuses) == len(ticks)  # bystander false positives were injected every tick
+    assert all(s == "rejected" for s in cam_statuses)
+    # Drone stays aligned with the consenting rider along east ~= 0 (does not chase bystander at +y).
+    assert abs(ticks[-1].drone.east) < 1.0

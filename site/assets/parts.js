@@ -12,6 +12,7 @@ const DEFAULT_OVERHANG_DEG = 45;
 
 const state = {
   data: null,
+  spc: null,
   part: null,
   values: {},
   bytes: null,
@@ -798,6 +799,103 @@ async function downloadScad() {
   download(`${part.id}${Object.keys(changed).length ? "-custom" : ""}.scad`, new Blob([text], { type: "text/plain" }));
 }
 
+const REGIME_LABELS = {
+  nominal_centered: "Nominal centered",
+  calibration_drift: "Calibration drift",
+  extrusion_jitter: "Extrusion jitter",
+  adversarial: "Adversarial (4 attack classes)",
+};
+
+function fmtDecimal(raw, digits = 3) {
+  const n = Number(raw);
+  return Number.isFinite(n) ? n.toFixed(digits) : String(raw ?? "");
+}
+
+function renderSpcSummary() {
+  const section = $("spc-summary-section");
+  const spcData = state.spc;
+  if (!section || !spcData) return;
+
+  const summary = spcData.spc.summary;
+  const lip = spcData.lip_trade;
+
+  clear($("spc-kpis")).append(
+    h("div", { class: "card tile" },
+      h("p", { class: "label" }, "Seeded dry-run batches"),
+      h("p", { class: "value" }, String(summary.total_batches)),
+      h("p", { class: "sub" }, `${summary.total_samples_evaluated} samples · N ∈ {${spcData.spc.batch_sizes.join(", ")}} across ${spcData.spc.evaluated_parts.length} parts`),
+    ),
+    h("div", { class: "card tile" },
+      h("p", { class: "label" }, "Adversarial fail-closed"),
+      h("p", { class: "value" }, `${summary.adversarial_samples_rejected}/${summary.adversarial_samples_evaluated}`),
+      h("p", { class: "sub" }, `${summary.adversarial_fail_closed_rejection_rate_pct}% rejected · ${summary.adversarial_samples_accepted} accepted · PII/R5 blocked`),
+    ),
+    h("div", { class: "card tile" },
+      h("p", { class: "label" }, "Tag lip trade (15 rows)"),
+      h("p", { class: "value" }, `${lip.clearing_row_count}/${lip.row_count} clear`),
+      h("p", { class: "sub" }, `Current lip ${lip.current_lid_lip_thickness_mm} mm · CAD unchanged`),
+    ),
+    h("div", { class: "card tile" },
+      h("p", { class: "label" }, "Hardware & release state"),
+      h("p", { class: "value" }, "Unprinted (R2)"),
+      h("p", { class: "sub" }, "R3/R4 pending real prints · R5 owner manual only"),
+    ),
+  );
+
+  $("spc-regimes-note").textContent =
+    `Evaluated offline through follow_me.r3_tolerance_analyzer.evaluate_candidate_measurement ` +
+    `against assumed profile ${spcData.assumed_printer_profile.profile_id} ` +
+    `(${spcData.assumed_printer_profile.nozzle_mm} mm nozzle, ${spcData.assumed_printer_profile.extrusion_width_mm} mm extrusion). ` +
+    `Adversarial classes: ${spcData.spc.adversarial_attack_classes.join(", ")}.`;
+
+  const regimesBody = clear($("spc-regimes-body"));
+  for (const row of spcData.spc.regimes) {
+    regimesBody.appendChild(h("tr", {},
+      h("th", { scope: "row" }, REGIME_LABELS[row.id] || row.id),
+      h("td", { class: "num" }, String(row.batch_count)),
+      h("td", { class: "num" }, String(row.total_samples_evaluated)),
+      h("td", { class: "num" }, `${row.overall_any_char_oos_count} (${fmtDecimal(row.overall_any_char_oos_defect_rate_pct, 1)}%)`),
+      h("td", { class: "num" }, String(row.overall_validator_accepted_count)),
+      h("td", { class: "num" }, `${row.overall_validator_rejected_count} (${fmtDecimal(row.overall_validator_rejection_rate_pct, 1)}%)`),
+      h("td", { class: "num" }, fmtDecimal(row.n30_min_dimensional_cp, 3)),
+      h("td", { class: "num" }, fmtDecimal(row.n30_min_dimensional_cpk, 3)),
+    ));
+  }
+
+  const minOpts = Object.entries(lip.min_clearing_by_extrusion_width_mm)
+    .map(([ew, opt]) => {
+      const sign = Number(opt.estimated_pla_mass_delta_grams) > 0 ? "+" : "";
+      return `${ew} mm width → ${opt.min_clearing_lid_lip_thickness_mm} mm lip (${sign}${fmtDecimal(opt.estimated_pla_mass_delta_grams, 3)} g PLA, ${opt.requires_scad_edit ? "SCAD edit needed" : "matches current 1.2 mm"})`;
+    })
+    .join(" · ");
+  $("lip-trade-summary").textContent =
+    `Minimum 3-perimeter-clearing lip by extrusion width (baseline R2 ${lip.baseline_r2_slicer_pla_grams} g PLA vs ${lip.baseline_solid_stl_pla_ceiling_grams} g solid ceiling, auto_applied=false): ${minOpts}.`;
+  $("lip-trade-clearance-note").textContent = lip.board_clearance_note;
+
+  const lipBody = clear($("lip-trade-body"));
+  for (const row of lip.rows) {
+    const clears = Boolean(row.clears_3_perimeter_advisory);
+    const deltaSign = Number(row.estimated_pla_mass_delta_grams) > 0 ? "+" : "";
+    lipBody.appendChild(h("tr", {},
+      h("th", { scope: "row", class: "num" }, fmtDecimal(row.lid_lip_thickness_mm, 2)),
+      h("td", { class: "num" }, fmtDecimal(row.extrusion_width_mm, 2)),
+      h("td", { class: "num" }, String(row.full_perimeter_count)),
+      h("td", { class: "num" }, fmtDecimal(row.gap_fill_width_mm, 2)),
+      h("td", {}, h("span", { class: `spc-pill ${clears ? "spc-clear" : "spc-flag"}` }, clears ? "Clears 3 walls" : "Below 3 walls")),
+      h("td", { class: "num" }, `${deltaSign}${fmtDecimal(row.estimated_pla_mass_delta_grams, 3)}`),
+      h("td", { class: "num" }, fmtDecimal(row.projected_r2_slicer_pla_mass_grams, 3)),
+      h("td", {}, `${row.inner_cavity_mm[0]} × ${row.inner_cavity_mm[1]}`),
+      h("td", {}, row.requires_scad_edit ? "Yes (not applied)" : "No (baseline)"),
+    ));
+  }
+
+  $("spc-source-meta").textContent =
+    `Read-only summary of ${spcData.source_file} (${spcData.scenario_id}, SHA-256 ${spcData.source_sha256.slice(0, 12)}…). ` +
+    `All flags preserved: synthetic=${spcData.synthetic}, r3_printed=${spcData.r3_printed}, r5_released=${spcData.r5_released}, cad_file_modified=${spcData.cad_file_modified}.`;
+
+  section.hidden = false;
+}
+
 function selectPart(id) {
   const part = state.data.parts.find((p) => p.id === id) || state.data.parts[0];
   state.part = part;
@@ -824,6 +922,12 @@ async function main() {
   } catch (error) {
     setStatus(`Could not load the parts list (${error.message}).`, true);
     return;
+  }
+  try {
+    state.spc = await fetchJSON("data/spc_summary.json");
+    renderSpcSummary();
+  } catch {
+    state.spc = null;
   }
   if (state.data.viewer) {
     try {

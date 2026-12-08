@@ -205,6 +205,80 @@ const server = createServer(async (req, res) => {
       await page.screenshot({ path: join(shotDir, "parts-thrust-stand.png") });
     }
 
+    // 7. Verify read-only Synthetic R3 SPC & Lip Trade panel (keeps 4 tabs, zero overflow)
+    const spcCheck = await page.evaluate(() => {
+      const section = document.getElementById("spc-summary-section");
+      const text = section?.textContent || "";
+      const regimeRows = document.querySelectorAll("#spc-regimes-body tr").length;
+      const lipRows = document.querySelectorAll("#lip-trade-body tr").length;
+      const tabCount = document.querySelectorAll("#part-tabs button").length;
+      const desktopOverflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+      return {
+        hidden: section?.hidden ?? true,
+        text,
+        regimeRows,
+        lipRows,
+        tabCount,
+        desktopOverflow,
+      };
+    });
+    assert.equal(spcCheck.hidden, false, "Synthetic R3 SPC summary section should be visible");
+    assert.equal(spcCheck.tabCount, 4, "parts page must still have exactly 4 interactive part tabs");
+    assert.equal(spcCheck.regimeRows, 4, "expected 4 SPC dry-run regimes");
+    assert.equal(spcCheck.lipRows, 15, "expected 15 tag_enclosure lip-trade rows");
+    assert.equal(spcCheck.desktopOverflow, false, "parts.html must not overflow horizontally at desktop width");
+    assert.ok(spcCheck.text.includes("48"), "missing 48 seeded batches");
+    assert.ok(spcCheck.text.includes("720 samples"), "missing 720 samples");
+    assert.ok(spcCheck.text.includes("180/180"), "missing 180/180 adversarial rejections");
+    assert.ok(spcCheck.text.includes("Unprinted"), "missing explicit unprinted disclaimer");
+    assert.ok(spcCheck.text.includes("r5_released=false"), "missing r5_released=false flag");
+
+    if (shotDir) {
+      await page.locator("#spc-summary-section").scrollIntoViewIfNeeded();
+      await page.locator("#spc-summary-section").screenshot({ path: join(shotDir, "parts-spc-summary.png") });
+    }
+
+    // Check mobile viewport (390 px) has no horizontal overflow and keeps sticky corner header aligned.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileCheck = await page.evaluate(() => {
+      const wrap = document.querySelector("#lip-trade-table")?.closest(".spc-table-wrap");
+      if (wrap) wrap.scrollLeft = 240;
+      const headCell = document.querySelector("#lip-trade-table thead th:first-child");
+      const bodyCell = document.querySelector("#lip-trade-table tbody th");
+      const headLeft = headCell ? headCell.getBoundingClientRect().left : -1;
+      const bodyLeft = bodyCell ? bodyCell.getBoundingClientRect().left : -2;
+      return {
+        mobileOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        scrolled: wrap ? wrap.scrollLeft : 0,
+        stickyAligned: Math.abs(headLeft - bodyLeft) <= 1,
+      };
+    });
+    assert.equal(mobileCheck.mobileOverflow, false, "parts.html must not overflow horizontally at 390 px mobile width");
+    assert.ok(mobileCheck.scrolled > 0, "expected #lip-trade-table wrapper to scroll horizontally at 390 px");
+    assert.equal(mobileCheck.stickyAligned, true, "sticky top-left column header must stay aligned with sticky row header");
+
+    // Check dark theme renders cleanly without overflow or script errors.
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = "dark";
+    });
+    const darkCheck = await page.evaluate(() => {
+      const section = document.getElementById("spc-summary-section");
+      const bg = getComputedStyle(document.body).backgroundColor;
+      return {
+        hidden: section?.hidden ?? true,
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        bg,
+      };
+    });
+    assert.equal(darkCheck.hidden, false, "SPC summary section must stay visible in dark theme");
+    assert.equal(darkCheck.overflow, false, "parts.html must not overflow in dark theme");
+    assert.equal(darkCheck.bg, "rgb(13, 13, 13)", "dark theme body background did not apply");
+    if (shotDir) {
+      await page.locator("#spc-summary-section").scrollIntoViewIfNeeded();
+      await page.locator("#spc-summary-section").screenshot({ path: join(shotDir, "parts-spc-summary-dark.png") });
+    }
+
     assert.deepEqual(bad, [], `blocked unexpected network requests: ${JSON.stringify(bad)}`);
     assert.deepEqual(pageErrors, [], `page errors: ${JSON.stringify(pageErrors)}`);
     assert.deepEqual(consoleErrors, [], `console errors: ${JSON.stringify(consoleErrors)}`);

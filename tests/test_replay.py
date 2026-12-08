@@ -217,3 +217,51 @@ def test_outages_rejects_reverse_order_before_replay(monkeypatch):
 def test_main_reports_conflicting_output_formats(capsys):
     assert main(["replay", "--json", "--outages", str(EXAMPLE)]) == 2
     assert "usage:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flags", [[], ["--json"], ["--outages"]])
+@pytest.mark.parametrize("payload", [
+    "{}",
+    "[]",
+    '{"ticks": "not-a-list"}',
+    '{"ticks": [123]}',
+    '{"ticks": [{"t": 0.0, "readings": [{"source": "camera", "x": 10.0, "y": 0.0, "variance": 0.0}]}]}',
+    '{"ticks": [{"t": 0.0, "readings": [{"source": "camera", "x": 10.0, "y": 0.0, "variance": -1.0}]}]}',
+    '{"ticks": [{"t": 0.0, "weather": "rain"}]}',
+    '{"ticks": [{"t": 0.0, "readings": "bad"}]}',
+    '{"ticks": [{"t": "nan"}]}',
+    '{"ticks": [{"t": NaN}]}',
+    '{"ticks": [{"t": Infinity}]}',
+    '{"ticks": [{"t": 0.0, "weather": {"wind_mps": 1.0, "extra": 1e309}}]}',
+    '{"_note": 1e309, "ticks": [{"t": 0.0}]}',
+    '{"ticks": [{"t": 0.0, "readings": [null]}]}',
+    '{"ticks": [{"t": 0.0, "overrides": {"camera": "nan"}}]}',
+    '{"ticks": [{"t": 0.0, "overrides": [1, 2]}]}',
+    '{"ticks": [{"t": 0.0, "readings": [{"source": "phone_gnss", "x": 10, "y": 0, "variance": 1}], "range_readings": [{"source": "tof", "range_m": 2.0, "variance": -1.0}]}]}',
+    '{"ticks": [{"t": 0.0, "range_readings": [{"source": "tof", "range_m": 2.0}]}]}',
+])
+def test_main_rejects_malformed_or_nonfinite_logs_cleanly(tmp_path, capsys, flags, payload):
+    log = tmp_path / "malformed.json"
+    log.write_text(payload, encoding="utf-8")
+    assert main(["replay", *flags, str(log)]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.strip() != ""
+    assert "Traceback" not in err
+
+
+def test_replay_trace_and_outage_report_agree_on_non_object_root_error():
+    for fn in (replay, trace, outage_report):
+        with pytest.raises(TypeError, match="JSON object"):
+            fn([])
+
+
+def test_main_json_rejects_nan_in_echoed_fields(tmp_path, capsys, monkeypatch):
+    # Even if a programmatic or monkeypatched trace contained NaN, allow_nan=False rejects it cleanly.
+    log = tmp_path / "ok.json"
+    log.write_text('{"ticks": [{"t": 0.0}]}', encoding="utf-8")
+    monkeypatch.setattr("follow_me.replay.trace", lambda _: {"format": TRACE_FORMAT, "ticks": [{"t": float("nan")}]})
+    assert main(["replay", "--json", str(log)]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "replay trace:" in err

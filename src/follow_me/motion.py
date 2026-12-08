@@ -133,3 +133,28 @@ class RiderTracker:
         forward, left = to_body(pose, e.vel, n.vel)
         # The velocity is carried forward unchanged; its uncertainty grows until the next measurement.
         return Motion(forward, left, math.sqrt(max(e.p11, n.p11) + self.q * (now - self._measured)))
+
+    def predicted_estimate(self, now: float, pose: Pose) -> Estimate | None:
+        """Read-only Kalman-predicted body-frame position estimate at `now`.
+
+        Propagates (pos, vel, p00, p01, p11) from self._measured to `now` without
+        mutating internal filter state, then projects back to the drone's body frame
+        via to_body. Returns None before the first measurement or after max_gap_s.
+        """
+        if isinstance(now, bool) or not math.isfinite(now):
+            raise ValueError("prediction time must be finite")
+        if self._axes is None or self._measured is None:
+            return None
+        dt = now - self._measured
+        if dt < -1e-9:
+            raise ValueError("prediction time must not precede last measurement")
+        dt = max(0.0, dt)
+        if dt > self.max_gap_s:
+            return None
+        e, n = self._axes
+        pos_e = e.pos + e.vel * dt
+        pos_n = n.pos + n.vel * dt
+        var_e = e.p00 + dt * (2.0 * e.p01 + dt * e.p11) + self.q * dt**3 / 3.0
+        var_n = n.p00 + dt * (2.0 * n.p01 + dt * n.p11) + self.q * dt**3 / 3.0
+        x, y = to_body(pose, pos_e - pose.east, pos_n - pose.north)
+        return Estimate(x, y, max(var_e, var_n))

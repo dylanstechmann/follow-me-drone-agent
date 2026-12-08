@@ -1,0 +1,700 @@
+"""Pre-SITL Safety Supervisor, Autopilot Adapter contract, and 3D wind harness.
+
+SYNTHETIC / PRE-SITL ONLY — NEVER FLIGHT-READY.
+Nothing in this module talks to real hardware, PX4, or ArduPilot, and nothing
+here has flown. It defines a pure-stdlib software contract for a future
+autopilot adapter, enforces software geofence (radius + polygon), altitude
+ceiling/floor, and a latching manual-kill override (in addition to, never instead
+of, an independent hardware RC kill switch per docs/safety.md), and provides an
+isolated 3D climb + constant/gust wind kinematic verification harness without
+altering sim.py's 2D defaults.
+"""
+
+import math
+from dataclasses import dataclass
+from typing import Final, Protocol
+
+from follow_me.companion import offset_estimate
+from follow_me.context import Conditions
+from follow_me.controller import Command, Detection
+from follow_me.council import Council
+from follow_me.fusion import Reading
+from follow_me.motion import Pose
+from follow_me.sim import RiderFix
+
+SYNTHETIC_PRE_SITL: Final[bool] = True
+FLIGHT_READY: Final[bool] = False
+_EDGE_TOL: Final[float] = 1e-9
+_EPS: Final[float] = 1e-9
+
+
+def _check_finite(value: float, name: str) -> float:
+    if isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    return float(value)
+
+
+def _check_finite_positive(value: float, name: str) -> float:
+    out = _check_finite(value, name)
+    if out <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    return out
+
+
+class AutopilotAdapter(Protocol):
+    """Pre-SITL contract for a future autopilot bridge. No hardware driver exists yet."""
+
+    def send(self, cmd: Command) -> None: ...
+
+    def pose(self) -> Pose: ...
+
+    def altitude_m(self) -> float: ...
+
+    def manual_kill_active(self) -> bool: ...
+
+
+def _point_on_segment(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float, tol: float = _EDGE_TOL
+) -> bool:
+    cross = (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+    seg_len = math.hypot(bx - ax, by - ay)
+    if seg_len <= tol:
+        return math.hypot(px - ax, py - ay) <= tol
+    if abs(cross) > tol * seg_len:
+        return False
+    dot = (px - ax) * (bx - ax) + (py - ay) * (by - ay)
+    return -tol * seg_len <= dot <= seg_len * seg_len + tol * seg_len
+
+
+def _polygon_area(polygon: tuple[tuple[float, float], ...]) -> float:
+    area2 = 0.0
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        area2 += x1 * y2 - x2 * y1
+    return 0.5 * abs(area2)
+
+
+def _segments_intersect(
+    ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float
+) -> bool:
+    """Return True if closed segments AB and CD intersect or touch."""
+    ab_len = math.hypot(bx - ax, by - ay)
+    cd_len = math.hypot(dx - cx, dy - cy)
+    d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax)
+    d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx)
+    d4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx)
+    tol_ab = _EDGE_TOL * max(1.0, ab_len)
+    tol_cd = _EDGE_TOL * max(1.0, cd_len)
+    if (
+        ((d1 > tol_ab and d2 < -tol_ab) or (d1 < -tol_ab and d2 > tol_ab))
+        and ((d3 > tol_cd and d4 < -tol_cd) or (d3 < -tol_cd and d4 > tol_cd))
+    ):
+        return True
+    return (
+        _point_on_segment(cx, cy, ax, ay, bx, by)
+        or _point_on_segment(dx, dy, ax, ay, bx, by)
+        or _point_on_segment(ax, ay, cx, cy, dx, dy)
+        or _point_on_segment(bx, by, cx, cy, dx, dy)
+    )
+
+
+def _is_simple_polygon(polygon: tuple[tuple[float, float], ...]) -> bool:
+    """Return True if polygon has non-zero edges, no 180-deg foldbacks, and no self-intersections."""
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        if math.hypot(x2 - x1, y2 - y1) <= _EDGE_TOL:
+            return False
+    for i in range(n):
+        ax, ay = polygon[i]
+        bx, by = polygon[(i + 1) % n]
+        cx, cy = polygon[(i + 2) % n]
+        # Adjacent edges folding back onto each other (180-degree spike)
+        if _point_on_segment(cx, cy, ax, ay, bx, by) or _point_on_segment(ax, ay, bx, by, cx, cy):
+            return False
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            ex1, ey1 = polygon[j]
+            ex2, ey2 = polygon[(j + 1) % n]
+            if _segments_intersect(ax, ay, bx, by, ex1, ey1, ex2, ey2):
+                return False
+    return True
+
+
+def _max_safe_polygon_distance(
+    ax: float,
+    ay: float,
+    ux: float,
+    uy: float,
+    max_dist: float,
+    polygon: tuple[tuple[float, float], ...],
+) -> float:
+    """Maximum distance s in [0, max_dist] along ray A + s*u staying entirely inside polygon."""
+    if max_dist <= _EDGE_TOL:
+        return max_dist if point_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon) else 0.0
+    splits = [0.0, max_dist]
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        ex, ey = x2 - x1, y2 - y1
+        qx, qy = x1 - ax, y1 - ay
+        edge_len = math.hypot(ex, ey)
+        denom = ux * ey - uy * ex
+        if abs(denom) > _EDGE_TOL * max(1.0, edge_len):
+            s = (qx * ey - qy * ex) / denom
+            t = (qx * uy - qy * ux) / denom
+            if -_EDGE_TOL <= t <= 1.0 + _EDGE_TOL and -_EDGE_TOL <= s <= max_dist + _EDGE_TOL:
+                splits.append(min(max_dist, max(0.0, s)))
+        else:
+            # Ray is parallel to edge: include endpoint projections if collinear with ray.
+            perp = abs(qx * uy - qy * ux)
+            if perp <= _EDGE_TOL * max(1.0, edge_len):
+                for px, py in ((x1, y1), (x2, y2)):
+                    proj = (px - ax) * ux + (py - ay) * uy
+                    if -_EDGE_TOL <= proj <= max_dist + _EDGE_TOL:
+                        splits.append(min(max_dist, max(0.0, proj)))
+    splits.sort()
+    unique = [splits[0]]
+    for s in splits[1:]:
+        if s - unique[-1] > _EDGE_TOL:
+            unique.append(s)
+    safe = 0.0
+    for s0, s1 in zip(unique, unique[1:]):
+        mid = 0.5 * (s0 + s1)
+        if point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
+            safe = s1
+        else:
+            break
+    return safe
+
+
+def segment_in_polygon(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    polygon: tuple[tuple[float, float], ...],
+) -> bool:
+    """Return True if the entire closed segment AB lies inside or on the boundary of polygon."""
+    if not (point_in_polygon(ax, ay, polygon) and point_in_polygon(bx, by, polygon)):
+        return False
+    dist = math.hypot(bx - ax, by - ay)
+    if dist <= _EDGE_TOL:
+        return True
+    safe = _max_safe_polygon_distance(ax, ay, (bx - ax) / dist, (by - ay) / dist, dist, polygon)
+    return safe >= dist - _EDGE_TOL
+
+
+def _max_safe_circle_distance(
+    east: float,
+    north: float,
+    ux: float,
+    uy: float,
+    home_en: tuple[float, float],
+    max_radius_m: float,
+) -> float:
+    """Maximum distance s >= 0 along ray (east, north) + s*(ux, uy) within max_radius_m of home_en."""
+    de = east - home_en[0]
+    dn = north - home_en[1]
+    c = de * de + dn * dn - max_radius_m * max_radius_m
+    b = de * ux + dn * uy
+    if c >= -_EDGE_TOL * max(1.0, max_radius_m):
+        if b >= 0.0:
+            return 0.0
+        c = min(0.0, c)
+    disc = max(0.0, b * b - c)
+    return max(0.0, -b + math.sqrt(disc))
+
+
+def point_in_polygon(
+    east: float, north: float, polygon: tuple[tuple[float, float], ...]
+) -> bool:
+    """Return True if (east, north) lies inside or on the boundary of a simple polygon."""
+    inside = False
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        if _point_on_segment(east, north, x1, y1, x2, y2):
+            return True
+        if (y1 > north) != (y2 > north):
+            x_intersect = (x2 - x1) * (north - y1) / (y2 - y1) + x1
+            if east < x_intersect:
+                inside = not inside
+    return inside
+
+
+@dataclass(frozen=True)
+class SafetyEnvelope:
+    """Horizontal geofence (radius and optional polygon) and altitude bounds."""
+
+    max_radius_m: float = 100.0
+    min_altitude_m: float = 1.5
+    max_altitude_m: float = 30.0
+    polygon_en: tuple[tuple[float, float], ...] | None = None
+    home_en: tuple[float, float] = (0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        _check_finite_positive(self.max_radius_m, "max_radius_m")
+        min_alt = _check_finite(self.min_altitude_m, "min_altitude_m")
+        max_alt = _check_finite(self.max_altitude_m, "max_altitude_m")
+        if min_alt < 0.0 or min_alt >= max_alt:
+            raise ValueError("need 0 <= min_altitude_m < max_altitude_m")
+        if len(self.home_en) != 2:
+            raise ValueError("home_en must be a 2-tuple (east, north)")
+        _check_finite(self.home_en[0], "home_en[0]")
+        _check_finite(self.home_en[1], "home_en[1]")
+        if self.polygon_en is not None:
+            if len(self.polygon_en) < 3:
+                raise ValueError("polygon_en must have at least 3 vertices")
+            for idx, vertex in enumerate(self.polygon_en):
+                if len(vertex) != 2:
+                    raise ValueError(f"polygon_en[{idx}] must be a 2-tuple (east, north)")
+                _check_finite(vertex[0], f"polygon_en[{idx}][0]")
+                _check_finite(vertex[1], f"polygon_en[{idx}][1]")
+            if _polygon_area(self.polygon_en) <= _EDGE_TOL:
+                raise ValueError("polygon_en must have positive area")
+            if not _is_simple_polygon(self.polygon_en):
+                raise ValueError("polygon_en must be a simple (non-self-intersecting) polygon")
+
+    def distance_from_home(self, east: float, north: float) -> float:
+        return math.hypot(east - self.home_en[0], north - self.home_en[1])
+
+    def inside_radius(self, east: float, north: float) -> bool:
+        return self.distance_from_home(east, north) <= self.max_radius_m + _EDGE_TOL
+
+    def inside_geofence(self, east: float, north: float) -> bool:
+        if not self.inside_radius(east, north):
+            return False
+        if self.polygon_en is not None and not point_in_polygon(east, north, self.polygon_en):
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class SafeCommand:
+    """Filtered command returned by SafetySupervisor.filter()."""
+
+    command: Command
+    clamped: bool
+    kill_latched: bool
+    reasons: tuple[str, ...]
+
+
+class SafetySupervisor:
+    """Pre-SITL command filter enforcing geofence, altitude bounds, and latching manual kill."""
+
+    def __init__(self, envelope: SafetyEnvelope | None = None, lookahead_m: float = 0.5) -> None:
+        self.envelope = envelope or SafetyEnvelope()
+        self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
+        self._kill_latched = False
+
+    @property
+    def kill_latched(self) -> bool:
+        return self._kill_latched
+
+    def reset_kill(
+        self, *, manual_kill_active: bool = False, confirmed_disarmed: bool = False
+    ) -> None:
+        """Clear the latched manual-kill state only after explicit disarm confirmation."""
+        if manual_kill_active:
+            raise ValueError("cannot reset kill latch while manual kill is active")
+        if not confirmed_disarmed:
+            raise ValueError("explicit confirmed_disarmed=True is required to reset kill latch")
+        self._kill_latched = False
+
+    def filter(
+        self,
+        command: Command,
+        pose: Pose,
+        altitude_m: float,
+        manual_kill: bool,
+        *,
+        dt: float | None = None,
+        max_speed_mps: float | None = None,
+        max_climb_mps: float | None = None,
+        max_yaw_rate_dps: float | None = None,
+    ) -> SafeCommand:
+        """Filter one normalized command against manual kill, geofence, and altitude bounds.
+
+        When optional step limits (`dt`, `max_speed_mps`, `max_climb_mps`, and optionally
+        `max_yaw_rate_dps`) are supplied, `forward` and `climb` are clamped proportionally
+        so the next kinematic step stays within the geofence and altitude bounds.
+        """
+        if manual_kill:
+            self._kill_latched = True
+        if self._kill_latched:
+            return SafeCommand(
+                command=Command(0.0, 0.0, 0.0),
+                clamped=True,
+                kill_latched=True,
+                reasons=("manual_kill_latched",),
+            )
+
+        numeric_values = (
+            command.yaw,
+            command.forward,
+            command.climb,
+            pose.east,
+            pose.north,
+            pose.heading_deg,
+            altitude_m,
+        )
+        optional_limits = (dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
+        if any(isinstance(v, bool) or not math.isfinite(v) for v in numeric_values) or any(
+            v is not None and (isinstance(v, bool) or not math.isfinite(v))
+            for v in optional_limits
+        ):
+            return SafeCommand(
+                command=Command(0.0, 0.0, 0.0),
+                clamped=True,
+                kill_latched=False,
+                reasons=("non_finite_input",),
+            )
+        for name, val in (
+            ("dt", dt),
+            ("max_speed_mps", max_speed_mps),
+            ("max_climb_mps", max_climb_mps),
+            ("max_yaw_rate_dps", max_yaw_rate_dps),
+        ):
+            if val is not None and val <= 0.0:
+                raise ValueError(f"{name} must be finite and positive")
+
+        reasons: list[str] = []
+        yaw = max(-1.0, min(1.0, float(command.yaw)))
+        forward = max(-1.0, min(1.0, float(command.forward)))
+        climb = max(-1.0, min(1.0, float(command.climb)))
+        if yaw != command.yaw or forward != command.forward or climb != command.climb:
+            reasons.append("command_out_of_range")
+
+        env = self.envelope
+        move_heading_deg = (
+            pose.heading_deg + yaw * max_yaw_rate_dps * dt
+            if dt is not None and max_yaw_rate_dps is not None
+            else pose.heading_deg
+        )
+        h = math.radians(move_heading_deg)
+        sign = 1.0 if forward > 0.0 else (-1.0 if forward < 0.0 else 0.0)
+        ux = sign * math.sin(h)
+        uy = sign * math.cos(h)
+
+        # Horizontal radius and polygon geofences
+        dist = env.distance_from_home(pose.east, pose.north)
+        step_aware_horiz = dt is not None and max_speed_mps is not None
+        if step_aware_horiz:
+            step_scale = max_speed_mps * dt
+            if dist > env.max_radius_m + _EDGE_TOL:
+                forward = 0.0
+                reasons.append("geofence_radius")
+            elif forward != 0.0:
+                req_dist = abs(forward) * step_scale
+                safe_r = _max_safe_circle_distance(
+                    pose.east, pose.north, ux, uy, env.home_en, env.max_radius_m
+                )
+                if req_dist > safe_r + _EDGE_TOL:
+                    forward = (
+                        0.0
+                        if safe_r <= _EDGE_TOL
+                        else math.copysign(min(abs(forward), safe_r / step_scale), forward)
+                    )
+                    reasons.append("geofence_radius")
+
+            if env.polygon_en is not None:
+                if not point_in_polygon(pose.east, pose.north, env.polygon_en):
+                    forward = 0.0
+                    reasons.append("geofence_polygon")
+                elif forward != 0.0:
+                    req_dist = abs(forward) * step_scale
+                    safe_p = _max_safe_polygon_distance(
+                        pose.east, pose.north, ux, uy, req_dist, env.polygon_en
+                    )
+                    if safe_p < req_dist - _EDGE_TOL:
+                        forward = (
+                            0.0
+                            if safe_p <= _EDGE_TOL
+                            else math.copysign(min(abs(forward), safe_p / step_scale), forward)
+                        )
+                        reasons.append("geofence_polygon")
+        else:
+            min_probe = min(0.25, self.lookahead_m)
+            probe_dist = max(min_probe, abs(forward) * self.lookahead_m) if forward != 0.0 else 0.0
+            next_e = pose.east + probe_dist * ux
+            next_n = pose.north + probe_dist * uy
+
+            if dist > env.max_radius_m + _EDGE_TOL:
+                forward = 0.0
+                reasons.append("geofence_radius")
+            elif forward != 0.0:
+                next_dist = env.distance_from_home(next_e, next_n)
+                if next_dist > env.max_radius_m + _EDGE_TOL and next_dist > dist:
+                    forward = 0.0
+                    reasons.append("geofence_radius")
+
+            if env.polygon_en is not None:
+                if not point_in_polygon(pose.east, pose.north, env.polygon_en):
+                    forward = 0.0
+                    reasons.append("geofence_polygon")
+                elif forward != 0.0 and not segment_in_polygon(
+                    pose.east, pose.north, next_e, next_n, env.polygon_en
+                ):
+                    forward = 0.0
+                    reasons.append("geofence_polygon")
+
+        # Altitude ceiling and floor (still permit recovery climb/descent back inside bounds)
+        if dt is not None and max_climb_mps is not None:
+            climb_scale = max_climb_mps * dt
+            if climb > 0.0:
+                if altitude_m >= env.max_altitude_m - _EDGE_TOL:
+                    climb = 0.0
+                    reasons.append("altitude_ceiling")
+                elif altitude_m + climb * climb_scale > env.max_altitude_m + _EDGE_TOL:
+                    climb = max(0.0, (env.max_altitude_m - altitude_m) / climb_scale)
+                    reasons.append("altitude_ceiling")
+            if climb < 0.0:
+                if altitude_m <= env.min_altitude_m + _EDGE_TOL:
+                    climb = 0.0
+                    reasons.append("altitude_floor")
+                elif altitude_m + climb * climb_scale < env.min_altitude_m - _EDGE_TOL:
+                    climb = -max(0.0, (altitude_m - env.min_altitude_m) / climb_scale)
+                    reasons.append("altitude_floor")
+        else:
+            if altitude_m >= env.max_altitude_m - _EDGE_TOL and climb > 0.0:
+                climb = 0.0
+                reasons.append("altitude_ceiling")
+            if altitude_m <= env.min_altitude_m + _EDGE_TOL and climb < 0.0:
+                climb = 0.0
+                reasons.append("altitude_floor")
+
+        return SafeCommand(
+            command=Command(yaw=yaw, forward=forward, climb=climb),
+            clamped=bool(reasons),
+            kill_latched=False,
+            reasons=tuple(reasons),
+        )
+
+    def step_adapter(self, adapter: AutopilotAdapter, command: Command) -> SafeCommand:
+        """Read state from an AutopilotAdapter, filter `command`, and forward the safe command."""
+        safe = self.filter(
+            command=command,
+            pose=adapter.pose(),
+            altitude_m=adapter.altitude_m(),
+            manual_kill=adapter.manual_kill_active(),
+        )
+        adapter.send(safe.command)
+        return safe
+
+
+# ---- Isolated 3D climb + wind disturbance kinematic verification harness ----
+# Leaves sim.py's 2D defaults untouched. Simplified point-mass kinematics only;
+# not PX4/ArduPilot SITL and not aerodynamics validation.
+
+
+@dataclass(frozen=True)
+class WindProfile:
+    """Synthetic 3D wind disturbance: constant vector plus optional timed gust."""
+
+    east_mps: float = 0.0
+    north_mps: float = 0.0
+    up_mps: float = 0.0
+    gust_east_mps: float = 0.0
+    gust_north_mps: float = 0.0
+    gust_up_mps: float = 0.0
+    gust_start_s: float = 0.0
+    gust_end_s: float = 0.0
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "east_mps",
+            "north_mps",
+            "up_mps",
+            "gust_east_mps",
+            "gust_north_mps",
+            "gust_up_mps",
+            "gust_start_s",
+            "gust_end_s",
+        ):
+            _check_finite(getattr(self, field_name), field_name)
+        if self.gust_end_s < self.gust_start_s:
+            raise ValueError("gust_end_s must be >= gust_start_s")
+
+    def at(self, t: float) -> tuple[float, float, float]:
+        if self.gust_end_s > self.gust_start_s and self.gust_start_s <= t <= self.gust_end_s:
+            return (
+                self.east_mps + self.gust_east_mps,
+                self.north_mps + self.gust_north_mps,
+                self.up_mps + self.gust_up_mps,
+            )
+        return (self.east_mps, self.north_mps, self.up_mps)
+
+
+@dataclass(frozen=True)
+class Limits3D:
+    """Placeholder 3D point-mass speed limits (not an aerodynamic model)."""
+
+    max_speed_mps: float = 10.0
+    max_yaw_rate_dps: float = 90.0
+    max_climb_mps: float = 3.0
+
+    def __post_init__(self) -> None:
+        _check_finite_positive(self.max_speed_mps, "max_speed_mps")
+        _check_finite_positive(self.max_yaw_rate_dps, "max_yaw_rate_dps")
+        _check_finite_positive(self.max_climb_mps, "max_climb_mps")
+
+
+@dataclass(frozen=True)
+class DroneState3D:
+    east: float
+    north: float
+    altitude_m: float
+    heading_deg: float
+
+    @property
+    def pose(self) -> Pose:
+        return Pose(self.east, self.north, self.heading_deg)
+
+
+@dataclass(frozen=True)
+class Sim3DTick:
+    t: float
+    drone: DroneState3D
+    rider_en: tuple[float, float]
+    rider_altitude_m: float
+    raw_command: Command
+    safe: SafeCommand
+    wind_enu: tuple[float, float, float]
+    horizontal_distance_m: float
+    altitude_error_m: float
+
+
+def _rider_en_at(fixes: list[RiderFix], i: int, t: float) -> tuple[float, float]:
+    a = fixes[i]
+    if i + 1 == len(fixes):
+        return a.east, a.north
+    b = fixes[i + 1]
+    s = min(1.0, max(0.0, (t - a.t) / (b.t - a.t)))
+    return a.east + s * (b.east - a.east), a.north + s * (b.north - a.north)
+
+
+def simulate_3d_wind(
+    fixes: list[RiderFix],
+    *,
+    council: Council | None = None,
+    supervisor: SafetySupervisor | None = None,
+    wind: WindProfile = WindProfile(),
+    limits: Limits3D = Limits3D(),
+    dt: float = 0.5,
+    start: DroneState3D | None = None,
+    rider_altitude_m: float = 0.0,
+    target_altitude_offset_m: float = 3.0,
+    kill_at_s: float | None = None,
+) -> list[Sim3DTick]:
+    """Run an isolated 3D climb + constant/gust wind kinematic verification rollout.
+
+    Combines the council's horizontal follow command with FollowController's vertical
+    framing climb loop, filters every command through SafetySupervisor, and advances
+    a 3D point-mass drone under synthetic constant/gust wind disturbances.
+    """
+    _check_finite_positive(dt, "dt")
+    _check_finite(rider_altitude_m, "rider_altitude_m")
+    _check_finite_positive(target_altitude_offset_m, "target_altitude_offset_m")
+    if len(fixes) < 2:
+        raise ValueError("need at least two fixes")
+    for fix in fixes:
+        _check_finite(fix.t, "fix.t")
+        _check_finite(fix.east, "fix.east")
+        _check_finite(fix.north, "fix.north")
+        _check_finite_positive(fix.accuracy_m, "accuracy_m")
+    for a, b in zip(fixes, fixes[1:]):
+        if b.t <= a.t:
+            raise ValueError("fix times must increase")
+    if kill_at_s is not None:
+        _check_finite(kill_at_s, "kill_at_s")
+
+    council = council or Council()
+    supervisor = supervisor or SafetySupervisor()
+    desired_alt = rider_altitude_m + target_altitude_offset_m
+    drone = start or DroneState3D(
+        east=fixes[0].east,
+        north=fixes[0].north - 5.0,
+        altitude_m=max(supervisor.envelope.min_altitude_m, desired_alt),
+        heading_deg=0.0,
+    )
+
+    ticks: list[Sim3DTick] = []
+    t0 = fixes[0].t
+    i = 0
+    for k in range(int((fixes[-1].t - t0) / dt + _EPS) + 1):
+        t = t0 + k * dt
+        while i + 1 < len(fixes) and fixes[i + 1].t <= t + _EPS:
+            i += 1
+        fix = fixes[i]
+        rider_e, rider_n = _rider_en_at(fixes, i, t)
+        readings: list[Reading] = []
+        if t - fix.t <= 2.0 + _EPS:
+            est = offset_estimate(
+                fix.east - drone.east, fix.north - drone.north, fix.accuracy_m, drone.heading_deg
+            )
+            readings.append(Reading("phone_gnss", est, age_s=max(0.0, t - fix.t)))
+
+        result = council.tick(readings, Conditions(), now=t, pose=drone.pose)
+
+        # Compute climb command through FollowController's vertical framing law when tracking.
+        climb_cmd = result.command.climb
+        if result.estimate is not None and result.gain_scale > 0.0:
+            horiz_range = max(result.estimate.range, 1.0)
+            # Drone above desired altitude -> target sits below center (cy > 0.5) -> descend (climb < 0).
+            cy = 0.5 + math.atan2(drone.altitude_m - desired_alt, horiz_range) / council.vfov_rad
+            cy = max(0.0, min(1.0, cy))
+            vert_cmd = council.controller.update(Detection(cx=0.5, cy=cy, height=council.controller.target_height))
+            climb_cmd = vert_cmd.climb * result.gain_scale
+
+        raw_cmd = Command(yaw=result.command.yaw, forward=result.command.forward, climb=climb_cmd)
+        manual_kill = kill_at_s is not None and t >= kill_at_s - _EPS
+        safe = supervisor.filter(
+            raw_cmd,
+            drone.pose,
+            drone.altitude_m,
+            manual_kill=manual_kill,
+            dt=dt,
+            max_speed_mps=limits.max_speed_mps,
+            max_climb_mps=limits.max_climb_mps,
+            max_yaw_rate_dps=limits.max_yaw_rate_dps,
+        )
+        wind_enu = wind.at(t)
+        horiz_dist = math.hypot(rider_e - drone.east, rider_n - drone.north)
+        alt_err = drone.altitude_m - desired_alt
+
+        ticks.append(
+            Sim3DTick(
+                t=t,
+                drone=drone,
+                rider_en=(rider_e, rider_n),
+                rider_altitude_m=rider_altitude_m,
+                raw_command=raw_cmd,
+                safe=safe,
+                wind_enu=wind_enu,
+                horizontal_distance_m=horiz_dist,
+                altitude_error_m=alt_err,
+            )
+        )
+
+        # Advance 3D point-mass drone under filtered command + wind disturbance.
+        heading = (drone.heading_deg + safe.command.yaw * limits.max_yaw_rate_dps * dt) % 360.0
+        h = math.radians(heading)
+        v_fwd = safe.command.forward * limits.max_speed_mps
+        v_up = safe.command.climb * limits.max_climb_mps
+        we, wn, wu = wind_enu
+        drone = DroneState3D(
+            east=drone.east + (v_fwd * math.sin(h) + we) * dt,
+            north=drone.north + (v_fwd * math.cos(h) + wn) * dt,
+            altitude_m=max(0.0, drone.altitude_m + (v_up + wu) * dt),
+            heading_deg=heading,
+        )
+
+    return ticks

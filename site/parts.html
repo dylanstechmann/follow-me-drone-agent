@@ -245,6 +245,59 @@
       </form>
     </section>
 
+    <section class="card" id="spc-summary-section" aria-labelledby="spc-summary-heading" hidden>
+      <h2 id="spc-summary-heading">Synthetic R3 SPC &amp; Lip Trade (Unprinted Dry-Run)</h2>
+      <div class="notice spc-disclaimer" role="note" id="spc-disclaimer">
+        <p><strong>Synthetic unprinted dry-run only — no part has been printed, measured, or tested.</strong> All figures below come from the committed <code>settlement-007</code> deterministic dry-run harness (<code>r3_printed=false</code>, <code>r4_tested=false</code>, <code>r5_released=false</code>, <code>cad_file_modified=false</code>). R5 (Released) is owner-manual only and nothing has flown.</p>
+      </div>
+      <div class="kpis spc-kpis" id="spc-kpis"></div>
+
+      <h3 class="spc-subhead" id="spc-regimes-heading">Seeded R3 SPC dry-run regimes (4 parts × N ∈ {5, 10, 30})</h3>
+      <p class="small muted" id="spc-regimes-note"></p>
+      <div tabindex="0" role="region" aria-labelledby="spc-regimes-caption" class="table-wrap spc-table-wrap">
+        <table class="compact spc-table" id="spc-regimes-table">
+          <caption id="spc-regimes-caption" class="visually-hidden">Synthetic R3 SPC dry-run regimes across all four OpenSCAD parts</caption>
+          <thead>
+            <tr>
+              <th scope="col">Regime</th>
+              <th scope="col" class="num">Batches</th>
+              <th scope="col" class="num">Samples</th>
+              <th scope="col" class="num">Any-char OOS</th>
+              <th scope="col" class="num">Validator accepted</th>
+              <th scope="col" class="num">Validator rejected</th>
+              <th scope="col" class="num">N=30 min Cp</th>
+              <th scope="col" class="num">N=30 min Cpk</th>
+            </tr>
+          </thead>
+          <tbody id="spc-regimes-body"></tbody>
+        </table>
+      </div>
+
+      <h3 class="spc-subhead" id="lip-trade-heading"><code>tag_enclosure</code> lid alignment lip trade (15 analytical rows · CAD unmodified)</h3>
+      <p class="small muted" id="lip-trade-summary"></p>
+      <p class="small muted" id="lip-trade-clearance-note"></p>
+      <div tabindex="0" role="region" aria-labelledby="lip-trade-caption" class="table-wrap spc-table-wrap spc-table-scroll">
+        <table class="compact spc-table" id="lip-trade-table">
+          <caption id="lip-trade-caption" class="visually-hidden">Quantitative 15-row tag_enclosure lip thickness versus extrusion width trade table</caption>
+          <thead>
+            <tr>
+              <th scope="col" class="num">Lip (mm)</th>
+              <th scope="col" class="num">Extrusion (mm)</th>
+              <th scope="col" class="num">Full walls</th>
+              <th scope="col" class="num">Gap fill (mm)</th>
+              <th scope="col">3-wall advisory</th>
+              <th scope="col" class="num">PLA Δ (g)</th>
+              <th scope="col" class="num">Projected R2 (g)</th>
+              <th scope="col">Inner cavity (mm)</th>
+              <th scope="col">SCAD edit?</th>
+            </tr>
+          </thead>
+          <tbody id="lip-trade-body"></tbody>
+        </table>
+      </div>
+      <p class="small muted spc-source" id="spc-source-meta"></p>
+    </section>
+
     <section class="grid-2">
       <div class="card">
         <h2>Before you print</h2>

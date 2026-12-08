@@ -139,3 +139,56 @@ def test_fusion_reports_the_kept_readings_weighted_age():
     assert report.status == ("kept", "kept", "rejected")
     assert report.age_s == pytest.approx(0.8 * (1 / 3) / (1 + 1 / 3))  # weighted by information
     assert fuse_report([]).age_s is None
+
+
+@pytest.mark.parametrize("bad_var", [0.0, -1.0, float("nan"), float("inf"), float("-inf"), True])
+def test_estimate_rejects_nonpositive_or_nonfinite_variance(bad_var):
+    with pytest.raises(ValueError, match="variance"):
+        Estimate(10.0, 0.0, bad_var)
+
+
+@pytest.mark.parametrize("x, y", [
+    (float("nan"), 0.0),
+    (0.0, float("nan")),
+    (float("inf"), 1.0),
+    (1.0, float("-inf")),
+    (True, 0.0),
+])
+def test_estimate_rejects_nonfinite_coordinates(x, y):
+    with pytest.raises(ValueError, match="coordinates"):
+        Estimate(x, y, 1.0)
+
+
+@pytest.mark.parametrize("bad_rel", [-0.1, float("nan"), float("inf"), True])
+def test_reading_rejects_invalid_reliability(bad_rel):
+    with pytest.raises(ValueError, match="reliability"):
+        Reading("camera", Estimate(10.0, 0.0, 1.0), reliability=bad_rel)
+
+
+@pytest.mark.parametrize("bad_age", [-0.01, float("nan"), float("inf"), True])
+def test_reading_rejects_invalid_age(bad_age):
+    with pytest.raises(ValueError, match="age_s"):
+        Reading("camera", Estimate(10.0, 0.0, 1.0), age_s=bad_age)
+
+
+@pytest.mark.parametrize("bad_gate", [-1.0, float("nan"), float("inf"), True])
+def test_fuse_report_rejects_invalid_gate(bad_gate):
+    with pytest.raises(ValueError, match="gate"):
+        fuse_report([Reading("camera", Estimate(10.0, 0.0, 1.0))], gate=bad_gate)
+
+
+def test_fuse_report_handles_extreme_finite_coordinates_and_precisions_without_overflow():
+    # Extreme separated readings must reject cleanly without OverflowError in _inside_gate.
+    report = fuse_report([
+        Reading("camera", Estimate(1e200, 0.0, 1.0)),
+        Reading("phone_gnss", Estimate(-1e200, 0.0, 1.0)),
+    ])
+    assert report.estimate is None
+    assert report.status == ("rejected", "rejected")
+
+    # Single extreme-precision large-coordinate reading must combine without intermediate overflow.
+    kept = fuse_report([Reading("camera", Estimate(1e200, -1e200, 1e-200), age_s=1e200)])
+    assert kept.estimate is not None
+    assert kept.estimate.x == pytest.approx(1e200)
+    assert kept.estimate.y == pytest.approx(-1e200)
+    assert kept.age_s == pytest.approx(1e200)

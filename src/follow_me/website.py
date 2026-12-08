@@ -143,7 +143,7 @@ CAMERA_FILES = (  # what the camera page needs besides Python
 # checks that they import nothing else from the package.
 PY_MODULES = (
     "__init__", "camera_view", "companion", "context", "controller", "council", "fusion",
-    "geo", "mode", "motion", "recording", "replay", "scenario", "sim", "sources",
+    "geo", "mode", "motion", "range_only", "recording", "replay", "scenario", "sim", "sources",
 )
 
 
@@ -276,6 +276,101 @@ def _load_readiness(root: Path) -> dict | None:
     if not path.is_file():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def spc_summary_data(root: Path = ROOT) -> dict | None:
+    """Compact read-only summary of the committed settlement-007 R3 SPC dry-run and lip trade."""
+    path = root / "examples" / "settlement-007" / "r3-spc-batch-and-lip-trade.json"
+    if not path.is_file():
+        return None
+    raw_bytes = path.read_bytes()
+    raw = json.loads(raw_bytes.decode("utf-8"))
+    spc = raw["spc_batch_harness"]
+    lip = raw["tag_enclosure_lip_trade_table"]
+    base_geom = lip["baseline_geometry"]
+    regime_order = ("nominal_centered", "calibration_drift", "extrusion_jitter", "adversarial")
+    regimes = []
+    for regime_id in regime_order:
+        if regime_id not in spc["regime_summary"]:
+            continue
+        item = spc["regime_summary"][regime_id]
+        regimes.append({
+            "id": regime_id,
+            "batch_count": item["batch_count"],
+            "total_samples_evaluated": item["total_samples_evaluated"],
+            "overall_any_char_oos_count": item["overall_any_char_oos_count"],
+            "overall_any_char_oos_defect_rate_pct": item["overall_any_char_oos_defect_rate_pct"],
+            "overall_validator_accepted_count": item["overall_validator_accepted_count"],
+            "overall_validator_rejected_count": item["overall_validator_rejected_count"],
+            "overall_validator_rejection_rate_pct": item["overall_validator_rejection_rate_pct"],
+            "n30_min_dimensional_cp": item["n30_min_dimensional_cp"],
+            "n30_min_dimensional_cpk": item["n30_min_dimensional_cpk"],
+            "n30_max_min_dimensional_cpk": item["n30_max_min_dimensional_cpk"],
+            "all_samples_fail_closed_flags": item["all_samples_fail_closed_flags"],
+        })
+    lip_rows = [
+        {
+            "lid_lip_thickness_mm": row["lid_lip_thickness_mm"],
+            "extrusion_width_mm": row["extrusion_width_mm"],
+            "full_perimeter_count": row["full_perimeter_count"],
+            "gap_fill_width_mm": row["gap_fill_width_mm"],
+            "clears_3_perimeter_advisory": row["clears_3_perimeter_advisory"],
+            "estimated_pla_mass_delta_grams": row["estimated_pla_mass_delta_grams"],
+            "projected_r2_slicer_pla_mass_grams": row["projected_r2_slicer_pla_mass_grams"],
+            "inner_cavity_mm": list(row["inner_cavity_mm"]),
+            "requires_scad_edit": row["requires_scad_edit"],
+            "projected_r2_within_baseline_solid_ceiling": row["projected_r2_within_baseline_solid_ceiling"],
+        }
+        for row in lip["rows"]
+    ]
+    return {
+        "schema": "follow-me-drone-r3-spc-site-summary/1",
+        "source_schema": raw["schema"],
+        "source_file": "examples/settlement-007/r3-spc-batch-and-lip-trade.json",
+        "source_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "scenario_id": raw["scenario_id"],
+        "synthetic": bool(raw["synthetic"]),
+        "all_cad_parts_unprinted": bool(raw["all_cad_parts_unprinted"]),
+        "r3_printed": bool(raw["r3_printed"]),
+        "r4_tested": bool(raw["r4_tested"]),
+        "r5_released": bool(raw["r5_released"]),
+        "r5_manual_only": bool(raw["r5_manual_only"]),
+        "cad_file_modified": bool(raw["cad_file_modified"]),
+        "owner_measurement_pending": bool(raw["owner_measurement_pending"]),
+        "physical_flight_ready": bool(raw["physical_flight_ready"]),
+        "nothing_has_flown": bool(raw["nothing_has_flown"]),
+        "disclaimer": (
+            "Synthetic unprinted dry-run summary generated from settlement-007 "
+            "(agent-run; no owner review is recorded). All four OpenSCAD parts remain "
+            "unprinted and untested (r3_printed=false, r4_tested=false, r5_released=false, "
+            "cad_file_modified=false); R5 (Released) is owner-manual only and nothing has flown."
+        ),
+        "assumed_printer_profile": raw["assumed_printer_profile"],
+        "spc": {
+            "batch_sizes": list(spc["batch_sizes"]),
+            "evaluated_parts": list(spc["evaluated_parts"]),
+            "adversarial_attack_classes": list(spc["adversarial_attack_classes"]),
+            "summary": spc["summary"],
+            "regimes": regimes,
+        },
+        "lip_trade": {
+            "part_id": lip["part_id"],
+            "scad_source_ref": lip["scad_source_ref"],
+            "auto_applied": bool(lip["auto_applied"]),
+            "cad_file_modified": bool(lip["cad_file_modified"]),
+            "row_count": lip["row_count"],
+            "clearing_row_count": lip["clearing_row_count"],
+            "non_clearing_row_count": lip["non_clearing_row_count"],
+            "current_lid_lip_thickness_mm": base_geom["current_lid_lip_thickness_mm"],
+            "baseline_r2_slicer_pla_grams": base_geom["baseline_r2_slicer_pla_grams"],
+            "baseline_solid_stl_pla_ceiling_grams": base_geom["baseline_solid_stl_pla_ceiling_grams"],
+            "board_dimensions_mm": [base_geom["board_l_mm"], base_geom["board_w_mm"]],
+            "vertical_z_clearance_above_board_mm": base_geom["vertical_z_clearance_above_board_mm"],
+            "board_clearance_note": lip["board_clearance_note"],
+            "min_clearing_by_extrusion_width_mm": lip["min_clearing_option_by_extrusion_width_mm"],
+            "rows": lip_rows,
+        },
+    }
 
 
 def parts_data(root: Path = ROOT, out: Path | None = None) -> dict:
@@ -497,6 +592,9 @@ def build(
         print(render_previews(out, root), end="")
     parts_payload = parts_data(root, out)
     _write_json(out / "data" / "parts.json", parts_payload)
+    spc_payload = spc_summary_data(root)
+    if spc_payload is not None:
+        _write_json(out / "data" / "spc_summary.json", spc_payload)
     _write_json(out / "data" / "costs.json", costs_data(root))
     _write_json(out / "data" / "replay-example.json", replay_data(root))
     _write_json(out / "data" / "sim-example.json", sim_example_data())
