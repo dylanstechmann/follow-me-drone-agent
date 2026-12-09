@@ -1,0 +1,192 @@
+{
+  "default_site": "earth-subsurface",
+  "disclaimer": "AI-assisted personal hobby and learning scenario. All quantities, zones, and service links are synthetic and illustrative. BG-001..015 remain UNRESOLVED and sustainability remains not_assessed. No physical, habitation, life-support, clinical, biological, agronomic, or construction readiness is claimed.",
+  "horizon_days": 30,
+  "population": {
+    "residents": 24
+  },
+  "resources": [
+    "electricity_kwh_per_day",
+    "water_l_per_day",
+    "floor_area_m2",
+    "crew_hours_per_day",
+    "robot_hours_per_day",
+    "drone_flight_minutes_per_day",
+    "oxygen_kg_per_day",
+    "consumables_kg_per_day",
+    "food_kcal_per_day"
+  ],
+  "scenario_id": "settlement-001",
+  "schema": "settlement-scenario/1",
+  "services": [
+    {
+      "description": "Daily electrical bus power and bulk/recycled water utility distribution across settlement zones.",
+      "provider_zone": "life-support",
+      "service_id": "power_and_water_utilities"
+    },
+    {
+      "description": "Atmosphere oxygen replenishment, CO2 scrubbing, and air quality monitoring.",
+      "provider_zone": "life-support",
+      "service_id": "air_revitalization"
+    },
+    {
+      "description": "Controlled-environment crop production and daily caloric food supply.",
+      "provider_zone": "farm",
+      "service_id": "food_supply"
+    },
+    {
+      "description": "Subsurface/site excavation, grading, trenching, and bulk earthmoving equipment operations.",
+      "provider_zone": "fabrication-yard",
+      "service_id": "excavation_and_earthworks"
+    },
+    {
+      "description": "Mechanical, hydraulic, electrical, and powertrain inspection and repair for heavy machinery, robots, and utility rigs.",
+      "provider_zone": "fabrication-yard",
+      "service_id": "equipment_maintenance"
+    },
+    {
+      "description": "Shared workshop machining, welding, and part fabrication capacity, including fabricating humanoid robot and drone parts.",
+      "provider_zone": "fabrication-yard",
+      "service_id": "fabrication_bay_time"
+    },
+    {
+      "description": "Supervised humanoid and articulated robot operations assisting farm, bio-lab, fabrication, and habitat routines.",
+      "provider_zone": "robotics-bay",
+      "service_id": "robot_labor"
+    },
+    {
+      "description": "Autonomous follow-me and perimeter/screenhouse aerial optical and telemetry inspection flights.",
+      "provider_zone": "drone-ops",
+      "service_id": "aerial_inspection"
+    },
+    {
+      "description": "Aerial survey workload auditing, dispatch scheduling, and coverage-gap evidence review.",
+      "provider_zone": "drone-ops",
+      "service_id": "aerial_task_scheduling"
+    },
+    {
+      "description": "Curated plant and crop base-editing evidence rollups and boundary notes supporting agronomic research (evidence only).",
+      "provider_zone": "gene-editing-evidence",
+      "service_id": "crop_trait_evidence"
+    },
+    {
+      "description": "Bioprinting geometry, Krogh/slab vascular supply modeling, and research-exchange boundary artifacts.",
+      "provider_zone": "bio-lab",
+      "service_id": "tissue_model_research"
+    },
+    {
+      "description": "Diffusion-reaction oxygen transport modeling and perfusion boundary comparisons for organoids and printed slabs.",
+      "provider_zone": "bio-lab",
+      "service_id": "oxygen_transport_modeling"
+    },
+    {
+      "description": "Brightfield and morphological organoid phenotyping metrics and operations-context planning readouts.",
+      "provider_zone": "bio-lab",
+      "service_id": "organoid_phenotype_readout"
+    },
+    {
+      "description": "Cross-study reproducible evidence catalog, SHA-256 byte verification, availability status separation, and Research Desk publishing.",
+      "provider_zone": "medical-research",
+      "service_id": "evidence_desk"
+    },
+    {
+      "description": "Non-clinical ocular pharmacology and iris-pigmentation evidence auditing and washout verification.",
+      "provider_zone": "medical-research",
+      "service_id": "ocular_pharmacology_evidence"
+    },
+    {
+      "description": "Dimensionless perfusion and habitat-occupancy support interface modeling (synthetic research only).",
+      "provider_zone": "neonatal-support-research",
+      "service_id": "perfusion_life_support_modeling"
+    },
+    {
+      "description": "Interactive STEM, habitat, agriculture, construction, and robotics simulation courses and study calculators for resident training.",
+      "provider_zone": "training-center",
+      "service_id": "crew_training"
+    }
+  ],
+  "sites": [
+    "earth-subsurface",
+    "moon-subsurface",
+    "mars-subsurface",
+    "earth-underwater",
+    "orbital-station"
+  ],
+  "synthetic": true,
+  "zones": [
+    {
+      "repos": [
+        "habitat-resource-sandbox"
+      ],
+      "title": "Life Support & Utilities",
+      "zone_id": "life-support"
+    },
+    {
+      "repos": [
+        "rural-florida-agriculture"
+      ],
+      "title": "Controlled-Environment Farm",
+      "zone_id": "farm"
+    },
+    {
+      "repos": [
+        "open-construction-equipment"
+      ],
+      "title": "Fabrication & Construction Yard",
+      "zone_id": "fabrication-yard"
+    },
+    {
+      "repos": [
+        "humanoid-robotics"
+      ],
+      "title": "Humanoid Robotics Bay",
+      "zone_id": "robotics-bay"
+    },
+    {
+      "repos": [
+        "follow-me-drone-agent",
+        "aerial-workload-study"
+      ],
+      "title": "Aerial & Drone Operations",
+      "zone_id": "drone-ops"
+    },
+    {
+      "repos": [
+        "bioprinting-workbench",
+        "organoid-oxygen-lab",
+        "organoid-phenotyping"
+      ],
+      "title": "Biofabrication & Organoid Lab",
+      "zone_id": "bio-lab"
+    },
+    {
+      "repos": [
+        "base-editing-evidence"
+      ],
+      "title": "Gene-Editing Evidence Desk",
+      "zone_id": "gene-editing-evidence"
+    },
+    {
+      "repos": [
+        "regen-workbench",
+        "iris-color-without-contacts"
+      ],
+      "title": "Medical & Regenerative Research",
+      "zone_id": "medical-research"
+    },
+    {
+      "repos": [
+        "artificial-womb-models"
+      ],
+      "title": "Neonatal & Perfusion Support Research",
+      "zone_id": "neonatal-support-research"
+    },
+    {
+      "repos": [
+        "uniStemCourseSimulators"
+      ],
+      "title": "STEM Training & Simulation Center",
+      "zone_id": "training-center"
+    }
+  ]
+}

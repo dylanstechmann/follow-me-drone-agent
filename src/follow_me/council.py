@@ -8,6 +8,7 @@ from follow_me.controller import Command, FollowController
 from follow_me.fusion import Estimate, FuseReport, Reading, fuse_report
 from follow_me.mode import Mode, ModeMachine
 from follow_me.motion import Motion, Pose, RiderTracker
+from follow_me.range_only import RangeCheckResult, RangeReading, check_range_consistency
 from follow_me.sources import estimate_to_detection
 
 DEFAULT_HFOV = 1.5708  # 90 degrees, a placeholder camera
@@ -63,6 +64,8 @@ class TickResult:
     motion: Motion | None = None
     feed: float = 0.0  # the share of the forward command that came from the rider's speed
     margin: float = 0.0  # meters the controller was told the rider might be closer than estimated
+    # Optional range-only consistency check outcome (BLE RSSI / ToF); None when unused.
+    range_check: RangeCheckResult | None = None
 
 
 class Council:
@@ -76,6 +79,8 @@ class Council:
         speed_scale_mps: float = DEFAULT_SPEED_SCALE_MPS,
         feed_forward: bool = True,  # False gives the controller as it was before, for comparison
         margin_sigmas: float = DEFAULT_MARGIN_SIGMAS,  # 0 gives the controller before the margin
+        follow_filtered: bool = False,  # opt-in: steer from Kalman-predicted position when pose is known
+        close_approach_camera_gate_m: float | None = None,  # opt-in: block forward approach inside range without kept camera
     ) -> None:
         self.controller = controller or FollowController()
         self.machine = machine or ModeMachine()
@@ -89,6 +94,15 @@ class Council:
         if margin_sigmas < 0:
             raise ValueError("margin_sigmas must not be negative")
         self.margin_sigmas = margin_sigmas
+        self.follow_filtered = bool(follow_filtered)
+        if close_approach_camera_gate_m is not None:
+            if (
+                isinstance(close_approach_camera_gate_m, bool)
+                or not math.isfinite(close_approach_camera_gate_m)
+                or close_approach_camera_gate_m <= 0
+            ):
+                raise ValueError("close_approach_camera_gate_m must be finite and positive")
+        self.close_approach_camera_gate_m = close_approach_camera_gate_m
 
     def tick(
         self,
@@ -98,26 +112,45 @@ class Council:
         *,
         now: float,
         pose: Pose | None = None,
+        range_readings: list[RangeReading] | None = None,
     ) -> TickResult:
         """One tick at time `now`, in seconds. The mode machine times losses with it.
 
         `pose` is the drone's pose in a local frame, from the autopilot or a simulation.
         With it, the council also estimates the rider's velocity.
+        `range_readings` optionally checks the fused range against range-only sources
+        (such as BLE RSSI or ToF), inflating uncertainty rather than pulling bearing.
         """
         weights = attention(conditions, overrides)
         report = fuse_report(apply_attention(readings, weights))
         fused = report.estimate
+        range_check = None
+        if fused is not None and range_readings:
+            range_check = check_range_consistency(fused, range_readings, weights)
+            if not range_check.consistent:
+                inflated_var = fused.variance * range_check.variance_scale
+                if not math.isfinite(inflated_var):
+                    inflated_var = max(fused.variance, 1e300)
+                fused = Estimate(fused.x, fused.y, inflated_var)
         status = self.machine.step(fused, now)
         motion = None
         if pose is not None:
             measured_at = now - report.age_s if fused is not None else None
             motion = self.tracker.step(now, pose, fused, measured_at)
+        control_est = fused
+        if self.follow_filtered and pose is not None and fused is not None:
+            filtered = self.tracker.predicted_estimate(now, pose)
+            if filtered is not None:
+                if range_check is not None and not range_check.consistent:
+                    control_est = Estimate(filtered.x, filtered.y, max(filtered.variance, fused.variance))
+                else:
+                    control_est = filtered
         detection = None
         feed = 0.0
         margin = 0.0
-        if fused is not None:
-            margin = self.margin_sigmas * math.sqrt(fused.variance)
-            detection = estimate_to_detection(closer(fused, margin), self.hfov_rad, self.vfov_rad)
+        if control_est is not None:
+            margin = self.margin_sigmas * math.sqrt(control_est.variance)
+            detection = estimate_to_detection(closer(control_est, margin), self.hfov_rad, self.vfov_rad)
             if self.feed_forward:
                 feed = forward_feed(motion, self.speed_scale_mps)
         raw = self.controller.update(detection, feed)
@@ -126,6 +159,19 @@ class Council:
             forward=raw.forward * status.gain_scale,
             climb=raw.climb * status.gain_scale,
         )
+        if (
+            self.close_approach_camera_gate_m is not None
+            and control_est is not None
+            and fused is not None
+            and command.forward > 0.0
+            and min(control_est.range, fused.range) <= self.close_approach_camera_gate_m
+        ):
+            camera_kept = any(
+                reading.source == "camera" and state == "kept"
+                for reading, state in zip(readings, report.status)
+            )
+            if not camera_kept:
+                command = Command(yaw=command.yaw, forward=0.0, climb=command.climb)
         return TickResult(
             estimate=fused,
             mode=status.mode,
@@ -138,4 +184,5 @@ class Council:
             motion=motion,
             feed=feed,
             margin=margin,
+            range_check=range_check,
         )

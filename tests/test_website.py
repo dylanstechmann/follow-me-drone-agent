@@ -18,7 +18,7 @@ from follow_me.sim import EXAMPLE_NOTE, Camera, example_track, trace_track
 from follow_me.scenario import PRESET_IDS, trace_scenario
 from follow_me.website import (
     MARKER, PY_MODULES, VENDOR, build, check_integrity, costs_data, fetch_vendor, main, markdown_section,
-    replay_data, scenario_catalog, scenario_data, sim_example_data,
+    replay_data, scenario_catalog, scenario_data, sim_example_data, spc_summary_data,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -228,7 +228,51 @@ def test_parts_data_lists_each_part_with_its_source(site):
         assert part["params"] and part["status"] == "unprinted"
     stand = next(p for p in data["parts"] if p["id"] == "thrust_stand")
     assert stand["catalog"] == {"id": "thrust_stand_make", "name": stand["catalog"]["name"], "grams": 80.0, "material": "PLA"}
-    assert data["viewer"] is False and data["openscad"] is False
+    assert stand["readiness"]["level"] == "R2"
+    assert stand["readiness"]["r2_slicer"]["kind"] == "slicer_estimate"
+    assert stand["readiness"]["r5_released"] is False
+    assert stand["glb"] is None and stand["preview_png"] is None  # needs --render-previews
+    assert data["readiness_meta"]["max_automated_level"] == "R2"
+    assert data["readiness_meta"]["r5_manual_only"] is True
+    assert data["viewer"] is False and data["openscad"] is False and data["previews"] is False
+    assert (site / "assets" / "parts-readiness.js").is_file()
+    parts_html = (site / "parts.html").read_text(encoding="utf-8")
+    assert 'id="record-print-form"' in parts_html
+    assert 'id="toggle-overhangs"' in parts_html
+    assert 'id="toggle-bed"' in parts_html
+    assert 'id="spc-summary-section"' in parts_html
+    assert 'id="spc-regimes-table"' in parts_html
+    assert 'id="lip-trade-table"' in parts_html
+    assert "Synthetic R3 SPC &amp; Lip Trade (Unprinted Dry-Run)" in parts_html
+
+
+def test_spc_summary_data_matches_settlement_007_and_preserves_unprinted_flags(site):
+    spc_path = site / "data" / "spc_summary.json"
+    assert spc_path.is_file()
+    data = json.loads(spc_path.read_text(encoding="utf-8"))
+    assert data == spc_summary_data()
+    assert data["schema"] == "follow-me-drone-r3-spc-site-summary/1"
+    assert data["scenario_id"] == "settlement-007"
+    assert data["synthetic"] is True
+    assert data["all_cad_parts_unprinted"] is True
+    assert data["r3_printed"] is False
+    assert data["r4_tested"] is False
+    assert data["r5_released"] is False
+    assert data["r5_manual_only"] is True
+    assert data["cad_file_modified"] is False
+    assert data["physical_flight_ready"] is False
+    assert data["nothing_has_flown"] is True
+    assert data["spc"]["summary"]["total_batches"] == 48
+    assert data["spc"]["summary"]["total_samples_evaluated"] == 720
+    assert data["spc"]["summary"]["adversarial_samples_rejected"] == 180
+    assert data["spc"]["summary"]["adversarial_samples_accepted"] == 0
+    assert len(data["spc"]["regimes"]) == 4
+    assert data["lip_trade"]["row_count"] == 15
+    assert data["lip_trade"]["clearing_row_count"] == 10
+    assert len(data["lip_trade"]["rows"]) == 15
+    assert data["lip_trade"]["auto_applied"] is False
+    assert data["lip_trade"]["cad_file_modified"] is False
+    assert "range_only" in PY_MODULES
 
 
 def _fake_package(files):

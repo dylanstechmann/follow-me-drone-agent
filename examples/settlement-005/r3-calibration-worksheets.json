@@ -1,0 +1,765 @@
+{
+  "all_cad_parts_unprinted": true,
+  "assumed_printer_profile": {
+    "assumed": true,
+    "bed_mm": [
+      220,
+      220,
+      250
+    ],
+    "extrusion_width_mm": 0.45,
+    "min_wall_mm": 0.8,
+    "name": "Generic desktop FDM printer (assumed)",
+    "nozzle_mm": 0.4,
+    "overhang_threshold_deg": 45.0,
+    "profile_id": "generic-fdm-220-0.4mm"
+  },
+  "cad_max_automated_readiness": "R2",
+  "catalog_mass_discrepancies": [
+    {
+      "catalog_estimate_kept": true,
+      "catalog_grams": 80.0,
+      "catalog_item": "thrust_stand_make",
+      "catalog_material": "PLA",
+      "catalog_name": "Thrust stand for motor tests (printed base, arm and mount)",
+      "delta_grams": -43.84,
+      "delta_pct": -54.8,
+      "flag_reasons": [
+        "Catalog estimate (80 g PLA) exceeds 100% solid STL mass (~55.04 g PLA).",
+        "Slicer estimate (36.16 g PETG) is 54.8% below the parts catalog estimate (80 g PLA).",
+        "Print card specifies PETG, while bom/catalog.json costs thrust_stand_make in PLA."
+      ],
+      "flagged": true,
+      "part_id": "thrust_stand",
+      "policy": "Keep bom/catalog.json estimate alongside slicer estimate until a real printed weight is recorded.",
+      "slicer_grams": 36.16,
+      "slicer_material": "PETG",
+      "solid_max_grams_in_catalog_material": 55.04,
+      "source_ref": "fabrication/readiness.json"
+    },
+    {
+      "catalog_estimate_kept": true,
+      "catalog_grams": 25.0,
+      "catalog_item": "tag_enclosure_printed",
+      "catalog_material": "PLA",
+      "catalog_name": "Printed tag enclosure, from materials",
+      "delta_grams": -11.67,
+      "delta_pct": -46.7,
+      "flag_reasons": [
+        "Catalog estimate (25 g PLA) exceeds 100% solid STL mass (~14.41 g PLA).",
+        "Slicer estimate (13.33 g PLA) is 46.7% below the parts catalog estimate (25 g PLA)."
+      ],
+      "flagged": true,
+      "part_id": "tag_enclosure",
+      "policy": "Keep bom/catalog.json estimate alongside slicer estimate until a real printed weight is recorded.",
+      "slicer_grams": 13.33,
+      "slicer_material": "PLA",
+      "solid_max_grams_in_catalog_material": 14.41,
+      "source_ref": "fabrication/readiness.json"
+    }
+  ],
+  "commissioning_kit_timing_ref": {
+    "coupling_ref": "examples/settlement-005/spares-fab-coupling-v2.json",
+    "oce_job_id": "DRONE-PRINTABLE-SPARES-KIT",
+    "oce_work_order_id": "WO-DRN-001",
+    "print_only_hours_per_kit": "5.569722",
+    "print_only_seconds_per_kit": 20051,
+    "r2_slicer_grams_per_kit": "61.64",
+    "setup_hours_per_kit": "1",
+    "setup_inclusive_bay_hours_per_kit": "6.569722"
+  },
+  "dfm_advisories": {
+    "overhang_advisories": [
+      {
+        "max_overhang_angle_deg": 90.0,
+        "overhang_area_mm2": 60.07,
+        "overhang_share_pct": 0.51,
+        "overhang_threshold_deg": 45.0,
+        "overhang_triangles": 160,
+        "part_id": "thrust_stand",
+        "source_ref": "fabrication/readiness.json"
+      },
+      {
+        "max_overhang_angle_deg": 90.0,
+        "overhang_area_mm2": 17.1,
+        "overhang_share_pct": 0.16,
+        "overhang_threshold_deg": 45.0,
+        "overhang_triangles": 2,
+        "part_id": "tag_enclosure",
+        "source_ref": "fabrication/readiness.json"
+      }
+    ],
+    "thin_wall_advisories": [
+      {
+        "advisories": [
+          "lid_lip_thickness (1.2 mm) is below 3 walls x 0.45 mm (1.35 mm); prints with fewer perimeters"
+        ],
+        "feature": "lid_lip_thickness",
+        "min_wall_mm": 0.8,
+        "part_id": "tag_enclosure",
+        "recommended_perimeter_width_mm": 1.35,
+        "source": "Lid alignment lip ring (1.2 mm radial width in tag_enclosure.scad)",
+        "source_ref": "fabrication/readiness.json",
+        "status": "advisory_below_card_perimeters",
+        "thickness_mm": 1.2
+      }
+    ]
+  },
+  "disclaimer": "AI-assisted personal hobby and learning owner-ready, non-authorizing blank R3 benchtop measurement intake worksheets for follow-me-drone-agent (settlement-005, zone: drone-ops). Templates match fabrication/measurement-template.json (follow-me-drone-agent/print-measurement/1) for all four OpenSCAD calibration and fixture parts (flex_test_bars, fit_gauge, thrust_stand, tag_enclosure) and stay strictly r3_printed=false, r4_tested=false, r5_released=false, and owner_measurement_pending=true with measured_grams=null and measured_minutes=null. No physical prints or benchtop measurements exist, nothing has flown, none of these parts is a flight part, and R5 (Released) can never be set by any tool, agent, or measurement file. Never record personal names, email addresses, or phone numbers (use roles only). BG-001..015 remain UNRESOLVED, sustainability remains not_assessed, physical_flight_ready remains false, habitability_assessed remains false, and no fabrication or flight authorization is claimed.",
+  "gates": [
+    "Owner review and approval of synthetic settlement-005 operations contribution, spares-fabrication coupling v2 (separating recurring WO-DRN-001 replenishment from one-time 4-part CAD commissioning kits), blank R3 calibration worksheets, midday solar charging coupling, and weekly task estimates pending (AI-assisted personal hobby and learning prototype; no owner review recorded).",
+    "BG-001..015 remain UNRESOLVED (human authority required), sustainability remains not_assessed across all 9 settlement-005 sites, physical_flight_ready remains false, and habitability_assessed remains false.",
+    "No flight code, autopilot adapter, PX4/ArduPilot SITL validation, bench thrust-stand power measurement, or flying hardware exists; nothing has flown and no autonomous outdoor flight, real-flight safety, regulatory approval, fabrication, or hardware readiness is claimed.",
+    "Safety plan gates in docs/safety.md (SITL, autopilot-enforced geofence, bench-tested manual kill path, bystander clearance, rider consent, attended LiPo charging in fire-retardant lipo_bag containers, and human review of hardware changes) remain open.",
+    "All four OpenSCAD printable parts in cad/parts.json remain status: unprinted (R2 PrusaSlicer estimates only under assumed profile generic-fdm-220-0.4mm; r3_printed=false, r4_tested=false, r5_released=false, owner_measurement_pending=true; blank owner intake worksheets in examples/settlement-005/r3-calibration-worksheets.json surface the 2 catalog mass discrepancies on thrust_stand and tag_enclosure plus the tag_enclosure lid_lip_thickness 1.2 mm < 1.35 mm advisory), and the three bom/catalog.json printed airframe/mount items remain unmodeled and unprinted.",
+    "Physical environment boundaries remain enforced: vacuum sites (moon-subsurface, satellite-platform), subsea earth-underwater, microgravity orbital-station, and comparative_transit_ledger deep-space-ship (vacuum exterior / enclosed pressurized microgravity cabin) are excluded from atmospheric flight, multirotor drone capabilities, commissioning kits, and spare-printing tasks; mars-subsurface carries an explicit 0 h/week R0 exploratory entry pending a thin-CO2 rotorcraft redesign."
+  ],
+  "generated_by": "PYTHONPATH=src python3 -B -m follow_me.settlement_005 emit-r3-worksheets --out examples/settlement-005/r3-calibration-worksheets.json",
+  "habitability_assessed": false,
+  "hardware_readiness": "R0",
+  "intake_workflow": {
+    "privacy_rule": "Roles only in recorded_by_role (e.g., owner, ieee-member). Never include personal names, email addresses, phone numbers, or street addresses; follow_me.fabrication rejects PII.",
+    "r5_rule": "R5 (Released) is manual owner release only and can NEVER be set by tools, agents, worksheets, or measurement files.",
+    "recommended_print_order": [
+      "flex_test_bars",
+      "fit_gauge",
+      "thrust_stand",
+      "tag_enclosure"
+    ],
+    "steps": [
+      "1. Print flex_test_bars first and record real weighed grams, timed minutes, printer, material, and break-test observations.",
+      "2. Print fit_gauge next, measure M2/M2.5/M3/M4 sliding-fit clearances, and save fabrication/measurements/fit_gauge.json to unlock non-automatic hole-size suggestions.",
+      "3. Review the non-automatic hole suggestions and DFM advisories (including tag_enclosure lid_lip_thickness 1.2 mm < 1.35 mm and overhangs on thrust_stand and tag_enclosure) before printing thrust_stand and tag_enclosure.",
+      "4. Save each owner-completed blank_measurement_template as fabrication/measurements/<part_id>.json (never setting R5) and run `PYTHONPATH=src python3 -m follow_me.fabrication check` (and `report` to update fabrication/readiness.json) to verify R3/R4 promotion and compare real weights against the flagged catalog estimates."
+    ],
+    "verification_command": "PYTHONPATH=src python3 -m follow_me.fabrication check"
+  },
+  "measured_hardware_mass_or_time": false,
+  "measurement_template_ref": "fabrication/measurement-template.json",
+  "measurement_template_schema": "follow-me-drone-agent/print-measurement/1",
+  "nothing_has_flown": true,
+  "owner_measurement_pending": true,
+  "physical_flight_ready": false,
+  "physical_operation_authorized": false,
+  "r3_printed": false,
+  "r4_tested": false,
+  "r5_manual_only": true,
+  "r5_released": false,
+  "repo": "follow-me-drone-agent",
+  "resolves_human_gate": false,
+  "scenario_id": "settlement-005",
+  "scenario_sha256": "0be359efe13d7fd471f9e825d8a384507638dda0080895e984ff94ad61611217",
+  "schema": "follow-me-drone-r3-calibration-worksheets/1",
+  "sources": [
+    "examples/settlement-005/scenario.json",
+    "cad/parts.json",
+    "cad/flex_test_bars.scad",
+    "cad/fit_gauge.scad",
+    "cad/thrust_stand.scad",
+    "cad/tag_enclosure.scad",
+    "fabrication/readiness.json",
+    "fabrication/measurement-template.json",
+    "fabrication/printer-profile.json",
+    "fabrication/measurements/README.md",
+    "bom/catalog.json",
+    "docs/fabrication-readiness.md",
+    "docs/3d-printing.md"
+  ],
+  "summary": {
+    "catalog_discrepancy_count": 2,
+    "overhang_flagged_count": 2,
+    "pending_owner_measurement_count": 4,
+    "printed_count": 0,
+    "released_count": 0,
+    "tested_count": 0,
+    "thin_wall_advisory_count": 1,
+    "worksheet_count": 4
+  },
+  "sustainability": "not_assessed",
+  "synthetic": true,
+  "worksheets": [
+    {
+      "blank_measurement_template": {
+        "disclaimer": "Blank owner measurement template for flex_test_bars (R3 Printed / R4 Tested). Fill in after printing and weighing/timing a physical part, save as fabrication/measurements/flex_test_bars.json, and run `PYTHONPATH=src python3 -m follow_me.fabrication report`. Never include personal names, email addresses, or phone numbers (roles only). R5 (Released) cannot be set by this file or any tool.",
+        "hole_gauge_results": {
+          "M2": null,
+          "M2.5": null,
+          "M3": null,
+          "M4": null
+        },
+        "notes": "",
+        "part_id": "flex_test_bars",
+        "printed": {
+          "date": "YYYY-MM-DD",
+          "infill_pct": 20,
+          "layer_mm": 0.2,
+          "material": "PLA",
+          "measured_grams": null,
+          "measured_minutes": null,
+          "nozzle_mm": 0.4,
+          "parameter_overrides": {},
+          "printer": "",
+          "walls": 3
+        },
+        "recorded_by_role": "owner",
+        "schema": "follow-me-drone-agent/print-measurement/1",
+        "test": {
+          "completed": false,
+          "date": null,
+          "notes": "",
+          "passed": null
+        }
+      },
+      "card_status": "unprinted",
+      "catalog_discrepancy": null,
+      "current_readiness_level": "R2",
+      "file": "cad/flex_test_bars.scad",
+      "gate": "Before any printed part is trusted",
+      "geometry_and_dfm_checks": {
+        "bed_margin_mm": [
+          140.0,
+          180.0,
+          246.0
+        ],
+        "checked_wall_features": [
+          {
+            "feature": "thickness",
+            "source": "cad/flex_test_bars.scad:param",
+            "status": "ok",
+            "thickness_mm": 4.0
+          }
+        ],
+        "closed_manifold": true,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 0.0,
+        "min_wall_mm": 0.8,
+        "overhang_area_mm2": 0.0,
+        "overhang_flagged": false,
+        "overhang_triangles": 0,
+        "r1_flags": [],
+        "recommended_perimeter_width_mm": 1.35,
+        "size_mm": [
+          80.0,
+          40.0,
+          4.0
+        ],
+        "solid_mass_g": {
+          "PETG": 12.18,
+          "PLA": 11.89
+        },
+        "thin_wall_advisories": [],
+        "thin_wall_errors": [],
+        "thin_walls_flagged": false
+      },
+      "hole_gauge_dependency": {
+        "consumes_fit_gauge_suggestions": false,
+        "note": "Print first to verify layer adhesion and flexural break behavior for the chosen filament spool before trusting any printed fixture.",
+        "produces_fit_gauge_suggestions": false,
+        "role": "material_baseline"
+      },
+      "is_flight_part": false,
+      "material_card": "The material under test: PLA, PETG or another",
+      "orientation": "Flat, as modelled. Print a second set on edge to see how much the layer direction matters.",
+      "owner_measurement_pending": true,
+      "part_id": "flex_test_bars",
+      "part_role": "material_spool_flexural_qualification",
+      "physical_print_authorized": false,
+      "print_card_test": "Rest each bar on two supports 64 mm apart and press in the middle until it breaks. Record the peak force (a luggage scale works, or the thrust stand's load cell) and how it broke: across the layers, or split between them.",
+      "purpose": "Compare materials and print settings before trusting a printed part, as docs/3d-printing.md asks: three bars per setting, bent until they break.",
+      "r2_slicer_reference": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "estimated_grams": 7.47,
+        "estimated_minutes": 40.0,
+        "estimated_seconds": 2402,
+        "estimated_time_label": "40m 2s",
+        "infill_pct": 20,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PLA",
+        "material_basis": "primary material named on print card (The material under test: PLA, PETG or another)",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "print_only_hours": "0.667222",
+        "setup_hours_assumed": "0.25",
+        "setup_inclusive_bay_hours": "0.917222",
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 3
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "safety_instructions": "Wear eye protection. Printed bars can shatter.",
+      "sequence_order": 1,
+      "supports": "None",
+      "target_measurement_path": "fabrication/measurements/flex_test_bars.json",
+      "title": "Test bars for a break test"
+    },
+    {
+      "blank_measurement_template": {
+        "disclaimer": "Blank owner measurement template for fit_gauge (R3 Printed / R4 Tested). Fill in after printing and weighing/timing a physical part, save as fabrication/measurements/fit_gauge.json, and run `PYTHONPATH=src python3 -m follow_me.fabrication report`. Never include personal names, email addresses, or phone numbers (roles only). R5 (Released) cannot be set by this file or any tool.",
+        "hole_gauge_results": {
+          "M2": null,
+          "M2.5": null,
+          "M3": null,
+          "M4": null
+        },
+        "notes": "",
+        "part_id": "fit_gauge",
+        "printed": {
+          "date": "YYYY-MM-DD",
+          "infill_pct": 20,
+          "layer_mm": 0.2,
+          "material": "PLA",
+          "measured_grams": null,
+          "measured_minutes": null,
+          "nozzle_mm": 0.4,
+          "parameter_overrides": {},
+          "printer": "",
+          "walls": 3
+        },
+        "recorded_by_role": "owner",
+        "schema": "follow-me-drone-agent/print-measurement/1",
+        "test": {
+          "completed": false,
+          "date": null,
+          "notes": "",
+          "passed": null
+        }
+      },
+      "card_status": "unprinted",
+      "catalog_discrepancy": null,
+      "current_readiness_level": "R2",
+      "file": "cad/fit_gauge.scad",
+      "gate": "Before the thrust stand and the tag case",
+      "geometry_and_dfm_checks": {
+        "bed_margin_mm": [
+          172.0,
+          181.0,
+          247.0
+        ],
+        "checked_wall_features": [
+          {
+            "feature": "thickness",
+            "source": "cad/fit_gauge.scad:param",
+            "status": "ok",
+            "thickness_mm": 3.0
+          }
+        ],
+        "closed_manifold": true,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 0.0,
+        "min_wall_mm": 0.8,
+        "overhang_area_mm2": 0.0,
+        "overhang_flagged": false,
+        "overhang_triangles": 0,
+        "r1_flags": [],
+        "recommended_perimeter_width_mm": 1.35,
+        "size_mm": [
+          48.0,
+          39.0,
+          3.0
+        ],
+        "solid_mass_g": {
+          "PETG": 6.48,
+          "PLA": 6.32
+        },
+        "thin_wall_advisories": [],
+        "thin_wall_errors": [],
+        "thin_walls_flagged": false
+      },
+      "hole_gauge_dependency": {
+        "consumes_fit_gauge_suggestions": false,
+        "note": "Record M2, M2.5, M3, and M4 sliding-fit clearances in fabrication/measurements/fit_gauge.json to unlock non-automatic hole-size suggestions for thrust_stand and tag_enclosure.",
+        "produces_fit_gauge_suggestions": true,
+        "role": "clearance_calibrator",
+        "unlocks_parameters": [
+          {
+            "parameter": "bolt_d",
+            "part_id": "thrust_stand",
+            "source_screw": "M4"
+          },
+          {
+            "parameter": "motor_screw_d",
+            "part_id": "thrust_stand",
+            "source_screw": "M3"
+          },
+          {
+            "parameter": "fit",
+            "part_id": "tag_enclosure",
+            "source_screw": "M3"
+          },
+          {
+            "parameter": "screw_pilot",
+            "part_id": "tag_enclosure",
+            "source_screw": "M2"
+          }
+        ]
+      },
+      "is_flight_part": false,
+      "material_card": "The material the other parts will be printed in",
+      "orientation": "Flat, as modelled.",
+      "owner_measurement_pending": true,
+      "part_id": "fit_gauge",
+      "part_role": "bench_fastener_clearance_qualification",
+      "physical_print_authorized": false,
+      "print_card_test": "Push each screw into its row. The first column where it slides in without forcing gives the clearance to use. Columns start at the smallest clearance, marked by the notch on the front edge.",
+      "purpose": "Find how much clearance this printer needs on screw holes, then set the hole sizes in the other parts to match.",
+      "r2_slicer_reference": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "estimated_grams": 4.68,
+        "estimated_minutes": 38.2,
+        "estimated_seconds": 2292,
+        "estimated_time_label": "38m 12s",
+        "infill_pct": 20,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PLA",
+        "material_basis": "assumed default material (PLA); print card leaves material open (The material the other parts will be printed in)",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "print_only_hours": "0.636667",
+        "setup_hours_assumed": "0.25",
+        "setup_inclusive_bay_hours": "0.886667",
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 3
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "safety_instructions": "None beyond normal printer care.",
+      "sequence_order": 2,
+      "supports": "None",
+      "target_measurement_path": "fabrication/measurements/fit_gauge.json",
+      "title": "Hole-size gauge for M2 to M4 screws"
+    },
+    {
+      "blank_measurement_template": {
+        "disclaimer": "Blank owner measurement template for thrust_stand (R3 Printed / R4 Tested). Fill in after printing and weighing/timing a physical part, save as fabrication/measurements/thrust_stand.json, and run `PYTHONPATH=src python3 -m follow_me.fabrication report`. Never include personal names, email addresses, or phone numbers (roles only). R5 (Released) cannot be set by this file or any tool.",
+        "hole_gauge_results": {
+          "M2": null,
+          "M2.5": null,
+          "M3": null,
+          "M4": null
+        },
+        "notes": "",
+        "part_id": "thrust_stand",
+        "printed": {
+          "date": "YYYY-MM-DD",
+          "infill_pct": 40,
+          "layer_mm": 0.2,
+          "material": "PETG",
+          "measured_grams": null,
+          "measured_minutes": null,
+          "nozzle_mm": 0.4,
+          "parameter_overrides": {},
+          "printer": "",
+          "walls": 4
+        },
+        "recorded_by_role": "owner",
+        "schema": "follow-me-drone-agent/print-measurement/1",
+        "test": {
+          "completed": false,
+          "date": null,
+          "notes": "",
+          "passed": null
+        }
+      },
+      "card_status": "unprinted",
+      "catalog_discrepancy": {
+        "catalog_estimate_kept": true,
+        "catalog_grams": 80.0,
+        "catalog_item": "thrust_stand_make",
+        "catalog_material": "PLA",
+        "catalog_name": "Thrust stand for motor tests (printed base, arm and mount)",
+        "delta_grams": -43.84,
+        "delta_pct": -54.8,
+        "flag_reasons": [
+          "Catalog estimate (80 g PLA) exceeds 100% solid STL mass (~55.04 g PLA).",
+          "Slicer estimate (36.16 g PETG) is 54.8% below the parts catalog estimate (80 g PLA).",
+          "Print card specifies PETG, while bom/catalog.json costs thrust_stand_make in PLA."
+        ],
+        "flagged": true,
+        "policy": "Keep bom/catalog.json estimate alongside slicer estimate until a real printed weight is recorded.",
+        "slicer_grams": 36.16,
+        "slicer_material": "PETG",
+        "solid_max_grams_in_catalog_material": 55.04
+      },
+      "current_readiness_level": "R2",
+      "file": "cad/thrust_stand.scad",
+      "gate": "Gate 4, the bench",
+      "geometry_and_dfm_checks": {
+        "bed_margin_mm": [
+          117.0,
+          140.0,
+          230.0
+        ],
+        "checked_wall_features": [
+          {
+            "feature": "plate_t",
+            "source": "cad/thrust_stand.scad:param",
+            "status": "ok",
+            "thickness_mm": 7.0
+          },
+          {
+            "feature": "base_h",
+            "source": "cad/thrust_stand.scad:param",
+            "status": "ok",
+            "thickness_mm": 20.0
+          },
+          {
+            "feature": "motor_plate_ribs",
+            "source": "Motor plate stiffening ribs (rib_w = 3.0 mm in thrust_stand.scad)",
+            "status": "ok",
+            "thickness_mm": 3.0
+          },
+          {
+            "feature": "clamp_tab_thickness",
+            "source": "Base clamping tab thickness (tab_t = 6.0 mm in thrust_stand.scad)",
+            "status": "ok",
+            "thickness_mm": 6.0
+          }
+        ],
+        "closed_manifold": true,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 90.0,
+        "min_wall_mm": 0.8,
+        "overhang_area_mm2": 60.07,
+        "overhang_flagged": true,
+        "overhang_triangles": 160,
+        "r1_flags": [
+          "Unsupported overhang area 60.07 mm² (160 triangles, max 90.0° from vertical, threshold 45.0°)."
+        ],
+        "recommended_perimeter_width_mm": 1.8,
+        "size_mm": [
+          103.0,
+          80.0,
+          20.0
+        ],
+        "solid_mass_g": {
+          "PETG": 56.37,
+          "PLA": 55.04
+        },
+        "thin_wall_advisories": [],
+        "thin_wall_errors": [],
+        "thin_walls_flagged": false
+      },
+      "hole_gauge_dependency": {
+        "consumes_fit_gauge_suggestions": true,
+        "note": "Print fit_gauge first; follow_me.fabrication emits non-automatic bolt_d (M4) and motor_screw_d (M3) Customizer suggestions once fit_gauge.json is recorded.",
+        "produces_fit_gauge_suggestions": false,
+        "role": "bench_fixture",
+        "suggested_parameters_from_fit_gauge": [
+          "bolt_d",
+          "motor_screw_d"
+        ]
+      },
+      "is_flight_part": false,
+      "material_card": "PETG, which takes vibration better than PLA",
+      "orientation": "Flat, as modelled: the base on its bottom face and the motor plate on its flat face.",
+      "owner_measurement_pending": true,
+      "part_id": "thrust_stand",
+      "part_role": "bench_motor_and_mount_qualification_jig",
+      "physical_print_authorized": false,
+      "print_card_test": "Before any power, check that the cell and motor bolts fit (print the gauge first). First runs with no prop, at low throttle, with the base clamped and a current-limited supply. Check for cracks after each run.",
+      "purpose": "Hold a straight-bar load cell and one motor on the bench, to measure thrust and thrust per watt (docs/motors-plan.md). A bench tool, not a flight part.",
+      "r2_slicer_reference": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "estimated_grams": 36.16,
+        "estimated_minutes": 176.1,
+        "estimated_seconds": 10564,
+        "estimated_time_label": "2h 56m 4s",
+        "infill_pct": 40,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PETG",
+        "material_basis": "primary material named on print card (PETG, which takes vibration better than PLA)",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "print_only_hours": "2.934444",
+        "setup_hours_assumed": "0.25",
+        "setup_inclusive_bay_hours": "3.184444",
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 4
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "safety_instructions": "A spinning prop cuts. Clamp the base down, keep everyone out of the prop's plane, use a guard, and take the prop off for every test that does not need it. Never leave it running.",
+      "sequence_order": 3,
+      "supports": "None",
+      "target_measurement_path": "fabrication/measurements/thrust_stand.json",
+      "title": "Thrust-stand jig"
+    },
+    {
+      "blank_measurement_template": {
+        "disclaimer": "Blank owner measurement template for tag_enclosure (R3 Printed / R4 Tested). Fill in after printing and weighing/timing a physical part, save as fabrication/measurements/tag_enclosure.json, and run `PYTHONPATH=src python3 -m follow_me.fabrication report`. Never include personal names, email addresses, or phone numbers (roles only). R5 (Released) cannot be set by this file or any tool.",
+        "hole_gauge_results": {
+          "M2": null,
+          "M2.5": null,
+          "M3": null,
+          "M4": null
+        },
+        "notes": "",
+        "part_id": "tag_enclosure",
+        "printed": {
+          "date": "YYYY-MM-DD",
+          "infill_pct": 20,
+          "layer_mm": 0.2,
+          "material": "PLA",
+          "measured_grams": null,
+          "measured_minutes": null,
+          "nozzle_mm": 0.4,
+          "parameter_overrides": {},
+          "printer": "",
+          "walls": 3
+        },
+        "recorded_by_role": "owner",
+        "schema": "follow-me-drone-agent/print-measurement/1",
+        "test": {
+          "completed": false,
+          "date": null,
+          "notes": "",
+          "passed": null
+        }
+      },
+      "card_status": "unprinted",
+      "catalog_discrepancy": {
+        "catalog_estimate_kept": true,
+        "catalog_grams": 25.0,
+        "catalog_item": "tag_enclosure_printed",
+        "catalog_material": "PLA",
+        "catalog_name": "Printed tag enclosure, from materials",
+        "delta_grams": -11.67,
+        "delta_pct": -46.7,
+        "flag_reasons": [
+          "Catalog estimate (25 g PLA) exceeds 100% solid STL mass (~14.41 g PLA).",
+          "Slicer estimate (13.33 g PLA) is 46.7% below the parts catalog estimate (25 g PLA)."
+        ],
+        "flagged": true,
+        "policy": "Keep bom/catalog.json estimate alongside slicer estimate until a real printed weight is recorded.",
+        "slicer_grams": 13.33,
+        "slicer_material": "PLA",
+        "solid_max_grams_in_catalog_material": 14.41
+      },
+      "current_readiness_level": "R2",
+      "file": "cad/tag_enclosure.scad",
+      "gate": "Gate 4, the bench, once a tag board exists",
+      "geometry_and_dfm_checks": {
+        "bed_margin_mm": [
+          169.4,
+          128.8,
+          234.3
+        ],
+        "checked_wall_features": [
+          {
+            "feature": "wall",
+            "source": "cad/tag_enclosure.scad:param",
+            "status": "ok",
+            "thickness_mm": 1.8
+          },
+          {
+            "feature": "floor_t",
+            "source": "cad/tag_enclosure.scad:param",
+            "status": "ok",
+            "thickness_mm": 1.6
+          },
+          {
+            "feature": "lid_t",
+            "source": "cad/tag_enclosure.scad:param",
+            "status": "ok",
+            "thickness_mm": 1.6
+          },
+          {
+            "feature": "lid_lip_thickness",
+            "source": "Lid alignment lip ring (1.2 mm radial width in tag_enclosure.scad)",
+            "status": "advisory_below_card_perimeters",
+            "thickness_mm": 1.2
+          },
+          {
+            "feature": "strap_ear_thickness",
+            "source": "Strap ear thickness (ear_t = 3.5 mm in tag_enclosure.scad)",
+            "status": "ok",
+            "thickness_mm": 3.5
+          }
+        ],
+        "closed_manifold": true,
+        "fits_bed": true,
+        "max_overhang_angle_deg": 90.0,
+        "min_wall_mm": 0.8,
+        "overhang_area_mm2": 17.1,
+        "overhang_flagged": true,
+        "overhang_triangles": 2,
+        "r1_flags": [
+          "Unsupported overhang area 17.1 mm² (2 triangles, max 90.0° from vertical, threshold 45.0°).",
+          "lid_lip_thickness (1.2 mm) is below 3 walls x 0.45 mm (1.35 mm); prints with fewer perimeters"
+        ],
+        "recommended_perimeter_width_mm": 1.35,
+        "size_mm": [
+          50.6,
+          91.2,
+          15.7
+        ],
+        "solid_mass_g": {
+          "PETG": 14.75,
+          "PLA": 14.41
+        },
+        "thin_wall_advisories": [
+          "lid_lip_thickness (1.2 mm) is below 3 walls x 0.45 mm (1.35 mm); prints with fewer perimeters"
+        ],
+        "thin_wall_errors": [],
+        "thin_walls_flagged": true
+      },
+      "hole_gauge_dependency": {
+        "consumes_fit_gauge_suggestions": true,
+        "note": "Print fit_gauge first; follow_me.fabrication emits non-automatic fit (M3 clearance) and M2 screw_pilot suggestions once fit_gauge.json is recorded.",
+        "produces_fit_gauge_suggestions": false,
+        "role": "companion_enclosure_fixture",
+        "suggested_parameters_from_fit_gauge": [
+          "fit",
+          "screw_pilot"
+        ]
+      },
+      "is_flight_part": false,
+      "material_card": "PLA indoors, PETG outdoors (PLA softens in a hot car or a warm pocket)",
+      "orientation": "As modelled: the base on its floor and the lid on its flat face, so neither needs supports.",
+      "owner_measurement_pending": true,
+      "part_id": "tag_enclosure",
+      "part_role": "rider_companion_tag_enclosure_and_mount",
+      "physical_print_authorized": false,
+      "print_card_test": "Check that the board fits and that the lid pushes on with its notch over the USB slot. With the battery in, charge it and check that the case and the cell stay cool. Check for sharp edges.",
+      "purpose": "Protect the tag board and its battery on the rider. The board is not drawn yet, so its size here is a placeholder to set from the real board.",
+      "r2_slicer_reference": {
+        "assumed_profile_id": "generic-fdm-220-0.4mm",
+        "estimated_grams": 13.33,
+        "estimated_minutes": 79.9,
+        "estimated_seconds": 4793,
+        "estimated_time_label": "1h 19m 53s",
+        "infill_pct": 20,
+        "kind": "slicer_estimate",
+        "layer_mm": 0.2,
+        "material": "PLA",
+        "material_basis": "primary material named on print card (PLA indoors, PETG outdoors (PLA softens in a hot car or a warm pocket))",
+        "measured": false,
+        "nozzle_mm": 0.4,
+        "print_only_hours": "1.331389",
+        "setup_hours_assumed": "0.25",
+        "setup_inclusive_bay_hours": "1.581389",
+        "slicer_version": "2.7.2",
+        "supports_enabled": false,
+        "walls": 3
+      },
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "safety_instructions": "Never charge a cell without protection, and never charge one unattended (docs/pcb-plan.md). Keep the lid plastic over the GNSS antenna.",
+      "sequence_order": 4,
+      "supports": "None",
+      "target_measurement_path": "fabrication/measurements/tag_enclosure.json",
+      "title": "Case for the rider's tag"
+    }
+  ],
+  "zone_id": "drone-ops"
+}

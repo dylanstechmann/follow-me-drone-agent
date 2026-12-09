@@ -177,9 +177,9 @@ Working loop: plan (write it here), do it (code plus tests), commit and push, re
 
 - The tag board plan is written in [pcb-plan.md](pcb-plan.md). The KiCad project needs a tool that is not installed here. The enclosure was done in iteration 19 with OpenSCAD's WebAssembly build.
 
-## Iteration 15: range-only sources, such as BLE RSSI (planned)
+## Iteration 15: range-only sources, such as BLE RSSI (done offline in Wave A, 2026-12-08; BLE/ToF hardware unmeasured)
 
-- A BLE or RSSI reading gives range but no bearing, so it cannot be a fused position vote. Plan: `range_only.py` with a log-distance path-loss model, used as a consistency check on the fused estimate, with tests.
+- A BLE or RSSI reading gives range but no bearing, so it cannot be a fused position vote. Implemented offline in `src/follow_me/range_only.py` during Wave A (2026-12-08) with a log-distance path-loss model (`companion_ble`), short-range ToF (`tof`), consistency checks that inflate fused uncertainty without pulling bearing, opt-in council/replay/sim integration, and tests in `tests/test_range_only.py`. Real BLE/ToF range measurements remain uncollected.
 
 ## Iterations 16 to 19 plan (2026-10-26)
 
@@ -973,3 +973,103 @@ resolving any BG gate or claiming survey acceptance.
   manifest, and the three existing fixture digests are unchanged. The 8 new
   focused tests brought the full Python suite to 511 passed; the JavaScript
   suite passed 35. This work was agent-run.
+
+## 2026-12-01 fabrication-001 readiness checker, pinned slicer/Blender tooling, and parts page upgrades
+
+- Plan: implement the approved `fabrication-001` wave (Steps 1–3) on local branch
+  `agy/fabrication-001` (nothing pushed): pin PrusaSlicer and Blender tooling
+  (`fabrication/tools.lock.json`, `tools/install_fab_tools.sh`, opt-in
+  `WITH_FAB_TOOLS` in `.agent-containers/image/Dockerfile`, CI workflow updates),
+  add a pure-stdlib `follow_me.fabrication` R0–R5 readiness checker with generic
+  assumed printer profile, blank measurement template, non-automatic hole-gauge
+  suggestions, and catalog discrepancy flags, upgrade `site/parts.html` with
+  readiness badges, assumed printer-bed outline, live overhang shading, and a
+  local-only "Record a print" form, and add build-time headless Blender turntable
+  PNGs and GLB exports.
+- Toolchain pinning: installed and verified Ubuntu 24.04 apt packages
+  `prusa-slicer=2.7.2+dfsg-1build2`, `blender=4.0.2+dfsg-1ubuntu8`, and
+  `python3-numpy=1:1.26.4+ds-6ubuntu1` (needed by Blender's `io_scene_gltf2`
+  under `--no-install-recommends`), locked in `fabrication/tools.lock.json` and
+  `tools/install_fab_tools.sh`, and wired into `.github/workflows/site.yml`.
+- Readiness checker (`src/follow_me/fabrication.py`, stdlib only): generated and
+  byte-pinned `fabrication/readiness.json` (`17,884` bytes, SHA-256
+  `a2236f6a29098979b5ff26821ad4c0e4786116e09ecec57a19e41122d44460de`). All four
+  parts reach `R2` (`Slicer estimate`) under the labelled assumed generic profile
+  (`220 × 220 × 250 mm`, `0.4 mm` nozzle, PLA/PETG); `R3`/`R4` require owner
+  measurement files in `fabrication/measurements/` (currently empty because
+  nothing has been printed) and `R5` is strictly manual owner release only.
+  Real findings flagged: `thrust_stand` (`36.16 g PETG`, `176.1 min` vs kept
+  `80 g PLA` catalog estimate, `60.07 mm²` counterbore overhangs) and
+  `tag_enclosure` (`13.33 g PLA`, `79.9 min` vs kept `25 g PLA` catalog estimate,
+  `17.1 mm²` USB bridge overhang, `1.2 mm` lid-lip perimeter advisory).
+- Browser UI and headless Blender previews: added `site/assets/parts-readiness.js`,
+  live `analyzeMesh` overhang/bed-fit checks in `site/assets/stl.js`, 3D printer
+  bed outline and red overhang vertex shading in `site/assets/parts.js`,
+  accessible post-interaction validation on the local-only Record a Print form,
+  and `tools/render_blender_previews.py` (`--render-previews` in
+  `follow_me.website`, build-time only, not committed).
+- Verification: `cad/parts.json`, `bom/catalog.json`, `settlement-001`, and
+  `settlement-002` byte pins remain untouched. Full Python suite `545 passed`,
+  JavaScript suite `37 passed`, `docs_sync --check` clean, `.agent-containers`
+  `18 passed`, and offline headless Chromium regressions
+  (`tests/browser/parts-readiness.cjs` and `tests/browser/replay-forget.cjs`)
+  passed with zero errors or external requests. This work was agent-run; no part
+  has been printed, tested, or reviewed by the owner.
+
+## 2026-12-01 to 2026-12-02 settlement-003 through settlement-007 synthetic operations & R3 dry-run waves (recorded backfill)
+
+- `settlement-003` (`b95d4b0`, 2026-12-01): vendored `settlement_operations.py` and added `settlement_ops.py` emitting and verifying synthetic 9-site `operations-contribution/1` (`drone-ops` weekly `R0` capabilities/tasks). See [settlement-003.md](settlement-003.md).
+- `settlement-004` (`58e6c1b`, 2026-12-01): vendored `settlement_004_contract.py` and added `settlement_004.py` emitting `spares-fab-coupling.json` and `operations-contribution/2` linking unprinted spares fabrication (`WO-DRN-001`) and rural-Florida midday solar charging. See [settlement-004.md](settlement-004.md).
+- `settlement-005` (`5bf9cc7`, 2026-12-02): vendored `settlement_005_contract.py` and added `settlement_005.py` emitting `spares-fab-coupling-v2.json`, blank non-authorizing R3 calibration intake worksheets (`r3-calibration-worksheets.json`), and `operations-contribution/3`. See [settlement-005.md](settlement-005.md).
+- `settlement-006` (`46012f3`, 2026-12-02): added `r3_tolerance_analyzer.py`, vendored `settlement_006_contract.py`, and added `settlement_006.py` emitting R3 benchtop pass-fail tolerance envelopes, offline candidate measurement validation (blocking PII and `R5` claims), solid-STL mass/DFM proofs, and Florida Day-2 convective storm charging/scouting coupling (`operations-contribution/4`). See [settlement-006.md](settlement-006.md).
+- `settlement-007` (`394f43e`, 2026-12-02): added `r3_spc_batch_harness.py`, vendored `settlement_007_contract.py`, and added `settlement_007.py` emitting `r3-spc-batch-and-lip-trade.json` (`48` seeded SPC batches / `720` samples across `N in {5, 10, 30}`, `180/180` adversarial fail-closed rejections, and 15-row `tag_enclosure` lip-thickness × extrusion-width trade table) and `operations-contribution/5`. All four OpenSCAD parts remained `status: "unprinted"`, `r5_released=false`, `physical_flight_ready=false`, and `BG-001..015` remained `UNRESOLVED` (agent-run; no owner review recorded; baseline verified `581` pytest, `37` node tests). See [settlement-007.md](settlement-007.md).
+
+## 2026-12-08 Wave A plan (`agy/autonomy-prep-001`): fusion/replay hardening, Iteration 15 range-only consistency, opt-in Kalman follow & pre-SITL safety supervisor, and R3 SPC site panel + docs sync
+
+- Scope: isolated single-repo wave on local branch `agy/autonomy-prep-001` off `agy/settlement-007` (`394f43e`), leaving `main`, `agy/settlement-007`, and all pinned files/hashes (`docs/survey-replay.md`, `src/follow_me/fleet_survey.py`, `examples/bunker-corridor-gap-survey.gpx`, `examples/farm-screenhouse-yard-survey.gpx`, `examples/settlement-007/r3-spc-batch-and-lip-trade.json`, `cad/parts.json`, `fabrication/readiness.json`, and all 6 survey fixture `trace_sha256` hashes) byte-identical. No commit, tag, push, network deploy, or hardware/flight action.
+- **Component A0 (Core Fusion & Replay Hardening):**
+  - Validate finite coordinates and finite positive variance in `fusion.Estimate.__post_init__`, plus finite non-negative `reliability` and `age_s` in `fusion.Reading.__post_init__`.
+  - Align `replay.main` default text and `--json` branches with `--outages` (catching `(KeyError, OverflowError, TypeError, ValueError)` and exiting with code `2` and a clean stderr message instead of tracebacks), validate finite tick times, and serialize `--json` with `allow_nan=False`.
+  - Add regression tests in `tests/test_fusion.py` and `tests/test_replay.py`.
+- **Component A1 (Iteration 15 — Range-Only Consistency Source):**
+  - Add pure-stdlib `src/follow_me/range_only.py` (`RangeReading`, log-distance path-loss `rssi_to_range`, short-range `tof_range`, `RangeCheckResult`, `check_range_consistency`) reusing existing `BASE_RELIABILITY` keys (`"companion_ble"`, `"tof"`) without adding new keys to `BASE_RELIABILITY`.
+  - Integrate opt-in `range_readings` into `Council.tick` (inflating fused uncertainty rather than pulling 2D bearing when range-inconsistent), emit `"range_check"` in `replay.trace_tick` only when present, add `"range_only"` to `website.PY_MODULES`, and add opt-in closed-loop range-sensor simulation support in `sim.py`.
+  - Add `tests/test_range_only.py` covering path-loss monotonicity, variance propagation, ToF max-range cutoff, divergence inflation, attention weighting, closed-loop overconfident-GNSS holdback, and default-trace byte-identity.
+- **Component A2 (Opt-In Kalman Filtered Tracking & Pre-SITL Safety Supervisor):**
+  - Add read-only `RiderTracker.predicted_estimate(now, pose) -> Estimate | None` in `src/follow_me/motion.py` without changing `step()`.
+  - Add opt-in `follow_filtered: bool = False` and `close_approach_camera_gate_m: float | None = None` on `Council.__init__`, preserving all default behaviors and `trace_settings()` keys.
+  - Add opt-in synthetic bystander/false-positive injection to `sim.Camera` (default disabled, preserving existing RNG streams and explicitly documenting bystander privacy boundaries per `AGENTS.md`).
+  - Add pure-stdlib standalone pre-SITL `src/follow_me/safety_supervisor.py` (`AutopilotAdapter` `Protocol`, `SafetyEnvelope`, `SafeCommand`, `SafetySupervisor` with geofence radius/polygon, altitude floor/ceiling, and latching manual-kill override, plus isolated 3D climb + constant/gust wind kinematic verification harness). Clearly label everything synthetic / pre-SITL and not flight-ready.
+  - Add `tests/test_safety_supervisor.py` and extend `tests/test_motion.py`.
+- **Component A3 (Website R3 SPC / Lip-Trade Panel & Docs Sync):**
+  - Export compact read-only `data/spc_summary.json` from `examples/settlement-007/r3-spc-batch-and-lip-trade.json` in `follow_me.website` and render a read-only "Synthetic R3 SPC & Lip Trade (Unprinted Dry-Run)" section on `site/parts.html` while keeping the 4 interactive part tabs (`tabs.length == 4`) intact.
+  - Sync `docs/project-context.md` (Section 4 module table and Section 12 doc map), `docs/progress.md`, `docs/history.md`, and `docs/FRONTIER_VS_ESTABLISHED.md`. Never edit `docs/survey-replay.md`.
+- **Verification:** run `.venv/bin/python -B -m pytest -p no:cacheprovider -q`, `node --test "tests/js/*.test.mjs"`, `docs_sync --check`, `settlement_007 check`, offline website build `--vendor --render-parts --render-previews`, headless Chromium regressions (`parts-readiness.cjs`, `replay-forget.cjs`), and pin SHA-256 verification.
+
+## 2026-12-08 Wave A result (`agy/autonomy-prep-001`, agent-run)
+
+- **Component A0 (Fusion & Replay Hardening):**
+  - `fusion.Estimate.__post_init__` now enforces finite coordinates and finite positive variance (preventing `ZeroDivisionError` on `variance=0` and `math.sqrt` crashes on negative variance), `fusion.Reading.__post_init__` enforces finite non-negative `reliability` and `age_s`, `fuse_report` rejects invalid `gate` values, and `_inside_gate`/`_combine`/`_age` guard extreme finite magnitudes against intermediate overflow without altering normal-range arithmetic.
+  - `replay.main` now handles `(KeyError, OverflowError, TypeError, ValueError)` cleanly across text, `--json`, and `--outages` modes (exit code `2`, clean stderr message, no traceback), rejects raw non-finite JSON constants and overflowing float literals (`parse_float`), aligns `trace()` root validation with `replay()`/`outage_report()`, and passes `allow_nan=False` to `json.dumps` in `--json` mode. Valid logs stay byte-identical.
+- **Component A1 (Iteration 15 — Range-Only Consistency Source):**
+  - Added pure-stdlib `src/follow_me/range_only.py` (`RangeReading`, `rssi_to_range`, `tof_range`, `RangeCheckResult`, `check_range_consistency`) reusing existing `BASE_RELIABILITY` keys (`"companion_ble": 0.5`, `"tof": 0.8`) unchanged, with normalized consensus weights and overflow-safe variance scaling capped at `MAX_VARIANCE_SCALE`.
+  - Wired opt-in `range_readings` into `Council.tick` (inflating fused variance with finite overflow cap to widen the safety margin and allow `Mode.DEGRADED` without pulling 2D bearing), conditional `"range_check"` trace emission in `replay.trace_tick`, opt-in `RangeSensor` and `gnss_bias_en` in `sim.py`, and `"range_only"` in `website.PY_MODULES`.
+  - Closed-loop simulation finding: on an overconfident `+8 m` biased standing GNSS fix (`accuracy=1.0 m`), unchecked following closed to `0.07 m` (`0.25 m` late median), whereas BLE+ToF range consistency held back (`2.72 m` min, `4.12 m` late median, oscillating near the stateless 4 m ToF cutoff); on a `+15 m` bias, BLE-only held back `> 3.5 m`.
+- **Component A2 (Opt-In Kalman Filtered Tracking & Pre-SITL Safety Supervisor):**
+  - Added read-only `RiderTracker.predicted_estimate(now, pose)` in `src/follow_me/motion.py` without changing `step()`.
+  - Added opt-in `follow_filtered: bool = False` and `close_approach_camera_gate_m: float | None = None` on `Council.__init__` (defaults preserve all existing behavior and `trace_settings()` keys). Verified `follow_filtered=True` reduces path jitter on noisy standing GNSS, recovers cleanly on sudden stops and U-turns, and cannot bypass `close_approach_camera_gate_m` when raw `fused.range` is inside the gate (`min(control_est.range, fused.range)`).
+  - Added opt-in synthetic bystander/false-positive camera injection (`false_positive_rate=0.0` default) to `sim.Camera` with explicit bystander privacy boundaries per `AGENTS.md`; verified fusion outlier rejection against agreeing companion fixes.
+  - Added standalone pure-stdlib `src/follow_me/safety_supervisor.py` (`SYNTHETIC_PRE_SITL=True`, `FLIGHT_READY=False`, `AutopilotAdapter` `Protocol`, `SafetyEnvelope` enforcing simple non-self-intersecting polygons, `SafeCommand`, `SafetySupervisor` with exact concave-safe `segment_in_polygon`, optional step-aware proportional clamping on radius/polygon/altitude bounds, and latching manual-kill override requiring explicit disarm confirmation, plus isolated 3D climb + constant/gust wind kinematic verification harness).
+- **Component A3 (Website R3 SPC Panel & Docs Sync):**
+  - `follow_me.website` now exports compact read-only `data/spc_summary.json` summarizing `examples/settlement-007/r3-spc-batch-and-lip-trade.json` (`48` seeded batches / `720` samples, `180/180` adversarial rejections, 15-row `tag_enclosure` lip trade) with all unprinted/fail-closed flags preserved.
+  - `site/parts.html`, `site/assets/parts.js`, and `site/assets/style.css` render a read-only "Synthetic R3 SPC & Lip Trade (Unprinted Dry-Run)" section using responsive sticky-header tables (including pinned top-left corner headers for mobile horizontal scroll) without altering the 4 interactive part tabs (`tabs.length == 4`). Extended `tests/browser/parts-readiness.cjs` to check the new panel, 390 px mobile sticky-header alignment and zero-overflow, and dark-theme rendering.
+  - Synced `docs/project-context.md` (all 40 `src/follow_me/` modules covered in Section 4), `docs/progress.md`, `docs/history.md`, and `docs/FRONTIER_VS_ESTABLISHED.md`. `docs/survey-replay.md` was left untouched.
+- **Verification (agent-run, offline):**
+  - `.venv/bin/python -B -m pytest -p no:cacheprovider -q`: **713 passed** (up from 581 baseline).
+  - `node --test "tests/js/*.test.mjs"`: **37 passed, 0 failed**.
+  - `PYTHONPATH=src .venv/bin/python -B -m follow_me.docs_sync --check`: passed.
+  - `PYTHONPATH=src .venv/bin/python -B -m follow_me.settlement_007 check`: passed (`r3-spc-batch-and-lip-trade.json` SHA-256 unchanged `7e3c5911...`).
+  - `PYTHONPATH=src .venv/bin/python -B -m follow_me.website --vendor --render-parts --render-previews`: built `99` files into `_site` offline from cached vendor archives with all 4 STLs, GLBs, and Blender previews.
+  - Offline headless Chromium (`parts-readiness.cjs` in light & dark themes at 1280 px & 390 px + `replay-forget.cjs` with real vendored Pyodide loading `range_only.py`): both passed with zero page/console errors, zero unexpected requests, aligned sticky headers, and zero horizontal overflow.
+  - All pinned file SHA-256 digests (`docs/survey-replay.md`, `src/follow_me/fleet_survey.py`, `examples/bunker-corridor-gap-survey.gpx`, `examples/farm-screenhouse-yard-survey.gpx`, `examples/settlement-007/r3-spc-batch-and-lip-trade.json`, `cad/parts.json`, `fabrication/readiness.json`, and all 6 survey fixture `trace_sha256` hashes) remain byte-identical.
+  - Strictly synthetic offline software work only: nothing has flown, no hardware/part has been printed or tested, no PX4/ArduPilot SITL or field test has run, `origin/main` remains untouched (no live Pages deployment), and no owner review is recorded.

@@ -1,0 +1,1099 @@
+{
+  "all_cad_parts_unprinted": true,
+  "assumed_printer_profile": {
+    "assumed": true,
+    "bed_mm": [
+      220,
+      220,
+      250
+    ],
+    "extrusion_width_mm": "0.45",
+    "min_wall_mm": "0.8",
+    "name": "Generic desktop FDM printer (assumed)",
+    "nozzle_mm": "0.4",
+    "overhang_threshold_deg": "45",
+    "profile_id": "generic-fdm-220-0.4mm"
+  },
+  "cad_max_automated_readiness": "R2",
+  "disclaimer": "AI-assisted personal hobby and learning R3 benchtop tolerance envelope analysis, offline dry-run measurement validator verification, solid-STL mass/DFM proofs, and Florida wet / Day-2 convective outage (12:00-19:00) charging and post-storm scouting coupling for follow-me-drone-agent (settlement-006, zone: drone-ops). All tolerance envelopes, solid-STL comparisons, lip-clearance options, WO-DRN-001 recurring spares budgets, and storm-mitigation windows are synthetic and illustrative R0/R2 planning analyses only (agent-run; no owner review is recorded). Nothing has flown; all four OpenSCAD parts remain status: unprinted (r3_printed=false, r4_tested=false, r5_released=false, owner_measurement_pending=true; R2 PrusaSlicer estimates only under assumed profile generic-fdm-220-0.4mm), and R5 (Released) can never be set by any tool, agent, or measurement file. BG-001..015 remain UNRESOLVED, sustainability remains not_assessed, physical_flight_ready remains false, habitability_assessed remains false, and no flight, safety, regulatory, fabrication, or hardware readiness is claimed.",
+  "dry_run_validator_verification": {
+    "function": "follow_me.r3_tolerance_analyzer.evaluate_candidate_measurement",
+    "mutates_repository_state": false,
+    "rejects_pii_patterns": [
+      "email_addresses",
+      "phone_numbers",
+      "ssn_patterns",
+      "street_addresses",
+      "non_slug_personal_names_in_recorded_by_role",
+      "host_workspace_paths"
+    ],
+    "rejects_r5_release_claims": true,
+    "self_checks": {
+      "blank_template_rejected": true,
+      "over_solid_thrust_stand_80g_rejected": true,
+      "pii_candidate_rejected": true,
+      "r5_release_claim_rejected": true,
+      "repo_state_remains_unprinted": true,
+      "valid_synthetic_fit_gauge_dry_run_accepted": true
+    }
+  },
+  "florida_weather_and_storm_coupling": {
+    "battery_charging_physics": {
+      "battery_pack_ref": "bom/catalog.json:battery_4s1500",
+      "charger_efficiency": "0.85",
+      "charger_id": "yard-charger-3-drone-dock",
+      "charger_ref": "bom/catalog.json:charger_4s_balance",
+      "dock_power_ceiling_kw": "1",
+      "modeled_flight_hours_per_week": "12",
+      "modeled_packs_per_operating_day": "12",
+      "modeled_packs_per_week": 72,
+      "modeled_recharge_kwh_per_operating_day": "0.250729",
+      "modeled_recharge_kwh_per_week": "1.504376",
+      "operating_days": [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday"
+      ],
+      "operating_days_per_week": 6,
+      "pack_nominal_wh": "22.2",
+      "pack_usable_dod": "0.8",
+      "pack_usable_wh": "17.76",
+      "pad_zone": "dry-yard-drone-pad",
+      "reference_endurance_min_per_pack": "10",
+      "rest_day": "Sunday",
+      "safety_bag_ref": "bom/catalog.json:lipo_bag",
+      "wall_energy_wh_per_pack": "20.894118"
+    },
+    "contract_references": [
+      "rural-florida-agriculture/config/storm-sequence-example.json",
+      "rural-florida-agriculture/config/florida-elevated-humid-storm.json",
+      "rural-florida-agriculture/examples/settlement-003/weekly-operations-calendar.json",
+      "rural-florida-agriculture/examples/settlement-005/compound-microgrid-stress.json"
+    ],
+    "day2_extended_convective_outage": {
+      "mitigated_prestorm_charge_window": {
+        "available_energy_kwh": "0.5",
+        "average_charge_power_kw": "0.501459",
+        "collision_free_with_outage": true,
+        "covers_full_daily_lipo_demand": true,
+        "duration_hours": "0.5",
+        "duration_minutes": 30,
+        "end_hhmm": "12:00",
+        "end_minute": 720,
+        "margin_kwh": "0.249271",
+        "overlap_with_day2_outage_minutes": 0,
+        "required_daily_recharge_kwh": "0.250729",
+        "start_hhmm": "11:30",
+        "start_minute": 690,
+        "utilization_fraction": "0.501459",
+        "utilization_percent": "50.1459",
+        "within_dock_power_ceiling": true
+      },
+      "outage_duration_hours": "7",
+      "outage_duration_minutes": 420,
+      "outage_end_hhmm": "19:00",
+      "outage_end_minute": 1140,
+      "outage_intervals": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18
+      ],
+      "outage_start_hhmm": "12:00",
+      "outage_start_minute": 720,
+      "scenario_label": "storm-day-2",
+      "unmitigated_nominal_charge_collision": {
+        "lost_reserved_energy_kwh": "0.5",
+        "nominal_end_hhmm": "12:30",
+        "nominal_start_hhmm": "11:30",
+        "overlap_end_hhmm": "12:30",
+        "overlap_minutes": 30,
+        "overlap_start_hhmm": "12:00"
+      },
+      "wet_season_interval_11_solar_check": {
+        "actual_lipo_share_of_interval_11_curtailed_pct": "0.9426",
+        "ceiling_0p5kwh_share_of_interval_11_curtailed_pct": "1.8797",
+        "interval_11_curtailed_after_compound_kwh": "17.794613",
+        "interval_11_curtailed_before_compound_kwh": "26.6",
+        "interval_hhmm": "11:00-12:00",
+        "wet_season_daily_curtailed_solar_kwh": "78",
+        "zero_grid_import_and_zero_soc_degradation": true
+      }
+    },
+    "nominal_wet_and_baseline_day": {
+      "base_storm_outage_end_hhmm": "19:00",
+      "base_storm_outage_start_hhmm": "15:00",
+      "charge_available_kwh": "1",
+      "charge_end_hhmm": "12:30",
+      "charge_margin_kwh": "0.749271",
+      "charge_overlap_with_base_outage_minutes": 0,
+      "charge_start_hhmm": "11:30",
+      "charge_utilization_percent": "25.0729"
+    },
+    "physical_flight_ready": false,
+    "post_storm_scouting_coupling": {
+      "day2_afternoon_flights_grounded": true,
+      "day2_morning_buffer_before_outage_minutes": 120,
+      "day2_morning_scouting_overlap_minutes": 0,
+      "day2_morning_scouting_window_hhmm": "06:00-10:00",
+      "deferred_post_storm_recovery_day": "storm-day-3",
+      "deferred_recovery_overlap_with_day3_outage_minutes": 0,
+      "deferred_recovery_window_hhmm": "06:00-10:00",
+      "modeled_post_storm_damage_scout_duration_minutes_range": [
+        30,
+        60
+      ],
+      "modeled_post_storm_damage_scout_energy_kwh_range": [
+        "0.062682",
+        "0.125365"
+      ],
+      "modeled_post_storm_damage_scout_packs_range": [
+        3,
+        6
+      ],
+      "prestorm_charge_covers_full_recovery_scout": true,
+      "safety_note": "All flights remain strictly grounded during Florida convective storm windows (12:00-19:00 on storm-day-2; 15:00-19:00 on storm-day-1/3). Post-storm parcel, screenhouse, and drainage scouting is deferred to the next morning calm window (storm-day-3 06:00-10:00) using packs charged inside the 11:30-12:00 pre-storm window (0.5 kWh >= 0.250729 kWh). Synthetic planning model only: physical_flight_ready=false, nothing has flown."
+    },
+    "site_id": "earth-surface-rural-florida"
+  },
+  "generated_by": "PYTHONPATH=src python3 -B -m follow_me.r3_tolerance_analyzer emit --out examples/settlement-006/r3-tolerance-and-weather-analysis.json",
+  "habitability_assessed": false,
+  "hardware_readiness": "R0",
+  "measured_hardware_mass_or_time": false,
+  "nothing_has_flown": true,
+  "owner_measurement_pending": true,
+  "part_tolerance_envelopes": [
+    {
+      "card_status": "unprinted",
+      "current_readiness_level": "R2",
+      "dimensional_tolerance_mm": {
+        "bed_mm": [
+          220,
+          220,
+          250
+        ],
+        "fits_bed": true,
+        "nominal_size_mm": [
+          "80",
+          "40",
+          "4"
+        ],
+        "x_pass_range_mm": [
+          "79.7",
+          "80.3"
+        ],
+        "xy_tolerance_plus_minus_mm": "0.3",
+        "y_pass_range_mm": [
+          "39.7",
+          "40.3"
+        ],
+        "z_pass_range_mm": [
+          "3.8",
+          "4.2"
+        ],
+        "z_tolerance_plus_minus_mm": "0.2"
+      },
+      "file": "cad/flex_test_bars.scad",
+      "gate": "Before any printed part is trusted",
+      "geometry_ref": {
+        "closed_manifold": true,
+        "overhang_area_mm2": "0",
+        "overhang_flagged": false,
+        "r1_flags": [],
+        "stl_sha256": "c9cbdb95c0eeb719cfd6abc4756fd218c79b6f83fd01156ef194bd992463bacf",
+        "thin_walls_flagged": false,
+        "triangles": 132,
+        "volume_cm3": "9.588"
+      },
+      "is_flight_part": false,
+      "mass_tolerance_grams": {
+        "assumed_material": "PLA",
+        "capped_by_solid_stl_mass": false,
+        "hard_physical_ceiling_solid_stl_grams": "11.88912",
+        "hard_sanity_floor_grams": "3.735",
+        "nominal_pass_max_grams": "8.5905",
+        "nominal_pass_min_grams": "6.3495",
+        "r2_slicer_estimated_grams": "7.47",
+        "slicer_plus_15pct_uncapped_grams": "8.5905",
+        "solid_stl_mass_by_material_grams": {
+          "PETG": "12.17676",
+          "PLA": "11.88912"
+        }
+      },
+      "owner_measurement_pending": true,
+      "part_id": "flex_test_bars",
+      "part_role": "material_spool_flexural_qualification",
+      "print_card_test": "Rest each bar on two supports 64 mm apart and press in the middle until it breaks. Record the peak force (a luggage scale works, or the thrust stand's load cell) and how it broke: across the layers, or split between them.",
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "sequence_order": 1,
+      "time_tolerance_minutes": {
+        "hard_sanity_ceiling_minutes": "120",
+        "hard_sanity_floor_minutes": "10",
+        "nominal_pass_max_minutes": "56",
+        "nominal_pass_min_minutes": "30",
+        "r2_slicer_estimated_minutes": "40",
+        "r2_slicer_estimated_seconds": 2402
+      },
+      "title": "Test bars for a break test"
+    },
+    {
+      "card_status": "unprinted",
+      "current_readiness_level": "R2",
+      "dimensional_tolerance_mm": {
+        "bed_mm": [
+          220,
+          220,
+          250
+        ],
+        "fits_bed": true,
+        "nominal_size_mm": [
+          "48",
+          "39",
+          "3"
+        ],
+        "x_pass_range_mm": [
+          "47.75",
+          "48.25"
+        ],
+        "xy_tolerance_plus_minus_mm": "0.25",
+        "y_pass_range_mm": [
+          "38.75",
+          "39.25"
+        ],
+        "z_pass_range_mm": [
+          "2.8",
+          "3.2"
+        ],
+        "z_tolerance_plus_minus_mm": "0.2"
+      },
+      "file": "cad/fit_gauge.scad",
+      "fit_gauge_hole_clearance_map": {
+        "auto_applied": false,
+        "clearances_mm": [
+          "0.1",
+          "0.2",
+          "0.3",
+          "0.4",
+          "0.5"
+        ],
+        "column_count": 5,
+        "hole_matrix_by_screw": {
+          "M2": [
+            {
+              "clearance_mm": "0.1",
+              "column_index": 0,
+              "hole_diameter_mm": "2.1",
+              "nominal_screw_mm": "2"
+            },
+            {
+              "clearance_mm": "0.2",
+              "column_index": 1,
+              "hole_diameter_mm": "2.2",
+              "nominal_screw_mm": "2"
+            },
+            {
+              "clearance_mm": "0.3",
+              "column_index": 2,
+              "hole_diameter_mm": "2.3",
+              "nominal_screw_mm": "2"
+            },
+            {
+              "clearance_mm": "0.4",
+              "column_index": 3,
+              "hole_diameter_mm": "2.4",
+              "nominal_screw_mm": "2"
+            },
+            {
+              "clearance_mm": "0.5",
+              "column_index": 4,
+              "hole_diameter_mm": "2.5",
+              "nominal_screw_mm": "2"
+            }
+          ],
+          "M2.5": [
+            {
+              "clearance_mm": "0.1",
+              "column_index": 0,
+              "hole_diameter_mm": "2.6",
+              "nominal_screw_mm": "2.5"
+            },
+            {
+              "clearance_mm": "0.2",
+              "column_index": 1,
+              "hole_diameter_mm": "2.7",
+              "nominal_screw_mm": "2.5"
+            },
+            {
+              "clearance_mm": "0.3",
+              "column_index": 2,
+              "hole_diameter_mm": "2.8",
+              "nominal_screw_mm": "2.5"
+            },
+            {
+              "clearance_mm": "0.4",
+              "column_index": 3,
+              "hole_diameter_mm": "2.9",
+              "nominal_screw_mm": "2.5"
+            },
+            {
+              "clearance_mm": "0.5",
+              "column_index": 4,
+              "hole_diameter_mm": "3",
+              "nominal_screw_mm": "2.5"
+            }
+          ],
+          "M3": [
+            {
+              "clearance_mm": "0.1",
+              "column_index": 0,
+              "hole_diameter_mm": "3.1",
+              "nominal_screw_mm": "3"
+            },
+            {
+              "clearance_mm": "0.2",
+              "column_index": 1,
+              "hole_diameter_mm": "3.2",
+              "nominal_screw_mm": "3"
+            },
+            {
+              "clearance_mm": "0.3",
+              "column_index": 2,
+              "hole_diameter_mm": "3.3",
+              "nominal_screw_mm": "3"
+            },
+            {
+              "clearance_mm": "0.4",
+              "column_index": 3,
+              "hole_diameter_mm": "3.4",
+              "nominal_screw_mm": "3"
+            },
+            {
+              "clearance_mm": "0.5",
+              "column_index": 4,
+              "hole_diameter_mm": "3.5",
+              "nominal_screw_mm": "3"
+            }
+          ],
+          "M4": [
+            {
+              "clearance_mm": "0.1",
+              "column_index": 0,
+              "hole_diameter_mm": "4.1",
+              "nominal_screw_mm": "4"
+            },
+            {
+              "clearance_mm": "0.2",
+              "column_index": 1,
+              "hole_diameter_mm": "4.2",
+              "nominal_screw_mm": "4"
+            },
+            {
+              "clearance_mm": "0.3",
+              "column_index": 2,
+              "hole_diameter_mm": "4.3",
+              "nominal_screw_mm": "4"
+            },
+            {
+              "clearance_mm": "0.4",
+              "column_index": 3,
+              "hole_diameter_mm": "4.4",
+              "nominal_screw_mm": "4"
+            },
+            {
+              "clearance_mm": "0.5",
+              "column_index": 4,
+              "hole_diameter_mm": "4.5",
+              "nominal_screw_mm": "4"
+            }
+          ]
+        },
+        "mapped_function": "follow_me.fabrication.suggest_hole_sizes",
+        "screws": [
+          "M2",
+          "M2.5",
+          "M3",
+          "M4"
+        ],
+        "start_clearance_mm": "0.1",
+        "step_clearance_mm": "0.1",
+        "uniform_clearance_sweeps": [
+          {
+            "auto_applied": false,
+            "clearance_mm": "0.1",
+            "column_index": 0,
+            "status": "suggestions_available",
+            "suggestions": [
+              {
+                "auto_applied": false,
+                "current_default_mm": "4.4",
+                "delta_from_default_mm": "-0.3",
+                "parameter": "bolt_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M4",
+                "status": "suggestion_only",
+                "suggested_mm": "4.1"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "3.3",
+                "delta_from_default_mm": "-0.2",
+                "parameter": "motor_screw_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "3.1"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "0.3",
+                "delta_from_default_mm": "-0.2",
+                "parameter": "fit",
+                "parameter_kind": "customizer_slider",
+                "part_id": "tag_enclosure",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "0.1"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "1.7",
+                "delta_from_default_mm": "-0.2",
+                "parameter": "screw_pilot",
+                "parameter_kind": "hidden_scad_variable",
+                "part_id": "tag_enclosure",
+                "source_screw": "M2",
+                "status": "suggestion_only",
+                "suggested_mm": "1.5"
+              }
+            ]
+          },
+          {
+            "auto_applied": false,
+            "clearance_mm": "0.2",
+            "column_index": 1,
+            "status": "suggestions_available",
+            "suggestions": [
+              {
+                "auto_applied": false,
+                "current_default_mm": "4.4",
+                "delta_from_default_mm": "-0.2",
+                "parameter": "bolt_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M4",
+                "status": "suggestion_only",
+                "suggested_mm": "4.2"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "3.3",
+                "delta_from_default_mm": "-0.1",
+                "parameter": "motor_screw_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "3.2"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "0.3",
+                "delta_from_default_mm": "-0.1",
+                "parameter": "fit",
+                "parameter_kind": "customizer_slider",
+                "part_id": "tag_enclosure",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "0.2"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "1.7",
+                "delta_from_default_mm": "-0.1",
+                "parameter": "screw_pilot",
+                "parameter_kind": "hidden_scad_variable",
+                "part_id": "tag_enclosure",
+                "source_screw": "M2",
+                "status": "suggestion_only",
+                "suggested_mm": "1.6"
+              }
+            ]
+          },
+          {
+            "auto_applied": false,
+            "clearance_mm": "0.3",
+            "column_index": 2,
+            "status": "suggestions_available",
+            "suggestions": [
+              {
+                "auto_applied": false,
+                "current_default_mm": "4.4",
+                "delta_from_default_mm": "-0.1",
+                "parameter": "bolt_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M4",
+                "status": "suggestion_only",
+                "suggested_mm": "4.3"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "3.3",
+                "delta_from_default_mm": "0",
+                "parameter": "motor_screw_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "3.3"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "0.3",
+                "delta_from_default_mm": "0",
+                "parameter": "fit",
+                "parameter_kind": "customizer_slider",
+                "part_id": "tag_enclosure",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "0.3"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "1.7",
+                "delta_from_default_mm": "0",
+                "parameter": "screw_pilot",
+                "parameter_kind": "hidden_scad_variable",
+                "part_id": "tag_enclosure",
+                "source_screw": "M2",
+                "status": "suggestion_only",
+                "suggested_mm": "1.7"
+              }
+            ]
+          },
+          {
+            "auto_applied": false,
+            "clearance_mm": "0.4",
+            "column_index": 3,
+            "status": "suggestions_available",
+            "suggestions": [
+              {
+                "auto_applied": false,
+                "current_default_mm": "4.4",
+                "delta_from_default_mm": "0",
+                "parameter": "bolt_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M4",
+                "status": "suggestion_only",
+                "suggested_mm": "4.4"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "3.3",
+                "delta_from_default_mm": "0.1",
+                "parameter": "motor_screw_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "3.4"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "0.3",
+                "delta_from_default_mm": "0.1",
+                "parameter": "fit",
+                "parameter_kind": "customizer_slider",
+                "part_id": "tag_enclosure",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "0.4"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "1.7",
+                "delta_from_default_mm": "0.1",
+                "parameter": "screw_pilot",
+                "parameter_kind": "hidden_scad_variable",
+                "part_id": "tag_enclosure",
+                "source_screw": "M2",
+                "status": "suggestion_only",
+                "suggested_mm": "1.8"
+              }
+            ]
+          },
+          {
+            "auto_applied": false,
+            "clearance_mm": "0.5",
+            "column_index": 4,
+            "status": "suggestions_available",
+            "suggestions": [
+              {
+                "auto_applied": false,
+                "current_default_mm": "4.4",
+                "delta_from_default_mm": "0.1",
+                "parameter": "bolt_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M4",
+                "status": "suggestion_only",
+                "suggested_mm": "4.5"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "3.3",
+                "delta_from_default_mm": "0.2",
+                "parameter": "motor_screw_d",
+                "parameter_kind": "customizer_slider",
+                "part_id": "thrust_stand",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "3.5"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "0.3",
+                "delta_from_default_mm": "0.2",
+                "parameter": "fit",
+                "parameter_kind": "customizer_slider",
+                "part_id": "tag_enclosure",
+                "source_screw": "M3",
+                "status": "suggestion_only",
+                "suggested_mm": "0.5"
+              },
+              {
+                "auto_applied": false,
+                "current_default_mm": "1.7",
+                "delta_from_default_mm": "0.2",
+                "parameter": "screw_pilot",
+                "parameter_kind": "hidden_scad_variable",
+                "part_id": "tag_enclosure",
+                "source_screw": "M2",
+                "status": "suggestion_only",
+                "suggested_mm": "1.9"
+              }
+            ]
+          }
+        ]
+      },
+      "gate": "Before the thrust stand and the tag case",
+      "geometry_ref": {
+        "closed_manifold": true,
+        "overhang_area_mm2": "0",
+        "overhang_flagged": false,
+        "r1_flags": [],
+        "stl_sha256": "c81c511d3ebb17b4563d18b48067d7ec4a03f6a8828685d34c791d7b9e65a8bd",
+        "thin_walls_flagged": false,
+        "triangles": 3468,
+        "volume_cm3": "5.101"
+      },
+      "is_flight_part": false,
+      "mass_tolerance_grams": {
+        "assumed_material": "PLA",
+        "capped_by_solid_stl_mass": false,
+        "hard_physical_ceiling_solid_stl_grams": "6.32524",
+        "hard_sanity_floor_grams": "2.34",
+        "nominal_pass_max_grams": "5.382",
+        "nominal_pass_min_grams": "3.978",
+        "r2_slicer_estimated_grams": "4.68",
+        "slicer_plus_15pct_uncapped_grams": "5.382",
+        "solid_stl_mass_by_material_grams": {
+          "PETG": "6.47827",
+          "PLA": "6.32524"
+        }
+      },
+      "owner_measurement_pending": true,
+      "part_id": "fit_gauge",
+      "part_role": "bench_fastener_clearance_qualification",
+      "print_card_test": "Push each screw into its row. The first column where it slides in without forcing gives the clearance to use. Columns start at the smallest clearance, marked by the notch on the front edge.",
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "sequence_order": 2,
+      "time_tolerance_minutes": {
+        "hard_sanity_ceiling_minutes": "114.6",
+        "hard_sanity_floor_minutes": "9.55",
+        "nominal_pass_max_minutes": "53.48",
+        "nominal_pass_min_minutes": "28.65",
+        "r2_slicer_estimated_minutes": "38.2",
+        "r2_slicer_estimated_seconds": 2292
+      },
+      "title": "Hole-size gauge for M2 to M4 screws"
+    },
+    {
+      "card_status": "unprinted",
+      "current_readiness_level": "R2",
+      "dimensional_tolerance_mm": {
+        "bed_mm": [
+          220,
+          220,
+          250
+        ],
+        "fits_bed": true,
+        "nominal_size_mm": [
+          "103",
+          "80",
+          "20"
+        ],
+        "x_pass_range_mm": [
+          "102.7",
+          "103.3"
+        ],
+        "xy_tolerance_plus_minus_mm": "0.3",
+        "y_pass_range_mm": [
+          "79.7",
+          "80.3"
+        ],
+        "z_pass_range_mm": [
+          "19.8",
+          "20.2"
+        ],
+        "z_tolerance_plus_minus_mm": "0.2"
+      },
+      "file": "cad/thrust_stand.scad",
+      "gate": "Gate 4, the bench",
+      "geometry_ref": {
+        "closed_manifold": true,
+        "overhang_area_mm2": "60.07",
+        "overhang_flagged": true,
+        "r1_flags": [
+          "Unsupported overhang area 60.07 mm² (160 triangles, max 90.0° from vertical, threshold 45.0°)."
+        ],
+        "stl_sha256": "7304828227c37f8365d184caed91302514cde4304d3fbbee269461d108f5bf6e",
+        "thin_walls_flagged": false,
+        "triangles": 2540,
+        "volume_cm3": "44.388"
+      },
+      "is_flight_part": false,
+      "mass_tolerance_grams": {
+        "assumed_material": "PETG",
+        "capped_by_solid_stl_mass": false,
+        "hard_physical_ceiling_solid_stl_grams": "56.37276",
+        "hard_sanity_floor_grams": "18.08",
+        "nominal_pass_max_grams": "41.584",
+        "nominal_pass_min_grams": "30.736",
+        "r2_slicer_estimated_grams": "36.16",
+        "slicer_plus_15pct_uncapped_grams": "41.584",
+        "solid_stl_mass_by_material_grams": {
+          "PETG": "56.37276",
+          "PLA": "55.04112"
+        }
+      },
+      "owner_measurement_pending": true,
+      "part_id": "thrust_stand",
+      "part_role": "bench_motor_and_mount_qualification_jig",
+      "print_card_test": "Before any power, check that the cell and motor bolts fit (print the gauge first). First runs with no prop, at low throttle, with the base clamped and a current-limited supply. Check for cracks after each run.",
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "sequence_order": 3,
+      "time_tolerance_minutes": {
+        "hard_sanity_ceiling_minutes": "528.3",
+        "hard_sanity_floor_minutes": "44.025",
+        "nominal_pass_max_minutes": "246.54",
+        "nominal_pass_min_minutes": "132.075",
+        "r2_slicer_estimated_minutes": "176.1",
+        "r2_slicer_estimated_seconds": 10564
+      },
+      "title": "Thrust-stand jig"
+    },
+    {
+      "card_status": "unprinted",
+      "current_readiness_level": "R2",
+      "dimensional_tolerance_mm": {
+        "bed_mm": [
+          220,
+          220,
+          250
+        ],
+        "fits_bed": true,
+        "nominal_size_mm": [
+          "50.6",
+          "91.2",
+          "15.7"
+        ],
+        "x_pass_range_mm": [
+          "50.35",
+          "50.85"
+        ],
+        "xy_tolerance_plus_minus_mm": "0.25",
+        "y_pass_range_mm": [
+          "90.95",
+          "91.45"
+        ],
+        "z_pass_range_mm": [
+          "15.5",
+          "15.9"
+        ],
+        "z_tolerance_plus_minus_mm": "0.2"
+      },
+      "file": "cad/tag_enclosure.scad",
+      "gate": "Gate 4, the bench, once a tag board exists",
+      "geometry_ref": {
+        "closed_manifold": true,
+        "overhang_area_mm2": "17.1",
+        "overhang_flagged": true,
+        "r1_flags": [
+          "Unsupported overhang area 17.1 mm² (2 triangles, max 90.0° from vertical, threshold 45.0°).",
+          "lid_lip_thickness (1.2 mm) is below 3 walls x 0.45 mm (1.35 mm); prints with fewer perimeters"
+        ],
+        "stl_sha256": "6b4f57f0275de77821f9242389122a079da64b9586a33144435b83424a9ce8e6",
+        "thin_walls_flagged": true,
+        "triangles": 2204,
+        "volume_cm3": "11.618"
+      },
+      "is_flight_part": false,
+      "mass_tolerance_grams": {
+        "assumed_material": "PLA",
+        "capped_by_solid_stl_mass": true,
+        "hard_physical_ceiling_solid_stl_grams": "14.40632",
+        "hard_sanity_floor_grams": "6.665",
+        "nominal_pass_max_grams": "14.40632",
+        "nominal_pass_min_grams": "11.3305",
+        "r2_slicer_estimated_grams": "13.33",
+        "slicer_plus_15pct_uncapped_grams": "15.3295",
+        "solid_stl_mass_by_material_grams": {
+          "PETG": "14.75486",
+          "PLA": "14.40632"
+        }
+      },
+      "owner_measurement_pending": true,
+      "part_id": "tag_enclosure",
+      "part_role": "rider_companion_tag_enclosure_and_mount",
+      "print_card_test": "Check that the board fits and that the lid pushes on with its notch over the USB slot. With the battery in, charge it and check that the case and the cell stay cool. Check for sharp edges.",
+      "r3_printed": false,
+      "r4_tested": false,
+      "r5_released": false,
+      "sequence_order": 4,
+      "time_tolerance_minutes": {
+        "hard_sanity_ceiling_minutes": "239.7",
+        "hard_sanity_floor_minutes": "19.975",
+        "nominal_pass_max_minutes": "111.86",
+        "nominal_pass_min_minutes": "59.925",
+        "r2_slicer_estimated_minutes": "79.9",
+        "r2_slicer_estimated_seconds": 4793
+      },
+      "title": "Case for the rider's tag"
+    }
+  ],
+  "physical_flight_ready": false,
+  "physical_operation_authorized": false,
+  "r3_printed": false,
+  "r4_tested": false,
+  "r5_manual_only": true,
+  "r5_released": false,
+  "repo": "follow-me-drone-agent",
+  "resolves_human_gate": false,
+  "scenario_id": "settlement-006",
+  "scenario_sha256": "ede4fbba0218b1fc2a05c4cf329e0730f952c81094161a45395d13ed16e92ff8",
+  "schema": "follow-me-drone-r3-tolerance-and-weather-analysis/1",
+  "solid_stl_proofs": {
+    "tag_enclosure": {
+      "bom_catalog_item": "tag_enclosure_printed",
+      "bom_catalog_material": "PLA",
+      "bom_catalog_print_budget_grams": "25",
+      "bom_catalog_with_waste_grams": "30",
+      "catalog_budget_exceeds_100pct_solid_petg": true,
+      "catalog_budget_exceeds_100pct_solid_pla": true,
+      "catalog_estimate_kept_until_r3_weighing": true,
+      "catalog_excess_over_solid_petg_grams": "10.24514",
+      "catalog_excess_over_solid_petg_pct": "69.4357",
+      "catalog_excess_over_solid_pla_grams": "10.59368",
+      "catalog_excess_over_solid_pla_pct": "73.5349",
+      "closed_manifold": true,
+      "lid_lip_clearance_options": {
+        "above_min_printable_wall": true,
+        "advisory_active": true,
+        "auto_applied": false,
+        "cad_file_modified": false,
+        "card_walls": 3,
+        "current_extrusion_width_mm": "0.45",
+        "current_fit_clearance_mm": "0.3",
+        "current_lip_inner_cavity_mm": [
+          "44",
+          "29"
+        ],
+        "current_lip_outer_span_mm": [
+          "46.4",
+          "31.4"
+        ],
+        "current_lip_radial_width_mm": "1.2",
+        "deficit_below_recommended_mm": "0.15",
+        "min_printable_wall_mm": "0.8",
+        "options": [
+          {
+            "action": "Keep cad/tag_enclosure.scad unchanged at 1.2 mm radial lip width (2 perimeters = 0.90 mm + 0.30 mm gap-fill/Arachne).",
+            "auto_applied": false,
+            "clears_3_perimeter_advisory": false,
+            "lip_inner_cavity_mm": [
+              "44",
+              "29"
+            ],
+            "lip_radial_width_mm": "1.2",
+            "margin_vs_recommended_perimeters_mm": "-0.15",
+            "option_id": "keep_1p2mm_2_perimeters_plus_gap_fill",
+            "perimeter_extrusion_width_mm": "0.45",
+            "recommended_3_perimeter_width_mm": "1.35",
+            "requires_scad_edit": false,
+            "tradeoff": "Zero CAD change and maximum internal cavity (44.0 x 29.0 mm); retains the R1 3-perimeter advisory until lid snap strength is bench-checked at R3."
+          },
+          {
+            "action": "Increase hardcoded lip offset in cad/tag_enclosure.scad from 1.2 mm (2.4 mm span) to 1.35 mm (2.7 mm span) after owner review.",
+            "auto_applied": false,
+            "clears_3_perimeter_advisory": true,
+            "lip_inner_cavity_mm": [
+              "43.7",
+              "28.7"
+            ],
+            "lip_radial_width_mm": "1.35",
+            "margin_vs_recommended_perimeters_mm": "0",
+            "option_id": "widen_lip_to_1p35mm_exact_3_perimeters",
+            "perimeter_extrusion_width_mm": "0.45",
+            "recommended_3_perimeter_width_mm": "1.35",
+            "requires_scad_edit": true,
+            "tradeoff": "Clears the 1.35 mm 3-perimeter advisory exactly while reducing internal lip cavity by 0.3 mm per axis (43.7 x 28.7 mm); outer walls and fit=0.3 mm stay unchanged."
+          },
+          {
+            "action": "Increase hardcoded lip offset in cad/tag_enclosure.scad from 1.2 mm to 1.4 mm (2.8 mm span) for +0.05 mm margin over 1.35 mm.",
+            "auto_applied": false,
+            "clears_3_perimeter_advisory": true,
+            "lip_inner_cavity_mm": [
+              "43.6",
+              "28.6"
+            ],
+            "lip_radial_width_mm": "1.4",
+            "margin_vs_recommended_perimeters_mm": "0.05",
+            "option_id": "widen_lip_to_1p40mm_nominal_margin",
+            "perimeter_extrusion_width_mm": "0.45",
+            "recommended_3_perimeter_width_mm": "1.35",
+            "requires_scad_edit": true,
+            "tradeoff": "Clears the 3-perimeter advisory with +0.05 mm extrusion margin; reduces internal lip cavity by 0.4 mm per axis (43.6 x 28.6 mm)."
+          },
+          {
+            "action": "Keep 1.2 mm CAD lip and configure 0.40 mm perimeter extrusion width (3 x 0.40 = 1.20 mm) once the real lab printer profile is measured.",
+            "auto_applied": false,
+            "clears_3_perimeter_advisory": true,
+            "lip_inner_cavity_mm": [
+              "44",
+              "29"
+            ],
+            "lip_radial_width_mm": "1.2",
+            "margin_vs_recommended_perimeters_mm": "0",
+            "option_id": "slice_0p40mm_extrusion_width_on_real_printer",
+            "perimeter_extrusion_width_mm": "0.4",
+            "recommended_3_perimeter_width_mm": "1.2",
+            "requires_scad_edit": false,
+            "tradeoff": "Zero CAD change and achieves 3 full perimeters (1.20 mm == 1.20 mm), contingent on real lab printer slicer rules."
+          }
+        ],
+        "recommended_3_perimeter_width_mm": "1.35",
+        "scad_source_ref": "cad/tag_enclosure.scad"
+      },
+      "material_mismatch_card_vs_catalog": false,
+      "part_id": "tag_enclosure",
+      "petg_density_g_cm3": "1.27",
+      "pla_density_g_cm3": "1.24",
+      "proof_summary": "Closed-manifold STL volume 11.618 cm^3 gives 100%-solid mass 14.40632 g PLA (1.24 g/cm^3) and 14.75486 g PETG (1.27 g/cm^3); catalog budget 25 g PLA strictly exceeds 100% solid STL mass in both PLA (+10.59368 g) and PETG (+10.24514 g), and R2 slicer estimate is 13.33 g PLA (92.5288% of solid PLA).",
+      "r2_slicer_estimated_grams": "13.33",
+      "r2_slicer_material": "PLA",
+      "r2_slicer_solid_fill_ratio_pct": "92.5288",
+      "r2_slicer_vs_catalog_delta_grams": "-11.67",
+      "r2_slicer_vs_catalog_delta_pct": "-46.68",
+      "solid_stl_mass_petg_grams": "14.75486",
+      "solid_stl_mass_pla_grams": "14.40632",
+      "source_refs": [
+        "cad/tag_enclosure.scad",
+        "fabrication/readiness.json",
+        "fabrication/printer-profile.json",
+        "bom/catalog.json"
+      ],
+      "stl_sha256": "6b4f57f0275de77821f9242389122a079da64b9586a33144435b83424a9ce8e6",
+      "triangles": 2204,
+      "volume_cm3": "11.618"
+    },
+    "thrust_stand": {
+      "bom_catalog_item": "thrust_stand_make",
+      "bom_catalog_material": "PLA",
+      "bom_catalog_print_budget_grams": "80",
+      "bom_catalog_with_waste_grams": "96",
+      "catalog_budget_exceeds_100pct_solid_petg": true,
+      "catalog_budget_exceeds_100pct_solid_pla": true,
+      "catalog_estimate_kept_until_r3_weighing": true,
+      "catalog_excess_over_solid_petg_grams": "23.62724",
+      "catalog_excess_over_solid_petg_pct": "41.9125",
+      "catalog_excess_over_solid_pla_grams": "24.95888",
+      "catalog_excess_over_solid_pla_pct": "45.3459",
+      "closed_manifold": true,
+      "material_mismatch_card_vs_catalog": true,
+      "part_id": "thrust_stand",
+      "petg_density_g_cm3": "1.27",
+      "pla_density_g_cm3": "1.24",
+      "proof_summary": "Closed-manifold STL volume 44.388 cm^3 gives 100%-solid mass 55.04112 g PLA (1.24 g/cm^3) and 56.37276 g PETG (1.27 g/cm^3); catalog budget 80 g PLA strictly exceeds 100% solid STL mass in both PLA (+24.95888 g) and PETG (+23.62724 g), and R2 slicer estimate is 36.16 g PETG (64.1445% of solid PETG).",
+      "r2_slicer_estimated_grams": "36.16",
+      "r2_slicer_material": "PETG",
+      "r2_slicer_solid_fill_ratio_pct": "64.1445",
+      "r2_slicer_vs_catalog_delta_grams": "-43.84",
+      "r2_slicer_vs_catalog_delta_pct": "-54.8",
+      "solid_stl_mass_petg_grams": "56.37276",
+      "solid_stl_mass_pla_grams": "55.04112",
+      "source_refs": [
+        "cad/thrust_stand.scad",
+        "fabrication/readiness.json",
+        "fabrication/printer-profile.json",
+        "bom/catalog.json"
+      ],
+      "stl_sha256": "7304828227c37f8365d184caed91302514cde4304d3fbbee269461d108f5bf6e",
+      "triangles": 2540,
+      "volume_cm3": "44.388"
+    }
+  },
+  "sources": [
+    "examples/settlement-006/scenario.json",
+    "cad/parts.json",
+    "cad/flex_test_bars.scad",
+    "cad/fit_gauge.scad",
+    "cad/thrust_stand.scad",
+    "cad/tag_enclosure.scad",
+    "fabrication/readiness.json",
+    "fabrication/printer-profile.json",
+    "fabrication/measurement-template.json",
+    "bom/catalog.json",
+    "docs/fabrication-readiness.md",
+    "docs/safety.md"
+  ],
+  "sustainability": "not_assessed",
+  "synthetic": true,
+  "wo_drn_001_recurring_spares_summary": {
+    "bom_weekly_bay_hours": "2.40625",
+    "cad_weekly_bay_hours": "0.613368",
+    "combined_weekly_bay_hours_per_site": "3.019618",
+    "combined_weekly_print_only_hours_per_site": "2.769618",
+    "combined_weekly_setup_hours_per_site": "0.25",
+    "double_counting_prevented": true,
+    "fits_within_wo_drn_001": true,
+    "headroom_within_wo_drn_001_hours_per_week": "0.480382",
+    "oce_commissioning_job_id": "DRONE-PRINTABLE-SPARES-KIT",
+    "oce_slot_budget_hours_per_week": "3.5",
+    "oce_slot_category": "drone_airframe_and_mount_spares",
+    "oce_station_id": "BAY-FAB-01",
+    "oce_work_order_id": "WO-DRN-001",
+    "one_time_cad_commissioning_kit_bay_hours": "6.569722",
+    "one_time_cad_commissioning_kit_print_hours": "5.569722",
+    "one_time_cad_commissioning_kit_print_seconds": 20051,
+    "one_time_cad_commissioning_kit_setup_hours": "1",
+    "utilization_fraction": "0.862748",
+    "utilization_percent": "86.2748"
+  },
+  "zone_id": "drone-ops"
+}

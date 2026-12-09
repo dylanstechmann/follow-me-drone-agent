@@ -1,0 +1,33 @@
+{
+  "assumed": true,
+  "assumption_note": "Generic desktop FDM printer placeholder used because exact FAU engineering building and IEEE club printer models (bed size, nozzle, filament rules) have not been recorded yet. Replace or override this profile once real lab printer specs are measured.",
+  "bed_mm": [
+    220,
+    220,
+    250
+  ],
+  "default_layer_mm": 0.2,
+  "disclaimer": "AI-assisted personal hobby and learning configuration. All printer dimensions, speeds, and slicing outputs using this profile are labelled assumptions/estimates until physical prints are weighed and timed.",
+  "extrusion_width_mm": 0.45,
+  "materials": {
+    "PETG": {
+      "bed_temp_c": 80,
+      "density_g_cm3": 1.27,
+      "filament_diameter_mm": 1.75,
+      "nozzle_temp_c": 240
+    },
+    "PLA": {
+      "bed_temp_c": 60,
+      "density_g_cm3": 1.24,
+      "filament_diameter_mm": 1.75,
+      "nozzle_temp_c": 210
+    }
+  },
+  "min_wall_mm": 0.8,
+  "name": "Generic desktop FDM printer (assumed)",
+  "nozzle_mm": 0.4,
+  "overhang_flag_area_mm2": 1.0,
+  "overhang_threshold_deg": 45.0,
+  "profile_id": "generic-fdm-220-0.4mm",
+  "schema": "follow-me-drone-agent/printer-profile/1"
+}

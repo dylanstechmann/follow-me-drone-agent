@@ -143,7 +143,7 @@ CAMERA_FILES = (  # what the camera page needs besides Python
 # checks that they import nothing else from the package.
 PY_MODULES = (
     "__init__", "camera_view", "companion", "context", "controller", "council", "fusion",
-    "geo", "mode", "motion", "recording", "replay", "scenario", "sim", "sources",
+    "geo", "mode", "motion", "range_only", "recording", "replay", "scenario", "sim", "sources",
 )
 
 
@@ -271,23 +271,148 @@ def _catalog_grams(item: bom.Item | None) -> dict | None:
     return None
 
 
+def _load_readiness(root: Path) -> dict | None:
+    path = root / "fabrication" / "readiness.json"
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def spc_summary_data(root: Path = ROOT) -> dict | None:
+    """Compact read-only summary of the committed settlement-007 R3 SPC dry-run and lip trade."""
+    path = root / "examples" / "settlement-007" / "r3-spc-batch-and-lip-trade.json"
+    if not path.is_file():
+        return None
+    raw_bytes = path.read_bytes()
+    raw = json.loads(raw_bytes.decode("utf-8"))
+    spc = raw["spc_batch_harness"]
+    lip = raw["tag_enclosure_lip_trade_table"]
+    base_geom = lip["baseline_geometry"]
+    regime_order = ("nominal_centered", "calibration_drift", "extrusion_jitter", "adversarial")
+    regimes = []
+    for regime_id in regime_order:
+        if regime_id not in spc["regime_summary"]:
+            continue
+        item = spc["regime_summary"][regime_id]
+        regimes.append({
+            "id": regime_id,
+            "batch_count": item["batch_count"],
+            "total_samples_evaluated": item["total_samples_evaluated"],
+            "overall_any_char_oos_count": item["overall_any_char_oos_count"],
+            "overall_any_char_oos_defect_rate_pct": item["overall_any_char_oos_defect_rate_pct"],
+            "overall_validator_accepted_count": item["overall_validator_accepted_count"],
+            "overall_validator_rejected_count": item["overall_validator_rejected_count"],
+            "overall_validator_rejection_rate_pct": item["overall_validator_rejection_rate_pct"],
+            "n30_min_dimensional_cp": item["n30_min_dimensional_cp"],
+            "n30_min_dimensional_cpk": item["n30_min_dimensional_cpk"],
+            "n30_max_min_dimensional_cpk": item["n30_max_min_dimensional_cpk"],
+            "all_samples_fail_closed_flags": item["all_samples_fail_closed_flags"],
+        })
+    lip_rows = [
+        {
+            "lid_lip_thickness_mm": row["lid_lip_thickness_mm"],
+            "extrusion_width_mm": row["extrusion_width_mm"],
+            "full_perimeter_count": row["full_perimeter_count"],
+            "gap_fill_width_mm": row["gap_fill_width_mm"],
+            "clears_3_perimeter_advisory": row["clears_3_perimeter_advisory"],
+            "estimated_pla_mass_delta_grams": row["estimated_pla_mass_delta_grams"],
+            "projected_r2_slicer_pla_mass_grams": row["projected_r2_slicer_pla_mass_grams"],
+            "inner_cavity_mm": list(row["inner_cavity_mm"]),
+            "requires_scad_edit": row["requires_scad_edit"],
+            "projected_r2_within_baseline_solid_ceiling": row["projected_r2_within_baseline_solid_ceiling"],
+        }
+        for row in lip["rows"]
+    ]
+    return {
+        "schema": "follow-me-drone-r3-spc-site-summary/1",
+        "source_schema": raw["schema"],
+        "source_file": "examples/settlement-007/r3-spc-batch-and-lip-trade.json",
+        "source_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "scenario_id": raw["scenario_id"],
+        "synthetic": bool(raw["synthetic"]),
+        "all_cad_parts_unprinted": bool(raw["all_cad_parts_unprinted"]),
+        "r3_printed": bool(raw["r3_printed"]),
+        "r4_tested": bool(raw["r4_tested"]),
+        "r5_released": bool(raw["r5_released"]),
+        "r5_manual_only": bool(raw["r5_manual_only"]),
+        "cad_file_modified": bool(raw["cad_file_modified"]),
+        "owner_measurement_pending": bool(raw["owner_measurement_pending"]),
+        "physical_flight_ready": bool(raw["physical_flight_ready"]),
+        "nothing_has_flown": bool(raw["nothing_has_flown"]),
+        "disclaimer": (
+            "Synthetic unprinted dry-run summary generated from settlement-007 "
+            "(agent-run; no owner review is recorded). All four OpenSCAD parts remain "
+            "unprinted and untested (r3_printed=false, r4_tested=false, r5_released=false, "
+            "cad_file_modified=false); R5 (Released) is owner-manual only and nothing has flown."
+        ),
+        "assumed_printer_profile": raw["assumed_printer_profile"],
+        "spc": {
+            "batch_sizes": list(spc["batch_sizes"]),
+            "evaluated_parts": list(spc["evaluated_parts"]),
+            "adversarial_attack_classes": list(spc["adversarial_attack_classes"]),
+            "summary": spc["summary"],
+            "regimes": regimes,
+        },
+        "lip_trade": {
+            "part_id": lip["part_id"],
+            "scad_source_ref": lip["scad_source_ref"],
+            "auto_applied": bool(lip["auto_applied"]),
+            "cad_file_modified": bool(lip["cad_file_modified"]),
+            "row_count": lip["row_count"],
+            "clearing_row_count": lip["clearing_row_count"],
+            "non_clearing_row_count": lip["non_clearing_row_count"],
+            "current_lid_lip_thickness_mm": base_geom["current_lid_lip_thickness_mm"],
+            "baseline_r2_slicer_pla_grams": base_geom["baseline_r2_slicer_pla_grams"],
+            "baseline_solid_stl_pla_ceiling_grams": base_geom["baseline_solid_stl_pla_ceiling_grams"],
+            "board_dimensions_mm": [base_geom["board_l_mm"], base_geom["board_w_mm"]],
+            "vertical_z_clearance_above_board_mm": base_geom["vertical_z_clearance_above_board_mm"],
+            "board_clearance_note": lip["board_clearance_note"],
+            "min_clearing_by_extrusion_width_mm": lip["min_clearing_option_by_extrusion_width_mm"],
+            "rows": lip_rows,
+        },
+    }
+
+
 def parts_data(root: Path = ROOT, out: Path | None = None) -> dict:
-    """The print cards and parameters, and which STL files and libraries the build has."""
+    """The print cards, readiness metadata, parameters, and rendered STL/GLB/preview files."""
     materials = bom.load_materials(root / "bom" / "materials.json")
     catalog = bom.load_catalog(root / "bom" / "catalog.json", materials)
+    readiness = _load_readiness(root)
+    readiness_by_id = {row["id"]: row for row in readiness.get("parts", [])} if readiness else {}
     rows = []
     for part in parts.load_parts(root / "cad", catalog):
         row = {k: v for k, v in asdict(part).items() if k != "params"}
         row["params"] = [asdict(p) for p in part.params]
         row["scad"] = f"parts/{part.file}"
         row["stl"] = f"parts/{part.id}.stl" if out and (out / "parts" / f"{part.id}.stl").is_file() else None
+        row["glb"] = f"parts/{part.id}.glb" if out and (out / "parts" / f"{part.id}.glb").is_file() else None
+        row["preview_png"] = (
+            f"parts/{part.id}-turntable.png"
+            if out and (out / "parts" / f"{part.id}-turntable.png").is_file()
+            else None
+        )
         row["catalog"] = _catalog_grams(catalog.get(part.catalog_item)) if part.catalog_item else None
+        row["readiness"] = readiness_by_id.get(part.id)
         rows.append(row)
+    readiness_meta = None
+    if readiness is not None:
+        readiness_meta = {
+            "schema": readiness.get("schema"),
+            "disclaimer": readiness.get("disclaimer"),
+            "level_definitions": readiness.get("level_definitions", []),
+            "max_automated_level": readiness.get("max_automated_level"),
+            "r5_manual_only": readiness.get("r5_manual_only", True),
+            "printer_profile": readiness.get("printer_profile"),
+            "hole_suggestions": readiness.get("hole_suggestions"),
+            "summary": readiness.get("summary"),
+        }
     return {
         "parts": rows,
         "density": parts.DENSITY,
         "viewer": bool(out and (out / "assets/vendor/three/three.module.js").is_file()),
         "openscad": bool(out and (out / OPENSCAD_JS).is_file()),
+        "previews": any(bool(row["preview_png"]) for row in rows),
+        "readiness_meta": readiness_meta,
     }
 
 
@@ -398,6 +523,38 @@ def render_parts(out: Path, root: Path = ROOT) -> str:
     return result.stdout
 
 
+def render_previews(out: Path, root: Path = ROOT) -> str:
+    """Render build-time Blender turntable PNG previews and GLB models from out/parts/*.stl."""
+    blender = shutil.which("blender")
+    if blender is None:
+        raise RuntimeError(
+            "rendering previews needs blender on the PATH; install pinned tools with `bash tools/install_fab_tools.sh`"
+        )
+    env = os.environ.copy()
+    # Keep system /usr/bin ahead of user Python shims so distro Blender resolves its matching libpython stdlib.
+    env["PATH"] = f"/usr/bin:/bin:{env.get('PATH', '')}"
+    result = subprocess.run(
+        [
+            blender,
+            "--background",
+            "--python",
+            str(root / "tools" / "render_blender_previews.py"),
+            "--",
+            str(root / "cad"),
+            str(out / "parts"),
+            str(out / "parts"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env=env,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"rendering Blender previews failed:\n{result.stdout}{result.stderr}")
+    json_lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
+    return ("\n".join(json_lines) + "\n") if json_lines else ""
+
+
 def _prepare(out: Path) -> None:
     if out.exists():
         if (out / MARKER).exists():
@@ -417,6 +574,7 @@ def build(
     root: Path = ROOT,
     vendor: bool = False,
     render: bool = False,
+    previews: bool = False,
     cache: Path | None = None,
 ) -> list[str]:
     """Write the site into out and return the files written, relative to out."""
@@ -426,11 +584,17 @@ def build(
     (out / "parts").mkdir(exist_ok=True)
     for source in sorted((root / "cad").glob("*.scad")):
         shutil.copy2(source, out / "parts" / source.name)
-    if vendor:
+    if vendor or render or previews:
         fetch_vendor(out / "assets" / "vendor", cache or default_cache())
-    if render:
+    if render or previews:
         print(render_parts(out, root), end="")
-    _write_json(out / "data" / "parts.json", parts_data(root, out))
+    if previews:
+        print(render_previews(out, root), end="")
+    parts_payload = parts_data(root, out)
+    _write_json(out / "data" / "parts.json", parts_payload)
+    spc_payload = spc_summary_data(root)
+    if spc_payload is not None:
+        _write_json(out / "data" / "spc_summary.json", spc_payload)
     _write_json(out / "data" / "costs.json", costs_data(root))
     _write_json(out / "data" / "replay-example.json", replay_data(root))
     _write_json(out / "data" / "sim-example.json", sim_example_data())
@@ -451,6 +615,7 @@ def build(
         "commit": commit, "built": built, "python": (out / PYODIDE_JS).is_file(),
         "camera": (out / PYODIDE_JS).is_file() and all((out / f).is_file() for f in CAMERA_FILES),
         "scenario3d": (out / "assets/vendor/three/three.module.js").is_file(),
+        "previews": parts_payload["previews"],
     })
 
     index = out / "index.html"
@@ -469,14 +634,18 @@ def build(
 
 def main(argv: list[str]) -> int:
     flags = {a for a in argv[1:] if a.startswith("--")}
-    unknown = flags - {"--vendor", "--render-parts"}
+    unknown = flags - {"--vendor", "--render-parts", "--render-previews"}
     paths = [a for a in argv[1:] if not a.startswith("--")]
     if unknown or len(paths) > 1:
-        print("usage: python -m follow_me.website [OUT_DIR] [--vendor] [--render-parts]", file=sys.stderr)
+        print(
+            "usage: python -m follow_me.website [OUT_DIR] [--vendor] [--render-parts] [--render-previews]",
+            file=sys.stderr,
+        )
         return 2
     out = Path(paths[0]) if paths else ROOT / "_site"
-    render = "--render-parts" in flags
-    files = build(out, vendor="--vendor" in flags or render, render=render)
+    previews = "--render-previews" in flags
+    render = "--render-parts" in flags or previews
+    files = build(out, vendor="--vendor" in flags or render, render=render, previews=previews)
     print(f"built {len(files)} files into {out}")
     return 0
 

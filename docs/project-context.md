@@ -2,7 +2,7 @@
 
 Read [AGENTS.md](../AGENTS.md) first for the rules, then this page. It is written for any coding agent (Claude Code, Codex, Grok, Cline or another) that picks up this repo with no memory of earlier sessions. It tells you what the project is, what exists, what is only a plan, what the owner wants, and what to avoid.
 
-Facts here are a snapshot dated 2026-11-15; price findings retain their own cutoff. Where a number comes from a generated table, the table is the source of truth, not this page.
+Facts here are a snapshot dated 2026-12-08; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
 
 ## 1. What this is
 
@@ -62,24 +62,43 @@ The independent `scenario.py` path is `preset/sandbox config -> deterministic z-
 | Module in `src/follow_me/` | Role | Tests |
 |---|---|---|
 | `controller.py` | Follow controller: a person's box to yaw, forward and climb commands, plus the rider's speed fed forward when it is known. | `test_controller.py` |
-| `fusion.py` | The estimate and reading types, the weighted-median gate, inverse-variance fusion. | `test_fusion.py` |
+| `fusion.py` | The estimate and reading types (with finite/positive variance and non-negative reliability/age validation), the weighted-median gate, inverse-variance fusion. | `test_fusion.py` |
 | `sources.py` | Camera box to body-frame estimate, and the inverse. | `test_fusion.py` |
 | `companion.py` | Rider GNSS fix from the phone or tag to a body-frame estimate. Stale fixes are rejected. | `test_companion.py` |
+| `range_only.py` | Iteration 15 range-only consistency source: BLE RSSI log-distance path-loss model (`companion_ble`) and short-range ToF (`tof`) cross-check that inflates fused variance when range diverges without pulling 2D bearing. Offline model only; hardware unmeasured. | `test_range_only.py` |
 | `context.py` | Attention weights. Weather provider (Open-Meteo, with injected fetch) and a TTL cache. | `test_context.py` |
 | `geo.py`, `places.py` | Geodesy helpers. Place profiles and approach detection. | `test_places.py` |
 | `mode.py` | The mode machine. | `test_mode.py` |
-| `council.py`, `replay.py` | One tick end to end. The replay tool reads JSON logs and writes a trace of each tick (`--json`) for the website or an offline estimate-loss report (`--outages`). | `test_pipeline.py`, `test_replay.py` |
-| `motion.py` | The rider's velocity over the ground: a constant-velocity Kalman filter in a local frame, from the fused estimates and the drone's pose. | `test_motion.py` |
-| `sim.py` | A kinematic follow simulation: a point drone that turns and moves as the council commands, after a rider who moves. Not a flight simulator, and not the SITL gate. | `test_sim.py` |
+| `council.py`, `replay.py` | One tick end to end (with opt-in range-only consistency, opt-in Kalman-filtered tracking, and opt-in close-approach camera gate). The replay tool reads JSON logs with strict finite/schema error handling and writes a trace of each tick (`--json`, `allow_nan=False`) or an offline estimate-loss report (`--outages`). | `test_pipeline.py`, `test_replay.py`, `test_range_only.py` |
+| `motion.py` | The rider's velocity over the ground: a constant-velocity Kalman filter in a local frame, from the fused estimates and the drone's pose, plus read-only `predicted_estimate()` projection back to body frame. | `test_motion.py` |
+| `sim.py` | A kinematic follow simulation: a point drone that turns and moves as the council commands, after a rider who moves, with opt-in BLE/ToF range sensors and opt-in synthetic bystander false-positive camera injection. Not a flight simulator, and not the SITL gate. | `test_sim.py`, `test_range_only.py`, `test_motion.py` |
+| `safety_supervisor.py` | Standalone synthetic pre-SITL safety supervisor, `AutopilotAdapter` `Protocol` contract, geofence radius/polygon + altitude bounds + latching manual-kill filter, and isolated 3D climb + constant/gust wind kinematic harness. Pre-SITL only; never flight-ready and not PX4/ArduPilot SITL. | `test_safety_supervisor.py` |
 | `scenario.py` | Independent deterministic 3D retrieval/follow presets, sandbox settings, mission phases, water/capability checks, separate onboard/external camera poses, events and summaries. Simplified synthetic kinematics, not SITL or a hardware claim. | `test_scenario.py` |
 | `handoff.py` | Offline privacy-reduced synthetic retrieval handoff reports and conversion to the version-1 aerial handoff/evidence consumer schema. Requires an explicit deadline and output path; never infers evidence receipts, prerequisites, delivery, inspection, readiness, or physical grasp. | `test_handoff.py` |
+| `survey_receipt.py` | Deterministic aggregate-only survey receipts (`follow-me-synthetic-survey-receipt/2`), evidence manifests, coverage summaries, and gap-distribution checks over pinned synthetic GPX fixtures without exporting coordinates or paths. | `test_survey_example.py`, `test_survey_multidomain.py`, `test_survey_gap_distribution.py`, `test_survey_gap_distribution_farm.py` |
+| `fleet_survey.py` | Aggregate-only multi-vehicle fleet coverage rollup over the three pinned synthetic survey fixtures (`bunker-corridor`, `bunker-corridor-gap`, `farm-screenhouse-yard`). | `test_fleet_survey.py` |
+| `fabrication.py` | Pure-stdlib R0–R5 printable-part readiness checker, generic assumed printer profile, STL geometry/overhang checks, PrusaSlicer R2 parsing, catalog discrepancy flags, hole-gauge suggestions (never auto-applied), and `fabrication/readiness.json` verifier. | `test_fabrication.py` |
+| `settlement.py` | Privacy-reduced sortie-to-settlement telemetry summary helper (GPX/replay durations, track span, and `bom/catalog.json` 4S 1500 mAh battery-charge estimate) and deterministic `settlement-001` (`settlement-contribution/1`) emitter and checker. Synthetic bookkeeping only. | `test_settlement.py` |
+| `settlement_multisite.py` | Multi-site `settlement-002` (`settlement-contribution/2`) 7-site fleet scaling emitter, unprinted CAD/BOM fabrication-bay parts handoff manifest (`follow-me-drone-agent/parts-fab-handoff/1`), and deterministic checker. Synthetic bookkeeping only. | `test_settlement_multisite.py` |
+| `settlement_operations.py` | Byte-exact vendored `settlement-003` (`operations-contribution/1`) contract schema, helper, and validator module from `habitat-resource-sandbox`. Pure standard-library validation only. | `test_settlement_operations.py` |
+| `settlement_ops.py` | Deterministic `settlement-003` (`operations-contribution/1`) emitter (`emit-settlement-003`) and checker (`check`) for `drone-ops` weekly `R0` capabilities and tasks across atmospheric sites. Synthetic bookkeeping only. | `test_settlement_operations.py` |
+| `settlement_004_contract.py` | Byte-exact vendored `settlement-004` (`operations-contribution/2`) contract schema, helper, and validator module from `habitat-resource-sandbox`. Pure standard-library validation only. | `test_settlement_004.py` |
+| `settlement_004.py` | Deterministic `settlement-004` spares-fabrication and midday solar charging coupling emitter (`emit-spares-coupling`), `operations-contribution/2` emitter (`emit-settlement-004`), and checker (`check`) for `drone-ops` weekly `R0` capabilities and tasks (including recurring `additive_fabrication` airframe/mount spare printing). Synthetic bookkeeping only. | `test_settlement_004.py` |
+| `settlement_005_contract.py` | Byte-exact vendored `settlement-005` (`operations-contribution/3`) contract schema, helper, and validator module from `habitat-resource-sandbox`. Pure standard-library validation only. | `test_settlement_005.py` |
+| `settlement_005.py` | Deterministic `settlement-005` spares-fabrication & solar coupling v2 emitter, blank non-authorizing R3 calibration intake worksheets emitter, `operations-contribution/3` emitter, and checker. Synthetic bookkeeping only. | `test_settlement_005.py` |
+| `r3_tolerance_analyzer.py` | Deterministic R3 benchtop pass-fail tolerance envelopes, offline candidate measurement dry-run validator (rejecting PII and any `R5` claim), solid-STL mass/DFM proofs, and Florida Day-2 convective storm charging/scouting coupling for `settlement-006`. Synthetic dry-run only. | `test_settlement_006.py` |
+| `settlement_006_contract.py` | Byte-exact vendored `settlement-006` (`operations-contribution/4`) contract schema, helper, and validator module from `habitat-resource-sandbox`. Pure standard-library validation only. | `test_settlement_006.py` |
+| `settlement_006.py` | Deterministic `settlement-006` (`operations-contribution/4`) emitter and checker for `drone-ops` weekly `R0` capabilities, tolerance analysis, and storm charging/scouting coupling. Synthetic bookkeeping only. | `test_settlement_006.py` |
+| `r3_spc_batch_harness.py` | Deterministic seeded multi-print R3 SPC batch dry-run harness (`48` batches / `720` samples across `N in {5, 10, 30}`, `180/180` adversarial fail-closed rejections) and 15-row `tag_enclosure` lip-thickness × extrusion-width trade table for `settlement-007`. Synthetic dry-run only; all parts remain unprinted. | `test_settlement_007.py` |
+| `settlement_007_contract.py` | Byte-exact vendored `settlement-007` (`operations-contribution/5`) contract schema, helper, and validator module from `habitat-resource-sandbox`. Pure standard-library validation only. | `test_settlement_007.py` |
+| `settlement_007.py` | Deterministic `settlement-007` (`operations-contribution/5`) emitter and checker verifying `r3-spc-batch-and-lip-trade.json` and `operations-contribution.json` digests. Synthetic bookkeeping only. | `test_settlement_007.py` |
 | `camera_view.py` | One camera box at a time through a council kept between frames, for the website's camera page (run in the browser by Pyodide). | `test_camera_view.py` |
 | `recording.py` | Reads a GPX recording as offsets and seconds from its first fix, dropping coordinates and dates, and runs it through the simulation. Two recordings of the same walk run as phone and tag, with a check of their reported accuracy. Writes no files. | `test_recording.py` |
 | `bom.py` | The cost and supply model: materials, catalog, passes, price dates, minimum orders, and the cost per drone for a number of drones. | `test_bom.py` |
 | `group_order.py` | The group-order plan: lines, quotes, totals, per-member shares. | `test_group_order.py` |
 | `docs_sync.py` | Rewrites generated tables in the docs from the data. | `test_docs_sync.py` |
 | `parts.py` | The printable parts: print cards in `cad/parts.json` and each `.scad` file's adjustable values. | `test_parts.py` |
-| `website.py` | Builds the website from `site/` and data written by the modules above, including six prebuilt scenario traces; fetches its pinned browser libraries and renders the parts on request. | `test_website.py` |
+| `website.py` | Builds the website from `site/` and data written by the modules above, including six prebuilt scenario traces and the read-only `settlement-007` R3 SPC/lip-trade summary (`data/spc_summary.json`); fetches its pinned browser libraries and renders parts/previews on request. | `test_website.py` |
 
 Everything is standard-library Python 3.10 or later, plus pytest. There is no package install step. Every module has tests, and the suite also checks that the generated docs are current and that this page lists every doc.
 
@@ -164,7 +183,7 @@ Read [make-own-ladder.md](make-own-ladder.md) and [supply-side.md](supply-side.m
 3. Read the LICENSE files named above.
 4. Update the group-order plan when the owner reports news.
 5. When a KiCad install exists (the owner's laptop, or KiCad's Docker image in CI), draw the tag board (iteration 14), then set the tag case's board values from it. The case itself exists as `cad/tag_enclosure.scad`.
-6. Then the range-only source (iteration 15), and later person detection and a simulator bridge.
+6. Calibrate the offline range-only consistency source (`range_only.py`, Iteration 15, implemented in Wave A on 2026-12-08) against real BLE/ToF measurements once bench hardware exists, and build a PX4/ArduPilot SITL bridge implementing the pre-SITL `AutopilotAdapter` contract (`safety_supervisor.py`).
 
 **In the lab or the field**, when equipment exists:
 
@@ -189,6 +208,27 @@ PYTHONPATH=src python3 -m follow_me.handoff convert REPORT.json --output HANDOFF
 PYTHONPATH=src python3 -m follow_me.recording ~/walk.gpx  # simulate following a recording; keep it outside the repo
 PYTHONPATH=src python3 -m follow_me.recording ~/android.gpx ~/iphone.gpx  # the same walk on two phones
 PYTHONPATH=src python3 -m follow_me.recording examples/bunker-corridor-survey.gpx  # declared synthetic survey only
+PYTHONPATH=src python3 -B -m follow_me.settlement telemetry  # sortie-to-settlement telemetry summary
+PYTHONPATH=src python3 -B -m follow_me.settlement emit --out examples/settlement-001/contribution.json  # emit settlement-001 contribution
+PYTHONPATH=src python3 -B -m follow_me.settlement check examples/settlement-001/contribution.json  # verify deterministic bytes
+PYTHONPATH=src python3 -B -m follow_me.settlement_multisite parts-handoff --out examples/settlement-002/parts-fab-handoff.json  # emit unprinted parts fabrication handoff
+PYTHONPATH=src python3 -B -m follow_me.settlement_multisite emit --out examples/settlement-002/contribution.json  # emit 7-site settlement-002 contribution
+PYTHONPATH=src python3 -B -m follow_me.settlement_multisite check  # verify settlement-002 deterministic bytes
+PYTHONPATH=src python3 -B -m follow_me.settlement_ops emit-settlement-003 --out examples/settlement-003/operations-contribution.json  # emit settlement-003 operations contribution
+PYTHONPATH=src python3 -B -m follow_me.settlement_ops check  # verify settlement-003 deterministic bytes and pins
+PYTHONPATH=src python3 -B -m follow_me.settlement_004 emit-spares-coupling --out examples/settlement-004/spares-fab-coupling.json  # emit settlement-004 spares-fab & solar charging coupling
+PYTHONPATH=src python3 -B -m follow_me.settlement_004 emit-settlement-004 --out examples/settlement-004/operations-contribution.json  # emit settlement-004 operations contribution
+PYTHONPATH=src python3 -B -m follow_me.settlement_004 check  # verify settlement-004 deterministic bytes and pins
+PYTHONPATH=src python3 -B -m follow_me.settlement_005 emit-spares-coupling-v2 --out examples/settlement-005/spares-fab-coupling-v2.json  # emit settlement-005 spares-fab & solar coupling v2
+PYTHONPATH=src python3 -B -m follow_me.settlement_005 emit-r3-worksheets --out examples/settlement-005/r3-calibration-worksheets.json  # emit blank non-authorizing R3 calibration worksheets
+PYTHONPATH=src python3 -B -m follow_me.settlement_005 emit-settlement-005 --out examples/settlement-005/operations-contribution.json  # emit settlement-005 operations contribution
+PYTHONPATH=src python3 -B -m follow_me.settlement_005 check  # verify settlement-005 deterministic bytes and pins
+PYTHONPATH=src python3 -B -m follow_me.r3_tolerance_analyzer emit --out examples/settlement-006/r3-tolerance-and-weather-analysis.json  # emit settlement-006 R3 tolerance & weather analysis
+PYTHONPATH=src python3 -B -m follow_me.settlement_006 emit-settlement-006 --out examples/settlement-006/operations-contribution.json  # emit settlement-006 operations contribution v4
+PYTHONPATH=src python3 -B -m follow_me.settlement_006 check  # verify settlement-006 deterministic bytes and pins
+PYTHONPATH=src python3 -B -m follow_me.r3_spc_batch_harness emit --out examples/settlement-007/r3-spc-batch-and-lip-trade.json  # emit settlement-007 R3 SPC batch dry-run harness & tag_enclosure lip trade
+PYTHONPATH=src python3 -B -m follow_me.settlement_007 emit-settlement-007 --out examples/settlement-007/operations-contribution.json  # emit settlement-007 operations contribution v5
+PYTHONPATH=src python3 -B -m follow_me.settlement_007 check  # verify settlement-007 deterministic bytes and pins
 node --test "tests/js/*.test.mjs"                     # JavaScript tests (detector, rider and scenario helpers)
 node tools/detect_bench.mjs _site/assets/vendor        # time the person detector (needs a build made with --vendor)
 python3 tools/detector_recall.py prepare _site/recall-check  # then open it in a browser and run analyse: how far the detector sees
@@ -249,11 +289,19 @@ Start here, then follow the question you have.
 - [privacy-and-rules.md](privacy-and-rules.md): privacy, consent and the rules to verify.
 - [survey-replay.md](survey-replay.md): reviewing a synthetic site-survey track offline under the privacy rules.
 - [fleet-survey.md](fleet-survey.md): aggregate-only multi-vehicle fleet coverage over the three pinned survey fixtures.
+- [settlement-001.md](settlement-001.md): synthetic `settlement-001` sortie telemetry summary, `drone-ops` contribution ledger, CLI commands, and pinned SHA-256 digests.
+- [settlement-002.md](settlement-002.md): synthetic 7-site `settlement-002` multi-site contribution, printable-parts fabrication handoff manifest (`parts-fab-handoff.json`), CLI commands, and pinned SHA-256 digests.
+- [settlement-003.md](settlement-003.md): synthetic 9-site `settlement-003` `drone-ops` operations contribution (`operations-contribution/1`), `R0` atmospheric site capabilities and tasks, CLI commands, and pinned SHA-256 digests.
+- [settlement-004.md](settlement-004.md): synthetic 9-site `settlement-004` `drone-ops` operations contribution (`operations-contribution/2`), unprinted spares-fabrication (`drone_airframe_and_mount_spares`) and rural-Florida midday solar charging (`11:30–12:30`, `1 kW`, `6 kWh/wk`) coupling (`spares-fab-coupling.json`), CLI commands, and pinned SHA-256 digests.
+- [settlement-005.md](settlement-005.md): synthetic 9-site, 14-repo `settlement-005` `drone-ops` operations contribution (`operations-contribution/3`), reconciled spares-fabrication & midday solar coupling v2 (`spares-fab-coupling-v2.json`), owner-ready blank non-authorizing R3 calibration intake worksheets (`r3-calibration-worksheets.json`), CLI commands, and pinned SHA-256 digests.
+- [settlement-006.md](settlement-006.md): synthetic 9-site, 14-repo `settlement-006` `drone-ops` operations contribution (`operations-contribution/4`), R3 benchtop tolerance envelopes, offline dry-run measurement validator, solid-STL mass/DFM proofs, Florida Day-2 convective storm (`12:00–19:00`) charging/scouting coupling (`r3-tolerance-and-weather-analysis.json`), CLI commands, and pinned SHA-256 digests.
+- [settlement-007.md](settlement-007.md): synthetic 9-site, 14-repo `settlement-007` `drone-ops` operations contribution (`operations-contribution/5`), seeded multi-print R3 SPC batch dry-run harness (`N in {5, 10, 30}`, `100%` adversarial fail-closed rejection) and quantitative 15-row `tag_enclosure` lip-thickness × extrusion-width trade table (`r3-spc-batch-and-lip-trade.json`), CLI commands, and pinned SHA-256 digests.
 - [sensors-and-companion.md](sensors-and-companion.md): sensors and the companion device.
 - [companion-tiers.md](companion-tiers.md): the phone and tag decision and the rule for extra devices.
 - [pcb-plan.md](pcb-plan.md): the tag board plan.
 - [motors-plan.md](motors-plan.md): the motor research plan.
 - [3d-printing.md](3d-printing.md): materials, parts and tests for printed parts.
+- [fabrication-readiness.md](fabrication-readiness.md): R0–R5 readiness ladder, pinned PrusaSlicer/Blender tooling, STL geometry checks, catalog discrepancy flags, hole-gauge suggestions, and local print measurement records.
 
 **Cost and supply**
 

@@ -18,6 +18,16 @@ class Estimate:
     y: float  # meters left of the drone
     variance: float  # m^2, isotropic
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.x, bool)
+            or isinstance(self.y, bool)
+            or not (math.isfinite(self.x) and math.isfinite(self.y))
+        ):
+            raise ValueError("estimate coordinates must be finite")
+        if isinstance(self.variance, bool) or not math.isfinite(self.variance) or self.variance <= 0:
+            raise ValueError("estimate variance must be finite and positive")
+
     @property
     def range(self) -> float:
         return math.hypot(self.x, self.y)
@@ -36,6 +46,12 @@ class Reading:
     # Seconds since the measurement was taken. A source slower than the loop, such as
     # a phone's 1 Hz fix, repeats its last measurement with a growing age.
     age_s: float = 0.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.reliability, bool) or not math.isfinite(self.reliability) or self.reliability < 0:
+            raise ValueError("reading reliability must be finite and non-negative")
+        if isinstance(self.age_s, bool) or not math.isfinite(self.age_s) or self.age_s < 0:
+            raise ValueError("reading age_s must be finite and non-negative")
 
 
 @dataclass(frozen=True)
@@ -60,6 +76,8 @@ def fuse(readings: list[Reading], gate: float = DEFAULT_GATE) -> Estimate | None
 
 def fuse_report(readings: list[Reading], gate: float = DEFAULT_GATE) -> FuseReport:
     """Fuse, and say which readings were kept, rejected by the gate, or off (zero reliability)."""
+    if isinstance(gate, bool) or not math.isfinite(gate) or gate < 0:
+        raise ValueError("fusion gate must be finite and non-negative")
     status = ["off"] * len(readings)
     active = [i for i, r in enumerate(readings) if r.reliability > 0]
     if not active:
@@ -84,14 +102,23 @@ def _info(r: Reading) -> float:
 def _combine(readings: list[Reading]) -> Estimate:
     info = [_info(r) for r in readings]
     total = sum(info)
+    if not math.isfinite(total) or total <= 0:
+        raise ValueError("combined information must be finite and positive")
     x = sum(w * r.estimate.x for w, r in zip(info, readings)) / total
     y = sum(w * r.estimate.y for w, r in zip(info, readings)) / total
+    if not (math.isfinite(x) and math.isfinite(y)):
+        x = sum((w / total) * r.estimate.x for w, r in zip(info, readings))
+        y = sum((w / total) * r.estimate.y for w, r in zip(info, readings))
     return Estimate(x, y, 1.0 / total)
 
 
 def _age(readings: list[Reading]) -> float:
     info = [_info(r) for r in readings]
-    return sum(w * r.age_s for w, r in zip(info, readings)) / sum(info)
+    total = sum(info)
+    age = sum(w * r.age_s for w, r in zip(info, readings)) / total
+    if not math.isfinite(age):
+        age = sum((w / total) * r.age_s for w, r in zip(info, readings))
+    return age
 
 
 def _reference(readings: list[Reading]) -> tuple[float, float]:
@@ -104,8 +131,14 @@ def _reference(readings: list[Reading]) -> tuple[float, float]:
 
 
 def _inside_gate(r: Reading, ref: tuple[float, float], gate: float) -> bool:
-    d2 = (r.estimate.x - ref[0]) ** 2 + (r.estimate.y - ref[1]) ** 2
-    return d2 / r.estimate.variance <= gate
+    dx = r.estimate.x - ref[0]
+    dy = r.estimate.y - ref[1]
+    if max(abs(dx), abs(dy)) <= 1e150:
+        return (dx * dx + dy * dy) / r.estimate.variance <= gate
+    dist = math.hypot(dx, dy)
+    if not math.isfinite(dist):
+        return False
+    return (dist / math.sqrt(r.estimate.variance)) <= math.sqrt(gate)
 
 
 def _weighted_median(pairs: list[tuple[float, float]]) -> float:

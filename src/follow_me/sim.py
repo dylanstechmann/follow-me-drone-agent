@@ -22,6 +22,16 @@ from follow_me.controller import Command, Detection
 from follow_me.council import Council, TickResult
 from follow_me.fusion import Reading
 from follow_me.motion import Pose, to_body, to_local
+from follow_me.range_only import (
+    DEFAULT_PATH_LOSS_N,
+    DEFAULT_RSSI_SIGMA_DB,
+    DEFAULT_TOF_MAX_RANGE_M,
+    DEFAULT_TOF_SIGMA_M,
+    DEFAULT_TX_POWER_DBM,
+    RangeReading,
+    rssi_to_range,
+    tof_range,
+)
 from follow_me.replay import TRACE_FORMAT, trace_settings, trace_tick
 from follow_me.sources import camera_estimate
 
@@ -83,7 +93,13 @@ class Camera:
     limit, and only as often as the detector found people of the rider's height on
     screen (`recall`, measured on COCO photos). It makes the box a detector would, with
     the error sources.camera_estimate assumes, and passes the box through that function.
-    There are no other people, no wrong detections and nothing in the way.
+
+    Opt-in synthetic bystander/false-positive injection (`false_positive_rate > 0`):
+    disabled by default. Exists strictly to test in simulation that the council's
+    outlier gate rejects an accidental false-positive camera detection (for example a
+    non-consenting bystander passing through view). Privacy boundary (per AGENTS.md):
+    uses synthetic coordinate offsets only; never tracks, identifies, or records any
+    real bystander.
     """
 
     max_range_m: float = 60.0
@@ -96,6 +112,54 @@ class Camera:
     crop: bool = False
     crop_recall: tuple = MEASURED_RECALL_CROP
     seed: int = 1
+    false_positive_rate: float = 0.0
+    false_positive_offset_m: tuple[float, float] = (6.0, 6.0)
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.false_positive_rate, bool)
+            or not math.isfinite(self.false_positive_rate)
+            or not (0.0 <= self.false_positive_rate <= 1.0)
+        ):
+            raise ValueError("false_positive_rate must be finite and in [0, 1]")
+        ox, oy = self.false_positive_offset_m
+        if not (math.isfinite(ox) and math.isfinite(oy)):
+            raise ValueError("false_positive_offset_m must be finite")
+
+
+@dataclass(frozen=True)
+class RangeSensor:
+    """Opt-in simulated range-only sensors (BLE RSSI and/or short-range ToF).
+
+    Computes scalar distance readings from the true rider-to-drone separation and
+    passes them into council.tick(range_readings=...) as a consistency check.
+    Off by default; never casts a 2D bearing vote.
+    """
+
+    ble: bool = True
+    tx_power_dbm: float = DEFAULT_TX_POWER_DBM
+    path_loss_n: float = DEFAULT_PATH_LOSS_N
+    rssi_sigma_db: float = DEFAULT_RSSI_SIGMA_DB
+    ble_noise_db: float = 0.0
+    tof: bool = False
+    tof_sigma_m: float = DEFAULT_TOF_SIGMA_M
+    tof_max_range_m: float = DEFAULT_TOF_MAX_RANGE_M
+    tof_noise_m: float = 0.0
+    seed: int = 2
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.tx_power_dbm) and math.isfinite(self.path_loss_n) and self.path_loss_n > 0):
+            raise ValueError("invalid BLE path-loss settings")
+        if not (math.isfinite(self.rssi_sigma_db) and self.rssi_sigma_db > 0):
+            raise ValueError("rssi_sigma_db must be finite and positive")
+        if not (math.isfinite(self.ble_noise_db) and self.ble_noise_db >= 0):
+            raise ValueError("ble_noise_db must be finite and non-negative")
+        if not (math.isfinite(self.tof_sigma_m) and self.tof_sigma_m > 0):
+            raise ValueError("tof_sigma_m must be finite and positive")
+        if not (math.isfinite(self.tof_max_range_m) and self.tof_max_range_m > 0):
+            raise ValueError("tof_max_range_m must be finite and positive")
+        if not (math.isfinite(self.tof_noise_m) and self.tof_noise_m >= 0):
+            raise ValueError("tof_noise_m must be finite and non-negative")
 
 
 @dataclass(frozen=True)
@@ -220,20 +284,9 @@ def crop_holds(council: Council, drone: DroneState, expected: tuple[float, float
     return abs(across(x, y) - across(ex, ey)) <= side / 2.0 and per_m / math.hypot(x, y) <= side
 
 
-def _camera_reading(
-    camera: Camera, rng: random.Random, council: Council, drone: DroneState, rider: tuple[float, float],
-    expected: tuple[float, float] | None = None,
-) -> Reading | None:
-    x, y = to_body(drone, rider[0] - drone.east, rider[1] - drone.north)
-    distance, bearing = math.hypot(x, y), math.atan2(y, x)
-    if distance < 0.5 or distance > camera.max_range_m or abs(bearing) > council.hfov_rad / 2.0:
-        return None
-    height_px = camera.frame_px * PERSON_HEIGHT_M / (2.0 * distance * math.tan(council.vfov_rad / 2.0))
-    curve = camera.recall
-    if camera.crop and expected is not None and crop_holds(council, drone, expected, x, y):
-        curve = camera.crop_recall
-    if rng.random() >= recall_at(height_px, curve):
-        return None
+def _camera_box_reading(
+    camera: Camera, rng: random.Random, council: Council, distance: float, bearing: float
+) -> Reading:
     seen_range = distance * max(0.2, 1.0 + rng.gauss(0.0, camera.range_sigma_frac))
     seen_bearing = bearing + rng.gauss(0.0, camera.bearing_sigma_rad)
     box = Detection(
@@ -246,6 +299,59 @@ def _camera_reading(
         bearing_sigma_rad=camera.bearing_sigma_rad, range_sigma_frac=camera.range_sigma_frac,
     )
     return Reading("camera", est)
+
+
+def _camera_reading(
+    camera: Camera, rng: random.Random, council: Council, drone: DroneState, rider: tuple[float, float],
+    expected: tuple[float, float] | None = None,
+) -> Reading | None:
+    x, y = to_body(drone, rider[0] - drone.east, rider[1] - drone.north)
+    if camera.false_positive_rate > 0.0 and rng.random() < camera.false_positive_rate:
+        ox, oy = camera.false_positive_offset_m
+        bx, by = x + ox, y + oy
+        b_dist, b_bearing = math.hypot(bx, by), math.atan2(by, bx)
+        if 0.5 <= b_dist <= camera.max_range_m and abs(b_bearing) <= council.hfov_rad / 2.0:
+            return _camera_box_reading(camera, rng, council, b_dist, b_bearing)
+        return None
+    distance, bearing = math.hypot(x, y), math.atan2(y, x)
+    if distance < 0.5 or distance > camera.max_range_m or abs(bearing) > council.hfov_rad / 2.0:
+        return None
+    height_px = camera.frame_px * PERSON_HEIGHT_M / (2.0 * distance * math.tan(council.vfov_rad / 2.0))
+    curve = camera.recall
+    if camera.crop and expected is not None and crop_holds(council, drone, expected, x, y):
+        curve = camera.crop_recall
+    if rng.random() >= recall_at(height_px, curve):
+        return None
+    return _camera_box_reading(camera, rng, council, distance, bearing)
+
+
+def _range_readings(
+    sensor: RangeSensor,
+    rng: random.Random,
+    drone: DroneState,
+    rider: tuple[float, float],
+) -> list[RangeReading]:
+    true_dist = max(0.1, math.hypot(rider[0] - drone.east, rider[1] - drone.north))
+    out: list[RangeReading] = []
+    if sensor.ble:
+        rssi = sensor.tx_power_dbm - 10.0 * sensor.path_loss_n * math.log10(true_dist)
+        if sensor.ble_noise_db > 0.0:
+            rssi += rng.gauss(0.0, sensor.ble_noise_db)
+        out.append(
+            rssi_to_range(
+                rssi,
+                tx_power_dbm=sensor.tx_power_dbm,
+                path_loss_n=sensor.path_loss_n,
+                rssi_sigma_db=sensor.rssi_sigma_db,
+            )
+        )
+    if sensor.tof:
+        measured = true_dist + (rng.gauss(0.0, sensor.tof_noise_m) if sensor.tof_noise_m > 0.0 else 0.0)
+        if measured > 0.0:
+            reading = tof_range(measured, sigma_m=sensor.tof_sigma_m, max_range_m=sensor.tof_max_range_m)
+            if reading is not None:
+                out.append(reading)
+    return out
 
 
 def _clamp1(v: float) -> float:
@@ -275,6 +381,8 @@ def simulate(
     seed: int = 0,
     camera: Camera | None = None,
     second: list[RiderFix] | None = None,
+    range_sensor: RangeSensor | None = None,
+    gnss_bias_en: tuple[float, float] = (0.0, 0.0),
 ) -> list[SimTick]:
     """Fly the point drone after the rider, one council tick every dt seconds.
 
@@ -285,19 +393,25 @@ def simulate(
 
     noise_m adds made-up Gaussian error to each fix, drawn once per fix from `seed`,
     to test how the follow logic copes with a noisy receiver. The track stays the truth.
-    A `camera` adds a camera reading on each tick the rider is in view. A `second`
-    track, the same ride recorded on another phone, stands in for the tag: its fixes
-    become tag_gnss readings, and the rider is taken to be midway between the two
-    tracks wherever both have fixes.
+    gnss_bias_en optionally shifts phone_gnss fixes relative to the true rider track to
+    simulate an overconfident/drifting receiver. A `camera` adds a camera reading on
+    each tick the rider is in view. A `second` track, the same ride recorded on another
+    phone, stands in for the tag: its fixes become tag_gnss readings, and the rider is
+    taken to be midway between the two tracks wherever both have fixes. `range_sensor`
+    optionally supplies BLE/ToF range-only consistency readings.
     """
     _check(fixes, dt)
     if noise_m < 0:
         raise ValueError("noise_m must not be negative")
+    bias_e, bias_n = gnss_bias_en
+    if not (math.isfinite(bias_e) and math.isfinite(bias_n)):
+        raise ValueError("gnss_bias_en must be finite")
     council = council or Council()
     drone = start or default_start(fixes, council)
     rng = random.Random(seed)
     errors = [(rng.gauss(0.0, noise_m), rng.gauss(0.0, noise_m)) if noise_m else (0.0, 0.0) for _ in fixes]
     camera_rng = random.Random(camera.seed) if camera else None
+    range_rng = random.Random(range_sensor.seed) if range_sensor else None
     if second is not None:
         _check(second, dt)
     j = 0
@@ -314,8 +428,10 @@ def simulate(
         readings = []
         if t - fix.t <= max_age_s + EPS:
             de, dn = errors[i]
+            obs_e = fix.east + de + bias_e if (bias_e or bias_n) else fix.east + de
+            obs_n = fix.north + dn + bias_n if (bias_e or bias_n) else fix.north + dn
             est = offset_estimate(
-                fix.east + de - drone.east, fix.north + dn - drone.north, fix.accuracy_m, drone.heading_deg
+                obs_e - drone.east, obs_n - drone.north, fix.accuracy_m, drone.heading_deg
             )
             readings.append(Reading("phone_gnss", est, age_s=max(0.0, t - fix.t)))
         rider = _rider_at(fixes, i, t)
@@ -336,7 +452,12 @@ def simulate(
             seen = _camera_reading(camera, camera_rng, council, drone, rider, expected)
             if seen is not None:
                 readings.append(seen)
-        result = council.tick(readings, Conditions(), now=t, pose=drone)
+        range_readings = (
+            _range_readings(range_sensor, range_rng, drone, rider) if range_sensor is not None else None
+        )
+        result = council.tick(
+            readings, Conditions(), now=t, pose=drone, range_readings=range_readings or None
+        )
         if result.estimate is not None:
             expected = to_local(drone, result.estimate)
         if result.estimate is not None:
@@ -380,10 +501,15 @@ def trace_track(
     note: str = "",
     camera: Camera | None = None,
     second: list[RiderFix] | None = None,
+    range_sensor: RangeSensor | None = None,
+    gnss_bias_en: tuple[float, float] = (0.0, 0.0),
 ) -> dict:
     """Simulate a track and return a trace the replay viewer reads, with the drone's world."""
     council = council or Council()
-    ticks = simulate(fixes, council, dt, limits, camera=camera, second=second)
+    ticks = simulate(
+        fixes, council, dt, limits, camera=camera, second=second,
+        range_sensor=range_sensor, gnss_bias_en=gnss_bias_en,
+    )
     out = []
     for s in ticks:
         log_tick = {

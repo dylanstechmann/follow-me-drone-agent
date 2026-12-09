@@ -1,6 +1,6 @@
 # Frontier versus established evidence
 
-**Evidence date: 2026-11-28.**
+**Evidence date: 2026-12-08.**
 
 This boundary records what agent-run checks actually reproduced in the offline software environment. It does not turn simulation into flight evidence, and no owner review is recorded.
 
@@ -95,3 +95,19 @@ flight readiness, real-world privacy, or safety. The trace digest is safe only
 for that fixture and must not be expanded to private GPX. No controller or
 kinematics changed, and no score or pass/fail judgment was added. No network,
 hardware, real flight, staging, commit, push, deployment, or owner review occurred.
+
+## Update — Wave A autonomy prep, Iteration 15 range-only, pre-SITL safety supervisor, and site SPC panel (2026-12-08, agent-run)
+
+On local branch `agy/autonomy-prep-001` branched off `agy/settlement-007` (`394f43e`, uncommitted for review; `main` untouched), offline checks reproduced:
+
+- `.venv/bin/python -B -m pytest -p no:cacheprovider -q`: **713 passed** (including new regression suites for `fusion.py`/`replay.py` finite/positive validation, overflow guards, and exit-2 error paths, `tests/test_range_only.py`, `tests/test_motion.py` `predicted_estimate`/`follow_filtered`/`close_approach_camera_gate_m`/bystander false-positive rejection, `tests/test_safety_supervisor.py` simple concave polygon `segment_in_polygon`, step-aware geofence/altitude clamping, latching kill, and 3D wind harness, and `tests/test_website.py` `data/spc_summary.json`).
+- `node --test "tests/js/*.test.mjs"`: **37 passed, 0 failed**.
+- `PYTHONPATH=src .venv/bin/python -B -m follow_me.docs_sync --check`: passed.
+- `PYTHONPATH=src .venv/bin/python -B -m follow_me.settlement_007 check`: passed (`r3-spc-batch-and-lip-trade.json` SHA-256 unchanged `7e3c591198a2129f7ab61553abcf9dc34d2f08fc310c6ef0395b30575b533c12`).
+- `PYTHONPATH=src .venv/bin/python -B -m follow_me.website --vendor --render-parts --render-previews`: built `99` files offline into `_site/` from cached vendor archives, rendering all 4 default STLs, GLBs, and headless Blender previews plus read-only `data/spc_summary.json`.
+- Offline headless Chromium regressions against `_site/`:
+  - `tests/browser/parts-readiness.cjs`: passed (`ok: true`, 4 interactive part tabs preserved, 4 SPC regimes and 15 `tag_enclosure` lip-trade rows rendered with unprinted disclaimers in light and dark themes, sticky corner headers aligned on horizontal scroll, zero horizontal overflow at both 1280 px and 390 px viewports, zero page/console errors, zero unexpected requests).
+  - `tests/browser/replay-forget.cjs`: passed (`84` local static GET requests including `/py/follow_me/range_only.py` inside real vendored Pyodide, zero unexpected requests or page errors).
+- Pin-preservation verification confirmed unchanged SHA-256 digests for `docs/survey-replay.md`, `src/follow_me/fleet_survey.py`, `examples/bunker-corridor-gap-survey.gpx`, `examples/farm-screenhouse-yard-survey.gpx`, `examples/settlement-007/r3-spc-batch-and-lip-trade.json`, `cad/parts.json`, `fabrication/readiness.json`, and all 6 survey fixture `trace_sha256` hashes.
+
+**Frontier / still NOT established:** All range-only BLE/ToF models, opt-in Kalman tracking, `SafetySupervisor` geofence/kill rules, 3D climb+wind point-mass rollouts, and R3 SPC dry-run panels are strictly **synthetic pre-SITL offline software**. Nothing has flown; no hardware or printable part has been printed, weighed, or tested (`all_cad_parts_unprinted=true`, `r3_printed=false`, `r4_tested=false`, `r5_released=false`, `physical_flight_ready=false`); no PX4/ArduPilot SITL, real autopilot driver, aerodynamic model, real BLE/ToF RF measurement, outdoor route, or owner review exists.
