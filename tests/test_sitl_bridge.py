@@ -618,6 +618,33 @@ def test_poll_rejects_max_datagrams_below_one():
     assert adapter.poll(now=100.0, max_datagrams=1) == 1
 
 
+def test_poll_max_datagrams_processes_one_and_discards_the_rest_of_the_batch():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    transport.inbox.extend(
+        [
+            bridge.encode_local_position_ned(
+                seq=0, time_boot_ms=0, x=5.0, y=7.0, z=-4.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=0, x=9.0, y=11.0, z=-6.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ]
+    )
+    # The transport drains the whole batch; poll processes one and discards the second.
+    assert adapter.poll(now=100.0, max_datagrams=1) == 1
+    assert adapter.frames_decoded == 1
+    assert adapter.pose() == bridge.Pose(7.0, 5.0, 0.0)
+    assert adapter.poll(now=100.0, max_datagrams=1) == 0
+    assert adapter.pose() == bridge.Pose(7.0, 5.0, 0.0)
+
+    transport.inbox.append(frame_with(250, b"\x00", seq=2))
+    assert adapter.poll(now=100.0, max_datagrams=1) == 0
+    assert adapter.decode_error_count == 1
+    assert adapter.frames_filtered == 0
+    assert adapter.frames_decoded == 1
+
+
 def test_udp_transport_loopback_round_trip():
     with bridge.UdpTransport() as transport:
         host, port = transport.local_address
