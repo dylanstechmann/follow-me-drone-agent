@@ -1,0 +1,412 @@
+"""Offline MAVLink 2 bridge skeleton tests (synthetic, pre-SITL only)."""
+
+import math
+import socket
+import struct
+import time
+
+import pytest
+
+from follow_me import sitl_bridge as bridge
+from follow_me.controller import Command
+from follow_me.safety_supervisor import SafetyEnvelope, SafetySupervisor
+
+
+class FakeTransport:
+    """In-memory transport: records datagrams and serves a scripted inbox."""
+
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.inbox: list[bytes] = []
+
+    def send(self, datagram: bytes) -> None:
+        self.sent.append(datagram)
+
+    def poll(self) -> list[bytes]:
+        out, self.inbox = self.inbox, []
+        return out
+
+
+class Clock:
+    def __init__(self, t: float = 100.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def reference_crc(body: bytes, crc_extra: int) -> int:
+    """Independent CRC-16/MCRF4XX (poly 0x8408 reflected, init 0xFFFF)."""
+    crc = 0xFFFF
+    for byte in list(body) + [crc_extra]:
+        tmp = (byte ^ crc) & 0xFF
+        tmp = (tmp ^ (tmp << 4)) & 0xFF
+        crc = ((crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4)) & 0xFFFF
+    return crc
+
+
+def frame_with(msgid: int, payload: bytes, *, seq: int = 0, flags: int = 0, crc_extra: int = 0) -> bytes:
+    header = bytes((bridge.MAVLINK_V2_STX, len(payload), flags, 0, seq, 1, 1)) + msgid.to_bytes(3, "little")
+    body = header[1:] + payload
+    crc = reference_crc(body, crc_extra)
+    return header + payload + bytes((crc & 0xFF, crc >> 8))
+
+
+def feed_fresh(adapter: bridge.MavlinkAdapter, *, now: float, kill_raw: int | None = None) -> None:
+    transport = adapter._transport
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=0, x=1.0, y=2.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=4.0),
+        ]
+    )
+    if kill_raw is not None:
+        channels = [1000] * 18
+        channels[5] = kill_raw
+        transport.inbox.append(bridge.encode_rc_channels(seq=3, time_boot_ms=0, channels=channels))
+    adapter.poll(now=now)
+
+
+def test_module_is_marked_synthetic_pre_sitl_and_not_flight_ready():
+    assert bridge.SYNTHETIC_PRE_SITL is True
+    assert bridge.FLIGHT_READY is False
+
+
+def test_reference_crc_extra_table_and_independent_crc_agree():
+    assert bridge.CRC_EXTRA == {0: 50, 32: 185, 65: 118, 84: 143, 141: 47}
+    assert bridge.MESSAGE_NAMES == {
+        0: "HEARTBEAT",
+        32: "LOCAL_POSITION_NED",
+        65: "RC_CHANNELS",
+        84: "SET_POSITION_TARGET_LOCAL_NED",
+        141: "ALTITUDE",
+    }
+    for body, extra in ((b"", 50), (bytes(range(64)), 185), (b"heartbeat", 47)):
+        assert bridge.mavlink_crc(body, extra) == reference_crc(body, extra)
+
+
+def test_golden_set_position_target_frame_is_byte_exact_and_round_trips():
+    fields = (1234, 0.0, 0.0, 0.0, 2.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.35, 0x05C7, 1, 1, 8)
+    expected_header = bytes.fromhex("fd350000000101540000")
+    expected_payload = struct.pack("<I11fHBBB", *fields)
+    expected_crc = reference_crc(expected_header[1:] + expected_payload, 143)
+    expected = expected_header + expected_payload + bytes((expected_crc & 0xFF, expected_crc >> 8))
+    assert expected.hex() == (
+        "fd350000000101540000d20400000000000000000000000000000000004000000000000000bf"
+        "000000000000000000000000000000003333b33ec705010108ccba"
+    )
+
+    encoded = bridge.encode_message(bridge.MSG_SET_POSITION_TARGET_LOCAL_NED, fields, seq=0)
+    assert encoded == expected
+
+    decoded = bridge.decode_frame(encoded)
+    assert decoded.msgid == bridge.MSG_SET_POSITION_TARGET_LOCAL_NED
+    assert decoded.seq == 0 and decoded.sysid == 1 and decoded.compid == 1
+    assert decoded.fields["time_boot_ms"] == 1234
+    assert decoded.fields["vx"] == pytest.approx(2.0)
+    assert decoded.fields["vz"] == pytest.approx(-0.5)
+    assert decoded.fields["yaw_rate"] == pytest.approx(0.35)
+    assert decoded.fields["type_mask"] == 0x05C7
+    assert decoded.fields["target_system"] == 1
+    assert decoded.fields["target_component"] == 1
+    assert decoded.fields["coordinate_frame"] == 8
+
+
+def test_heartbeat_round_trip_and_reference_0x0dc7_vector():
+    frame = bridge.encode_heartbeat(
+        seq=7, custom_mode=7, type=2, autopilot=12, base_mode=129, system_status=4, mavlink_version=3
+    )
+    decoded = bridge.decode_frame(frame)
+    assert decoded.fields == {
+        "custom_mode": 7,
+        "type": 2,
+        "autopilot": 12,
+        "base_mode": 129,
+        "system_status": 4,
+        "mavlink_version": 3,
+    }
+
+    # Reference vector with seq 62 and an all-zero, untruncated HEARTBEAT payload.
+    vector = bytes.fromhex("fd0900003e0101000000" + "00" * 9 + "c70d")
+    assert len(vector) == 21
+    assert reference_crc(vector[1:-2], 50) == 0x0DC7
+    decoded = bridge.decode_frame(vector)
+    assert decoded.seq == 62 and decoded.sysid == 1 and decoded.compid == 1
+    assert decoded.msgid == bridge.MSG_HEARTBEAT
+    assert all(value == 0 for value in decoded.fields.values())
+    assert decoded.incompat_flags == 0 and decoded.compat_flags == 0
+
+
+def test_all_zero_payload_truncates_to_one_byte_and_decodes_padded_zeros():
+    frame = bridge.encode_local_position_ned(
+        seq=3, time_boot_ms=0, x=0.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+    )
+    assert frame[1] == 1
+    assert len(frame) == bridge.HEADER_LEN + 1 + bridge.CHECKSUM_LEN
+    decoded = bridge.decode_frame(frame)
+    assert len(decoded.payload) == 28
+    assert all(value == 0.0 for value in decoded.fields.values())
+
+
+def test_decode_rejects_bad_magic_short_long_bad_crc_unknown_and_bad_flags():
+    good = bridge.encode_heartbeat(seq=1)
+
+    with pytest.raises(bridge.FrameError, match="bad magic"):
+        bridge.decode_frame(b"\xfe" + good[1:])
+    with pytest.raises(bridge.FrameError, match="too short"):
+        bridge.decode_frame(good[:8])
+    with pytest.raises(bridge.FrameError, match="too short"):
+        bridge.decode_frame(b"")
+    with pytest.raises(bridge.FrameError, match="expected"):
+        bridge.decode_frame(good[:-1])
+    with pytest.raises(bridge.FrameError, match="expected"):
+        bridge.decode_frame(good + b"\x00")
+    with pytest.raises(bridge.FrameError, match="bad checksum"):
+        bridge.decode_frame(good[:-1] + bytes((good[-1] ^ 0x01,)))
+
+    with pytest.raises(bridge.MavlinkError, match="unknown message id"):
+        bridge.decode_frame(frame_with(250, b"\x00"))
+
+    oversized = frame_with(bridge.MSG_HEARTBEAT, b"\x00" * 10, crc_extra=50)
+    with pytest.raises(bridge.FrameError, match="exceeds expected"):
+        bridge.decode_frame(oversized)
+
+    flagged = bytearray(good)
+    flagged[2] = 1
+    body = bytes(flagged[1:-2])
+    crc = reference_crc(body, 50)
+    flagged[-2:] = bytes((crc & 0xFF, crc >> 8))
+    with pytest.raises(bridge.FrameError, match="signing"):
+        bridge.decode_frame(bytes(flagged))
+
+
+def test_poll_updates_pose_altitude_and_heading():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=0, x=3.0, y=4.0, z=-2.0, vx=0.5, vy=math.sqrt(0.75), vz=0.0
+            ),
+            bridge.encode_altitude(seq=2, time_usec=0, altitude_local=2.0, altitude_relative=7.0),
+        ]
+    )
+    assert adapter.poll(now=100.0) == 3
+    assert adapter.frames_decoded == 3
+    assert adapter.decode_error_count == 0
+    assert adapter.pose().east == pytest.approx(3.0)
+    assert adapter.pose().north == pytest.approx(4.0)
+    assert adapter.pose().heading_deg == pytest.approx(30.0)
+    assert adapter.altitude_m() == pytest.approx(7.0)
+    assert adapter.fresh(now=100.0) is True
+    assert adapter.manual_kill_active(now=100.0) is False
+
+
+def test_altitude_falls_back_to_local_and_short_speed_keeps_heading():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+    # Manually build ALTITUDE with a NaN relative altitude to exercise the local fallback.
+    payload = struct.pack("<Q6f", 0, 0.0, 0.0, 4.2, float("nan"), 0.0, 0.0)
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=0, time_boot_ms=0, x=0.0, y=0.0, z=0.0, vx=0.1, vy=0.1, vz=0.0
+        )
+    )
+    transport.inbox.append(frame_with(bridge.MSG_ALTITUDE, payload, crc_extra=47))
+    assert adapter.poll(now=100.0) == 2
+    assert adapter.altitude_m() == pytest.approx(4.2)
+    assert adapter.pose().heading_deg == 0.0
+
+
+def test_fresh_fails_closed_on_missing_or_stale_telemetry():
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=clock)
+    assert adapter.fresh() is False
+    assert adapter.manual_kill_active() is True
+    assert adapter.pose() == bridge.Pose(0.0, 0.0, 0.0)
+    assert adapter.altitude_m() == 0.0
+
+    feed_fresh(adapter, now=100.0)
+    assert adapter.fresh(now=102.0) is True
+    assert adapter.manual_kill_active(now=102.0) is False
+    assert adapter.fresh(now=102.001) is False
+    assert adapter.manual_kill_active(now=103.0) is True
+    # Sending while stale is still allowed; the supervisor decides.
+    adapter.send(Command(0.0, 0.0, 0.0))
+    assert len(adapter._transport.sent) == 1
+
+
+def test_decode_errors_are_counted_and_do_not_raise():
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=Clock())
+    adapter._transport.inbox.extend([b"garbage", bridge.encode_heartbeat(seq=0)])
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.decode_error_count == 1
+    assert adapter.frames_decoded == 1
+    assert adapter._last_heartbeat_s == 100.0
+
+
+def test_rc_kill_latches_threshold_invalid_value_and_chancount():
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=clock, kill_channel=6, kill_threshold_us=1500)
+    feed_fresh(adapter, now=100.0, kill_raw=1400)
+    assert adapter.manual_kill_active(now=100.0) is False
+
+    feed_fresh(adapter, now=100.5, kill_raw=1800)
+    assert adapter.manual_kill_active(now=100.5) is True
+
+    # Latch survives release.
+    feed_fresh(adapter, now=101.0, kill_raw=1000)
+    assert adapter.manual_kill_active(now=101.0) is True
+
+    # 0xFFFF is invalid and kills even below the threshold.
+    other = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), kill_channel=6)
+    feed_fresh(other, now=100.0, kill_raw=0xFFFF)
+    assert other.manual_kill_active(now=100.0) is True
+
+    # A chancount below the kill channel is ignored.
+    short = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), kill_channel=6)
+    short._transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=0, x=0.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=2.0),
+            bridge.encode_rc_channels(
+                seq=3, time_boot_ms=0, channels=[1000, 1000, 1000, 1000, 1000, 2000], chancount=5
+            ),
+        ]
+    )
+    short.poll(now=100.0)
+    assert short.manual_kill_active(now=100.0) is False
+
+
+def test_send_clamps_encodes_velocity_yaw_rate_and_increments_seq():
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=clock,
+        hover_speed_mps=2.0,
+        climb_speed_mps=1.0,
+        yaw_rate_dps=60.0,
+    )
+    clock.t = 100.25
+    adapter.send(Command(2.5, -2.5, 0.5))
+    first = bridge.decode_frame(transport.sent[0])
+    assert first.msgid == bridge.MSG_SET_POSITION_TARGET_LOCAL_NED
+    assert first.seq == 0
+    assert first.fields["time_boot_ms"] == 250
+    assert first.fields["vx"] == pytest.approx(-2.0)
+    assert first.fields["vy"] == 0.0
+    assert first.fields["vz"] == pytest.approx(-0.5)
+    assert first.fields["yaw_rate"] == pytest.approx(math.radians(60.0))
+    assert first.fields["type_mask"] == 0x05C7
+    assert first.fields["target_system"] == 1
+    assert first.fields["target_component"] == 1
+    assert first.fields["coordinate_frame"] == bridge.MAV_FRAME_BODY_NED
+
+    adapter.send(Command(0.0, 0.0, 0.0))
+    assert bridge.decode_frame(transport.sent[1]).seq == 1
+
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        adapter.send(Command(float("nan"), 0.0, 0.0))
+    assert len(transport.sent) == 2
+
+
+def test_safety_supervisor_step_adapter_latches_kill_and_reset_rules():
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=clock, kill_channel=6)
+    supervisor = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0))
+    feed_fresh(adapter, now=100.0, kill_raw=1900)
+
+    safe = supervisor.step_adapter(adapter, Command(0.5, 0.5, 0.5))
+    assert safe.kill_latched is True
+    assert safe.command == Command(0.0, 0.0, 0.0)
+    sent = bridge.decode_frame(adapter._transport.sent[-1])
+    assert sent.fields["vx"] == 0.0
+    assert sent.fields["vz"] == 0.0
+    assert sent.fields["yaw_rate"] == 0.0
+
+    with pytest.raises(ValueError, match="while manual kill is active"):
+        supervisor.reset_kill(manual_kill_active=True, confirmed_disarmed=True)
+    with pytest.raises(ValueError, match="confirmed_disarmed"):
+        supervisor.reset_kill(manual_kill_active=False, confirmed_disarmed=False)
+    supervisor.reset_kill(manual_kill_active=False, confirmed_disarmed=True)
+    resumed = supervisor.filter(Command(0.1, 0.2, 0.0), adapter.pose(), adapter.altitude_m(), False)
+    assert resumed.command == Command(0.1, 0.2, 0.0)
+
+
+def test_safety_supervisor_zeroes_stale_adapter_commands_fail_closed():
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=clock)
+    supervisor = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0))
+    feed_fresh(adapter, now=100.0)
+    clock.t = 105.0
+    safe = supervisor.step_adapter(adapter, Command(0.5, 0.5, 0.5))
+    assert safe.kill_latched is True
+    assert safe.command == Command(0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        (dict(hover_speed_mps=0.0), "hover_speed_mps"),
+        (dict(hover_speed_mps=-1.0), "hover_speed_mps"),
+        (dict(hover_speed_mps=float("nan")), "hover_speed_mps"),
+        (dict(climb_speed_mps=0.0), "climb_speed_mps"),
+        (dict(yaw_rate_dps=float("inf")), "yaw_rate_dps"),
+        (dict(stale_after_s=0.0), "stale_after_s"),
+        (dict(kill_channel=0), "kill_channel"),
+        (dict(kill_channel=19), "kill_channel"),
+        (dict(kill_threshold_us=-1), "kill_threshold_us"),
+        (dict(kill_threshold_us=70000), "kill_threshold_us"),
+        (dict(system_id=0), "system_id"),
+        (dict(system_id=256), "system_id"),
+        (dict(target_component=256), "target_component"),
+    ],
+)
+def test_constructor_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        bridge.MavlinkAdapter(FakeTransport(), **kwargs)
+
+
+def test_udp_transport_loopback_round_trip():
+    with bridge.UdpTransport() as transport:
+        host, port = transport.local_address
+        assert host == "127.0.0.1"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as external:
+            external.bind(("127.0.0.1", 0))
+            external.settimeout(0.05)
+            external.sendto(bridge.encode_heartbeat(seq=0), (host, port))
+
+            adapter = bridge.MavlinkAdapter(transport, clock=time.monotonic)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and adapter.frames_decoded == 0:
+                adapter.poll(max_datagrams=4)
+                if adapter.frames_decoded == 0:
+                    time.sleep(0.01)
+            assert adapter.frames_decoded == 1
+
+            adapter.send(Command(0.0, 0.5, 0.0))
+            received = None
+            while time.monotonic() < deadline:
+                try:
+                    received, _ = external.recvfrom(bridge.MAX_FRAME_LEN)
+                    break
+                except socket.timeout:
+                    continue
+            assert received is not None
+            frame = bridge.decode_frame(received)
+            assert frame.msgid == bridge.MSG_SET_POSITION_TARGET_LOCAL_NED
+            assert frame.fields["vx"] == pytest.approx(1.0)
+
+
+def test_udp_transport_requires_a_peer_before_send():
+    with bridge.UdpTransport() as transport:
+        with pytest.raises(bridge.MavlinkError, match="no peer"):
+            transport.send(bridge.encode_heartbeat(seq=0))

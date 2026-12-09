@@ -82,3 +82,8 @@ Fabrication readiness and headless previews ([fabrication-readiness.md](fabricat
 
 - PrusaSlicer 2.7.2 (Ubuntu 24.04 package `2.7.2+dfsg-1build2`, AGPL-3.0-only), used headlessly for R2 filament-mass and print-time estimates: https://github.com/prusa3d/PrusaSlicer
 - Blender 4.0.2 (Ubuntu 24.04 package `4.0.2+dfsg-1ubuntu8`, GPL-2.0-or-later), used headlessly with Cycles CPU and its built-in glTF 2.0 exporter for build-time turntable PNG previews and GLB models: https://www.blender.org/
+
+Offline MAVLink 2 bridge skeleton ([sitl-bridge.md](sitl-bridge.md)):
+
+- MAVLink packet serialization, framing, CRC-16/MCRF4XX, CRC_EXTRA, field order, payload truncation and incompatibility flags, read 2026-12-09: https://mavlink.io/en/guide/serialization.html
+- MAVLink common message set for HEARTBEAT (0), LOCAL_POSITION_NED (32), RC_CHANNELS (65), SET_POSITION_TARGET_LOCAL_NED (84) and ALTITUDE (141), read 2026-12-09: https://mavlink.io/en/messages/common.html

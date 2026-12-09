@@ -60,6 +60,6 @@ Goal: keep one rider in frame across varied conditions, on a low budget, by comb
 
 ## Out of scope for now
 
-- Real flight, MAVLink or MAVSDK control.
+- Real flight and a tested MAVLink connection to an autopilot. The offline `sitl_bridge.py` byte layer exists, but no SITL run has happened and MAVSDK is not used.
 - Detection and tracking models (the camera source currently consumes already-produced boxes).
 - Any cloud service. Everything runs locally.

@@ -1,0 +1,632 @@
+"""Offline MAVLink 2 byte layer and AutopilotAdapter skeleton for a future SITL run.
+
+SYNTHETIC / PRE-SITL ONLY — NEVER FLIGHT-READY.
+Nothing here has run against PX4, ArduPilot, a real autopilot, or hardware, and no
+SITL session has actually been started. The module is a hand-rolled, pure-stdlib
+MAVLink 2 subset (no pymavlink, no MAVSDK) that gives a future SITL run a tested
+byte and state layer: a CRC-16/MCRF4XX implementation, strict encoding and
+decoding for five messages, a loopback-only UDP transport, and a
+`MavlinkAdapter` implementing `safety_supervisor.AutopilotAdapter`.
+
+The wire definitions were transcribed from the MAVLink common message set; the
+CRC_EXTRA seeds come from the generated common dialect and are covered by
+reference tests. MAVLink signing is not supported, so frames with a set
+incompatibility flag are rejected. Sending while telemetry is stale is allowed;
+`SafetySupervisor` decides what to do with the state.
+"""
+
+import math
+import socket
+import struct
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final, Protocol
+
+from follow_me.controller import Command
+from follow_me.motion import Pose
+
+SYNTHETIC_PRE_SITL: Final[bool] = True
+FLIGHT_READY: Final[bool] = False
+
+MAVLINK_V2_STX: Final[int] = 0xFD
+HEADER_LEN: Final[int] = 10
+CHECKSUM_LEN: Final[int] = 2
+MAX_FRAME_LEN: Final[int] = 280
+MAX_PAYLOAD_LEN: Final[int] = 255
+
+MSG_HEARTBEAT: Final[int] = 0
+MSG_LOCAL_POSITION_NED: Final[int] = 32
+MSG_RC_CHANNELS: Final[int] = 65
+MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
+MSG_ALTITUDE: Final[int] = 141
+
+MAV_FRAME_BODY_NED: Final[int] = 8
+# Position, acceleration and yaw are ignored; velocity and yaw rate are used.
+TYPE_MASK_VELOCITY_YAW_RATE: Final[int] = 0x05C7
+
+DEFAULT_HOVER_SPEED_MPS: Final[float] = 2.0
+DEFAULT_CLIMB_SPEED_MPS: Final[float] = 1.0
+DEFAULT_YAW_RATE_DPS: Final[float] = 60.0
+DEFAULT_STALE_AFTER_S: Final[float] = 2.0
+KILL_THRESHOLD_US: Final[int] = 1500
+MIN_HEADING_SPEED_MPS: Final[float] = 0.3
+RC_INVALID_RAW: Final[int] = 0xFFFF
+
+
+class MavlinkError(ValueError):
+    """Malformed MAVLink data or an unreachable adapter request."""
+
+
+class FrameError(MavlinkError):
+    """A datagram is not a strictly valid MAVLink 2 frame."""
+
+
+class StaleStateError(MavlinkError):
+    """Telemetry needed by a caller is stale (sending itself stays allowed)."""
+
+
+@dataclass(frozen=True)
+class _MessageDef:
+    msgid: int
+    name: str
+    struct_format: str
+    field_names: tuple[str, ...]
+    payload_len: int
+    crc_extra: int
+
+
+# Wire order is the MAVLink over-the-air order (fields sorted by size, then
+# declaration order). CRC_EXTRA seeds are authoritative for these definitions;
+# see https://mavlink.io/en/guide/serialization.html for the framing and CRC rules.
+_MESSAGES: Final[dict[int, _MessageDef]] = {
+    MSG_HEARTBEAT: _MessageDef(
+        MSG_HEARTBEAT,
+        "HEARTBEAT",
+        "<IBBBBB",
+        ("custom_mode", "type", "autopilot", "base_mode", "system_status", "mavlink_version"),
+        9,
+        50,
+    ),
+    MSG_LOCAL_POSITION_NED: _MessageDef(
+        MSG_LOCAL_POSITION_NED,
+        "LOCAL_POSITION_NED",
+        "<I6f",
+        ("time_boot_ms", "x", "y", "z", "vx", "vy", "vz"),
+        28,
+        185,
+    ),
+    MSG_RC_CHANNELS: _MessageDef(
+        MSG_RC_CHANNELS,
+        "RC_CHANNELS",
+        "<I18HBB",
+        ("time_boot_ms",) + tuple(f"chan{i}_raw" for i in range(1, 19)) + ("chancount", "rssi"),
+        42,
+        118,
+    ),
+    MSG_SET_POSITION_TARGET_LOCAL_NED: _MessageDef(
+        MSG_SET_POSITION_TARGET_LOCAL_NED,
+        "SET_POSITION_TARGET_LOCAL_NED",
+        "<I11fHBBB",
+        (
+            "time_boot_ms",
+            "x",
+            "y",
+            "z",
+            "vx",
+            "vy",
+            "vz",
+            "afx",
+            "afy",
+            "afz",
+            "yaw",
+            "yaw_rate",
+            "type_mask",
+            "target_system",
+            "target_component",
+            "coordinate_frame",
+        ),
+        53,
+        143,
+    ),
+    MSG_ALTITUDE: _MessageDef(
+        MSG_ALTITUDE,
+        "ALTITUDE",
+        "<Q6f",
+        (
+            "time_usec",
+            "altitude_monotonic",
+            "altitude_amsl",
+            "altitude_local",
+            "altitude_relative",
+            "altitude_terrain",
+            "bottom_clearance",
+        ),
+        32,
+        47,
+    ),
+}
+
+MESSAGE_NAMES: Final[dict[int, str]] = {msgid: msg.name for msgid, msg in _MESSAGES.items()}
+CRC_EXTRA: Final[dict[int, int]] = {msgid: msg.crc_extra for msgid, msg in _MESSAGES.items()}
+MESSAGE_LENGTHS: Final[dict[int, int]] = {msgid: msg.payload_len for msgid, msg in _MESSAGES.items()}
+
+
+def _crc_accumulate(crc: int, byte: int) -> int:
+    tmp = (byte ^ crc) & 0xFF
+    tmp = (tmp ^ (tmp << 4)) & 0xFF
+    return ((crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4)) & 0xFFFF
+
+
+def mavlink_crc(body: bytes, crc_extra: int) -> int:
+    """CRC-16/MCRF4XX over `body` plus the message's CRC_EXTRA byte."""
+    if not 0 <= crc_extra <= 0xFF:
+        raise MavlinkError("crc_extra must be in 0..255")
+    crc = 0xFFFF
+    for byte in body:
+        crc = _crc_accumulate(crc, byte)
+    return _crc_accumulate(crc, crc_extra)
+
+
+def _check_int(value: object, name: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise FrameError(f"{name} must be an integer")
+    if not minimum <= value <= maximum:
+        raise FrameError(f"{name} must be in {minimum}..{maximum}")
+    return value
+
+
+def _coerce_fields(definition: _MessageDef, fields: Sequence[float] | Mapping[str, float]) -> list[float]:
+    if isinstance(fields, Mapping):
+        missing = [name for name in definition.field_names if name not in fields]
+        extra = [name for name in fields if name not in definition.field_names]
+        if missing:
+            raise MavlinkError(f"{definition.name}: missing fields {missing}")
+        if extra:
+            raise MavlinkError(f"{definition.name}: unknown fields {extra}")
+        values = [fields[name] for name in definition.field_names]
+    else:
+        values = list(fields)
+        if len(values) != len(definition.field_names):
+            raise MavlinkError(
+                f"{definition.name}: expected {len(definition.field_names)} fields, got {len(values)}"
+            )
+    for name, value in zip(definition.field_names, values):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise MavlinkError(f"{definition.name}.{name} must be a number")
+        if not math.isfinite(value):
+            raise MavlinkError(f"{definition.name}.{name} must be finite")
+    return values
+
+
+def encode_message(
+    msgid: int,
+    fields: Sequence[float] | Mapping[str, float],
+    *,
+    seq: int,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode one MAVLink 2 datagram, truncating trailing zero payload bytes."""
+    definition = _MESSAGES.get(msgid)
+    if definition is None:
+        raise MavlinkError(f"unknown message id {msgid}")
+    _check_int(seq, "seq", 0, 255)
+    _check_int(sysid, "sysid", 1, 255)
+    _check_int(compid, "compid", 1, 255)
+    values = _coerce_fields(definition, fields)
+    try:
+        payload = struct.pack(definition.struct_format, *values)
+    except struct.error as exc:
+        raise MavlinkError(f"cannot pack {definition.name}: {exc}") from exc
+    payload = payload.rstrip(b"\x00")
+    if not payload:
+        payload = b"\x00"
+    header = bytes((MAVLINK_V2_STX, len(payload), 0, 0, seq, sysid, compid))
+    header += msgid.to_bytes(3, "little")
+    body = header[1:] + payload
+    crc = mavlink_crc(body, definition.crc_extra)
+    return header + payload + bytes((crc & 0xFF, crc >> 8))
+
+
+@dataclass(frozen=True)
+class MavlinkFrame:
+    """One strictly decoded MAVLink 2 frame."""
+
+    seq: int
+    sysid: int
+    compid: int
+    msgid: int
+    payload: bytes
+    fields: Mapping[str, float]
+    incompat_flags: int
+    compat_flags: int
+
+
+def decode_frame(datagram: bytes) -> MavlinkFrame:
+    """Decode exactly one strict MAVLink 2 datagram (no signing, no trailing bytes)."""
+    data = bytes(datagram)
+    if len(data) < HEADER_LEN + CHECKSUM_LEN:
+        raise FrameError(f"frame too short: {len(data)} bytes")
+    if data[0] != MAVLINK_V2_STX:
+        raise FrameError(f"bad magic 0x{data[0]:02X}, expected 0x{MAVLINK_V2_STX:02X}")
+    payload_len = data[1]
+    if payload_len > MAX_PAYLOAD_LEN:
+        raise FrameError(f"payload length {payload_len} exceeds {MAX_PAYLOAD_LEN}")
+    expected_total = HEADER_LEN + payload_len + CHECKSUM_LEN
+    if len(data) != expected_total:
+        raise FrameError(f"frame length {len(data)} != expected {expected_total}")
+    incompat_flags = data[2]
+    if incompat_flags:
+        raise FrameError(
+            f"unsupported incompat_flags 0x{incompat_flags:02X} (MAVLink signing is not supported)"
+        )
+    compat_flags = data[3]
+    msgid = int.from_bytes(data[7:10], "little")
+    definition = _MESSAGES.get(msgid)
+    if definition is None:
+        raise MavlinkError(f"unknown message id {msgid}")
+    if payload_len > definition.payload_len:
+        raise FrameError(
+            f"{definition.name} payload length {payload_len} exceeds expected {definition.payload_len}"
+        )
+    received_crc = data[-2] | (data[-1] << 8)
+    computed_crc = mavlink_crc(data[1:-2], definition.crc_extra)
+    if received_crc != computed_crc:
+        raise FrameError(f"bad checksum 0x{received_crc:04X}, computed 0x{computed_crc:04X}")
+    payload = data[HEADER_LEN : HEADER_LEN + payload_len].ljust(definition.payload_len, b"\x00")
+    unpacked = struct.unpack(definition.struct_format, payload)
+    return MavlinkFrame(
+        seq=data[4],
+        sysid=data[5],
+        compid=data[6],
+        msgid=msgid,
+        payload=payload,
+        fields=dict(zip(definition.field_names, unpacked)),
+        incompat_flags=incompat_flags,
+        compat_flags=compat_flags,
+    )
+
+
+class MavlinkTransport(Protocol):
+    """Minimal datagram transport contract used by `MavlinkAdapter`."""
+
+    def send(self, datagram: bytes) -> None: ...
+
+    def poll(self) -> list[bytes]: ...
+
+
+class UdpTransport:
+    """Loopback-only non-blocking UDP transport (127.0.0.1, no external network)."""
+
+    def __init__(self, local_port: int = 0, peer: tuple[str, int] | None = None) -> None:
+        _check_int(local_port, "local_port", 0, 65535)
+        self._peer = peer
+        self._closed = False
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._socket.bind((LOCAL_HOST, local_port))
+            self._socket.setblocking(False)
+            self._local_address = self._socket.getsockname()
+        except OSError:
+            self._socket.close()
+            self._closed = True
+            raise
+
+    @property
+    def local_address(self) -> tuple[str, int]:
+        return self._local_address
+
+    def send(self, datagram: bytes) -> None:
+        if self._closed:
+            raise MavlinkError("transport is closed")
+        if self._peer is None:
+            raise MavlinkError("no peer yet; poll a datagram or pass peer to the constructor")
+        self._socket.sendto(datagram, self._peer)
+
+    def poll(self, max_datagrams: int = 64) -> list[bytes]:
+        if self._closed:
+            return []
+        _check_int(max_datagrams, "max_datagrams", 1, 4096)
+        datagrams: list[bytes] = []
+        for _ in range(max_datagrams):
+            try:
+                datagram, address = self._socket.recvfrom(MAX_FRAME_LEN)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                break
+            self._peer = address
+            datagrams.append(datagram)
+        return datagrams
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._socket.close()
+
+    def __enter__(self) -> "UdpTransport":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+
+LOCAL_HOST: Final[str] = "127.0.0.1"
+
+
+def _finite_positive(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite and positive")
+    out = float(value)
+    if out <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    return out
+
+
+class MavlinkAdapter:
+    """Pre-SITL `AutopilotAdapter` over a MAVLink transport (never flight-ready)."""
+
+    def __init__(
+        self,
+        transport: MavlinkTransport,
+        *,
+        system_id: int = 1,
+        component_id: int = 1,
+        target_system: int = 1,
+        target_component: int = 1,
+        hover_speed_mps: float = DEFAULT_HOVER_SPEED_MPS,
+        climb_speed_mps: float = DEFAULT_CLIMB_SPEED_MPS,
+        yaw_rate_dps: float = DEFAULT_YAW_RATE_DPS,
+        stale_after_s: float = DEFAULT_STALE_AFTER_S,
+        kill_channel: int | None = None,
+        kill_threshold_us: int = KILL_THRESHOLD_US,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._transport = transport
+        self._system_id = _check_int(system_id, "system_id", 1, 255)
+        self._component_id = _check_int(component_id, "component_id", 1, 255)
+        self._target_system = _check_int(target_system, "target_system", 0, 255)
+        self._target_component = _check_int(target_component, "target_component", 0, 255)
+        self.hover_speed_mps = _finite_positive(hover_speed_mps, "hover_speed_mps")
+        self.climb_speed_mps = _finite_positive(climb_speed_mps, "climb_speed_mps")
+        self.yaw_rate_dps = _finite_positive(yaw_rate_dps, "yaw_rate_dps")
+        self.stale_after_s = _finite_positive(stale_after_s, "stale_after_s")
+        if kill_channel is not None:
+            _check_int(kill_channel, "kill_channel", 1, 18)
+        self.kill_channel = kill_channel
+        if isinstance(kill_threshold_us, bool) or not isinstance(kill_threshold_us, int):
+            raise ValueError("kill_threshold_us must be an integer")
+        if not 0 <= kill_threshold_us <= 0xFFFF:
+            raise ValueError("kill_threshold_us must be in 0..65535")
+        self.kill_threshold_us = kill_threshold_us
+        self._clock = clock
+        self._last_pose = Pose(0.0, 0.0, 0.0)
+        self._altitude_m = 0.0
+        self._last_heartbeat_s: float | None = None
+        self._last_position_s: float | None = None
+        self._last_altitude_s: float | None = None
+        self._manual_kill = False
+        self._seq = 0
+        self._boot_s = self._clock()
+        self.decode_error_count = 0
+        self.frames_decoded = 0
+
+    def _now(self, now: float | None) -> float:
+        value = self._clock() if now is None else float(now)
+        if isinstance(value, bool) or not math.isfinite(value):
+            raise MavlinkError("now must be finite")
+        return value
+
+    def poll(self, *, now: float | None = None, max_datagrams: int = 64) -> int:
+        """Drain the transport and apply valid telemetry; malformed frames are counted."""
+        current = self._now(now)
+        decoded = 0
+        for datagram in self._transport.poll()[:max_datagrams]:
+            try:
+                frame = decode_frame(datagram)
+            except MavlinkError:
+                self.decode_error_count += 1
+                continue
+            decoded += 1
+            self.frames_decoded += 1
+            self._apply(frame, current)
+        return decoded
+
+    def _apply(self, frame: MavlinkFrame, now: float) -> None:
+        if frame.msgid == MSG_HEARTBEAT:
+            self._last_heartbeat_s = now
+        elif frame.msgid == MSG_LOCAL_POSITION_NED:
+            vx = frame.fields["vx"]
+            vy = frame.fields["vy"]
+            self._last_pose = Pose(
+                east=frame.fields["x"],
+                north=frame.fields["y"],
+                heading_deg=(
+                    math.degrees(math.atan2(vx, vy)) % 360.0
+                    if math.hypot(vx, vy) >= MIN_HEADING_SPEED_MPS
+                    else self._last_pose.heading_deg
+                ),
+            )
+            self._altitude_m = -frame.fields["z"]
+            self._last_position_s = now
+        elif frame.msgid == MSG_ALTITUDE:
+            relative = frame.fields["altitude_relative"]
+            local = frame.fields["altitude_local"]
+            if math.isfinite(relative):
+                self._altitude_m = relative
+            elif math.isfinite(local):
+                self._altitude_m = local
+            else:
+                return
+            self._last_altitude_s = now
+        elif frame.msgid == MSG_RC_CHANNELS:
+            if self.kill_channel is None:
+                return
+            chancount = int(frame.fields["chancount"])
+            if chancount < self.kill_channel:
+                return
+            raw = int(frame.fields[f"chan{self.kill_channel}_raw"])
+            if raw == RC_INVALID_RAW or raw > self.kill_threshold_us:
+                self._manual_kill = True
+
+    def fresh(self, now: float | None = None) -> bool:
+        """True only when heartbeat, position and altitude are all recent enough."""
+        current = self._now(now)
+        return all(
+            stamp is not None and current - stamp <= self.stale_after_s
+            for stamp in (self._last_heartbeat_s, self._last_position_s, self._last_altitude_s)
+        )
+
+    def pose(self) -> Pose:
+        """Last decoded local pose; defaults to the origin with heading 0 until telemetry arrives."""
+        return self._last_pose
+
+    def altitude_m(self) -> float:
+        """Last decoded altitude; defaults to 0.0 until telemetry arrives."""
+        return self._altitude_m
+
+    def manual_kill_active(self, now: float | None = None) -> bool:
+        """Latching kill, or fail-closed True whenever telemetry is not fresh."""
+        return self._manual_kill or not self.fresh(now)
+
+    def send(self, cmd: Command) -> None:
+        """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""
+        values: list[float] = []
+        for name, value in (("yaw", cmd.yaw), ("forward", cmd.forward), ("climb", cmd.climb)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise MavlinkError(f"{name} must be finite")
+            values.append(max(-1.0, min(1.0, float(value))))
+        yaw, forward, climb = values
+        boot_ms = min(0xFFFFFFFF, max(0, int((self._clock() - self._boot_s) * 1000.0)))
+        fields = (
+            boot_ms,
+            0.0,
+            0.0,
+            0.0,
+            forward * self.hover_speed_mps,
+            0.0,
+            -climb * self.climb_speed_mps,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            math.radians(yaw * self.yaw_rate_dps),
+            TYPE_MASK_VELOCITY_YAW_RATE,
+            self._target_system,
+            self._target_component,
+            MAV_FRAME_BODY_NED,
+        )
+        datagram = encode_message(
+            MSG_SET_POSITION_TARGET_LOCAL_NED,
+            fields,
+            seq=self._seq,
+            sysid=self._system_id,
+            compid=self._component_id,
+        )
+        self._seq = (self._seq + 1) % 256
+        self._transport.send(datagram)
+
+
+def encode_heartbeat(
+    *,
+    seq: int,
+    custom_mode: int = 0,
+    type: int = 2,
+    autopilot: int = 12,
+    base_mode: int = 0,
+    system_status: int = 4,
+    mavlink_version: int = 3,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode a HEARTBEAT (defaults: quadrotor, PX4 autopilot type, active)."""
+    return encode_message(
+        MSG_HEARTBEAT,
+        (custom_mode, type, autopilot, base_mode, system_status, mavlink_version),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_local_position_ned(
+    *,
+    seq: int,
+    time_boot_ms: int,
+    x: float,
+    y: float,
+    z: float,
+    vx: float,
+    vy: float,
+    vz: float,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode LOCAL_POSITION_NED (metres, NED; z down)."""
+    return encode_message(
+        MSG_LOCAL_POSITION_NED,
+        (time_boot_ms, x, y, z, vx, vy, vz),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_altitude(
+    *,
+    seq: int,
+    time_usec: int,
+    altitude_monotonic: float = 0.0,
+    altitude_amsl: float = 0.0,
+    altitude_local: float = 0.0,
+    altitude_relative: float = 0.0,
+    altitude_terrain: float = 0.0,
+    bottom_clearance: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode ALTITUDE; the adapter prefers altitude_relative and falls back to altitude_local."""
+    return encode_message(
+        MSG_ALTITUDE,
+        (
+            time_usec,
+            altitude_monotonic,
+            altitude_amsl,
+            altitude_local,
+            altitude_relative,
+            altitude_terrain,
+            bottom_clearance,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_rc_channels(
+    *,
+    seq: int,
+    time_boot_ms: int,
+    channels: Sequence[int],
+    chancount: int = 18,
+    rssi: int = 255,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode RC_CHANNELS from up to 18 raw channel values (padded with zeros)."""
+    values = list(channels)
+    if len(values) > 18:
+        raise MavlinkError("channels must contain at most 18 values")
+    for index, value in enumerate(values):
+        _check_int(value, f"channels[{index}]", 0, 0xFFFF)
+    values.extend([0] * (18 - len(values)))
+    _check_int(chancount, "chancount", 0, 18)
+    _check_int(rssi, "rssi", 0, 255)
+    return encode_message(
+        MSG_RC_CHANNELS,
+        (time_boot_ms,) + tuple(values) + (chancount, rssi),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )

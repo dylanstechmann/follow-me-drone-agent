@@ -2,7 +2,7 @@
 
 Read [AGENTS.md](../AGENTS.md) first for the rules, then this page. It is written for any coding agent (Claude Code, Codex, Grok, Cline or another) that picks up this repo with no memory of earlier sessions. It tells you what the project is, what exists, what is only a plan, what the owner wants, and what to avoid.
 
-Facts here are a snapshot dated 2026-12-08; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
+Facts here are a snapshot dated 2026-12-09; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
 
 ## 1. What this is
 
@@ -47,7 +47,7 @@ The wider direction, set by the owner on 2026-10-24, is in [vision.md](vision.md
 ## 4. How the code fits together
 
 ```
-sources -> readings -> attention -> fusion -> mode -> controller -> (adapter, not built)
+sources -> readings -> attention -> fusion -> mode -> controller -> (offline MAVLink bridge, no SITL run)
 ```
 
 1. **Sense.** Each source gives a position estimate for the rider in the drone's body frame (meters, +x forward, +y left) with a variance: the camera, the phone's GNSS, the tag's GNSS.
@@ -55,7 +55,7 @@ sources -> readings -> attention -> fusion -> mode -> controller -> (adapter, no
 3. **Fuse.** Outliers are rejected against a reliability-weighted median, and the rest are combined by inverse variance.
 4. **Mode.** A state machine falls back from tracking to degraded, dead reckoning, hold, and a return-home request, and scales the commands. Losses are timed in seconds from each tick's timestamp: dead reckoning up to 5 s, hold up to 50 s.
 5. **Control.** The follow controller turns the estimate into normalized yaw, forward and climb commands.
-6. **Adapter.** Commands would go to an autopilot. This does not exist. It needs simulation first.
+6. **Adapter.** Commands would go to an autopilot. An offline, pure-stdlib MAVLink 2 byte layer and adapter skeleton exists (`sitl_bridge.py`), but no PX4/ArduPilot SITL run or hardware connection has happened yet.
 
 The independent `scenario.py` path is `preset/sandbox config -> deterministic z-up retrieval or synthetic follow -> frames/events/summary -> prebuilt JSON or same-origin Pyodide worker -> 3D/SVG viewer`. It does not call the council or alter the old 2D follow behavior, and it is not PX4/ArduPilot SITL.
 
@@ -73,6 +73,7 @@ The independent `scenario.py` path is `preset/sandbox config -> deterministic z-
 | `motion.py` | The rider's velocity over the ground: a constant-velocity Kalman filter in a local frame, from the fused estimates and the drone's pose, plus read-only `predicted_estimate()` projection back to body frame. | `test_motion.py` |
 | `sim.py` | A kinematic follow simulation: a point drone that turns and moves as the council commands, after a rider who moves, with opt-in BLE/ToF range sensors and opt-in synthetic bystander false-positive camera injection. Not a flight simulator, and not the SITL gate. | `test_sim.py`, `test_range_only.py`, `test_motion.py` |
 | `safety_supervisor.py` | Standalone synthetic pre-SITL safety supervisor, `AutopilotAdapter` `Protocol` contract, geofence radius/polygon + altitude bounds + latching manual-kill filter, and isolated 3D climb + constant/gust wind kinematic harness. Pre-SITL only; never flight-ready and not PX4/ArduPilot SITL. | `test_safety_supervisor.py` |
+| `sitl_bridge.py` | Offline, pure-stdlib MAVLink 2 subset (CRC-16/MCRF4XX, five messages, strict decode), loopback UDP transport, and `MavlinkAdapter` implementing `AutopilotAdapter`. Byte layer only: no pymavlink, signing, SITL run, or hardware. Fail-closed staleness and latching RC kill. | `test_sitl_bridge.py` |
 | `scenario.py` | Independent deterministic 3D retrieval/follow presets, sandbox settings, mission phases, water/capability checks, separate onboard/external camera poses, events and summaries. Simplified synthetic kinematics, not SITL or a hardware claim. | `test_scenario.py` |
 | `handoff.py` | Offline privacy-reduced synthetic retrieval handoff reports and conversion to the version-1 aerial handoff/evidence consumer schema. Requires an explicit deadline and output path; never infers evidence receipts, prerequisites, delivery, inspection, readiness, or physical grasp. | `test_handoff.py` |
 | `survey_receipt.py` | Deterministic aggregate-only survey receipts (`follow-me-synthetic-survey-receipt/2`), evidence manifests, coverage summaries, and gap-distribution checks over pinned synthetic GPX fixtures without exporting coordinates or paths. | `test_survey_example.py`, `test_survey_multidomain.py`, `test_survey_gap_distribution.py`, `test_survey_gap_distribution_farm.py` |
@@ -183,7 +184,7 @@ Read [make-own-ladder.md](make-own-ladder.md) and [supply-side.md](supply-side.m
 3. Read the LICENSE files named above.
 4. Update the group-order plan when the owner reports news.
 5. When a KiCad install exists (the owner's laptop, or KiCad's Docker image in CI), draw the tag board (iteration 14), then set the tag case's board values from it. The case itself exists as `cad/tag_enclosure.scad`.
-6. Calibrate the offline range-only consistency source (`range_only.py`, Iteration 15, implemented in Wave A on 2026-12-08) against real BLE/ToF measurements once bench hardware exists, and build a PX4/ArduPilot SITL bridge implementing the pre-SITL `AutopilotAdapter` contract (`safety_supervisor.py`).
+6. Calibrate the offline range-only consistency source (`range_only.py`, Iteration 15, implemented in Wave A on 2026-12-08) against real BLE/ToF measurements once bench hardware exists. The offline MAVLink 2 bridge implementing the pre-SITL `AutopilotAdapter` contract (`sitl_bridge.py`) is implemented (2026-12-09); an actual PX4/ArduPilot SITL run is still required, including the mode/offboard handshake and kill test.
 
 **In the lab or the field**, when equipment exists:
 
@@ -286,6 +287,7 @@ Start here, then follow the question you have.
 - [scenarios.md](scenarios.md): the six 3D presets, sandbox controls, mission states, camera separation, limitations and commands.
 - [camera.md](camera.md): the camera source, the person detector, its licence, speed and privacy.
 - [safety.md](safety.md): the safety plan that must be met before flight.
+- [sitl-bridge.md](sitl-bridge.md): offline MAVLink 2 byte layer, message subset, fail-closed adapter behavior, and why no SITL run has happened yet.
 - [privacy-and-rules.md](privacy-and-rules.md): privacy, consent and the rules to verify.
 - [survey-replay.md](survey-replay.md): reviewing a synthetic site-survey track offline under the privacy rules.
 - [fleet-survey.md](fleet-survey.md): aggregate-only multi-vehicle fleet coverage over the three pinned survey fixtures.

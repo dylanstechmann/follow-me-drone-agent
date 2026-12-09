@@ -111,3 +111,11 @@ On local branch `agy/autonomy-prep-001` branched off `agy/settlement-007` (`394f
 - Pin-preservation verification confirmed unchanged SHA-256 digests for `docs/survey-replay.md`, `src/follow_me/fleet_survey.py`, `examples/bunker-corridor-gap-survey.gpx`, `examples/farm-screenhouse-yard-survey.gpx`, `examples/settlement-007/r3-spc-batch-and-lip-trade.json`, `cad/parts.json`, `fabrication/readiness.json`, and all 6 survey fixture `trace_sha256` hashes.
 
 **Frontier / still NOT established:** All range-only BLE/ToF models, opt-in Kalman tracking, `SafetySupervisor` geofence/kill rules, 3D climb+wind point-mass rollouts, and R3 SPC dry-run panels are strictly **synthetic pre-SITL offline software**. Nothing has flown; no hardware or printable part has been printed, weighed, or tested (`all_cad_parts_unprinted=true`, `r3_printed=false`, `r4_tested=false`, `r5_released=false`, `physical_flight_ready=false`); no PX4/ArduPilot SITL, real autopilot driver, aerodynamic model, real BLE/ToF RF measurement, outdoor route, or owner review exists.
+
+## Update — offline MAVLink 2 bridge skeleton (2026-12-09, agent-run)
+
+On local branch `agy/sitl-bridge-001` from `main` (`bedc197`), a pure-standard-library MAVLink 2 byte layer and `AutopilotAdapter` skeleton was added and tested offline. It covers CRC-16/MCRF4XX, five-message strict encode/decode, a loopback-only UDP transport, fail-closed staleness, and a latching RC kill channel. Golden bytes were checked against an independently written CRC and the reference zero HEARTBEAT vector.
+
+The offline suite, JavaScript suite, docs sync, and `settlement-007` check passed. Pinned files stayed byte-identical.
+
+**Still frontier:** no PX4/ArduPilot SITL process was launched, no mode/offboard handshake, arming sequence, packet-loss run, or kill test against a simulator was performed, no MAVLink signing exists, and no hardware or owner review is involved. The SITL gate in [safety.md](safety.md) remains open.
