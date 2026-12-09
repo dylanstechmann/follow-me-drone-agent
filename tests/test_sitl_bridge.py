@@ -54,19 +54,30 @@ def frame_with(msgid: int, payload: bytes, *, seq: int = 0, flags: int = 0, crc_
 
 def feed_fresh(adapter: bridge.MavlinkAdapter, *, now: float, kill_raw: int | None = None) -> None:
     transport = adapter._transport
+    seq = getattr(adapter, "_test_seq", 0)
+
+    def next_seq() -> int:
+        nonlocal seq
+        out = seq % 256
+        seq += 1
+        return out
+
     transport.inbox.extend(
         [
-            bridge.encode_heartbeat(seq=0),
+            bridge.encode_heartbeat(seq=next_seq()),
             bridge.encode_local_position_ned(
-                seq=1, time_boot_ms=0, x=1.0, y=2.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0
+                seq=next_seq(), time_boot_ms=0, x=1.0, y=2.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0
             ),
-            bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=4.0),
+            bridge.encode_altitude(seq=next_seq(), time_usec=0, altitude_relative=4.0),
         ]
     )
     if kill_raw is not None:
         channels = [1000] * 18
         channels[5] = kill_raw
-        transport.inbox.append(bridge.encode_rc_channels(seq=3, time_boot_ms=0, channels=channels))
+        transport.inbox.append(
+            bridge.encode_rc_channels(seq=next_seq(), time_boot_ms=0, channels=channels)
+        )
+    adapter._test_seq = seq
     adapter.poll(now=now)
 
 
@@ -170,6 +181,10 @@ def test_decode_rejects_bad_magic_short_long_bad_crc_unknown_and_bad_flags():
     with pytest.raises(bridge.MavlinkError, match="unknown message id"):
         bridge.decode_frame(frame_with(250, b"\x00"))
 
+    zero = frame_with(bridge.MSG_HEARTBEAT, b"", crc_extra=50)
+    with pytest.raises(bridge.FrameError, match="zero-length"):
+        bridge.decode_frame(zero)
+
     oversized = frame_with(bridge.MSG_HEARTBEAT, b"\x00" * 10, crc_extra=50)
     with pytest.raises(bridge.FrameError, match="exceeds expected"):
         bridge.decode_frame(oversized)
@@ -198,9 +213,10 @@ def test_poll_updates_pose_altitude_and_heading():
     assert adapter.poll(now=100.0) == 3
     assert adapter.frames_decoded == 3
     assert adapter.decode_error_count == 0
-    assert adapter.pose().east == pytest.approx(3.0)
-    assert adapter.pose().north == pytest.approx(4.0)
-    assert adapter.pose().heading_deg == pytest.approx(30.0)
+    # NED: x is north, y is east; course over ground is 60 degrees (vy/vx).
+    assert adapter.pose().east == pytest.approx(4.0)
+    assert adapter.pose().north == pytest.approx(3.0)
+    assert adapter.pose().heading_deg == pytest.approx(60.0)
     assert adapter.altitude_m() == pytest.approx(7.0)
     assert adapter.fresh(now=100.0) is True
     assert adapter.manual_kill_active(now=100.0) is False
@@ -216,10 +232,162 @@ def test_altitude_falls_back_to_local_and_short_speed_keeps_heading():
             seq=0, time_boot_ms=0, x=0.0, y=0.0, z=0.0, vx=0.1, vy=0.1, vz=0.0
         )
     )
-    transport.inbox.append(frame_with(bridge.MSG_ALTITUDE, payload, crc_extra=47))
+    transport.inbox.append(frame_with(bridge.MSG_ALTITUDE, payload, seq=1, crc_extra=47))
     assert adapter.poll(now=100.0) == 2
     assert adapter.altitude_m() == pytest.approx(4.2)
     assert adapter.pose().heading_deg == 0.0
+
+    # Truncated ALTITUDE (time_usec byte only): padding makes every altitude 0.0, and
+    # the legitimate relative 0.0 replaces the old 4.2 instead of keeping it.
+    transport.inbox.append(frame_with(bridge.MSG_ALTITUDE, b"\x00", seq=2, crc_extra=47))
+    assert adapter.poll(now=100.5) == 1
+    assert math.isfinite(adapter.altitude_m())
+    assert adapter.altitude_m() == pytest.approx(0.0)
+    assert adapter.frames_decoded == 3
+
+
+def test_northbound_velocity_maps_to_zero_heading():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=0, time_boot_ms=0, x=5.0, y=0.0, z=-2.0, vx=2.0, vy=0.0, vz=0.0
+        )
+    )
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.pose().east == pytest.approx(0.0)
+    assert adapter.pose().north == pytest.approx(5.0)
+    assert adapter.pose().heading_deg == pytest.approx(0.0)
+
+
+def test_ned_mapping_does_not_trip_a_north_corridor_geofence():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+    # Drone 10 m north, flying north; a narrow north corridor in (east, north) corners.
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=0, x=10.0, y=0.0, z=-2.0, vx=1.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=2.0),
+        ]
+    )
+    adapter.poll(now=100.0)
+    supervisor = SafetySupervisor(
+        SafetyEnvelope(
+            max_radius_m=100.0,
+            min_altitude_m=0.5,
+            max_altitude_m=30.0,
+            polygon_en=((-2.0, 0.0), (2.0, 0.0), (2.0, 20.0), (-2.0, 20.0)),
+        )
+    )
+    safe = supervisor.step_adapter(adapter, Command(0.0, 1.0, 0.0))
+    assert "geofence_polygon" not in safe.reasons
+    assert "geofence_radius" not in safe.reasons
+    assert safe.command.forward == pytest.approx(1.0)
+    sent = bridge.decode_frame(adapter._transport.sent[-1])
+    assert sent.fields["vx"] == pytest.approx(adapter.hover_speed_mps)
+
+
+def test_accept_ids_drop_frames_from_other_systems_and_components():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=Clock(), accept_system_id=7, accept_component_id=42
+    )
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0, sysid=1, compid=1),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=0, x=9.0, y=9.0, z=0.0, vx=1.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_heartbeat(seq=9, sysid=7, compid=42),
+            bridge.encode_local_position_ned(
+                seq=10, time_boot_ms=0, x=3.0, y=4.0, z=-1.0, vx=1.0, vy=0.0, vz=0.0,
+                sysid=7, compid=42,
+            ),
+            bridge.encode_altitude(seq=11, time_usec=0, altitude_relative=5.0, sysid=7, compid=42),
+        ]
+    )
+    assert adapter.poll(now=100.0) == 3
+    assert adapter.frames_decoded == 3
+    assert adapter.decode_error_count == 0
+    assert adapter.pose().east == pytest.approx(4.0)
+    assert adapter.pose().north == pytest.approx(3.0)
+    assert adapter.altitude_m() == pytest.approx(5.0)
+    assert adapter.fresh(now=100.0) is True
+
+
+def test_duplicate_and_out_of_order_frames_are_dropped_as_stale():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=5),
+            bridge.encode_local_position_ned(
+                seq=10, time_boot_ms=0, x=10.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ]
+    )
+    assert adapter.poll(now=100.0) == 2
+    assert adapter.pose().north == pytest.approx(10.0)
+
+    transport.inbox.extend(
+        [
+            bridge.encode_local_position_ned(
+                seq=11, time_boot_ms=0, x=20.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            # Duplicate of the newest seq, then genuinely older.
+            bridge.encode_local_position_ned(
+                seq=11, time_boot_ms=0, x=99.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_local_position_ned(
+                seq=9, time_boot_ms=0, x=5.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ]
+    )
+    assert adapter.poll(now=100.1) == 1
+    assert adapter.frames_dropped_stale == 2
+    assert adapter.pose().north == pytest.approx(20.0)
+    assert adapter.frames_decoded == 3
+
+
+def test_poll_heartbeat_is_rate_limited_and_can_be_disabled():
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, heartbeat_interval_s=1.0)
+    adapter.poll(now=100.0)
+    assert len(transport.sent) == 1
+    beat = bridge.decode_frame(transport.sent[0])
+    assert beat.msgid == bridge.MSG_HEARTBEAT
+    assert beat.fields == {
+        "custom_mode": 0,
+        "type": 2,
+        "autopilot": 0,
+        "base_mode": 0,
+        "system_status": 4,
+        "mavlink_version": 3,
+    }
+
+    adapter.poll(now=100.5)
+    assert len(transport.sent) == 1
+    adapter.poll(now=101.0)
+    assert len(transport.sent) == 2
+    assert bridge.decode_frame(transport.sent[1]).seq == 1
+
+    adapter.heartbeat_interval_s = 0.0
+    adapter.poll(now=102.0)
+    assert len(transport.sent) == 2
+
+
+def test_send_heartbeat_is_manual_and_carries_the_adapter_ids():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), system_id=9, component_id=4)
+    adapter.send_heartbeat(now=100.0)
+    beat = bridge.decode_frame(transport.sent[0])
+    assert beat.sysid == 9
+    assert beat.compid == 4
+    assert beat.seq == 0
 
 
 def test_fresh_fails_closed_on_missing_or_stale_telemetry():
@@ -237,7 +405,10 @@ def test_fresh_fails_closed_on_missing_or_stale_telemetry():
     assert adapter.manual_kill_active(now=103.0) is True
     # Sending while stale is still allowed; the supervisor decides.
     adapter.send(Command(0.0, 0.0, 0.0))
-    assert len(adapter._transport.sent) == 1
+    # One automatic poll HEARTBEAT plus the explicit command.
+    assert len(adapter._transport.sent) == 2
+    last = bridge.decode_frame(adapter._transport.sent[-1])
+    assert last.msgid == bridge.MSG_SET_POSITION_TARGET_LOCAL_NED
 
 
 def test_decode_errors_are_counted_and_do_not_raise():
@@ -368,6 +539,12 @@ def test_safety_supervisor_zeroes_stale_adapter_commands_fail_closed():
         (dict(system_id=0), "system_id"),
         (dict(system_id=256), "system_id"),
         (dict(target_component=256), "target_component"),
+        (dict(accept_system_id=0), "accept_system_id"),
+        (dict(accept_system_id=256), "accept_system_id"),
+        (dict(accept_component_id=-1), "accept_component_id"),
+        (dict(accept_component_id=256), "accept_component_id"),
+        (dict(heartbeat_interval_s=-0.5), "heartbeat_interval_s"),
+        (dict(heartbeat_interval_s=float("inf")), "heartbeat_interval_s"),
     ],
 )
 def test_constructor_validation(kwargs, match):
@@ -396,10 +573,13 @@ def test_udp_transport_loopback_round_trip():
             received = None
             while time.monotonic() < deadline:
                 try:
-                    received, _ = external.recvfrom(bridge.MAX_FRAME_LEN)
-                    break
+                    candidate, _ = external.recvfrom(bridge.MAX_FRAME_LEN)
                 except socket.timeout:
                     continue
+                if bridge.decode_frame(candidate).msgid == bridge.MSG_HEARTBEAT:
+                    continue
+                received = candidate
+                break
             assert received is not None
             frame = bridge.decode_frame(received)
             assert frame.msgid == bridge.MSG_SET_POSITION_TARGET_LOCAL_NED

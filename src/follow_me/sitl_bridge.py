@@ -42,6 +42,9 @@ MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
 MSG_ALTITUDE: Final[int] = 141
 
 MAV_FRAME_BODY_NED: Final[int] = 8
+MAV_TYPE_QUADROTOR: Final[int] = 2
+MAV_AUTOPILOT_GENERIC: Final[int] = 0
+MAV_STATE_ACTIVE: Final[int] = 4
 # Position, acceleration and yaw are ignored; velocity and yaw rate are used.
 TYPE_MASK_VELOCITY_YAW_RATE: Final[int] = 0x05C7
 
@@ -251,6 +254,8 @@ def decode_frame(datagram: bytes) -> MavlinkFrame:
     if data[0] != MAVLINK_V2_STX:
         raise FrameError(f"bad magic 0x{data[0]:02X}, expected 0x{MAVLINK_V2_STX:02X}")
     payload_len = data[1]
+    if payload_len < 1:
+        raise FrameError("zero-length payload (MAVLink 2 minimum is 1 byte)")
     if payload_len > MAX_PAYLOAD_LEN:
         raise FrameError(f"payload length {payload_len} exceeds {MAX_PAYLOAD_LEN}")
     expected_total = HEADER_LEN + payload_len + CHECKSUM_LEN
@@ -375,10 +380,13 @@ class MavlinkAdapter:
         component_id: int = 1,
         target_system: int = 1,
         target_component: int = 1,
+        accept_system_id: int | None = None,
+        accept_component_id: int | None = None,
         hover_speed_mps: float = DEFAULT_HOVER_SPEED_MPS,
         climb_speed_mps: float = DEFAULT_CLIMB_SPEED_MPS,
         yaw_rate_dps: float = DEFAULT_YAW_RATE_DPS,
         stale_after_s: float = DEFAULT_STALE_AFTER_S,
+        heartbeat_interval_s: float | None = 1.0,
         kill_channel: int | None = None,
         kill_threshold_us: int = KILL_THRESHOLD_US,
         clock: Callable[[], float] = time.monotonic,
@@ -388,10 +396,25 @@ class MavlinkAdapter:
         self._component_id = _check_int(component_id, "component_id", 1, 255)
         self._target_system = _check_int(target_system, "target_system", 0, 255)
         self._target_component = _check_int(target_component, "target_component", 0, 255)
+        if accept_system_id is not None:
+            _check_int(accept_system_id, "accept_system_id", 1, 255)
+        if accept_component_id is not None:
+            _check_int(accept_component_id, "accept_component_id", 0, 255)
+        self._accept_system_id = accept_system_id
+        self._accept_component_id = accept_component_id
         self.hover_speed_mps = _finite_positive(hover_speed_mps, "hover_speed_mps")
         self.climb_speed_mps = _finite_positive(climb_speed_mps, "climb_speed_mps")
         self.yaw_rate_dps = _finite_positive(yaw_rate_dps, "yaw_rate_dps")
         self.stale_after_s = _finite_positive(stale_after_s, "stale_after_s")
+        if heartbeat_interval_s is not None:
+            if (
+                isinstance(heartbeat_interval_s, bool)
+                or not isinstance(heartbeat_interval_s, (int, float))
+                or not math.isfinite(heartbeat_interval_s)
+                or heartbeat_interval_s < 0.0
+            ):
+                raise ValueError("heartbeat_interval_s must be None or finite and >= 0")
+        self.heartbeat_interval_s = heartbeat_interval_s
         if kill_channel is not None:
             _check_int(kill_channel, "kill_channel", 1, 18)
         self.kill_channel = kill_channel
@@ -404,13 +427,16 @@ class MavlinkAdapter:
         self._last_pose = Pose(0.0, 0.0, 0.0)
         self._altitude_m = 0.0
         self._last_heartbeat_s: float | None = None
+        self._last_heartbeat_sent_s: float | None = None
         self._last_position_s: float | None = None
         self._last_altitude_s: float | None = None
         self._manual_kill = False
         self._seq = 0
         self._boot_s = self._clock()
+        self._last_seqs: dict[tuple[int, int], int] = {}
         self.decode_error_count = 0
         self.frames_decoded = 0
+        self.frames_dropped_stale = 0
 
     def _now(self, now: float | None) -> float:
         value = self._clock() if now is None else float(now)
@@ -421,6 +447,18 @@ class MavlinkAdapter:
     def poll(self, *, now: float | None = None, max_datagrams: int = 64) -> int:
         """Drain the transport and apply valid telemetry; malformed frames are counted."""
         current = self._now(now)
+        interval = self.heartbeat_interval_s
+        if interval is not None and interval > 0.0:
+            due = (
+                self._last_heartbeat_sent_s is None
+                or current - self._last_heartbeat_sent_s >= interval
+            )
+            if due:
+                try:
+                    self.send_heartbeat(now=current)
+                except MavlinkError:
+                    # No peer yet on a fresh UDP transport; retry on the next poll.
+                    pass
         decoded = 0
         for datagram in self._transport.poll()[:max_datagrams]:
             try:
@@ -428,6 +466,16 @@ class MavlinkAdapter:
             except MavlinkError:
                 self.decode_error_count += 1
                 continue
+            if self._accept_system_id is not None and frame.sysid != self._accept_system_id:
+                continue
+            if self._accept_component_id is not None and frame.compid != self._accept_component_id:
+                continue
+            key = (frame.sysid, frame.compid)
+            last = self._last_seqs.get(key)
+            if last is not None and (last - frame.seq) % 256 < 128:
+                self.frames_dropped_stale += 1
+                continue
+            self._last_seqs[key] = frame.seq
             decoded += 1
             self.frames_decoded += 1
             self._apply(frame, current)
@@ -439,11 +487,12 @@ class MavlinkAdapter:
         elif frame.msgid == MSG_LOCAL_POSITION_NED:
             vx = frame.fields["vx"]
             vy = frame.fields["vy"]
+            # LOCAL_POSITION_NED: x is north, y is east; heading is course over ground.
             self._last_pose = Pose(
-                east=frame.fields["x"],
-                north=frame.fields["y"],
+                east=frame.fields["y"],
+                north=frame.fields["x"],
                 heading_deg=(
-                    math.degrees(math.atan2(vx, vy)) % 360.0
+                    math.degrees(math.atan2(vy, vx)) % 360.0
                     if math.hypot(vx, vy) >= MIN_HEADING_SPEED_MPS
                     else self._last_pose.heading_deg
                 ),
@@ -451,6 +500,7 @@ class MavlinkAdapter:
             self._altitude_m = -frame.fields["z"]
             self._last_position_s = now
         elif frame.msgid == MSG_ALTITUDE:
+            # Prefer relative, then local; if neither is finite keep the previous altitude.
             relative = frame.fields["altitude_relative"]
             local = frame.fields["altitude_local"]
             if math.isfinite(relative):
@@ -489,6 +539,24 @@ class MavlinkAdapter:
     def manual_kill_active(self, now: float | None = None) -> bool:
         """Latching kill, or fail-closed True whenever telemetry is not fresh."""
         return self._manual_kill or not self.fresh(now)
+
+    def send_heartbeat(self, *, now: float | None = None) -> None:
+        """Send one adapter HEARTBEAT (quadrotor, generic autopilot, active)."""
+        current = self._now(now)
+        datagram = encode_heartbeat(
+            seq=self._seq,
+            custom_mode=0,
+            type=MAV_TYPE_QUADROTOR,
+            autopilot=MAV_AUTOPILOT_GENERIC,
+            base_mode=0,
+            system_status=MAV_STATE_ACTIVE,
+            mavlink_version=3,
+            sysid=self._system_id,
+            compid=self._component_id,
+        )
+        self._seq = (self._seq + 1) % 256
+        self._transport.send(datagram)
+        self._last_heartbeat_sent_s = current
 
     def send(self, cmd: Command) -> None:
         """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""

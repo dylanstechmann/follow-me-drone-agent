@@ -114,8 +114,12 @@ On local branch `agy/autonomy-prep-001` branched off `agy/settlement-007` (`394f
 
 ## Update — offline MAVLink 2 bridge skeleton (2026-12-09, agent-run)
 
-On local branch `agy/sitl-bridge-001` from `main` (`bedc197`), a pure-standard-library MAVLink 2 byte layer and `AutopilotAdapter` skeleton was added and tested offline. It covers CRC-16/MCRF4XX, five-message strict encode/decode, a loopback-only UDP transport, fail-closed staleness, and a latching RC kill channel. Golden bytes were checked against an independently written CRC and the reference zero HEARTBEAT vector.
+On local branch `agy/sitl-bridge-001` from `main` (`bedc197`), a pure-standard-library MAVLink 2 byte layer and `AutopilotAdapter` skeleton was added and tested offline. It covers CRC-16/MCRF4XX, five-message strict encode/decode, a loopback-only UDP transport, fail-closed staleness, and a latching RC kill channel. The expected golden hex is hardcoded and was reproduced by a separate bitwise CRC implementation; the zero HEARTBEAT frame is likewise a hand-built vector, not an external reference.
 
 The offline suite, JavaScript suite, docs sync, and `settlement-007` check passed. Pinned files stayed byte-identical.
+
+### Review fixes (2026-12-09)
+
+A follow-up fix corrected the NED axis mapping (`x` north, `y` east, heading as course over ground from `atan2(vy, vx)` above 0.3 m/s), hardened altitude fallback, added system/component filtering, duplicate/out-of-order sequence drops, an automatic rate-limited heartbeat, and zero-length payload rejection. A geofence integration test now proves a northbound command inside a north corridor is not clamped.
 
 **Still frontier:** no PX4/ArduPilot SITL process was launched, no mode/offboard handshake, arming sequence, packet-loss run, or kill test against a simulator was performed, no MAVLink signing exists, and no hardware or owner review is involved. The SITL gate in [safety.md](safety.md) remains open.
