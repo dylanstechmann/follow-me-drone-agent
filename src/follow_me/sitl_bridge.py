@@ -370,7 +370,12 @@ def _finite_positive(value: float, name: str) -> float:
 
 
 class MavlinkAdapter:
-    """Pre-SITL `AutopilotAdapter` over a MAVLink transport (never flight-ready)."""
+    """Pre-SITL `AutopilotAdapter` over a MAVLink transport (never flight-ready).
+
+    Diagnostic counters: `decode_error_count` for undecodable datagrams,
+    `frames_decoded` for accepted frames, `frames_dropped_stale` for duplicate or
+    older sequences, and `frames_filtered` for accepted-ID mismatches.
+    """
 
     def __init__(
         self,
@@ -437,6 +442,7 @@ class MavlinkAdapter:
         self.decode_error_count = 0
         self.frames_decoded = 0
         self.frames_dropped_stale = 0
+        self.frames_filtered = 0
 
     def _now(self, now: float | None) -> float:
         value = self._clock() if now is None else float(now)
@@ -445,7 +451,13 @@ class MavlinkAdapter:
         return value
 
     def poll(self, *, now: float | None = None, max_datagrams: int = 64) -> int:
-        """Drain the transport and apply valid telemetry; malformed frames are counted."""
+        """Drain the transport and apply valid telemetry.
+
+        `max_datagrams` must be at least 1, so `poll(max_datagrams=0)` is invalid.
+        Malformed frames increment `decode_error_count` and accepted-ID mismatches
+        increment `frames_filtered`.
+        """
+        _check_int(max_datagrams, "max_datagrams", 1, 4096)
         current = self._now(now)
         interval = self.heartbeat_interval_s
         if interval is not None and interval > 0.0:
@@ -466,9 +478,14 @@ class MavlinkAdapter:
             except MavlinkError:
                 self.decode_error_count += 1
                 continue
-            if self._accept_system_id is not None and frame.sysid != self._accept_system_id:
-                continue
-            if self._accept_component_id is not None and frame.compid != self._accept_component_id:
+            if (
+                self._accept_system_id is not None
+                and frame.sysid != self._accept_system_id
+            ) or (
+                self._accept_component_id is not None
+                and frame.compid != self._accept_component_id
+            ):
+                self.frames_filtered += 1
                 continue
             key = (frame.sysid, frame.compid)
             last = self._last_seqs.get(key)

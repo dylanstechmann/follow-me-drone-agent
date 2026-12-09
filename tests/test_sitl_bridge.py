@@ -246,6 +246,32 @@ def test_altitude_falls_back_to_local_and_short_speed_keeps_heading():
     assert adapter.frames_decoded == 3
 
 
+def test_altitude_non_finite_frame_keeps_previous_value_and_does_not_refresh_freshness():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+    transport.inbox.append(bridge.encode_altitude(seq=0, time_usec=0, altitude_relative=6.5))
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.altitude_m() == pytest.approx(6.5)
+    assert adapter._last_altitude_s == 100.0
+
+    fields = {name: 0.0 for name in bridge._MESSAGES[bridge.MSG_ALTITUDE].field_names}
+    fields["altitude_relative"] = float("nan")
+    fields["altitude_local"] = float("nan")
+    frame = bridge.MavlinkFrame(
+        seq=1,
+        sysid=1,
+        compid=1,
+        msgid=bridge.MSG_ALTITUDE,
+        payload=b"",
+        fields=fields,
+        incompat_flags=0,
+        compat_flags=0,
+    )
+    adapter._apply(frame, 200.0)
+    assert adapter.altitude_m() == pytest.approx(6.5)
+    assert adapter._last_altitude_s == 100.0
+
+
 def test_northbound_velocity_maps_to_zero_heading():
     transport = FakeTransport()
     adapter = bridge.MavlinkAdapter(transport, clock=Clock())
@@ -307,11 +333,13 @@ def test_accept_ids_drop_frames_from_other_systems_and_components():
                 sysid=7, compid=42,
             ),
             bridge.encode_altitude(seq=11, time_usec=0, altitude_relative=5.0, sysid=7, compid=42),
+            bridge.encode_heartbeat(seq=12, sysid=7, compid=1),
         ]
     )
     assert adapter.poll(now=100.0) == 3
     assert adapter.frames_decoded == 3
     assert adapter.decode_error_count == 0
+    assert adapter.frames_filtered == 3
     assert adapter.pose().east == pytest.approx(4.0)
     assert adapter.pose().north == pytest.approx(3.0)
     assert adapter.altitude_m() == pytest.approx(5.0)
@@ -352,6 +380,21 @@ def test_duplicate_and_out_of_order_frames_are_dropped_as_stale():
     assert adapter.frames_decoded == 3
 
 
+def test_sequence_wrap_255_to_0_is_accepted_without_stale_drop():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    adapter._seq = 255
+    adapter.send(Command(0.0, 0.1, 0.0))
+    adapter.send(Command(0.0, 0.2, 0.0))
+    assert [bridge.decode_frame(datagram).seq for datagram in transport.sent] == [255, 0]
+
+    transport.inbox.extend(transport.sent)
+    assert adapter.poll(now=100.0) == 2
+    assert adapter.frames_decoded == 2
+    assert adapter.frames_dropped_stale == 0
+    assert adapter.frames_filtered == 0
+
+
 def test_poll_heartbeat_is_rate_limited_and_can_be_disabled():
     clock = Clock(100.0)
     transport = FakeTransport()
@@ -378,6 +421,16 @@ def test_poll_heartbeat_is_rate_limited_and_can_be_disabled():
     adapter.heartbeat_interval_s = 0.0
     adapter.poll(now=102.0)
     assert len(transport.sent) == 2
+
+
+def test_heartbeat_interval_none_sends_no_heartbeat():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    assert adapter.poll(now=100.0) == 0
+    assert transport.sent == []
+    transport.inbox.append(bridge.encode_heartbeat(seq=0))
+    assert adapter.poll(now=101.0) == 1
+    assert transport.sent == []
 
 
 def test_send_heartbeat_is_manual_and_carries_the_adapter_ids():
@@ -550,6 +603,19 @@ def test_safety_supervisor_zeroes_stale_adapter_commands_fail_closed():
 def test_constructor_validation(kwargs, match):
     with pytest.raises(ValueError, match=match):
         bridge.MavlinkAdapter(FakeTransport(), **kwargs)
+
+
+def test_poll_rejects_max_datagrams_below_one():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    with pytest.raises(ValueError, match="max_datagrams"):
+        adapter.poll(now=100.0, max_datagrams=0)
+    with pytest.raises(ValueError, match="max_datagrams"):
+        adapter.poll(now=100.0, max_datagrams=4097)
+    assert transport.sent == []
+
+    transport.inbox.append(bridge.encode_heartbeat(seq=0))
+    assert adapter.poll(now=100.0, max_datagrams=1) == 1
 
 
 def test_udp_transport_loopback_round_trip():

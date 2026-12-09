@@ -26,10 +26,11 @@
 
 - `LOCAL_POSITION_NED` is NED: `x` increases north, `y` increases east. `Pose` stores `(east, north)`, so `x` maps to `north` and `y` maps to `east`.
 - Heading is course over ground, clockwise from north, from `atan2(vy, vx)`. It is only updated while horizontal speed is at least `MIN_HEADING_SPEED_MPS` (0.3 m/s); slower frames keep the previous heading. This is not a yaw estimate.
-- `ALTITUDE` prefers `altitude_relative` when finite, falls back to `altitude_local` when finite, and otherwise keeps the previous altitude. A truncated frame pads missing bytes with zeros, so a 1-byte `ALTITUDE` legitimately reports relative altitude `0.0`.
-- Optional `accept_system_id` (1..255) and `accept_component_id` (0..255) drop frames from other sources before they reach adapter state.
+- `ALTITUDE` prefers `altitude_relative` when finite, falls back to `altitude_local` when finite, and otherwise keeps the previous altitude without refreshing altitude freshness. A truncated frame pads missing bytes with zeros, so a 1-byte `ALTITUDE` legitimately reports relative altitude `0.0`.
+- Optional `accept_system_id` (1..255) and `accept_component_id` (0..255) drop frames from other sources before they reach adapter state. Each dropped frame increments `frames_filtered`.
 - Per `(sysid, compid)`, the last accepted sequence number is tracked. Duplicate and older frames are dropped using `(last - seq) % 256 < 128` and counted in `frames_dropped_stale`; only accepted frames update state.
-- `poll()` sends an automatic adapter `HEARTBEAT` at most once per `heartbeat_interval_s` (default 1 s; `0` disables it). `send_heartbeat()` sends one manually. The automatic heartbeat is quadrotor (`type=2`), generic autopilot (`0`), `base_mode=0`, `system_status=4` (active), MAVLink version 3.
+- `poll()` sends an automatic adapter `HEARTBEAT` at most once per `heartbeat_interval_s` (default 1 s; `None` or `0` disables it). `send_heartbeat()` sends one manually. The automatic heartbeat is quadrotor (`type=2`), generic autopilot (`0`), `base_mode=0`, `system_status=4` (active), MAVLink version 3.
+- `poll(max_datagrams=N)` drains at most `N` datagrams, where `N` must be at least 1; `poll(max_datagrams=0)` is invalid and raises `ValueError`.
 
 ## Mapping
 
