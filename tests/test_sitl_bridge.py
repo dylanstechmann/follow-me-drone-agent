@@ -346,7 +346,7 @@ def test_accept_ids_drop_frames_from_other_systems_and_components():
     assert adapter.fresh(now=100.0) is True
 
 
-def test_duplicate_and_out_of_order_frames_are_dropped_as_stale():
+def test_duplicate_is_live_and_only_genuinely_older_frames_are_dropped():
     transport = FakeTransport()
     adapter = bridge.MavlinkAdapter(transport, clock=Clock())
     transport.inbox.extend(
@@ -365,19 +365,90 @@ def test_duplicate_and_out_of_order_frames_are_dropped_as_stale():
             bridge.encode_local_position_ned(
                 seq=11, time_boot_ms=0, x=20.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
             ),
-            # Duplicate of the newest seq, then genuinely older.
+            # A repeat of the newest seq is still live and is applied.
             bridge.encode_local_position_ned(
                 seq=11, time_boot_ms=0, x=99.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
             ),
+            # Genuinely older (modular delta 254) is dropped.
             bridge.encode_local_position_ned(
                 seq=9, time_boot_ms=0, x=5.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
             ),
         ]
     )
-    assert adapter.poll(now=100.1) == 1
-    assert adapter.frames_dropped_stale == 2
-    assert adapter.pose().north == pytest.approx(20.0)
-    assert adapter.frames_decoded == 3
+    assert adapter.poll(now=100.1) == 2
+    assert adapter.frames_duplicate == 1
+    assert adapter.frames_dropped_stale == 1
+    assert adapter.pose().north == pytest.approx(99.0)
+    assert adapter.frames_decoded == 4
+
+
+def test_constant_sequence_feed_stays_live():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    transport.inbox.extend(
+        bridge.encode_local_position_ned(
+            seq=7, time_boot_ms=0, x=float(i), y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+        )
+        for i in range(5)
+    )
+    assert adapter.poll(now=100.0) == 5
+    assert adapter.frames_decoded == 5
+    assert adapter.frames_duplicate == 4
+    assert adapter.frames_dropped_stale == 0
+    assert adapter.pose().north == pytest.approx(4.0)
+
+
+def test_sender_restart_is_tolerated_from_the_second_frame():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=5, time_boot_ms=0, x=5.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+        )
+    )
+    assert adapter.poll(now=100.0) == 1
+
+    # Restart at 0 is far outside the window: the first frame is dropped ...
+    for seq, north in ((0, 100.0), (1, 101.0), (2, 102.0)):
+        transport.inbox.append(
+            bridge.encode_local_position_ned(
+                seq=seq, time_boot_ms=0, x=north, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+            )
+        )
+    assert adapter.poll(now=100.1) == 2
+    assert adapter.frames_dropped_stale == 1
+    assert adapter.pose().north == pytest.approx(102.0)
+
+    # ... and a restart that happens to land inside the window is immediate.
+    other = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), heartbeat_interval_s=None)
+    other._transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=200, time_boot_ms=0, x=1.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+        )
+    )
+    assert other.poll(now=100.0) == 1
+    other._transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=0, time_boot_ms=0, x=2.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+        )
+    )
+    assert other.poll(now=100.1) == 1
+    assert other.frames_dropped_stale == 0
+    assert other.pose().north == pytest.approx(2.0)
+
+
+def test_large_forward_jump_is_accepted():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    transport.inbox.extend(
+        bridge.encode_local_position_ned(
+            seq=seq, time_boot_ms=0, x=float(seq), y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+        )
+        for seq in (10, 110, 111)
+    )
+    assert adapter.poll(now=100.0) == 3
+    assert adapter.frames_dropped_stale == 0
+    assert adapter.pose().north == pytest.approx(111.0)
 
 
 def test_sequence_wrap_255_to_0_is_accepted_without_stale_drop():

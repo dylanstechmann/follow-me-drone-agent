@@ -13,6 +13,12 @@ CRC_EXTRA seeds come from the generated common dialect and are covered by
 reference tests. MAVLink signing is not supported, so frames with a set
 incompatibility flag are rejected. Sending while telemetry is stale is allowed;
 `SafetySupervisor` decides what to do with the state.
+
+Sequence contract for a telemetry sender: `seq` increments by one for every
+MAVLink message sent and wraps 255 -> 0. A sender restart at any sequence value
+is tolerated from its second frame. Constant or repeated `seq` is also
+accepted, because some harnesses never increment it; duplicates are applied and
+counted. Only genuinely older frames (modular delta above 128) are dropped.
 """
 
 import math
@@ -301,6 +307,10 @@ class MavlinkTransport(Protocol):
     def poll(self) -> list[bytes]: ...
 
 
+def _error_text(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
 class UdpTransport:
     """Loopback-only non-blocking UDP transport (127.0.0.1, no external network)."""
 
@@ -309,6 +319,10 @@ class UdpTransport:
         self._peer = peer
         self._closed = False
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # Diagnostic counters/state: rejected unexpected senders and last OSError.
+        self.source_rejected = 0
+        self.transport_errors = 0
+        self.last_error: str | None = None
         try:
             self._socket.bind((LOCAL_HOST, local_port))
             self._socket.setblocking(False)
@@ -321,6 +335,16 @@ class UdpTransport:
     @property
     def local_address(self) -> tuple[str, int]:
         return self._local_address
+
+    @property
+    def peer(self) -> tuple[str, int] | None:
+        return self._peer
+
+    @property
+    def link_state(self) -> str:
+        if self._closed:
+            return "closed"
+        return "no_peer" if self._peer is None else "peer_seen"
 
     def send(self, datagram: bytes) -> None:
         if self._closed:
@@ -339,8 +363,14 @@ class UdpTransport:
                 datagram, address = self._socket.recvfrom(MAX_FRAME_LEN)
             except (BlockingIOError, InterruptedError):
                 break
-            except OSError:
+            except OSError as exc:
+                # Keep the error inspectable instead of raising out of every poll.
+                self.transport_errors += 1
+                self.last_error = _error_text(exc)
                 break
+            if self._peer is not None and address != self._peer:
+                self.source_rejected += 1
+                continue
             self._peer = address
             datagrams.append(datagram)
         return datagrams
@@ -372,9 +402,18 @@ def _finite_positive(value: float, name: str) -> float:
 class MavlinkAdapter:
     """Pre-SITL `AutopilotAdapter` over a MAVLink transport (never flight-ready).
 
-    Diagnostic counters: `decode_error_count` for undecodable datagrams,
-    `frames_decoded` for accepted frames, `frames_dropped_stale` for duplicate or
-    older sequences, and `frames_filtered` for accepted-ID mismatches.
+    Lifecycle: construct, `poll()` to drain telemetry, `send()` commands, and
+    `close()` to release the transport. `poll()` and `send()` record transport
+    `OSError`s instead of raising them; only invalid arguments and a missing peer
+    raise `MavlinkError`.
+
+    Diagnostic state: `decode_error_count`/`last_decode_error` for bad datagrams,
+    `transport_error_count`/`last_transport_error` for transport failures,
+    `frames_decoded` for accepted frames, `frames_duplicate` for accepted
+    repeats, `frames_dropped_stale` for genuinely older sequences,
+    `frames_filtered` for accepted-ID mismatches, `frames_source_rejected` for
+    datagrams from a spoofed source, and `link_state` (`no_peer`, `peer_seen`,
+    `closed`). `kill_reason()` separates `rc`, `rc_invalid` and `stale`.
     """
 
     def __init__(
@@ -436,13 +475,62 @@ class MavlinkAdapter:
         self._last_position_s: float | None = None
         self._last_altitude_s: float | None = None
         self._manual_kill = False
+        self._kill_cause: str | None = None
         self._seq = 0
         self._boot_s = self._clock()
         self._last_seqs: dict[tuple[int, int], int] = {}
+        self._stale_streak: dict[tuple[int, int], int] = {}
+        self._peer_seen = False
+        self._closed = False
+        self._observed_transport_errors = 0
         self.decode_error_count = 0
+        self.last_decode_error: str | None = None
+        self.transport_error_count = 0
+        self.last_transport_error: str | None = None
         self.frames_decoded = 0
+        self.frames_duplicate = 0
         self.frames_dropped_stale = 0
         self.frames_filtered = 0
+
+    @property
+    def link_state(self) -> str:
+        """`closed`, `peer_seen` or `no_peer`; mirrored from the transport when known."""
+        if self._closed:
+            return "closed"
+        state = getattr(self._transport, "link_state", None)
+        if isinstance(state, str):
+            return state
+        return "peer_seen" if self._peer_seen else "no_peer"
+
+    @property
+    def frames_source_rejected(self) -> int:
+        """Datagrams dropped by the transport because they came from an unexpected source."""
+        value = getattr(self._transport, "source_rejected", 0)
+        return value if isinstance(value, int) else 0
+
+    def now(self) -> float:
+        """Adapter clock reading for callers that need a consistent step time."""
+        return self._clock()
+
+    def _record_transport_error(self, exc: BaseException) -> None:
+        self.transport_error_count += 1
+        self.last_transport_error = _error_text(exc)
+
+    def _sync_transport_error(self) -> None:
+        observed = getattr(self._transport, "transport_errors", None)
+        if not isinstance(observed, int) or observed <= self._observed_transport_errors:
+            return
+        self.transport_error_count += observed - self._observed_transport_errors
+        self._observed_transport_errors = observed
+        text = getattr(self._transport, "last_error", None)
+        if isinstance(text, str):
+            self.last_transport_error = text
+
+    def _transmit(self, datagram: bytes) -> None:
+        try:
+            self._transport.send(datagram)
+        except OSError as exc:
+            self._record_transport_error(exc)
 
     def _now(self, now: float | None) -> float:
         value = self._clock() if now is None else float(now)
@@ -458,6 +546,8 @@ class MavlinkAdapter:
         increment `frames_filtered`.
         """
         _check_int(max_datagrams, "max_datagrams", 1, 4096)
+        if self._closed:
+            return 0
         current = self._now(now)
         interval = self.heartbeat_interval_s
         if interval is not None and interval > 0.0:
@@ -471,12 +561,22 @@ class MavlinkAdapter:
                 except MavlinkError:
                     # No peer yet on a fresh UDP transport; retry on the next poll.
                     pass
+        try:
+            datagrams = self._transport.poll()
+        except OSError as exc:
+            self._record_transport_error(exc)
+            datagrams = []
+        else:
+            self._sync_transport_error()
         decoded = 0
-        for datagram in self._transport.poll()[:max_datagrams]:
+        if datagrams:
+            self._peer_seen = True
+        for datagram in datagrams[:max_datagrams]:
             try:
                 frame = decode_frame(datagram)
-            except MavlinkError:
+            except MavlinkError as exc:
                 self.decode_error_count += 1
+                self.last_decode_error = _error_text(exc)
                 continue
             if (
                 self._accept_system_id is not None
@@ -489,9 +589,24 @@ class MavlinkAdapter:
                 continue
             key = (frame.sysid, frame.compid)
             last = self._last_seqs.get(key)
-            if last is not None and (last - frame.seq) % 256 < 128:
-                self.frames_dropped_stale += 1
-                continue
+            streak = self._stale_streak.get(key, 0)
+            if last is not None:
+                delta = (frame.seq - last) % 256
+                if delta == 0:
+                    # A repeat is still live: constant-seq harnesses rely on it.
+                    self.frames_duplicate += 1
+                elif delta > 128:
+                    # Genuinely older than the last accepted frame. Two such
+                    # frames in a row mean the sender restarted: accept the
+                    # second and re-synchronise instead of dropping forever.
+                    streak += 1
+                    self._stale_streak[key] = streak
+                    if streak < 2:
+                        self.frames_dropped_stale += 1
+                        continue
+                else:
+                    streak = 0
+            self._stale_streak[key] = streak
             self._last_seqs[key] = frame.seq
             decoded += 1
             self.frames_decoded += 1
@@ -534,8 +649,12 @@ class MavlinkAdapter:
             if chancount < self.kill_channel:
                 return
             raw = int(frame.fields[f"chan{self.kill_channel}_raw"])
-            if raw == RC_INVALID_RAW or raw > self.kill_threshold_us:
+            if raw == RC_INVALID_RAW:
                 self._manual_kill = True
+                self._kill_cause = "rc_invalid"
+            elif raw > self.kill_threshold_us:
+                self._manual_kill = True
+                self._kill_cause = "rc"
 
     def fresh(self, now: float | None = None) -> bool:
         """True only when heartbeat, position and altitude are all recent enough."""
@@ -553,8 +672,28 @@ class MavlinkAdapter:
         """Last decoded altitude; defaults to 0.0 until telemetry arrives."""
         return self._altitude_m
 
+    def manual_kill_latched(self) -> bool:
+        """True once an RC kill (over threshold or 0xFFFF) has latched."""
+        return self._manual_kill
+
+    def telemetry_fresh(self, now: float | None = None) -> bool:
+        """Alias of `fresh()`; kept separate so callers name the notion they mean."""
+        return self.fresh(now)
+
+    def kill_reason(self, now: float | None = None) -> str | None:
+        """`rc`, `rc_invalid`, `stale`, or None when healthy.
+
+        A latched RC cause outranks staleness so the cure is not hidden by a
+        later link outage.
+        """
+        if self._kill_cause is not None:
+            return self._kill_cause
+        if not self.fresh(now):
+            return "stale"
+        return None
+
     def manual_kill_active(self, now: float | None = None) -> bool:
-        """Latching kill, or fail-closed True whenever telemetry is not fresh."""
+        """Fail-closed: a latched kill, or True whenever telemetry is not fresh."""
         return self._manual_kill or not self.fresh(now)
 
     def send_heartbeat(self, *, now: float | None = None) -> None:
@@ -572,11 +711,13 @@ class MavlinkAdapter:
             compid=self._component_id,
         )
         self._seq = (self._seq + 1) % 256
-        self._transport.send(datagram)
+        self._transmit(datagram)
         self._last_heartbeat_sent_s = current
 
     def send(self, cmd: Command) -> None:
         """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""
+        if self._closed:
+            raise MavlinkError("adapter is closed")
         values: list[float] = []
         for name, value in (("yaw", cmd.yaw), ("forward", cmd.forward), ("climb", cmd.climb)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -610,7 +751,19 @@ class MavlinkAdapter:
             compid=self._component_id,
         )
         self._seq = (self._seq + 1) % 256
-        self._transport.send(datagram)
+        self._transmit(datagram)
+
+    def close(self) -> None:
+        """Close the transport; idempotent, and never raises."""
+        if self._closed:
+            return
+        self._closed = True
+        closer = getattr(self._transport, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except OSError as exc:
+                self._record_transport_error(exc)
 
 
 def encode_heartbeat(
