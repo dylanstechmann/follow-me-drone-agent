@@ -1107,3 +1107,40 @@ def test_transport_error_with_its_own_counter_is_not_double_counted():
     # A later successful poll must not re-count the already-absorbed error.
     assert adapter.poll(now=100.1) == 0
     assert adapter.transport_error_count == 1
+
+
+def test_transport_send_error_with_its_own_counter_is_not_double_counted():
+    class CountingRaisingSendTransport:
+        def __init__(self) -> None:
+            self.transport_errors = 0
+            self.last_error: str | None = None
+            self.sent: list[bytes] = []
+
+        def send(self, datagram: bytes) -> None:
+            self.transport_errors += 1
+            self.last_error = "OSError: send failed"
+            raise OSError("send failed")
+
+        def poll(self) -> list[bytes]:
+            return []
+
+    # Manual send path.
+    adapter = bridge.MavlinkAdapter(
+        CountingRaisingSendTransport(), clock=Clock(), heartbeat_interval_s=None
+    )
+    adapter.send(Command(0.0, 0.1, 0.0))
+    assert adapter.transport_error_count == 1
+    assert "send failed" in adapter.last_transport_error
+    assert adapter.poll(now=100.0) == 0
+    assert adapter.transport_error_count == 1
+    adapter.send_heartbeat(now=100.0)
+    assert adapter.transport_error_count == 2
+    assert adapter.poll(now=100.1) == 0
+    assert adapter.transport_error_count == 2
+
+    # Automatic heartbeat path.
+    auto = bridge.MavlinkAdapter(CountingRaisingSendTransport(), clock=Clock())
+    auto.poll(now=100.0)
+    assert auto.transport_error_count == 1
+    assert auto.poll(now=100.1) == 0
+    assert auto.transport_error_count == 1

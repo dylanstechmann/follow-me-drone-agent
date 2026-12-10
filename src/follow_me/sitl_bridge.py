@@ -512,9 +512,18 @@ class MavlinkAdapter:
         """Adapter clock reading for callers that need a consistent step time."""
         return self._clock()
 
+    def _absorb_transport_errors(self) -> None:
+        observed = getattr(self._transport, "transport_errors", None)
+        if isinstance(observed, int) and observed > self._observed_transport_errors:
+            self._observed_transport_errors = observed
+
     def _record_transport_error(self, exc: BaseException) -> None:
         self.transport_error_count += 1
         self.last_transport_error = _error_text(exc)
+        # If the transport counted the same failure itself, absorb that count so
+        # a later successful poll does not count it again. Applies to send,
+        # automatic heartbeat and poll failures alike.
+        self._absorb_transport_errors()
 
     def _sync_transport_error(self) -> None:
         observed = getattr(self._transport, "transport_errors", None)
@@ -565,11 +574,6 @@ class MavlinkAdapter:
             datagrams = self._transport.poll()
         except OSError as exc:
             self._record_transport_error(exc)
-            # Absorb a transport-side counter for the same error so the next
-            # successful poll does not count it a second time.
-            observed = getattr(self._transport, "transport_errors", None)
-            if isinstance(observed, int) and observed > self._observed_transport_errors:
-                self._observed_transport_errors = observed
             datagrams = []
         else:
             self._sync_transport_error()

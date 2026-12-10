@@ -51,7 +51,7 @@ A telemetry sender must increment `seq` by one for every MAVLink message it send
 ### Transport and source trust
 
 - `UdpTransport.poll()` adopts the first sender as peer only when no explicit `peer=` was given. With an explicit peer, datagrams from any other address are ignored and counted in `source_rejected` (`frames_source_rejected` on the adapter).
-- Transport `OSError`s (including `ConnectionError`) never escape `poll()` or `send()`; they increment `transport_error_count` and set `last_transport_error`. `UdpTransport.last_error` keeps the last receive error.
+- Transport `OSError`s (including `ConnectionError`) never escape `poll()`, `send()`, or the automatic heartbeat; each failure increments `transport_error_count` once and sets `last_transport_error`, even when the transport keeps its own counter. `UdpTransport.last_error` keeps the last receive error.
 - Decode failures increment `decode_error_count` and set `last_decode_error`.
 
 ### Observability
