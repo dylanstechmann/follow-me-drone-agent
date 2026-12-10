@@ -1036,3 +1036,74 @@ def test_stale_position_and_altitude_freshness_edges():
     adapter._last_position_s = 102.0
     adapter._last_altitude_s = 99.9
     assert adapter.fresh(now=102.0) is False
+
+
+def test_explicit_peer_is_known_at_construction_and_send_works_immediately():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(2.0)
+        with bridge.UdpTransport(peer=receiver.getsockname()) as transport:
+            adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+            assert transport.link_state == "peer_seen"
+            assert adapter.link_state == "peer_seen"
+
+            adapter.send(Command(0.0, 0.5, 0.0))
+            first, _ = receiver.recvfrom(bridge.MAX_FRAME_LEN)
+            assert bridge.decode_frame(first).msgid == bridge.MSG_SET_POSITION_TARGET_LOCAL_NED
+
+            # The automatic heartbeat is due immediately because the peer is known.
+            adapter.poll(now=100.0)
+            second, _ = receiver.recvfrom(bridge.MAX_FRAME_LEN)
+            assert bridge.decode_frame(second).msgid == bridge.MSG_HEARTBEAT
+
+
+def test_non_finite_now_does_not_poison_the_step_baseline():
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=clock, heartbeat_interval_s=None, hover_speed_mps=20.0
+    )
+    feed_fresh(adapter, now=100.0)
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=99, time_boot_ms=0, x=9.0, y=0.0, z=-3.0, vx=1.0, vy=0.0, vz=0.0
+        )
+    )
+    adapter.poll(now=100.0)
+    supervisor = SafetySupervisor(SafetyEnvelope(max_radius_m=10.0))
+
+    supervisor.step_adapter(adapter, Command(0.0, 1.0, 0.0), now=float("nan"))
+    assert supervisor._last_step_s is None
+
+    # The next finite readings establish and use a real step as usual.
+    supervisor.step_adapter(adapter, Command(0.0, 1.0, 0.0), now=100.0)
+    safe = supervisor.step_adapter(adapter, Command(0.0, 1.0, 0.0), now=100.5)
+    assert safe.reasons == ("geofence_radius",)
+    assert safe.command.forward == pytest.approx(0.1)
+
+
+def test_transport_error_with_its_own_counter_is_not_double_counted():
+    class CountingRaisingTransport:
+        def __init__(self) -> None:
+            self.transport_errors = 0
+            self.last_error: str | None = None
+
+        def send(self, datagram: bytes) -> None:
+            pass
+
+        def poll(self) -> list[bytes]:
+            if self.transport_errors == 0:
+                self.transport_errors += 1
+                self.last_error = "OSError: read failed"
+                raise OSError("read failed")
+            return []
+
+    adapter = bridge.MavlinkAdapter(
+        CountingRaisingTransport(), clock=Clock(), heartbeat_interval_s=None
+    )
+    assert adapter.poll(now=100.0) == 0
+    assert adapter.transport_error_count == 1
+    assert "read failed" in adapter.last_transport_error
+    # A later successful poll must not re-count the already-absorbed error.
+    assert adapter.poll(now=100.1) == 0
+    assert adapter.transport_error_count == 1

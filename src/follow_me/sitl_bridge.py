@@ -565,6 +565,11 @@ class MavlinkAdapter:
             datagrams = self._transport.poll()
         except OSError as exc:
             self._record_transport_error(exc)
+            # Absorb a transport-side counter for the same error so the next
+            # successful poll does not count it a second time.
+            observed = getattr(self._transport, "transport_errors", None)
+            if isinstance(observed, int) and observed > self._observed_transport_errors:
+                self._observed_transport_errors = observed
             datagrams = []
         else:
             self._sync_transport_error()

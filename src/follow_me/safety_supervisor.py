@@ -534,6 +534,12 @@ class SafetySupervisor:
             clock = getattr(adapter, "now", None)
             if callable(clock):
                 current = clock()
+        if current is not None and (
+            isinstance(current, bool) or not math.isfinite(current)
+        ):
+            # Do not poison the baseline: a non-finite reading would otherwise
+            # make this and the next finite step skip prediction.
+            current = None
         step = dt
         if step is None and current is not None and self._last_step_s is not None:
             delta = current - self._last_step_s
