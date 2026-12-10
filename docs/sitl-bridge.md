@@ -28,12 +28,13 @@
 - Heading is course over ground, clockwise from north, from `atan2(vy, vx)`. It is only updated while horizontal speed is at least `MIN_HEADING_SPEED_MPS` (0.3 m/s); slower frames keep the previous heading. This is not a yaw estimate.
 - `ALTITUDE` prefers `altitude_relative` when finite, falls back to `altitude_local` when finite, and otherwise keeps the previous altitude without refreshing altitude freshness. A truncated frame pads missing bytes with zeros, so a 1-byte `ALTITUDE` legitimately reports relative altitude `0.0`.
 - Optional `accept_system_id` (1..255) and `accept_component_id` (0..255) drop decoded known frames from other sources before they reach adapter state. Each such drop increments `frames_filtered`; unsupported or unknown message IDs are rejected during decode and count in `decode_error_count` instead.
+
 ### Sender sequence contract
 
 A telemetry sender must increment `seq` by one for every MAVLink message it sends, and the value wraps `255 -> 0`. Two frictions are tolerated on purpose:
 
 - A **restart** may resume at any sequence value. Per `(sysid, compid)` the adapter tracks the last accepted sequence and computes the modular delta `(seq - last) % 256`. Deltas `1..128` are consecutive or large forward jumps and are accepted. A delta of `0` is a duplicate, still live, and is applied and counted in `frames_duplicate`, because some harnesses keep a constant `seq`. Only deltas `129..255` (genuinely older) are dropped and counted in `frames_dropped_stale`.
-- After **two consecutive** out-of-window frames the adapter treats the stream as restarted, re-synchronises on the second frame, and accepts from there. One stale frame is therefore lost at a restart, and a restart that happens to land inside the window is accepted immediately.
+- The stale streak counts out-of-window frames and resets only on an accepted forward frame (a duplicate does not reset it). After **two such frames without a forward acceptance between them** the adapter treats the stream as restarted, re-synchronises on the second frame, and accepts from there. One stale frame is therefore lost at a restart, and a restart that happens to land inside the window is accepted immediately.
 - A restart that lands inside the window, a constant `seq`, and a duplicate of the newest frame are indistinguishable from live traffic by design; every such frame updates state. An isolated old frame that arrives after newer traffic is the only thing dropped.
 
 `poll()` also sends an automatic adapter `HEARTBEAT` at most once per `heartbeat_interval_s` (default 1 s; `None` or `0` disables it). `send_heartbeat()` sends one manually. The automatic heartbeat is quadrotor (`type=2`), generic autopilot (`0`), `base_mode=0`, `system_status=4` (active), MAVLink version 3.
@@ -45,7 +46,7 @@ A telemetry sender must increment `seq` by one for every MAVLink message it send
 - Construct `MavlinkAdapter(transport, ...)`, call `poll()` to drain telemetry, call `send()` with normalized commands, and call `close()` when done.
 - `close()` is idempotent and releases the transport. After it, `poll()` returns 0 and `send()` raises `MavlinkError`.
 - `SafetySupervisor.step_adapter()` calls `poll()` before reading pose/altitude/kill state, so a caller that only steps still sees freshly arrived telemetry. Fakes without `poll()` keep working.
-- `link_state` reports `no_peer` before the first datagram, `peer_seen` after one, and `closed` after `close()`.
+- `link_state` is `no_peer` on a default ephemeral transport until the first datagram, `peer_seen` once that arrives, and `closed` after `close()`. With an explicit `peer=` it is `peer_seen` from construction and `send()` works immediately.
 
 ### Transport and source trust
 
@@ -128,7 +129,7 @@ with UdpTransport() as transport:          # bound to 127.0.0.1 on an ephemeral 
         safe = supervisor.step_adapter(adapter, Command(0.0, 0.5, 0.0))
 ```
 
-UDP delivery is asynchronous, so the loop polls until the three frames have arrived. After the first datagram the transport replies to that sender; an explicit `peer=("127.0.0.1", port)` may also be passed to the constructor and then rejects other senders. Before any datagram there is no peer, so a `send()` raises `MavlinkError` and the automatic heartbeat is skipped.
+UDP delivery is asynchronous, so the loop polls until the three frames have arrived. On a default ephemeral transport the first datagram selects the peer: before it, `send()` raises `MavlinkError` and the automatic heartbeat is skipped, and afterwards replies go to that sender. An explicit `peer=("127.0.0.1", port)` is known from construction: `link_state` starts at `peer_seen`, `send()` works immediately, `poll()` sends the automatic heartbeat, and datagrams from other senders are rejected.
 
 ## Safety gate
 
