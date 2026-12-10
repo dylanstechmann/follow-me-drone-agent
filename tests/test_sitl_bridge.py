@@ -716,6 +716,78 @@ def test_poll_max_datagrams_processes_one_and_discards_the_rest_of_the_batch():
     assert adapter.frames_decoded == 1
 
 
+def test_documented_quickstart_pattern_runs_end_to_end():
+    from follow_me.controller import Command
+    from follow_me.safety_supervisor import SafetySupervisor
+    from follow_me.sitl_bridge import MavlinkAdapter, UdpTransport
+
+    with UdpTransport() as transport:          # bound to 127.0.0.1 on an ephemeral port
+        adapter = MavlinkAdapter(transport, kill_channel=6)
+        supervisor = SafetySupervisor()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.bind(("127.0.0.1", 0))
+            host, port = transport.local_address
+            sender.sendto(bridge.encode_heartbeat(seq=0), (host, port))
+            sender.sendto(
+                bridge.encode_local_position_ned(
+                    seq=1, time_boot_ms=0, x=0.0, y=0.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0
+                ),
+                (host, port),
+            )
+            sender.sendto(
+                bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=3.0), (host, port)
+            )
+            deadline = time.monotonic() + 5.0
+            while adapter.frames_decoded < 3 and time.monotonic() < deadline:
+                adapter.poll()
+                time.sleep(0.01)
+            assert adapter.frames_decoded == 3
+            safe = supervisor.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+            assert safe.kill_latched is False
+            assert safe.command.forward == pytest.approx(0.5)
+
+            sender.settimeout(0.05)
+            sent = None
+            while time.monotonic() < deadline:
+                try:
+                    candidate, _ = sender.recvfrom(bridge.MAX_FRAME_LEN)
+                except socket.timeout:
+                    continue
+                frame = bridge.decode_frame(candidate)
+                if frame.msgid == bridge.MSG_HEARTBEAT:
+                    continue
+                sent = frame
+                break
+            assert sent is not None
+            assert sent.fields["vx"] == pytest.approx(0.5 * adapter.hover_speed_mps)
+
+
+def test_adapter_close_is_idempotent_and_closes_the_transport():
+    transport = bridge.UdpTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock())
+    assert adapter.link_state == "no_peer"
+    adapter.poll(now=100.0)
+    adapter.close()
+    adapter.close()
+    assert adapter.link_state == "closed"
+    assert transport.link_state == "closed"
+    assert transport.poll() == []
+    transport.close()
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        adapter.send(Command(0.0, 0.0, 0.0))
+    assert adapter.poll(now=101.0) == 0
+
+
+def test_step_adapter_polls_before_reading_state():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    transport.inbox.append(bridge.encode_heartbeat(seq=0))
+    supervisor = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0))
+    supervisor.step_adapter(adapter, Command(0.0, 0.2, 0.0))
+    assert adapter.frames_decoded == 1
+    assert adapter.link_state == "peer_seen"
+
+
 def test_udp_transport_loopback_round_trip():
     with bridge.UdpTransport() as transport:
         host, port = transport.local_address
@@ -754,3 +826,213 @@ def test_udp_transport_requires_a_peer_before_send():
     with bridge.UdpTransport() as transport:
         with pytest.raises(bridge.MavlinkError, match="no peer"):
             transport.send(bridge.encode_heartbeat(seq=0))
+
+
+def test_udp_transport_explicit_peer_rejects_spoofed_source():
+    with bridge.UdpTransport() as transport:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as good:
+            good.bind(("127.0.0.1", 0))
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as spoof:
+                spoof.bind(("127.0.0.1", 0))
+                transport._peer = good.getsockname()
+                host, port = transport.local_address
+                spoof.sendto(bridge.encode_heartbeat(seq=0), (host, port))
+                good.sendto(bridge.encode_heartbeat(seq=1), (host, port))
+
+                adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+                deadline = time.monotonic() + 5.0
+                while adapter.frames_decoded == 0 and time.monotonic() < deadline:
+                    adapter.poll()
+                    time.sleep(0.01)
+                assert adapter.frames_decoded == 1
+                assert adapter.frames_source_rejected == 1
+                assert transport.source_rejected == 1
+                assert transport.peer == good.getsockname()
+
+
+def test_udp_transport_exposes_last_oserror_and_does_not_raise():
+    with bridge.UdpTransport() as transport:
+        transport._socket.close()
+        assert transport.poll() == []
+        assert transport.last_error is not None
+        adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+        assert adapter.poll(now=100.0) == 0
+
+
+def test_transport_oserror_is_counted_and_does_not_escape_poll_or_send():
+    class RaisingTransport:
+        def __init__(self) -> None:
+            self.sent: list[bytes] = []
+
+        def send(self, datagram: bytes) -> None:
+            raise ConnectionResetError("boom")
+
+        def poll(self) -> list[bytes]:
+            raise OSError("read failed")
+
+    adapter = bridge.MavlinkAdapter(RaisingTransport(), clock=Clock(), heartbeat_interval_s=None)
+    assert adapter.poll(now=100.0) == 0
+    assert adapter.transport_error_count == 1
+    assert "read failed" in adapter.last_transport_error
+    adapter.send(Command(0.0, 0.1, 0.0))
+    assert adapter.transport_error_count == 2
+    assert "boom" in adapter.last_transport_error
+
+
+def test_decode_error_text_and_link_state_transitions():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    assert adapter.link_state == "no_peer"
+    transport.inbox.append(b"garbage")
+    assert adapter.poll(now=100.0) == 0
+    assert adapter.link_state == "peer_seen"
+    assert adapter.decode_error_count == 1
+    assert "too short" in adapter.last_decode_error
+
+
+def test_kill_reason_distinguishes_stale_and_rc_causes():
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=clock, kill_channel=6)
+    assert adapter.kill_reason() == "stale"
+    assert adapter.manual_kill_active() is True
+    assert adapter.manual_kill_latched() is False
+
+    feed_fresh(adapter, now=100.0, kill_raw=1800)
+    assert adapter.kill_reason(now=100.0) == "rc"
+    assert adapter.manual_kill_latched() is True
+
+    # The RC cause outranks later staleness; the latch itself never clears.
+    clock.t = 200.0
+    assert adapter.kill_reason() == "rc"
+    assert adapter.manual_kill_active() is True
+
+
+def test_0xffff_invalid_rc_is_pinned_as_rc_invalid():
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), kill_channel=6)
+    feed_fresh(adapter, now=100.0, kill_raw=0xFFFF)
+    assert adapter.manual_kill_active(now=100.0) is True
+    assert adapter.kill_reason(now=100.0) == "rc_invalid"
+
+
+def test_healthy_telemetry_has_no_kill_reason_and_stale_latch_is_cause_stale():
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=clock, kill_channel=6)
+    feed_fresh(adapter, now=100.0)
+    assert adapter.kill_reason(now=100.0) is None
+    assert adapter.telemetry_fresh(now=100.0) is True
+
+    clock.t = 110.0
+    supervisor = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0))
+    safe = supervisor.step_adapter(adapter, Command(0.1, 0.2, 0.0))
+    assert safe.kill_latched is True
+    assert safe.reasons == ("telemetry_stale",)
+
+    # Fresh again: still latched with the stale cause until an explicit reset.
+    clock.t = 100.0
+    again = supervisor.filter(Command(0.1, 0.2, 0.0), adapter.pose(), adapter.altitude_m(), False)
+    assert again.kill_latched is True
+    assert again.reasons == ("telemetry_stale",)
+
+    # A later real RC kill upgrades the cause.
+    feed_fresh(adapter, now=110.0, kill_raw=1900)
+    upgraded = supervisor.step_adapter(adapter, Command(0.1, 0.2, 0.0))
+    assert upgraded.reasons == ("manual_kill_latched",)
+
+    supervisor.reset_kill(manual_kill_active=False, confirmed_disarmed=True)
+    assert supervisor.filter(Command(0.1, 0.2, 0.0), adapter.pose(), adapter.altitude_m(), False).kill_latched is False
+
+
+def test_supervisor_predicts_with_adapter_limits_and_elapsed_dt():
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=clock,
+        heartbeat_interval_s=None,
+        hover_speed_mps=20.0,
+        climb_speed_mps=10.0,
+    )
+    feed_fresh(adapter, now=100.0)
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=99, time_boot_ms=0, x=9.0, y=0.0, z=-3.0, vx=1.0, vy=0.0, vz=0.0
+        )
+    )
+    adapter.poll(now=100.0)
+    supervisor = SafetySupervisor(SafetyEnvelope(max_radius_m=10.0, max_altitude_m=30.0))
+
+    # First step only establishes the clock; a naive lookahead would not clip.
+    baseline = supervisor.step_adapter(adapter, Command(0.0, 1.0, 0.0))
+    assert "geofence_radius" not in baseline.reasons
+
+    # 0.5 s at 20 m/s predicts 10 m for full stick; 1 m of radius remains.
+    clock.t = 100.5
+    safe = supervisor.step_adapter(adapter, Command(0.0, 1.0, 0.0))
+    assert "geofence_radius" in safe.reasons
+    assert safe.command.forward == pytest.approx(0.1)
+    sent = bridge.decode_frame(transport.sent[-1])
+    assert sent.fields["vx"] == pytest.approx(2.0)
+
+    # The same adapter climb speed clips at the ceiling so the step stays inside.
+    transport.inbox.append(
+        bridge.encode_altitude(seq=100, time_usec=0, altitude_relative=29.5)
+    )
+    clock.t = 101.0
+    sup_alt = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0, max_altitude_m=30.0))
+    sup_alt._last_step_s = 100.5
+    climb = sup_alt.step_adapter(adapter, Command(0.0, 0.0, 1.0))
+    assert "altitude_ceiling" in climb.reasons
+    assert climb.command.climb == pytest.approx(0.1)
+    sent = bridge.decode_frame(transport.sent[-1])
+    assert sent.fields["vz"] == pytest.approx(-1.0)
+
+
+def test_heading_gate_keeps_previous_heading_on_slow_and_updates_on_fast_frames():
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), heartbeat_interval_s=None)
+    transport = adapter._transport
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=0, time_boot_ms=0, x=0.0, y=0.0, z=0.0, vx=2.0, vy=0.0, vz=0.0
+        )
+    )
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.pose().heading_deg == pytest.approx(0.0)
+
+    # 0.1/0.1 m/s is below the 0.3 m/s gate: heading stays.
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=1, time_boot_ms=0, x=1.0, y=1.0, z=0.0, vx=0.1, vy=0.1, vz=0.0
+        )
+    )
+    assert adapter.poll(now=100.1) == 1
+    assert adapter.pose().heading_deg == pytest.approx(0.0)
+
+    # 2 m/s east is above the gate: heading updates to 90 degrees.
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=2, time_boot_ms=0, x=1.0, y=3.0, z=0.0, vx=0.0, vy=2.0, vz=0.0
+        )
+    )
+    assert adapter.poll(now=100.2) == 1
+    assert adapter.pose().heading_deg == pytest.approx(90.0)
+
+
+def test_stale_position_and_altitude_freshness_edges():
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(FakeTransport(), clock=clock)
+    feed_fresh(adapter, now=100.0)
+    assert adapter.fresh(now=102.0) is True
+    assert adapter.fresh(now=102.001) is False
+
+    # Position stale on its own, heartbeat and altitude fresh.
+    adapter._last_position_s = 99.9
+    adapter._last_heartbeat_s = 102.0
+    adapter._last_altitude_s = 102.0
+    assert adapter.fresh(now=102.0) is False
+    adapter._last_position_s = 100.1
+    assert adapter.fresh(now=102.0) is True
+
+    # Altitude stale on its own, heartbeat and position fresh.
+    adapter._last_position_s = 102.0
+    adapter._last_altitude_s = 99.9
+    assert adapter.fresh(now=102.0) is False
