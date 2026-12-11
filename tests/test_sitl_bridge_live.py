@@ -4,10 +4,11 @@ The test itself never imports pymavlink. It runs the live harness under the pinn
 SITL virtual environment, with the repository src on PYTHONPATH, a 480 s timeout and
 its own process group, then dumps the JSON report plus both SITL output logs on
 failure. A second test runs the additive `--scenario fence` mode and requires the
-autopilot-owned breach/RTL/return/clear checks. A third test sends one external
-SIGTERM once SITL is running and proves the harness still cleans up the recorded
-SITL PID and writes its report. A fourth sends SIGTERM as soon as the handlers are
-installed and only requires a report.
+autopilot-owned circle breach/RTL/return/clear checks. A third runs the additive
+`--scenario altitude` mode and requires the MAXALT breach/RTL/descent/clear checks.
+A fourth sends one external SIGTERM once SITL is running and proves the harness
+still cleans up the recorded SITL PID and writes its report. A fifth sends SIGTERM
+as soon as the handlers are installed and only requires a report.
 """
 
 import json
@@ -172,6 +173,62 @@ def test_live_sitl_fence_gate() -> None:
     assert report.get("pass") is True, _dump(stdout, stderr, "fence report did not pass")
     checks = report.get("checks", {})
     for name in FENCE_REQUIRED_CHECKS:
+        assert checks.get(name) is True, f"{name} was not true: {checks.get(name)!r}"
+
+
+ALTITUDE_REQUIRED_CHECKS = (
+    "fence_params_applied",
+    "fence_param_fence_type",
+    "fence_param_fence_alt_max",
+    "fence_param_fence_enable",
+    "altitude_fence_supervisor_envelope",
+    "altitude_fence_status_stream_clear_before_breach",
+    "altitude_fence_breach_status",
+    "altitude_fence_breach_type_maxalt",
+    "altitude_fence_breach_count",
+    "altitude_fence_breach_at_or_above_cap",
+    "altitude_fence_statustext_maxalt",
+    "altitude_fence_mode_rtl",
+    "altitude_fence_mode_stays_rtl",
+    "altitude_fence_still_armed",
+    "altitude_fence_supervisor_no_clamp",
+    "altitude_fence_supervisor_no_kill",
+    "altitude_fence_supervisor_climb_at_breach",
+    "altitude_fence_climb_frame_above_cap",
+    "altitude_fence_descent_2m",
+    "altitude_fence_breach_cleared",
+    "altitude_fence_final_below_cap",
+    "altitude_fence_response_complete",
+)
+
+
+def test_live_sitl_altitude_fence_gate() -> None:
+    proc = _start_harness(["--scenario", "altitude"])
+    try:
+        stdout, stderr = proc.communicate(timeout=TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _signal_group(proc, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+        pytest.fail(_dump(stdout, stderr, f"altitude harness timed out after {TIMEOUT_S} s"))
+
+    if proc.returncode != 0:
+        pytest.fail(_dump(stdout, stderr, f"altitude harness exited {proc.returncode}"))
+
+    combined = stdout + "\n" + stderr
+    report_path = _marker(combined, "REPORT_PATH")
+    assert report_path is not None and report_path.is_file(), "altitude harness did not write a report"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    print(f"live SITL altitude report: {report_path}")
+    print(json.dumps(report.get("checks", {}), indent=2, sort_keys=True))
+    print(json.dumps(report.get("metrics", {}), indent=2, sort_keys=True))
+    assert report.get("scenario") == "altitude", report.get("scenario")
+    assert report.get("pass") is True, _dump(stdout, stderr, "altitude report did not pass")
+    checks = report.get("checks", {})
+    for name in ALTITUDE_REQUIRED_CHECKS:
         assert checks.get(name) is True, f"{name} was not true: {checks.get(name)!r}"
 
 
