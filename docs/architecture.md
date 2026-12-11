@@ -24,7 +24,7 @@ Goal: keep one rider in frame across varied conditions, on a low budget, by comb
 4. **Mode.** A small state machine picks TRACKING, DEGRADED, DEAD_RECKONING, HOLD or RETURN_HOME_REQUESTED, plus a gain scale. Losses are timed in seconds.
 4b. **Motion.** When the caller gives the drone's pose in a local frame (from the autopilot, or the simulation), a constant-velocity Kalman filter estimates the rider's velocity over the ground. Each measurement is used once, at the time it was taken. Without a pose there is no motion estimate, and nothing else changes.
 5. **Control.** The `FollowController` turns the estimate into commands, scaled by the mode. When there is a motion estimate, the rider's speed along the drone's nose is fed forward into the forward command. The added share shrinks when the speed is uncertain, and its approaching part fades out across the follow band. The controller is shown the rider 2.5 sigmas of the estimate's uncertainty closer than estimated, so it holds back further when it is unsure.
-6. **Act (later).** Commands go to the autopilot only after SITL tests pass.
+6. **Act.** Commands reach a pure-stdlib MAVLink adapter; an opt-in pinned SITL harness exercises the path. Hardware and flight still wait for the safety gate.
 
 ## Sources (planned)
 
@@ -60,6 +60,6 @@ Goal: keep one rider in frame across varied conditions, on a low budget, by comb
 
 ## Out of scope for now
 
-- Real flight, MAVLink or MAVSDK control.
+- Real flight, hardware, and PX4. The `sitl_bridge.py` byte/state layer and an opt-in pinned ArduPilot SITL harness exist; MAVSDK is not used and the human flight review is open.
 - Detection and tracking models (the camera source currently consumes already-produced boxes).
 - Any cloud service. Everything runs locally.

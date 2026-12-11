@@ -1,9 +1,9 @@
-"""Pre-SITL Safety Supervisor, Autopilot Adapter contract, and 3D wind harness.
+"""Safety Supervisor, Autopilot Adapter contract, and 3D wind harness.
 
-SYNTHETIC / PRE-SITL ONLY — NEVER FLIGHT-READY.
-Nothing in this module talks to real hardware, PX4, or ArduPilot, and nothing
-here has flown. It defines a pure-stdlib software contract for a future
-autopilot adapter, enforces software geofence (radius + polygon), altitude
+SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
+Nothing here talks to real hardware or flies. The module is exercised in the pinned
+ArduPilot SITL harness, but not on a vehicle. It defines a pure-stdlib software
+contract for the autopilot adapter, enforces software geofence (radius + polygon), altitude
 ceiling/floor, and a latching manual-kill override (in addition to, never instead
 of, an independent hardware RC kill switch per docs/safety.md), and provides an
 isolated 3D climb + constant/gust wind kinematic verification harness without
@@ -22,6 +22,7 @@ from follow_me.fusion import Reading
 from follow_me.motion import Pose
 from follow_me.sim import RiderFix
 
+# Retained legacy name; the module is SITL-exercised but pre-flight only.
 SYNTHETIC_PRE_SITL: Final[bool] = True
 FLIGHT_READY: Final[bool] = False
 _EDGE_TOL: Final[float] = 1e-9
@@ -42,15 +43,27 @@ def _check_finite_positive(value: float, name: str) -> float:
 
 
 class AutopilotAdapter(Protocol):
-    """Pre-SITL contract for a future autopilot bridge. No hardware driver exists yet."""
+    """Contract for the existing SITL-exercised bridge. No hardware driver exists.
+
+    `step_adapter` drains `poll()` before reading state and uses `kill_reason()`
+    when present. `hover_speed_mps`, `climb_speed_mps`, `yaw_rate_dps` and `now()`
+    are read when present so geofence prediction uses the transmitted scale and a
+    real elapsed step. Older fakes without these members still work.
+    """
 
     def send(self, cmd: Command) -> None: ...
+
+    def poll(self) -> None: ...
+
+    def close(self) -> None: ...
 
     def pose(self) -> Pose: ...
 
     def altitude_m(self) -> float: ...
 
     def manual_kill_active(self) -> bool: ...
+
+    def kill_reason(self) -> str | None: ...
 
 
 def _point_on_segment(
@@ -288,12 +301,14 @@ class SafeCommand:
 
 
 class SafetySupervisor:
-    """Pre-SITL command filter enforcing geofence, altitude bounds, and latching manual kill."""
+    """SITL-exercised command filter enforcing geofence, altitude bounds, and latching manual kill."""
 
     def __init__(self, envelope: SafetyEnvelope | None = None, lookahead_m: float = 0.5) -> None:
         self.envelope = envelope or SafetyEnvelope()
         self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
         self._kill_latched = False
+        self._kill_cause: str | None = None
+        self._last_step_s: float | None = None
 
     @property
     def kill_latched(self) -> bool:
@@ -308,6 +323,16 @@ class SafetySupervisor:
         if not confirmed_disarmed:
             raise ValueError("explicit confirmed_disarmed=True is required to reset kill latch")
         self._kill_latched = False
+        self._kill_cause = None
+
+    def _latch_kill(self, reason: str | None) -> None:
+        cause = "telemetry_stale" if reason == "stale" else "manual_kill_latched"
+        if not self._kill_latched:
+            self._kill_latched = True
+            self._kill_cause = cause
+        elif cause == "manual_kill_latched":
+            # A real RC kill outranks an earlier stale-telemetry latch.
+            self._kill_cause = cause
 
     def filter(
         self,
@@ -316,6 +341,7 @@ class SafetySupervisor:
         altitude_m: float,
         manual_kill: bool,
         *,
+        kill_reason: str | None = None,
         dt: float | None = None,
         max_speed_mps: float | None = None,
         max_climb_mps: float | None = None,
@@ -323,18 +349,20 @@ class SafetySupervisor:
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
 
+        `kill_reason` (`rc`, `rc_invalid`, `stale`) selects the latch reason; a
+        missing reason is reported as `manual_kill_latched`, the existing default.
         When optional step limits (`dt`, `max_speed_mps`, `max_climb_mps`, and optionally
         `max_yaw_rate_dps`) are supplied, `forward` and `climb` are clamped proportionally
         so the next kinematic step stays within the geofence and altitude bounds.
         """
         if manual_kill:
-            self._kill_latched = True
+            self._latch_kill(kill_reason)
         if self._kill_latched:
             return SafeCommand(
                 command=Command(0.0, 0.0, 0.0),
                 clamped=True,
                 kill_latched=True,
-                reasons=("manual_kill_latched",),
+                reasons=(self._kill_cause or "manual_kill_latched",),
             )
 
         numeric_values = (
@@ -478,13 +506,69 @@ class SafetySupervisor:
             reasons=tuple(reasons),
         )
 
-    def step_adapter(self, adapter: AutopilotAdapter, command: Command) -> SafeCommand:
-        """Read state from an AutopilotAdapter, filter `command`, and forward the safe command."""
+    def step_adapter(
+        self,
+        adapter: AutopilotAdapter,
+        command: Command,
+        *,
+        now: float | None = None,
+        dt: float | None = None,
+        max_speed_mps: float | None = None,
+        max_climb_mps: float | None = None,
+        max_yaw_rate_dps: float | None = None,
+    ) -> SafeCommand:
+        """Drain, read state, filter `command`, and forward the safe command.
+
+        Uses the adapter's `hover_speed_mps`/`climb_speed_mps`/`yaw_rate_dps` and
+        a real elapsed step (adapter `now()` or an explicit `dt`) so geofence and
+        altitude clipping predict with the same m/s scale that `send()` transmits.
+        Fakes without polling or limits keep the old lookahead behavior.
+        """
+        poll = getattr(adapter, "poll", None)
+        if callable(poll):
+            poll()
+        reason_getter = getattr(adapter, "kill_reason", None)
+        kill_reason = reason_getter() if callable(reason_getter) else None
+
+        current = now
+        if current is None:
+            clock = getattr(adapter, "now", None)
+            if callable(clock):
+                current = clock()
+        if current is not None and (
+            isinstance(current, bool) or not math.isfinite(current)
+        ):
+            # Do not poison the baseline: a non-finite reading would otherwise
+            # make this and the next finite step skip prediction.
+            current = None
+        step = dt
+        if step is None and current is not None and self._last_step_s is not None:
+            delta = current - self._last_step_s
+            if delta > 0.0:
+                step = delta
+        if current is not None:
+            self._last_step_s = current
+
+        speed = max_speed_mps
+        if speed is None:
+            speed = getattr(adapter, "hover_speed_mps", None)
+        climb = max_climb_mps
+        if climb is None:
+            climb = getattr(adapter, "climb_speed_mps", None)
+        yaw_rate = max_yaw_rate_dps
+        if yaw_rate is None:
+            yaw_rate = getattr(adapter, "yaw_rate_dps", None)
+
         safe = self.filter(
             command=command,
             pose=adapter.pose(),
             altitude_m=adapter.altitude_m(),
             manual_kill=adapter.manual_kill_active(),
+            kill_reason=kill_reason,
+            dt=step,
+            max_speed_mps=speed,
+            max_climb_mps=climb,
+            max_yaw_rate_dps=yaw_rate,
         )
         adapter.send(safe.command)
         return safe
