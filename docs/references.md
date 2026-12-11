@@ -83,7 +83,11 @@ Fabrication readiness and headless previews ([fabrication-readiness.md](fabricat
 - PrusaSlicer 2.7.2 (Ubuntu 24.04 package `2.7.2+dfsg-1build2`, AGPL-3.0-only), used headlessly for R2 filament-mass and print-time estimates: https://github.com/prusa3d/PrusaSlicer
 - Blender 4.0.2 (Ubuntu 24.04 package `4.0.2+dfsg-1ubuntu8`, GPL-2.0-or-later), used headlessly with Cycles CPU and its built-in glTF 2.0 exporter for build-time turntable PNG previews and GLB models: https://www.blender.org/
 
-Offline MAVLink 2 bridge skeleton ([sitl-bridge.md](sitl-bridge.md)):
+MAVLink 2 bridge and live SITL harness ([sitl-bridge.md](sitl-bridge.md)):
 
 - MAVLink packet serialization, framing, CRC-16/MCRF4XX, CRC_EXTRA, field order, payload truncation and incompatibility flags, read 2026-12-09: https://mavlink.io/en/guide/serialization.html
 - MAVLink common message set for HEARTBEAT (0), LOCAL_POSITION_NED (32), RC_CHANNELS (65), SET_POSITION_TARGET_LOCAL_NED (84) and ALTITUDE (141), read 2026-12-09: https://mavlink.io/en/messages/common.html
+- MAVLink GUIDED custom mode, `MAV_CMD_COMPONENT_ARM_DISARM` parameter 2 (force magic 21196), EKF status flags and message-definition intervals, read 2026-12-11: https://mavlink.io/en/messages/common.html
+- ArduPilot `SRx_` stream-rate parameters and MAVLink data requests, read 2026-12-11: https://ardupilot.org/dev/docs/mavlink-requesting-data.html
+- ArduPilot Copter `Copter-4.6.3` SITL source at commit `92b0cd788ec29406f26c6f9c31d5ceedbd1cc538`, built under `/tmp` and used only by the opt-in harness, read 2026-12-11: https://github.com/ArduPilot/ardupilot/tree/92b0cd788ec29406f26c6f9c31d5ceedbd1cc538
+- `pymavlink` 2.4.50 from PyPI, used only by the GCS side of the opt-in harness, imported by the setup script for its version guard, and optionally imported by the offline regression test, read 2026-12-11: https://pypi.org/project/pymavlink/2.4.50/

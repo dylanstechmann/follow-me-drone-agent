@@ -1,9 +1,9 @@
-"""Pre-SITL Safety Supervisor, Autopilot Adapter contract, and 3D wind harness.
+"""Safety Supervisor, Autopilot Adapter contract, and 3D wind harness.
 
-SYNTHETIC / PRE-SITL ONLY — NEVER FLIGHT-READY.
-Nothing in this module talks to real hardware, PX4, or ArduPilot, and nothing
-here has flown. It defines a pure-stdlib software contract for a future
-autopilot adapter, enforces software geofence (radius + polygon), altitude
+SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
+Nothing here talks to real hardware or flies. The module is exercised in the pinned
+ArduPilot SITL harness, but not on a vehicle. It defines a pure-stdlib software
+contract for the autopilot adapter, enforces software geofence (radius + polygon), altitude
 ceiling/floor, and a latching manual-kill override (in addition to, never instead
 of, an independent hardware RC kill switch per docs/safety.md), and provides an
 isolated 3D climb + constant/gust wind kinematic verification harness without
@@ -22,6 +22,7 @@ from follow_me.fusion import Reading
 from follow_me.motion import Pose
 from follow_me.sim import RiderFix
 
+# Retained legacy name; the module is SITL-exercised but pre-flight only.
 SYNTHETIC_PRE_SITL: Final[bool] = True
 FLIGHT_READY: Final[bool] = False
 _EDGE_TOL: Final[float] = 1e-9
@@ -42,7 +43,7 @@ def _check_finite_positive(value: float, name: str) -> float:
 
 
 class AutopilotAdapter(Protocol):
-    """Pre-SITL contract for a future autopilot bridge. No hardware driver exists yet.
+    """Contract for the existing SITL-exercised bridge. No hardware driver exists.
 
     `step_adapter` drains `poll()` before reading state and uses `kill_reason()`
     when present. `hover_speed_mps`, `climb_speed_mps`, `yaw_rate_dps` and `now()`
@@ -300,7 +301,7 @@ class SafeCommand:
 
 
 class SafetySupervisor:
-    """Pre-SITL command filter enforcing geofence, altitude bounds, and latching manual kill."""
+    """SITL-exercised command filter enforcing geofence, altitude bounds, and latching manual kill."""
 
     def __init__(self, envelope: SafetyEnvelope | None = None, lookahead_m: float = 0.5) -> None:
         self.envelope = envelope or SafetyEnvelope()

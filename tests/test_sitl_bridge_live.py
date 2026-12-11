@@ -1,0 +1,196 @@
+"""Opt-in live ArduPilot SITL gate. Skipped unless FOLLOW_ME_SITL=1 on POSIX.
+
+The test itself never imports pymavlink. It runs the live harness under the pinned
+SITL virtual environment, with the repository src on PYTHONPATH, a 480 s timeout and
+its own process group, then dumps the JSON report plus both SITL output logs on
+failure. A second test sends one external SIGTERM once SITL is running and proves
+the harness still cleans up the recorded SITL PID and writes its report. A third
+sends SIGTERM as soon as the handlers are installed and only requires a report.
+"""
+
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+OPT_IN = os.environ.get("FOLLOW_ME_SITL") == "1"
+POSIX = os.name == "posix"
+VENV_PYTHON = Path(os.environ.get("FOLLOW_ME_SITL_VENV", "/tmp/sitl-venv")) / "bin" / "python"
+HARNESS = ROOT / "tools" / "sitl_bridge_live_harness.py"
+TIMEOUT_S = 480
+
+pytestmark = pytest.mark.skipif(
+    not (OPT_IN and POSIX),
+    reason="set FOLLOW_ME_SITL=1 on POSIX to run the live SITL gate",
+)
+
+
+def _child_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "src")
+    env.setdefault("FOLLOW_ME_SITL_ROOT", "/tmp/ardupilot-sitl")
+    env.setdefault("FOLLOW_ME_SITL_VENV", "/tmp/sitl-venv")
+    return env
+
+
+def _marker(text: str, name: str) -> Path | None:
+    match = re.search(rf"^{name}=(.+)$", text, re.MULTILINE)
+    return Path(match.group(1).strip()) if match else None
+
+
+def _tail(path: Path | None, lines: int = 80) -> str:
+    if path is None or not path.is_file():
+        return "(missing)"
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return f"(unreadable: {exc})"
+    return "\n".join(data[-lines:])
+
+
+def _dump(stdout: str, stderr: str, outcome: str) -> str:
+    combined = stdout + "\n" + stderr
+    report_path = _marker(combined, "REPORT_PATH")
+    sitl_stdout = _marker(combined, "SITL_STDOUT")
+    sitl_stderr = _marker(combined, "SITL_STDERR")
+    temp_dir = _marker(combined, "TEMP_DIR")
+    parts = [outcome, f"report_path={report_path}", f"temp_dir={temp_dir}"]
+    if report_path is not None and report_path.is_file():
+        try:
+            parts.append("report:\n" + json.dumps(json.loads(report_path.read_text(encoding="utf-8")), indent=2))
+        except (OSError, json.JSONDecodeError) as exc:
+            parts.append(f"report unreadable: {exc}")
+    parts.append(f"sitl_stdout_tail ({sitl_stdout}):\n{_tail(sitl_stdout)}")
+    parts.append(f"sitl_stderr_tail ({sitl_stderr}):\n{_tail(sitl_stderr)}")
+    parts.append(f"harness_stdout:\n{stdout[-4000:]}")
+    parts.append(f"harness_stderr:\n{stderr[-4000:]}")
+    return "\n\n".join(parts)
+
+
+def _signal_group(proc: subprocess.Popen, signum: int) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signum)
+    except ProcessLookupError:
+        pass
+
+
+def _start_harness() -> subprocess.Popen:
+    assert VENV_PYTHON.is_file(), f"missing SITL venv python: {VENV_PYTHON}"
+    return subprocess.Popen(
+        [str(VENV_PYTHON), str(HARNESS)],
+        cwd=ROOT,
+        env=_child_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def test_live_sitl_gate() -> None:
+    proc = _start_harness()
+    try:
+        stdout, stderr = proc.communicate(timeout=TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _signal_group(proc, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+        pytest.fail(_dump(stdout, stderr, f"harness timed out after {TIMEOUT_S} s"))
+
+    if proc.returncode != 0:
+        pytest.fail(_dump(stdout, stderr, f"harness exited {proc.returncode}"))
+
+    combined = stdout + "\n" + stderr
+    report_path = _marker(combined, "REPORT_PATH")
+    assert report_path is not None and report_path.is_file(), "harness did not write a report"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    print(f"live SITL report: {report_path}")
+    print(json.dumps(report.get("checks", {}), indent=2, sort_keys=True))
+    print(json.dumps(report.get("metrics", {}), indent=2, sort_keys=True))
+    assert report.get("pass") is True, _dump(stdout, stderr, "report did not pass")
+
+
+def test_live_sitl_harness_sigterm_cleans_up() -> None:
+    proc = _start_harness()
+    collected: list[str] = []
+    pid_line: str | None = None
+    deadline = time.monotonic() + 90.0
+    try:
+        while time.monotonic() < deadline and proc.poll() is None:
+            ready, _, _ = select.select([proc.stdout], [], [], 1.0)
+            if not ready:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                break
+            collected.append(line)
+            if line.startswith("SITL_PID="):
+                pid_line = line.strip()
+                break
+        assert pid_line is not None, "harness never reported its SITL PID:\n" + "".join(collected)
+        assert proc.poll() is None, "harness exited before SIGTERM"
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=90)
+    except BaseException:
+        if proc.poll() is None:
+            _signal_group(proc, signal.SIGKILL)
+            proc.communicate()
+        raise
+
+    combined = "".join(collected) + "\n" + stdout + "\n" + stderr
+    assert proc.returncode != 0, "SIGTERM should produce a nonzero exit"
+    report_path = _marker(combined, "REPORT_PATH")
+    assert report_path is not None and report_path.is_file(), _dump(stdout, stderr, "no report after SIGTERM")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    checks = report.get("checks", {})
+    assert report.get("fatal") and "SIGTERM" in report["fatal"], report.get("fatal")
+    assert checks.get("sitl_terminated") is True, _dump(stdout, stderr, "SITL was not terminated")
+    assert checks.get("no_spawned_sitl_remains") is True, _dump(stdout, stderr, "SITL survived SIGTERM cleanup")
+    assert report.get("cleanup", {}).get("sitl_returncode") is not None
+
+
+def test_live_sitl_harness_early_sigterm_writes_report() -> None:
+    proc = _start_harness()
+    collected: list[str] = []
+    ready = False
+    deadline = time.monotonic() + 60.0
+    try:
+        while time.monotonic() < deadline and proc.poll() is None:
+            selected, _, _ = select.select([proc.stdout], [], [], 1.0)
+            if not selected:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                break
+            collected.append(line)
+            if line.startswith("HANDLERS_READY="):
+                ready = True
+                break
+        assert ready, "harness never installed its signal handlers:\n" + "".join(collected)
+        assert proc.poll() is None, "harness exited before the early SIGTERM"
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=90)
+    except BaseException:
+        if proc.poll() is None:
+            _signal_group(proc, signal.SIGKILL)
+            proc.communicate()
+        raise
+
+    combined = "".join(collected) + "\n" + stdout + "\n" + stderr
+    assert proc.returncode != 0, "SIGTERM should produce a nonzero exit"
+    report_path = _marker(combined, "REPORT_PATH") or _marker(combined, "REPORT")
+    if report_path is None:
+        report_path = Path(f"/tmp/follow-me-sitl-report-{proc.pid}.json")
+    assert report_path.is_file(), _dump(stdout, stderr, "no report after early SIGTERM")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report.get("fatal") and "SIGTERM" in report["fatal"], report.get("fatal")

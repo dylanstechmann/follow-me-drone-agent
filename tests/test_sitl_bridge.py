@@ -1,9 +1,14 @@
-"""Offline MAVLink 2 bridge skeleton tests (synthetic, pre-SITL only)."""
+"""Offline MAVLink 2 bridge tests: synthetic fixtures only; the live SITL gate is separate and opt-in."""
 
+import importlib.util
 import math
 import socket
 import struct
+import sys
+import threading
 import time
+import types
+from pathlib import Path
 
 import pytest
 
@@ -1144,3 +1149,173 @@ def test_transport_send_error_with_its_own_counter_is_not_double_counted():
     assert auto.transport_error_count == 1
     assert auto.poll(now=100.1) == 0
     assert auto.transport_error_count == 1
+
+
+class WrapperTransport:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.inbox: list[bytes] = []
+        self.closed = 0
+        self.source_rejected = 0
+        self.transport_errors = 0
+        self.last_error: str | None = None
+        self.local_address = ("127.0.0.1", 1234)
+        self.peer: tuple[str, int] | None = None
+        self.link_state = "peer_seen"
+
+    def send(self, datagram: bytes) -> None:
+        self.sent.append(datagram)
+
+    def poll(self, max_datagrams: int = 64) -> list[bytes]:
+        out, self.inbox = self.inbox[:max_datagrams], self.inbox[max_datagrams:]
+        return out
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def test_altitude_refresh_is_rate_limited_and_uses_component_190() -> None:
+    inner = WrapperTransport()
+    clock = Clock(50.0)
+    transport = bridge.AltitudeRefreshTransport(inner, clock=clock)
+
+    inner.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=7, time_boot_ms=0, x=1.0, y=2.0, z=-4.5, vx=0.0, vy=0.0, vz=0.0, sysid=9
+        )
+    )
+    first = transport.poll()
+    assert len(first) == 2
+    synthetic = bridge.decode_frame(first[1])
+    assert synthetic.msgid == bridge.MSG_ALTITUDE
+    assert synthetic.compid == bridge.SYNTHETIC_ALTITUDE_COMPID
+    assert synthetic.sysid == 9
+    assert synthetic.seq == 0
+    assert synthetic.fields["altitude_relative"] == 4.5
+    assert transport.last_rc_time is None
+
+    clock.t += 0.099
+    inner.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=8, time_boot_ms=0, x=1.0, y=2.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0, sysid=9
+        )
+    )
+    assert len(transport.poll()) == 1
+    assert transport.synthetic_altitudes == 1
+
+    clock.t += 0.002
+    inner.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=9, time_boot_ms=0, x=1.0, y=2.0, z=-5.5, vx=0.0, vy=0.0, vz=0.0, sysid=9
+        )
+    )
+    frames = transport.poll()
+    assert len(frames) == 2
+    synthetic = bridge.decode_frame(frames[1])
+    assert synthetic.seq == 1
+    assert synthetic.fields["altitude_relative"] == 5.5
+    assert transport.synthetic_altitudes == 2
+
+
+def test_altitude_refresh_never_exceeds_max_datagrams() -> None:
+    inner = WrapperTransport()
+    clock = Clock(60.0)
+    transport = bridge.AltitudeRefreshTransport(inner, clock=clock)
+    inner.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=1, time_boot_ms=0, x=0.0, y=0.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0, sysid=9
+        )
+    )
+    first = transport.poll(max_datagrams=1)
+    assert len(first) == 1
+    assert bridge.decode_frame(first[0]).msgid == bridge.MSG_LOCAL_POSITION_NED
+    assert transport.synthetic_altitudes == 0
+    second = transport.poll(max_datagrams=1)
+    assert len(second) == 1
+    assert bridge.decode_frame(second[0]).msgid == bridge.MSG_ALTITUDE
+
+
+def test_altitude_refresh_counts_decode_failures_and_delegates() -> None:
+    inner = WrapperTransport()
+    transport = bridge.AltitudeRefreshTransport(inner, clock=Clock())
+
+    inner.inbox.append(b"\xfd\x01\x00\x00\x00\x01\x01\x00\x00\x00\x00")
+    inner.inbox.append(
+        bytes((bridge.MAVLINK_V2_STX, 1, 0, 0, 0, 1, 1)) + (9999).to_bytes(3, "little") + b"\x00"
+    )
+    assert len(transport.poll()) == 2
+    assert transport.known_decode_failures == 1
+    assert transport.unknown_frames == 1
+
+    transport.send(b"junk")
+    assert transport.outbound_decode_failures == 1
+    good = bridge.encode_heartbeat(seq=0)
+    transport.send(good)
+    assert inner.sent == [b"junk", good]
+    assert transport.outbound_msg_counts[bridge.MSG_HEARTBEAT] == 1
+
+    inner.source_rejected = 3
+    inner.transport_errors = 2
+    inner.last_error = "boom"
+    assert transport.source_rejected == 3
+    assert transport.transport_errors == 2
+    assert transport.last_error == "boom"
+    assert transport.local_address == ("127.0.0.1", 1234)
+
+    transport.close()
+    transport.close()
+    assert inner.closed == 1
+    assert transport.poll() == []
+    with pytest.raises(bridge.MavlinkError):
+        transport.send(good)
+
+
+def test_harness_threads_stop_safely_before_start_and_stop_twice() -> None:
+    try:
+        import pymavlink  # noqa: F401
+    except ImportError:
+        pymavlink = types.ModuleType("pymavlink")
+        pymavlink.mavutil = types.ModuleType("pymavlink.mavutil")
+        sys.modules["pymavlink"] = pymavlink
+        sys.modules["pymavlink.mavutil"] = pymavlink.mavutil
+    path = Path(__file__).resolve().parents[1] / "tools" / "sitl_bridge_live_harness.py"
+    spec = importlib.util.spec_from_file_location("sitl_bridge_live_harness", path)
+    assert spec is not None and spec.loader is not None
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+
+    adapter = bridge.MavlinkAdapter(FakeTransport())
+    poller = harness.Poller(adapter, threading.RLock())
+    poller.stop()
+    poller.stop()
+    assert poller._stop_event.is_set()
+    assert poller.error is None
+
+    sender = harness.RcSender(0)
+    sender.stop()
+    sender.stop()
+    assert sender._stop_event.is_set()
+    assert sender._sock.fileno() == -1
+
+
+def test_accept_component_id_one_filters_component_190_synthetic_altitude() -> None:
+    transport = FakeTransport()
+    clock = Clock()
+    adapter = bridge.MavlinkAdapter(transport, accept_component_id=1, clock=clock)
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0),
+            bridge.encode_altitude(seq=0, time_usec=0, altitude_relative=99.0, compid=190),
+            bridge.encode_altitude(seq=1, time_usec=0, altitude_relative=4.5, compid=1),
+        ]
+    )
+    assert adapter.poll(now=100.0) == 2
+    assert adapter.frames_filtered == 1
+    assert adapter.altitude_m() == 4.5
+
+    only_synthetic = FakeTransport()
+    other = bridge.MavlinkAdapter(only_synthetic, accept_component_id=1, clock=Clock())
+    only_synthetic.inbox.append(bridge.encode_altitude(seq=0, time_usec=0, altitude_relative=99.0, compid=190))
+    assert other.poll(now=100.0) == 0
+    assert other.frames_filtered == 1
+    assert other.altitude_m() == 0.0

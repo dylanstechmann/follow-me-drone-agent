@@ -1,0 +1,1440 @@
+#!/usr/bin/env python3
+"""Opt-in live ArduPilot SITL gate for the pure-stdlib MAVLink bridge.
+
+The only tool/runtime Python module that requires pymavlink; the offline regression test imports
+it only optionally and stubs it when absent. It launches the pinned
+ArduPilot Copter SITL binary in a fresh /tmp work directory, connects a pymavlink GCS
+on serial0, and drives the real council -> SafetySupervisor -> MavlinkAdapter pipeline
+over serial1. It checks heartbeat/frame/EKF/GUIDED/arm/takeoff, forward motion, an RC
+kill and release, adapter-B staleness via SIGSTOP/SIGCONT, recovery, and clean close,
+then writes one JSON pass/fail report.
+
+Nothing here is flight evidence. The run is synthetic SITL only.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import platform
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import pymavlink
+    from pymavlink import mavutil
+except ImportError as exc:  # pragma: no cover - only run under the SITL venv
+    print(f"pymavlink import failed: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC = REPO_ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from follow_me.companion import offset_estimate  # noqa: E402
+from follow_me.context import Conditions  # noqa: E402
+from follow_me.controller import Command  # noqa: E402
+from follow_me.council import Council  # noqa: E402
+from follow_me.fusion import Reading  # noqa: E402
+from follow_me.safety_supervisor import SafetyEnvelope, SafetySupervisor  # noqa: E402
+from follow_me.sitl_bridge import (  # noqa: E402
+    AltitudeRefreshTransport,
+    MavlinkAdapter,
+    MavlinkError,
+    SYNTHETIC_ALTITUDE_COMPID,
+    UdpTransport,
+    decode_frame,
+    encode_heartbeat,
+    MSG_SET_POSITION_TARGET_LOCAL_NED,
+    TYPE_MASK_VELOCITY_YAW_RATE,
+)
+
+PINNED_TAG = "Copter-4.6.3"
+PINNED_COMMIT = "92b0cd788ec29406f26c6f9c31d5ceedbd1cc538"
+PINNED_SHA256 = "373f7ab8f3b5e843aebbe6a925b7a1c74e76785d20ab293c32df2023d45d778f"
+PINNED_PYMAVLINK = "2.4.50"
+DEFAULT_ROOT = "/tmp/ardupilot-sitl"
+DEFAULT_VENV = "/tmp/sitl-venv"
+HOME = "-35.363261,149.165230,584,353"
+INSTANCE = 55
+TICK_S = 0.25
+BOOT_TIMEOUT_S = 120.0
+RC_HZ = 20.0
+ALLOW_OTHER = os.environ.get("FOLLOW_ME_SITL_ALLOW_OTHER") == "1"
+
+PARAM_LINES = (
+    "SERIAL0_PROTOCOL 2",
+    "SERIAL1_PROTOCOL 2",
+    "SERIAL2_PROTOCOL 2",
+    "SR0_POSITION 5",
+    "SR0_EXT_STAT 2",
+    "SR0_EXTRA1 2",
+    "SR0_EXTRA2 5",
+    "SR0_EXTRA3 2",
+    "SR1_POSITION 10",
+    "SR1_RC_CHAN 10",
+    "SR1_EXTRA1 2",
+    "WPNAV_ACCEL 3000",
+    "WPNAV_ACCEL_C 3000",
+    "PSC_JERK_XY 500",
+    "PSC_VELXY_P 12",
+    "ARMING_CHECK 0",
+    "FS_THR_ENABLE 0",
+    "FS_GCS_ENABLE 0",
+    "FS_OPTIONS 0",
+    "FENCE_ENABLE 0",
+    "FLTMODE_CH 0",
+    "SYSID_MYGCS 255",
+    "GUID_TIMEOUT 5",
+)
+
+
+class HarnessFailure(RuntimeError):
+    pass
+
+
+_STOP_SIGNAL: int | None = None
+_CLEANING_UP = False
+
+
+def _handle_stop(signum: int, _frame: object) -> None:
+    """Turn SIGTERM/SIGINT into a failure so the normal cleanup path runs."""
+    global _STOP_SIGNAL
+    if _STOP_SIGNAL is not None:
+        return
+    _STOP_SIGNAL = signum
+    if not _CLEANING_UP:
+        name = signal.Signals(signum).name
+        raise HarnessFailure(f"interrupted by {name}")
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class Report:
+    def __init__(self) -> None:
+        self.started_at = utc_now()
+        self.finished_at: str | None = None
+        self.pass_ = False
+        self.checks: dict[str, bool] = {}
+        self.metrics: dict[str, object] = {}
+        self.timings: dict[str, float] = {}
+        self.failures: list[str] = []
+        self.notes: list[str] = []
+        self.preflight: dict[str, object] = {}
+        self.ports: dict[str, int] = {}
+        self.paths: dict[str, str] = {}
+        self.command: list[str] = []
+        self.env: dict[str, object] = {}
+        self.cleanup: dict[str, object] = {}
+        self.sitl_pid: int | None = None
+        self.report_path: Path | None = None
+        self.fatal: str | None = None
+        self.non_fatal: set[str] = set()
+
+    def check(self, name: str, ok: bool, detail: str | None = None) -> bool:
+        self.checks[name] = bool(ok)
+        if not ok:
+            text = name if detail is None else f"{name}: {detail}"
+            self.failures.append(text)
+        return bool(ok)
+
+    def require(self, name: str, ok: bool, detail: str | None = None) -> None:
+        if not self.check(name, ok, detail):
+            raise HarnessFailure(name if detail is None else f"{name}: {detail}")
+
+    def metric(self, name: str, value: object) -> None:
+        self.metrics[name] = value
+
+    def timing(self, name: str, value: float) -> None:
+        self.timings[name] = round(float(value), 4)
+
+    def note(self, text: str) -> None:
+        self.notes.append(text)
+
+    def write(self) -> None:
+        self.finished_at = utc_now()
+        self.pass_ = (
+            bool(self.checks)
+            and all(ok for name, ok in self.checks.items() if name not in self.non_fatal)
+            and not self.fatal
+        )
+        payload = {
+            "harness": "follow-me-drone-agent/tools/sitl_bridge_live_harness.py",
+            "schema": 1,
+            "pass": self.pass_,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "fatal": self.fatal,
+            "checks": self.checks,
+            "metrics": self.metrics,
+            "timings_s": self.timings,
+            "failures": self.failures,
+            "non_fatal": sorted(self.non_fatal),
+            "notes": self.notes,
+            "preflight": self.preflight,
+            "ports": self.ports,
+            "paths": self.paths,
+            "command": self.command,
+            "environment": self.env,
+            "cleanup": self.cleanup,
+            "sitl_pid": self.sitl_pid,
+        }
+        if self.report_path is None:
+            raise RuntimeError("report_path was never assigned")
+        self.report_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _bind_port(kind: int, port: int = 0) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, kind)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", port))
+    return sock
+
+
+def _port_occupied(kind: int, port: int) -> bool:
+    """Probe without SO_REUSEADDR, so a UDP occupant using reuse is still seen."""
+    sock = socket.socket(socket.AF_INET, kind)
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        return True
+    finally:
+        sock.close()
+    return False
+
+
+def _arducopter_pids() -> set[int]:
+    if shutil.which("pgrep") is None:
+        return set()
+    result = subprocess.run(["pgrep", "-x", "arducopter"], capture_output=True, text=True, check=False)
+    return set(result.stdout.split())
+
+
+def _ephemeral(kind: int, held: list[socket.socket], used: set[int], *, above: int = 2000) -> int:
+    while True:
+        sock = _bind_port(kind)
+        port = sock.getsockname()[1]
+        if port <= above or port in used:
+            sock.close()
+            continue
+        held.append(sock)
+        used.add(port)
+        return port
+
+
+def reserve_ports() -> tuple[dict[str, int], list[socket.socket], list[str]]:
+    """Reserve every port SITL or the harness may bind.
+
+    The base block is reserved defensively: serial0..2 are all overridden, so in
+    the observed run only serial0 and serial2 bind, each to its explicit port, and
+    the base block stays free; a future serial override change may need it.
+    Port 9555 is SITL's Irlock port derived for instance 55 (9005 + 55*10), not a
+    generic external port; real occupancy of either protocol is recorded as a warning.
+    """
+    held: list[socket.socket] = []
+    ports: dict[str, int] = {}
+    used: set[int] = set()
+    warnings: list[str] = []
+    ports["bridge"] = _ephemeral(socket.SOCK_DGRAM, held, used)
+    ports["rc"] = _ephemeral(socket.SOCK_DGRAM, held, used)
+    ports["sim_in"] = _ephemeral(socket.SOCK_DGRAM, held, used)
+    ports["sim_out"] = _ephemeral(socket.SOCK_DGRAM, held, used)
+    ports["serial2"] = _ephemeral(socket.SOCK_STREAM, held, used)
+    ports["gcs"] = _ephemeral(socket.SOCK_STREAM, held, used)
+    while True:
+        base = _ephemeral(socket.SOCK_STREAM, held, used)
+        if base + 8 > 65000:
+            continue
+        block: list[socket.socket] = []
+        try:
+            for offset in (2, 3, 5, 6, 7, 8):
+                block.append(_bind_port(socket.SOCK_STREAM, base + offset))
+        except OSError:
+            for sock in block:
+                sock.close()
+            continue
+        held.extend(block)
+        used.update(base + offset for offset in (2, 3, 5, 6, 7, 8))
+        ports["base"] = base
+        break
+    for kind, label in ((socket.SOCK_STREAM, "tcp"), (socket.SOCK_DGRAM, "udp")):
+        if _port_occupied(kind, 9555):
+            warnings.append(
+                f"port 9555/{label} is occupied (SITL Irlock for instance {INSTANCE}); "
+                "external console/Irlock collision possible"
+            )
+            continue
+        try:
+            held.append(_bind_port(kind, 9555))
+        except OSError:
+            warnings.append(
+                f"port 9555/{label} is occupied (SITL Irlock for instance {INSTANCE}); "
+                "external console/Irlock collision possible"
+            )
+    return ports, held, warnings
+
+
+class RcSender(threading.Thread):
+    def __init__(self, port: int) -> None:
+        super().__init__(name="rc-sender", daemon=True)
+        self.port = port
+        self.kill = False
+        self._stop_event = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._was_started = False
+        self._closed = False
+
+    def start(self) -> None:
+        self._was_started = True
+        super().start()
+
+    def run(self) -> None:
+        next_t = time.monotonic()
+        while not self._stop_event.is_set():
+            values = [1500] * 16
+            values[5] = 1800 if self.kill else 1000
+            try:
+                self._sock.sendto(struct.pack("<16H", *values), ("127.0.0.1", self.port))
+            except OSError:
+                pass
+            next_t += 1.0 / RC_HZ
+            self._stop_event.wait(max(0.0, next_t - time.monotonic()))
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._was_started:
+            try:
+                self.join(timeout=2.0)
+            except RuntimeError:
+                pass
+        if not self._closed:
+            self._closed = True
+            self._sock.close()
+
+
+class Poller(threading.Thread):
+    def __init__(self, adapter: MavlinkAdapter, lock: "threading.RLock") -> None:
+        super().__init__(name="adapter-poller", daemon=True)
+        self.adapter = adapter
+        self.lock = lock
+        self._stop_event = threading.Event()
+        self.error: str | None = None
+        self._was_started = False
+
+    def start(self) -> None:
+        self._was_started = True
+        super().start()
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                with self.lock:
+                    self.adapter.poll()
+            except Exception as exc:  # pragma: no cover - diagnostic only
+                self.error = f"{type(exc).__name__}: {exc}"
+            self._stop_event.wait(0.05)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._was_started:
+            try:
+                self.join(timeout=2.0)
+            except RuntimeError:
+                pass
+
+
+def adapter_arguments() -> dict[str, object]:
+    return dict(
+        system_id=1,
+        # ArduPilot drops packets whose sysid+compid equal its own (1/1) in
+        # MAVLink_routing::check_and_forward, so the bridge uses the planner
+        # component id instead of 1.
+        component_id=190,
+        target_system=1,
+        target_component=1,
+        accept_system_id=1,
+        kill_channel=6,
+        kill_threshold_us=1500,
+        hover_speed_mps=2.0,
+        climb_speed_mps=1.0,
+        yaw_rate_dps=60.0,
+        stale_after_s=2.0,
+        heartbeat_interval_s=0.5,
+    )
+
+
+class Runner:
+    def __init__(
+        self,
+        report: Report,
+        temp: Path,
+        proc: subprocess.Popen,
+        master,
+        transport,
+        adapter,
+        lock: "threading.RLock",
+    ) -> None:
+        self.report = report
+        self.temp = temp
+        self.proc = proc
+        self.master = master
+        self.transport = transport
+        self.adapter = adapter
+        self.lock = lock
+        self.council = Council(speed_scale_mps=adapter.hover_speed_mps)
+        self.supervisor: SafetySupervisor | None = None
+        self.last_command: Command | None = None
+        self.anchor_t = 0.0
+        self.anchor_e = 0.0
+        self.anchor_n = 0.0
+        self.anchor_heading = 0.0
+        self.start_e = 0.0
+        self.start_n = 0.0
+        self.forward_raw_positive = False
+        self.forward_frame = False
+        self.along_track_max = 0.0
+        self.forward_unlatched = True
+        self.forward_no_kill = True
+        self.forward_no_geofence = True
+        self.zero_seen = False
+        self.zero_violations = 0
+        self.first_zero_t: float | None = None
+        self.kill_checked = False
+        self.release_checked = False
+
+    def guided(self) -> None:
+        mapping = self.master.mode_mapping() or {}
+        if "GUIDED" not in mapping:
+            raise HarnessFailure("GUIDED missing from mode mapping")
+        guided = int(mapping["GUIDED"])
+        self.master.mav.set_mode_send(
+            self.master.target_system,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            guided,
+        )
+        deadline = time.monotonic() + 10.0
+        confirmed = 0
+        while time.monotonic() < deadline:
+            hb = self.master.recv_match(type="HEARTBEAT", blocking=True, timeout=1.0)
+            if hb is None or hb.get_srcSystem() != self.master.target_system:
+                continue
+            if hb.custom_mode == guided:
+                confirmed += 1
+                if confirmed >= 3:
+                    break
+        self.report.check("guided_heartbeats_3", confirmed >= 3, f"got {confirmed}")
+        self.report.check("guided_custom_mode", confirmed >= 1)
+        self.report.check("guided_flightmode", self.master.flightmode == "GUIDED", self.master.flightmode)
+        self.report.require("guided_confirmed", confirmed >= 3 and self.master.flightmode == "GUIDED")
+
+    def param(self, name: str) -> float | None:
+        self.master.mav.param_request_read_send(
+            self.master.target_system, self.master.target_component, name.encode(), -1
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.5)
+            if msg is not None and msg.param_id == name:
+                return float(msg.param_value)
+        return None
+
+    def wait_ekf(self) -> None:
+        required = mavutil.mavlink.EKF_POS_HORIZ_ABS | mavutil.mavlink.EKF_POS_VERT_ABS
+        deadline = time.monotonic() + BOOT_TIMEOUT_S
+        flags = 0
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(type="EKF_STATUS_REPORT", blocking=True, timeout=2.0)
+            if msg is None:
+                continue
+            flags = int(msg.flags)
+            if flags & required == required:
+                self.report.metric("ekf_flags", flags)
+                self.report.timing("ekf_ready_s", BOOT_TIMEOUT_S - (deadline - time.monotonic()))
+                return
+        self.report.metric("ekf_flags", flags)
+        self.report.require("ekf_position_flags", False, f"flags={flags}")
+
+    def arm(self) -> None:
+        self.master.mav.command_long_send(
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            1,
+            21196,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        deadline = time.monotonic() + 10.0
+        ack = None
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(type="COMMAND_ACK", blocking=True, timeout=1.0)
+            if msg is not None and msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                ack = msg
+                break
+        self.report.require("arm_ack_accepted", ack is not None and ack.result == mavutil.mavlink.MAV_RESULT_ACCEPTED)
+        deadline = time.monotonic() + 5.0
+        armed = False
+        while time.monotonic() < deadline:
+            hb = self.master.recv_match(type="HEARTBEAT", blocking=True, timeout=0.5)
+            if hb is not None and hb.get_srcSystem() == self.master.target_system:
+                armed = bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                if armed:
+                    break
+        self.report.require("armed_bit", armed)
+
+    def takeoff(self) -> None:
+        self.master.mav.command_long_send(
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            5.0,
+        )
+        deadline = time.monotonic() + 10.0
+        ack = None
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(type="COMMAND_ACK", blocking=True, timeout=1.0)
+            if msg is not None and msg.command == mavutil.mavlink.MAV_CMD_NAV_TAKEOFF:
+                ack = msg
+                break
+        self.report.require("takeoff_ack", ack is not None and ack.result == mavutil.mavlink.MAV_RESULT_ACCEPTED)
+
+        deadline = time.monotonic() + 40.0
+        reached = False
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(type="GLOBAL_POSITION_INT", blocking=True, timeout=1.0)
+            if msg is None:
+                continue
+            if msg.relative_alt / 1000.0 >= 3.0:
+                reached = True
+                break
+        self.report.require("air_altitude_3m", reached)
+        self.report.require("air_state_active", self.wait_air_state())
+
+        self.wait_stable_hover()
+        hover_altitude = self.report.metrics.get("hover_altitude_m")
+        self.report.check(
+            "hover_altitude_4_5_5_5m",
+            isinstance(hover_altitude, (int, float)) and 4.5 <= hover_altitude <= 5.5,
+            hover_altitude,
+        )
+        self.report.require("adapter_altitude_2_5m", self.adapter.altitude_m() >= 2.5, f"{self.adapter.altitude_m():.2f}")
+
+    def wait_air_state(self) -> bool:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            hb = self.master.recv_match(type="HEARTBEAT", blocking=True, timeout=0.5)
+            if hb is None or hb.get_srcSystem() != self.master.target_system:
+                continue
+            armed = bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+            if armed and hb.system_status == mavutil.mavlink.MAV_STATE_ACTIVE:
+                return True
+        return False
+
+    def wait_stable_hover(self) -> None:
+        samples: list[tuple[float, float, float]] = []
+        start = time.monotonic()
+        deadline = start + 20.0
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(type="GLOBAL_POSITION_INT", blocking=True, timeout=0.5)
+            if msg is None:
+                continue
+            now = time.monotonic()
+            alt = msg.relative_alt / 1000.0
+            vz = msg.vz / 100.0
+            samples.append((now, alt, vz))
+            recent = [row for row in samples if now - row[0] <= 2.0]
+            if len(recent) >= 3:
+                span = recent[-1][0] - recent[0][0]
+                lo = min(a for _, a, _ in recent)
+                hi = max(a for _, a, _ in recent)
+                calm = all(abs(v) <= 0.3 for _, _, v in recent)
+                self.report.metric("hover_altitude_m", round(sum(a for _, a, _ in recent) / len(recent), 3))
+                if span >= 1.5 and hi - lo <= 0.3 and calm:
+                    self.report.timing("hover_stable_s", now - start)
+                    self.report.metric("hover_altitude_range_m", hi - lo)
+                    return
+        recent = [row for row in samples if time.monotonic() - row[0] <= 2.0]
+        if recent:
+            self.report.metric("hover_altitude_m", round(sum(a for _, a, _ in recent) / len(recent), 3))
+        self.report.metric("hover_sample_count", len(samples))
+        self.report.metric("hover_last_span_s", round(recent[-1][0] - recent[0][0], 3) if len(recent) >= 2 else 0.0)
+        self.report.metric("hover_last_range_m", round(max(a for _, a, _ in recent) - min(a for _, a, _ in recent), 3) if recent else None)
+        self.report.metric("hover_last_max_vz_mps", round(max(abs(v) for _, _, v in recent), 3) if recent else None)
+        self.report.require("stable_hover", False)
+
+    def wait_fresh_adapter(self, adapter: MavlinkAdapter, timeout: float = 20.0) -> float:
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            with self.lock:
+                adapter.poll()
+            if adapter.fresh():
+                return time.monotonic() - start
+            time.sleep(0.05)
+        raise HarnessFailure("adapter telemetry never became fresh")
+
+    def setup_supervisor(self) -> SafetySupervisor:
+        pose = self.adapter.pose()
+        supervisor = SafetySupervisor(
+            SafetyEnvelope(max_radius_m=30.0, min_altitude_m=1.5, max_altitude_m=10.0, home_en=(pose.east, pose.north))
+        )
+        supervisor.reset_kill(confirmed_disarmed=True)
+        self.supervisor = supervisor
+        return supervisor
+
+    def clamp_phase(self) -> None:
+        """Exercise a temporary supervisor against live pose/altitude.
+
+        The main supervisor and its state are untouched. Radius is measured from
+        the current pose with a 0.1 m envelope; the temporary altitude ceiling is
+        set 0.25 m below the sampled live altitude.
+        """
+        with self.lock:
+            pose = self.adapter.pose()
+            altitude = self.adapter.altitude_m()
+            now = self.adapter.now()
+        report = self.report
+        report.metric("clamp_radius_pose_en", [round(pose.east, 3), round(pose.north, 3)])
+        report.metric("clamp_altitude_before_m", round(altitude, 3))
+        # The 0.25 m margin exceeds observed hover jitter, so a live re-poll
+        # during step_adapter cannot cross back above the exact ceiling.
+        ceiling_m = max(0.2, altitude - 0.25)
+        report.metric("clamp_altitude_ceiling_m", ceiling_m)
+
+        radius_supervisor = SafetySupervisor(
+            SafetyEnvelope(max_radius_m=0.1, min_altitude_m=0.0, max_altitude_m=30.0, home_en=(pose.east, pose.north))
+        )
+        with self.lock:
+            radius_safe = radius_supervisor.step_adapter(
+                self.adapter,
+                Command(0.0, 1.0, 0.0),
+                now=now,
+                dt=0.2,
+                max_speed_mps=1.0,
+                max_climb_mps=1.0,
+            )
+        report.metric("clamp_radius_forward", radius_safe.command.forward)
+        report.check("clamp_radius_reason", "geofence_radius" in radius_safe.reasons, radius_safe.reasons)
+        report.check("clamp_radius_clamped", radius_safe.clamped)
+        report.check(
+            "clamp_radius_forward_reduced",
+            0.0 <= radius_safe.command.forward < 1.0,
+            radius_safe.command.forward,
+        )
+
+        altitude_supervisor = SafetySupervisor(
+            SafetyEnvelope(
+                max_radius_m=50.0,
+                min_altitude_m=0.0,
+                max_altitude_m=ceiling_m,
+                home_en=(pose.east, pose.north),
+            )
+        )
+        with self.lock:
+            altitude_safe = altitude_supervisor.step_adapter(
+                self.adapter,
+                Command(0.0, 0.0, 1.0),
+                now=self.adapter.now(),
+                dt=0.2,
+                max_speed_mps=1.0,
+                max_climb_mps=1.0,
+            )
+        report.metric("clamp_altitude_climb", altitude_safe.command.climb)
+        report.check("clamp_altitude_reason", "altitude_ceiling" in altitude_safe.reasons, altitude_safe.reasons)
+        report.check("clamp_altitude_clamped", altitude_safe.clamped)
+        report.check("clamp_altitude_climb_zero", altitude_safe.command.climb == 0.0, altitude_safe.command.climb)
+
+    def reading(self) -> Reading:
+        pose = self.adapter.pose()
+        elapsed = max(0.0, self.adapter.now() - self.anchor_t)
+        east = self.anchor_e + 1.0 * elapsed * math.sin(math.radians(self.anchor_heading))
+        north = self.anchor_n + 1.0 * elapsed * math.cos(math.radians(self.anchor_heading))
+        estimate = offset_estimate(east - pose.east, north - pose.north, 1.0, pose.heading_deg)
+        return Reading("phone_gnss", estimate, age_s=0.0)
+
+    def tick(self) -> tuple[object, object]:
+        with self.lock:
+            now = self.adapter.now()
+            result = self.council.tick([self.reading()], Conditions(), now=now, pose=self.adapter.pose())
+            if result.hold_last_command and self.last_command is not None:
+                command = self.last_command
+            else:
+                command = result.command
+                self.last_command = command
+            safe = self.supervisor.step_adapter(self.adapter, command, now=now)
+            return result, safe
+
+    def outbound_frames_since(self, mark: int) -> list[tuple[float, bytes]]:
+        log = list(self.transport.sent_log)
+        return log[mark:]
+
+    def id84_since(self, mark: int) -> list[tuple[float, bytes, dict[str, float]]]:
+        rows = []
+        for stamp, datagram in self.outbound_frames_since(mark):
+            try:
+                frame = decode_frame(datagram)
+            except MavlinkError:
+                continue
+            if frame.msgid == MSG_SET_POSITION_TARGET_LOCAL_NED:
+                rows.append((stamp, datagram, dict(frame.fields)))
+        return rows
+
+    @staticmethod
+    def all_zero(fields: dict[str, float]) -> bool:
+        return (
+            fields["vx"] == 0.0
+            and fields["vy"] == 0.0
+            and fields["vz"] == 0.0
+            and fields["yaw_rate"] == 0.0
+        )
+
+    def observe_setpoints(self, mark: int, phase: str) -> None:
+        for _stamp, _datagram, fields in self.id84_since(mark):
+            zero = self.all_zero(fields)
+            if phase == "forward":
+                if fields["vx"] > 0.0 and "first_forward_vx_mps" not in self.report.metrics:
+                    self.report.metric("first_forward_vx_mps", fields["vx"])
+                if 0.4 <= fields["vx"] <= 1.4 and fields["vy"] == 0.0 and fields["yaw_rate"] == 0.0:
+                    if int(fields["type_mask"]) == TYPE_MASK_VELOCITY_YAW_RATE:
+                        self.forward_frame = True
+                        self.report.metric("forward_frame_vx_mps", fields["vx"])
+                        self.report.metric("forward_frame_mask", int(fields["type_mask"]))
+                        self.report.metric("forward_frame_vy_mps", fields["vy"])
+                        self.report.metric("forward_frame_yaw_rate_rps", fields["yaw_rate"])
+            elif phase in ("kill", "release", "relatch"):
+                if self.zero_seen and not zero:
+                    self.zero_violations += 1
+                elif zero and not self.zero_seen:
+                    self.zero_seen = True
+                    self.first_zero_t = time.monotonic()
+
+    def update_along(self) -> float:
+        pose = self.adapter.pose()
+        h = math.radians(self.anchor_heading)
+        along = (pose.east - self.start_e) * math.sin(h) + (pose.north - self.start_n) * math.cos(h)
+        self.along_track_max = max(self.along_track_max, along)
+        return along
+
+    def drive_for(self, seconds: float, *, phase: str = "forward", until=None) -> None:
+        deadline = time.monotonic() + seconds
+        next_t = time.monotonic()
+        while time.monotonic() < deadline:
+            mark = len(self.transport.sent_log)
+            result, safe = self.tick()
+            self.observe_setpoints(mark, phase)
+            self.update_along()
+            if phase == "forward":
+                if result.command.forward > 0.0:
+                    self.forward_raw_positive = True
+                self.forward_no_kill = self.forward_no_kill and not safe.kill_latched and self.adapter.kill_reason() is None
+                self.forward_no_geofence = self.forward_no_geofence and not any(
+                    reason.startswith("geofence") for reason in safe.reasons
+                )
+                self.forward_unlatched = self.forward_unlatched and not safe.kill_latched
+            if until is not None and until():
+                return
+            next_t += TICK_S
+            time.sleep(max(0.0, next_t - time.monotonic()))
+
+    def wait_report_rc(self, threshold: int, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            mark = len(self.transport.sent_log)
+            self.tick()
+            self.observe_setpoints(mark, "kill")
+            channels = self.transport.last_rc_channels
+            if channels is not None and channels[5] >= threshold:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def wait_zero(self, timeout: float = 0.5) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self.zero_seen:
+            mark = len(self.transport.sent_log)
+            self.tick()
+            self.observe_setpoints(mark, "kill")
+            time.sleep(0.05)
+        return self.zero_seen
+
+    def drift_for(self, seconds: float) -> float:
+        start_pose = self.adapter.pose()
+        start = time.monotonic()
+        peak = 0.0
+        samples: list[tuple[float, float, float]] = []
+        while time.monotonic() - start < seconds:
+            mark = len(self.transport.sent_log)
+            self.tick()
+            self.observe_setpoints(mark, "kill")
+            self.update_along()
+            pose = self.adapter.pose()
+            elapsed = time.monotonic() - start
+            distance = math.hypot(pose.east - start_pose.east, pose.north - start_pose.north)
+            peak = max(peak, distance)
+            velocity = self.transport.last_velocity_ne
+            speed = math.hypot(*velocity) if velocity is not None else None
+            samples.append((round(elapsed, 2), round(distance, 3), round(speed, 3) if speed is not None else -1.0))
+            time.sleep(0.05)
+        self.report.metric("kill_drift_samples", samples)
+        return peak
+
+    def ensure_guided_armed(self) -> None:
+        if self.master.flightmode != "GUIDED":
+            self.guided()
+        if not self.master.motors_armed():
+            self.arm()
+            self.takeoff()
+
+
+def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
+    report.report_path.parent.mkdir(parents=True, exist_ok=True)
+    report.paths["report"] = str(report.report_path)
+    report.paths["sitl_stdout"] = str(temp / "sitl.stdout.log")
+    report.paths["sitl_stderr"] = str(temp / "sitl.stderr.log")
+    report.paths["sitl_log"] = str(temp / "sitl.stderr.log")
+    print(f"TEMP_DIR={temp}", flush=True)
+    print(f"REPORT_PATH={report.report_path}", flush=True)
+    print(f"SITL_LOG={report.paths['sitl_log']}", flush=True)
+    print(f"SITL_STDOUT={report.paths['sitl_stdout']}", flush=True)
+    print(f"SITL_STDERR={report.paths['sitl_stderr']}", flush=True)
+
+    root = Path(os.environ.get("FOLLOW_ME_SITL_ROOT", DEFAULT_ROOT))
+    venv = Path(os.environ.get("FOLLOW_ME_SITL_VENV", DEFAULT_VENV))
+    ardupilot_root = Path(os.environ.get("ARDUPILOT_ROOT", str(root / "ardupilot")))
+    binary = ardupilot_root / "build" / "sitl" / "bin" / "arducopter"
+    report.preflight.update(
+        {
+            "ardupilot_root": str(ardupilot_root),
+            "binary": str(binary),
+            "venv": str(venv),
+            "python": sys.executable,
+            "pymavlink": getattr(pymavlink, "__version__", "unknown"),
+            "pymavlink_expected": PINNED_PYMAVLINK,
+            "adapter_component_id": adapter_arguments()["component_id"],
+            "synthetic_compid": SYNTHETIC_ALTITUDE_COMPID,
+            "platform": platform.platform(),
+            "allow_other_source": ALLOW_OTHER,
+            "pgrep": shutil.which("pgrep") or "",
+        }
+    )
+    report.env = {
+        "FOLLOW_ME_SITL": os.environ.get("FOLLOW_ME_SITL"),
+        "FOLLOW_ME_SITL_ROOT": os.environ.get("FOLLOW_ME_SITL_ROOT"),
+        "FOLLOW_ME_SITL_VENV": os.environ.get("FOLLOW_ME_SITL_VENV"),
+        "ARDUPILOT_ROOT": os.environ.get("ARDUPILOT_ROOT"),
+        "PYTHONPATH": os.environ.get("PYTHONPATH"),
+        "python": sys.version,
+    }
+
+    report.require("posix", os.name == "posix")
+    if not report.preflight["pgrep"]:
+        report.note("pgrep missing; process-name cleanup checks are best-effort")
+    installed_pymavlink = getattr(pymavlink, "__version__", "unknown")
+    report.require("pymavlink_exact_version", installed_pymavlink == PINNED_PYMAVLINK, installed_pymavlink)
+    report.require("ardupilot_root_exists", ardupilot_root.is_dir(), str(ardupilot_root))
+    report.require("binary_exists", binary.is_file() and os.access(binary, os.X_OK), str(binary))
+    report.require("sitl_venv_python", (venv / "bin" / "python").is_file())
+
+    if (ardupilot_root / ".git").exists():
+        head = subprocess.run(
+            ["git", "-C", str(ardupilot_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        tag = subprocess.run(
+            ["git", "-C", str(ardupilot_root), "describe", "--tags", "--exact-match"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+    else:
+        head, tag = "", ""
+    report.preflight["source_commit"] = head
+    report.preflight["source_tag"] = tag
+    source_ok = head == PINNED_COMMIT and tag == PINNED_TAG
+    report.check(
+        "preflight_source_pin",
+        source_ok,
+        f"{head or 'none'} / {tag or 'none'} != {PINNED_COMMIT} / {PINNED_TAG}",
+    )
+    if not source_ok:
+        if ALLOW_OTHER:
+            report.non_fatal.add("preflight_source_pin")
+            report.note("source pin mismatch allowed by FOLLOW_ME_SITL_ALLOW_OTHER=1")
+        else:
+            report.require("preflight_source_pin_fatal", False, "source commit/tag mismatch")
+
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else ""
+    report.preflight["binary_sha256"] = digest
+    report.preflight["binary_sha256_expected"] = PINNED_SHA256
+    hash_ok = digest == PINNED_SHA256
+    report.check("preflight_binary_hash_match", hash_ok, digest or "missing")
+    if not hash_ok:
+        if ALLOW_OTHER:
+            report.non_fatal.add("preflight_binary_hash_match")
+            report.note("binary hash mismatch allowed by FOLLOW_ME_SITL_ALLOW_OTHER=1")
+        else:
+            report.require("preflight_binary_hash_fatal", False, "binary SHA-256 mismatch")
+    report.preflight["binary_size"] = binary.stat().st_size if binary.is_file() else 0
+
+    (temp / "harness.parm").write_text("\n".join(PARAM_LINES) + "\n", encoding="utf-8")
+    tools_link = temp / "Tools"
+    if not tools_link.exists():
+        tools_link.symlink_to(ardupilot_root / "Tools", target_is_directory=True)
+
+    ports, held, port_warnings = reserve_ports()
+    report.ports.update(ports)
+    for sock in held:
+        sock.close()
+    for warning in port_warnings:
+        report.note(warning)
+
+    rc: RcSender | None = None
+    proc: subprocess.Popen | None = None
+    transport: AltitudeRefreshTransport | None = None
+    adapter_a: MavlinkAdapter | None = None
+    adapter_b: MavlinkAdapter | None = None
+    poller_a: Poller | None = None
+    poller_b: Poller | None = None
+    master = None
+    sitl_sigterm_clean = False
+    sitl_sigkill_used = False
+    sitl_stopped = False
+    lock = threading.RLock()
+    spawned_pids: set[int] = set()
+    pids_before = _arducopter_pids()
+    report.cleanup["arducopter_pids_preexisting"] = sorted(pids_before)
+
+    try:
+        rc = RcSender(ports["rc"])
+        rc.start()
+        stdout = open(report.paths["sitl_stdout"], "wb")
+        stderr = open(report.paths["sitl_stderr"], "wb")
+        command = [
+            str(binary),
+            "--wipe",
+            "--model",
+            "quad",
+            "--speedup",
+            "1",
+            "--instance",
+            str(INSTANCE),
+            "--home",
+            HOME,
+            "--defaults",
+            f"Tools/autotest/default_params/copter.parm,{temp / 'harness.parm'}",
+            "--serial0",
+            f"tcp:{ports['gcs']}",
+            "--serial1",
+            f"udpclient:127.0.0.1:{ports['bridge']}",
+            "--serial2",
+            f"tcp:{ports['serial2']}",
+            "--base-port",
+            str(ports["base"]),
+            "--rc-in-port",
+            str(ports["rc"]),
+            "--sim-port-in",
+            str(ports["sim_in"]),
+            "--sim-port-out",
+            str(ports["sim_out"]),
+        ]
+        report.command = command
+        proc = subprocess.Popen(command, cwd=temp, stdout=stdout, stderr=stderr)
+        report.sitl_pid = proc.pid
+        spawned_pids.add(proc.pid)
+        report.cleanup["spawned_pids"] = sorted(spawned_pids)
+        print(f"SITL_PID={proc.pid}", flush=True)
+        stdout.close()
+        stderr.close()
+
+        transport = AltitudeRefreshTransport(UdpTransport(local_port=ports["bridge"]), lock=lock)
+        adapter_a = MavlinkAdapter(transport, **adapter_arguments())
+        poller_a = Poller(adapter_a, lock)
+        poller_a.start()
+
+        master = None
+        connect_deadline = time.monotonic() + 30.0
+        last_connect_error: str | None = None
+        while time.monotonic() < connect_deadline:
+            try:
+                master = mavutil.mavlink_connection(
+                    f"tcp:127.0.0.1:{ports['gcs']}",
+                    timeout=10,
+                    source_system=255,
+                    source_component=190,
+                    autoreconnect=False,
+                )
+                break
+            except OSError as exc:
+                last_connect_error = f"{type(exc).__name__}: {exc}"
+                time.sleep(0.2)
+        report.require("gcs_connected", master is not None, last_connect_error)
+        heartbeat = master.wait_heartbeat(timeout=40)
+        report.require("gcs_heartbeat", heartbeat is not None)
+        report.metric("gcs_heartbeat_sysid", heartbeat.get_srcSystem())
+        report.metric("gcs_heartbeat_compid", heartbeat.get_srcComponent())
+
+        runner = Runner(report, temp, proc, master, transport, adapter_a, lock)
+        runner.master = master
+        runner.wait_ekf()
+        for name in ("WPNAV_ACCEL", "PSC_JERK_XY", "PSC_VELXY_P"):
+            report.metric(f"param_{name}", runner.param(name))
+        fresh_wait = runner.wait_fresh_adapter(adapter_a)
+        report.timing("startup_fresh_s", fresh_wait)
+
+        report.check("startup_heartbeat", adapter_a.link_state == "peer_seen", adapter_a.link_state)
+        report.check("startup_frames_decoded", adapter_a.frames_decoded > 0, adapter_a.frames_decoded)
+        report.check("startup_position_observed", transport.inbound_msg_counts.get(32, 0) > 0, transport.inbound_msg_counts.get(32, 0))
+        report.check("startup_rc_observed", transport.last_rc_channels is not None)
+        report.check("startup_known_decode_failures_zero", transport.known_decode_failures == 0, transport.known_decode_failures)
+        if transport.known_decode_failures:
+            report.metric("known_decode_error_samples", transport.known_decode_error_samples)
+        report.check("startup_outbound_decode_failures_zero", transport.outbound_decode_failures == 0, transport.outbound_decode_failures)
+        report.check(
+            "startup_synthetic_altitude",
+            transport.synthetic_altitudes > 0 and transport.last_synthetic_altitude_m is not None,
+            transport.last_synthetic_altitude_m,
+        )
+        report.check("startup_mavlink2", transport.last_heartbeat_mavlink_version == 3, transport.last_heartbeat_mavlink_version)
+        report.check("synthetic_compid_literal_190", transport.synthetic_compid == 190, transport.synthetic_compid)
+        report.metric("adapter_a_decode_errors", adapter_a.decode_error_count)
+        report.metric("unknown_frames", transport.unknown_frames)
+
+        runner.guided()
+        runner.arm()
+        runner.takeoff()
+        runner.setup_supervisor()
+        supervisor = runner.supervisor
+
+        # The council keeps its required 2 m/s feed scale. The transmitted setpoint
+        # scale is halved so a kill stops inside the 0.4 m drift budget; the
+        # supervisor predicts with the same changed scale.
+        adapter_a.hover_speed_mps = 1.0
+        pose = adapter_a.pose()
+        runner.start_e = pose.east
+        runner.start_n = pose.north
+        runner.anchor_t = adapter_a.now()
+        runner.anchor_heading = pose.heading_deg
+        runner.anchor_e = pose.east + 12.0 * math.sin(math.radians(pose.heading_deg))
+        runner.anchor_n = pose.north + 12.0 * math.cos(math.radians(pose.heading_deg))
+
+        runner.drive_for(
+            20.0,
+            until=lambda: runner.forward_raw_positive and runner.forward_frame and runner.along_track_max > 1.5,
+        )
+        report.check("council_forward_positive", runner.forward_raw_positive)
+        report.check("outbound_id84_forward", runner.forward_frame)
+        report.check("outbound_mask_0x05c7", report.metrics.get("forward_frame_mask") == TYPE_MASK_VELOCITY_YAW_RATE)
+        report.check("outbound_vy_zero", report.metrics.get("forward_frame_vy_mps") == 0.0)
+        report.check("outbound_yawrate_zero", report.metrics.get("forward_frame_yaw_rate_rps") == 0.0)
+        report.check("forward_no_kill", runner.forward_no_kill)
+        report.check("forward_no_geofence", runner.forward_no_geofence)
+        report.check("forward_unlatched", runner.forward_unlatched and not supervisor.kill_latched)
+        if not (runner.forward_raw_positive and runner.forward_frame and runner.along_track_max > 1.5):
+            report.require("forward_phase", False)
+
+        runner.clamp_phase()
+
+        rc.kill = True
+        rc_request = time.monotonic()
+        reported = runner.wait_report_rc(1700)
+        t_reported = time.monotonic()
+        report.timing("rc_report_s", t_reported - rc_request)
+        report.require("sitl_rc_reported_1700", reported, rc.kill)
+        latch_deadline = time.monotonic() + 1.0
+        while time.monotonic() < latch_deadline and not adapter_a.manual_kill_latched():
+            with lock:
+                adapter_a.poll()
+            time.sleep(0.02)
+        report.check("adapter_latch_rc", adapter_a.manual_kill_latched() and adapter_a.kill_reason() == "rc", adapter_a.kill_reason())
+        zero = runner.wait_zero(0.5)
+        report.require("first_zero_seen", zero)
+        first_zero = runner.first_zero_t
+        zero_after_rc = None if first_zero is None else first_zero - rc_request
+        zero_minus_report = None if first_zero is None else first_zero - t_reported
+        if zero_after_rc is not None:
+            report.timing("first_zero_after_rc_s", zero_after_rc)
+            report.timing("first_zero_minus_rc_report_s", zero_minus_report)
+        velocity = transport.last_velocity_ne
+        if velocity is not None:
+            report.metric("kill_velocity_mps", round(math.hypot(*velocity), 3))
+        report.require("first_zero_within_0_5s", zero_after_rc is not None and 0.0 <= zero_after_rc <= 0.5)
+        report.check("first_zero_not_before_rc", zero_after_rc is not None and zero_after_rc >= 0.0, zero_after_rc)
+        drift = runner.drift_for(1.0)
+        report.metric("kill_drift_m", round(drift, 3))
+        report.check("kill_drift_under_0_4m", drift < 0.4, f"{drift:.3f}")
+        runner.update_along()
+        report.metric("along_track_m", round(runner.along_track_max, 3))
+        report.check("along_track_half_metre", runner.along_track_max > 0.5, f"{runner.along_track_max:.3f}")
+        report.check("supervisor_latch_manual_kill", supervisor.kill_latched and supervisor._kill_cause == "manual_kill_latched")
+        report.check("all_subsequent_zero_kill", runner.zero_violations == 0, runner.zero_violations)
+
+        rc.kill = False
+        runner.drive_for(1.0, phase="release")
+        report.check("release_adapter_latch_stays", adapter_a.manual_kill_latched() and adapter_a.kill_reason() == "rc")
+        report.check("release_supervisor_latch_stays", supervisor.kill_latched and supervisor._kill_cause == "manual_kill_latched")
+        report.check("release_zero_violations", runner.zero_violations == 0, runner.zero_violations)
+        supervisor.reset_kill(confirmed_disarmed=True)
+        report.check("reset_cleared", not supervisor.kill_latched)
+        runner.drive_for(0.5, phase="relatch")
+        report.check("reset_relatches_from_adapter", supervisor.kill_latched and supervisor._kill_cause == "manual_kill_latched")
+        report.check("all_subsequent_zero_relatch", runner.zero_violations == 0, runner.zero_violations)
+
+        poller_a.stop()
+        report.check("poller_a_error_none", poller_a.error is None, poller_a.error)
+        adapter_b = MavlinkAdapter(transport, **adapter_arguments())
+        poller_b = Poller(adapter_b, lock)
+        poller_b.start()
+        b_wait = runner.wait_fresh_adapter(adapter_b)
+        report.timing("adapter_b_fresh_s", b_wait)
+        b_supervisor = SafetySupervisor(
+            SafetyEnvelope(max_radius_m=30.0, min_altitude_m=1.5, max_altitude_m=10.0, home_en=(pose.east, pose.north))
+        )
+        b_supervisor.reset_kill(confirmed_disarmed=True)
+        report.check("adapter_b_healthy", adapter_b.fresh() and adapter_b.kill_reason() is None, adapter_b.kill_reason())
+
+        def b_tick(command: Command | None = None) -> object:
+            if command is None:
+                command = Command(0.0, 0.0, 0.0)
+            with lock:
+                return b_supervisor.step_adapter(adapter_b, command, now=adapter_b.now())
+
+        def b_zero_since(mark: int) -> bool:
+            for _stamp, _datagram, fields in runner.id84_since(mark):
+                if runner.all_zero(fields):
+                    return True
+            return False
+
+        t_stop = time.monotonic()
+        sitl_stopped = True
+        os.kill(proc.pid, signal.SIGSTOP)
+        zero_at: float | None = None
+        legit_mark: int | None = None
+        deadline = t_stop + 4.0
+        while time.monotonic() < deadline:
+            mark = len(transport.sent_log)
+            b_tick(Command(0.0, 0.4, 0.0))
+            if not adapter_b.fresh() and b_zero_since(mark):
+                zero_at = time.monotonic()
+                legit_mark = mark
+                break
+            time.sleep(TICK_S)
+        report.require("stale_zero_seen", zero_at is not None)
+        t_first_zero = zero_at - t_stop
+        report.timing("stale_first_zero_s", t_first_zero)
+        report.check("stale_first_zero_1_9_3_2s", 1.9 <= t_first_zero <= 3.2, f"{t_first_zero:.3f}")
+        report.check("stale_fresh_false", not adapter_b.fresh())
+        report.check("stale_kill_reason", adapter_b.kill_reason() == "stale", adapter_b.kill_reason())
+        report.check("stale_supervisor_reason", b_supervisor.kill_latched and b_supervisor._kill_cause == "telemetry_stale")
+        stale_zero_ok = legit_mark is not None and all(
+            runner.all_zero(fields) for _s, _d, fields in runner.id84_since(legit_mark)
+        )
+        report.check("stale_zero_setpoints", stale_zero_ok)
+
+        time.sleep(0.2)
+        os.kill(proc.pid, signal.SIGCONT)
+        sitl_stopped = False
+        t_cont = time.monotonic()
+        recovered = False
+        deadline = t_cont + 15.0
+        while time.monotonic() < deadline:
+            b_tick(Command(0.0, 0.0, 0.0))
+            if adapter_b.fresh() and adapter_b.kill_reason() is None:
+                recovered = True
+                break
+            time.sleep(TICK_S)
+        fresh_after = time.monotonic() - t_cont
+        report.timing("sigcont_fresh_s", fresh_after)
+        report.check("sigcont_fresh_15s", recovered and fresh_after <= 15.0, f"{fresh_after:.3f}")
+        report.check("sigcont_reason_none", adapter_b.kill_reason() is None, adapter_b.kill_reason())
+        b_zero_before_reset = legit_mark is not None and all(
+            runner.all_zero(fields) for _s, _d, fields in runner.id84_since(legit_mark)
+        )
+        report.check("sigcont_supervisor_stays_latched_zero", b_supervisor.kill_latched and b_zero_before_reset)
+        report.require("sigcont_recovered", recovered)
+
+        runner.ensure_guided_armed()
+        b_supervisor.reset_kill(confirmed_disarmed=True)
+        recovery_mark = len(transport.sent_log)
+        recovery_pose = adapter_b.pose()
+        recovery_start = time.monotonic()
+        nonzero = False
+        while time.monotonic() - recovery_start < 2.0:
+            b_tick(Command(0.0, 0.8, 0.0))
+            if not nonzero:
+                for _stamp, _datagram, fields in runner.id84_since(recovery_mark):
+                    if fields["vx"] != 0.0:
+                        nonzero = True
+                        break
+            time.sleep(TICK_S)
+        end_pose = adapter_b.pose()
+        moved = math.hypot(end_pose.east - recovery_pose.east, end_pose.north - recovery_pose.north)
+        report.check("recovery_nonzero_frames", nonzero)
+        report.metric("recovery_motion_m", round(moved, 3))
+        report.check("recovery_motion_0_2m_2s", moved > 0.2, f"{moved:.3f}")
+
+        poller_b.stop()
+        report.check("poller_b_error_none", poller_b.error is None, poller_b.error)
+        sitl_stopped = True
+        os.kill(proc.pid, signal.SIGSTOP)
+        with lock:
+            while adapter_b.poll():
+                pass
+        last_seq = adapter_b._last_seqs.get((1, 1))
+        captured = [
+            (seq, datagram)
+            for sysid, compid, seq, datagram in transport.recent_positions
+            if (sysid, compid) == (1, 1)
+        ]
+        duplicate_frame = next(
+            (datagram for seq, datagram in reversed(captured) if last_seq is not None and seq == last_seq),
+            None,
+        )
+        older_frame = next(
+            (
+                datagram
+                for seq, datagram in reversed(captured)
+                if last_seq is not None and (seq - last_seq) % 256 > 128
+            ),
+            None,
+        )
+        report.check(
+            "injection_frames_available",
+            duplicate_frame is not None and older_frame is not None,
+            f"captured={len(captured)}",
+        )
+        report.metric("recovered_position_frames", len(captured))
+        dup_seq = next((seq for seq, datagram in reversed(captured) if datagram == duplicate_frame), None)
+        old_seq = next((seq for seq, datagram in reversed(captured) if datagram == older_frame), None)
+        report.metric("injection_last_decode_error", adapter_b.last_decode_error)
+        report.metric("injection_filtered", adapter_b.frames_filtered)
+        report.metric("injection_debug", {
+            "last_seq": last_seq,
+            "dup_seq": dup_seq,
+            "old_seq": old_seq,
+            "dup_len": len(duplicate_frame) if duplicate_frame is not None else None,
+            "old_len": len(older_frame) if older_frame is not None else None,
+            "dup_decodes": _decode_ok(duplicate_frame),
+            "old_decodes": _decode_ok(older_frame),
+        })
+        duplicate_before = adapter_b.frames_duplicate
+        if duplicate_frame is not None:
+            transport.inject(duplicate_frame)
+            with lock:
+                report.metric("injection_dup_decoded", adapter_b.poll())
+        report.metric("injected_duplicate_counted", adapter_b.frames_duplicate - duplicate_before)
+        report.check("injected_duplicate_counted", adapter_b.frames_duplicate == duplicate_before + 1)
+        stale_before = adapter_b.frames_dropped_stale
+        if older_frame is not None:
+            transport.inject(older_frame)
+            with lock:
+                report.metric("injection_old_decoded", adapter_b.poll())
+        report.metric("injected_older_dropped", adapter_b.frames_dropped_stale - stale_before)
+        report.check("injected_older_frame_dropped", adapter_b.frames_dropped_stale == stale_before + 1)
+        if duplicate_frame is not None:
+            rejectable = duplicate_frame
+        elif older_frame is not None:
+            rejectable = older_frame
+        else:
+            rejectable = encode_heartbeat(seq=0)
+        rejected_before = transport.source_rejected
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as spoof:
+            spoof.bind(("127.0.0.1", 0))
+            spoof.sendto(rejectable, transport.local_address)
+        time.sleep(0.05)
+        with lock:
+            transport.poll()
+        report.metric("source_spoof_delta", transport.source_rejected - rejected_before)
+        report.check("source_spoof_rejected", transport.source_rejected == rejected_before + 1, transport.source_rejected)
+        os.kill(proc.pid, signal.SIGCONT)
+        sitl_stopped = False
+        adapter_b.close()
+        report.check("closed_transport_poll_zero", len(transport.poll()) == 0)
+        report.check("closed_adapter_poll_zero", adapter_b.poll() == 0)
+        raised = False
+        try:
+            adapter_b.send(Command(0.0, 0.0, 0.0))
+        except MavlinkError:
+            raised = True
+        report.check("closed_send_raises", raised)
+        adapter_a.close()
+        adapter_a.close()
+        report.check("a_close_idempotent", adapter_a.link_state == "closed")
+        report.check("a_closed_send_raises", _send_raises(adapter_a))
+        report.check("transport_errors_zero", transport.transport_errors == 0, transport.transport_errors)
+        report.check("source_rejected_exactly_one_spoof", transport.source_rejected == 1, transport.source_rejected)
+        report.metric("transport_errors", transport.transport_errors)
+        report.metric("source_rejected", transport.source_rejected)
+        report.metric("adapter_a_transport_errors", adapter_a.transport_error_count)
+        report.metric("adapter_b_transport_errors", adapter_b.transport_error_count)
+        report.metric("adapter_a_frames", adapter_a.frames_decoded)
+        report.metric("adapter_b_frames", adapter_b.frames_decoded)
+        report.metric("adapter_a_decode_errors_final", adapter_a.decode_error_count)
+        report.metric("adapter_b_decode_errors_final", adapter_b.decode_error_count)
+        report.metric("synthetic_altitudes", transport.synthetic_altitudes)
+        report.metric("known_decode_failures", transport.known_decode_failures)
+        report.metric("unknown_frames_final", transport.unknown_frames)
+        report.metric("outbound_decode_failures", transport.outbound_decode_failures)
+        report.metric("inbound_message_counts", {str(k): v for k, v in sorted(transport.inbound_msg_counts.items())})
+        report.metric("outbound_message_counts", {str(k): v for k, v in sorted(transport.outbound_msg_counts.items())})
+        report.check("outbound_decode_failures_zero", transport.outbound_decode_failures == 0, transport.outbound_decode_failures)
+        report.check(
+            "known_decode_failures_final_zero",
+            transport.known_decode_failures == 0,
+            transport.known_decode_failures,
+        )
+    finally:
+        global _CLEANING_UP
+        _CLEANING_UP = True
+        if sitl_stopped and proc is not None:
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+            except OSError:
+                pass
+        if poller_b is not None:
+            poller_b.stop()
+            if "poller_b_error_none" not in report.checks:
+                report.check("poller_b_error_none", poller_b.error is None, poller_b.error)
+        if poller_a is not None:
+            poller_a.stop()
+            if "poller_a_error_none" not in report.checks:
+                report.check("poller_a_error_none", poller_a.error is None, poller_a.error)
+        for adapter in (adapter_b, adapter_a):
+            if adapter is not None:
+                try:
+                    adapter.close()
+                except Exception:
+                    pass
+        if rc is not None:
+            rc.stop()
+        if master is not None:
+            try:
+                master.close()
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=10)
+                sitl_sigterm_clean = True
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=10)
+                sitl_sigkill_used = True
+        if proc is not None:
+            report.cleanup["sitl_returncode"] = proc.returncode
+        report.cleanup["sigterm_clean"] = sitl_sigterm_clean
+        report.cleanup["sigkill_used"] = sitl_sigkill_used
+        time.sleep(0.2)
+        alive = [pid for pid in spawned_pids if _pid_alive(pid)]
+        pids_after = _arducopter_pids()
+        report.cleanup["arducopter_pids_after"] = sorted(pids_after)
+        report.cleanup["spawned_pids_alive"] = alive
+        report.check("sitl_terminated", proc is not None and proc.poll() is not None)
+        report.check("no_spawned_sitl_remains", not alive, ",".join(str(pid) for pid in alive))
+        if proc is not None:
+            report.check("sitl_sigterm_clean", sitl_sigterm_clean)
+        report.check("sitl_sigkill_not_used", not sitl_sigkill_used)
+
+
+def _decode_ok(datagram: bytes | None) -> bool:
+    if datagram is None:
+        return False
+    try:
+        decode_frame(datagram)
+    except MavlinkError:
+        return False
+    return True
+
+
+def _send_raises(adapter: MavlinkAdapter) -> bool:
+    try:
+        adapter.send(Command(0.0, 0.0, 0.0))
+    except MavlinkError:
+        return True
+    return False
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", help="report path (default: <temp>/report.json)")
+    args = parser.parse_args(argv)
+    report = Report()
+    report.report_path = (
+        Path(args.report).resolve()
+        if args.report
+        else Path(tempfile.gettempdir()) / f"follow-me-sitl-report-{os.getpid()}.json"
+    )
+    report.report_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, _handle_stop)
+        print("HANDLERS_READY=1", flush=True)
+        temp = Path(tempfile.mkdtemp(prefix="follow-me-sitl-"))
+        if args.report is None:
+            report.report_path = temp / "report.json"
+        report.paths["temp_dir"] = str(temp)
+        run(report, args, temp)
+    except HarnessFailure as exc:
+        report.fatal = str(exc)
+    except Exception:
+        report.fatal = traceback.format_exc()
+    finally:
+        try:
+            report.write()
+        except Exception:
+            traceback.print_exc()
+    print(f"REPORT={report.report_path}", flush=True)
+    print(f"PASS={report.pass_}", flush=True)
+    for failure in report.failures:
+        check_name = failure.split(":", 1)[0]
+        label = "WARN" if check_name in report.non_fatal else "FAIL"
+        print(f"{label} {failure}", flush=True)
+    if report.fatal:
+        print(report.fatal, flush=True)
+    return 0 if report.pass_ else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

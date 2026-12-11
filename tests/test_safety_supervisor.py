@@ -1,4 +1,4 @@
-"""Pre-SITL Safety Supervisor, AutopilotAdapter contract, and 3D wind harness tests."""
+"""SITL-exercised, pre-flight Safety Supervisor, AutopilotAdapter contract, and 3D wind harness tests (synthetic/offline)."""
 
 import math
 
