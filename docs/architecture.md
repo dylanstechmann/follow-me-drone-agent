@@ -9,7 +9,7 @@ Goal: keep one rider in frame across varied conditions, on a low budget, by comb
 - **Context changes trust.** Weather, link quality, GNSS quality and known places adjust each source's weight ("attention").
 - **Known trouble spots are programmed.** Places with known sensor problems are stored as profiles and applied when the rider is approaching, using GPS and heading.
 - **Failure degrades gracefully.** Tracking, then degraded tracking, then dead reckoning, then hold, then a return-home request. Each step is a mode, not a crash.
-- **Simulation first, hardware last.** No flight adapter exists until the logic passes simulated tests.
+- **Simulation first, hardware last.** The pure-stdlib MAVLink adapter and an opt-in pinned ArduPilot SITL harness exist and are SITL-exercised; hardware and real flight still wait on the safety gate.
 
 ## Frames and units
 
@@ -60,6 +60,6 @@ Goal: keep one rider in frame across varied conditions, on a low budget, by comb
 
 ## Out of scope for now
 
-- Real flight, hardware, and PX4. The `sitl_bridge.py` byte/state layer and an opt-in pinned ArduPilot SITL harness exist; MAVSDK is not used and the human flight review is open.
+- Real flight, hardware, and PX4. The `sitl_bridge.py` byte/state layer and the opt-in pinned ArduPilot SITL harness are tracked and exercised; MAVSDK is not used and the human flight review is open.
 - Detection and tracking models (the camera source currently consumes already-produced boxes).
 - Any cloud service. Everything runs locally.
