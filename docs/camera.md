@@ -9,7 +9,7 @@ The camera is one of the council's sources. A person detector finds people in a 
 - **A timing tool.** `node tools/detect_bench.mjs [VENDOR_DIR]` times the detector on whatever machine runs it, for example a Raspberry Pi.
 - **The website's camera page** (`site/camera.html`), described below.
 - **A measurement of how far it can see**, on 500 COCO photos (below), and a tool to repeat it.
-- **Not yet:** a camera on a drone, detection measured on real rides, and cropping around the expected rider.
+- **Not yet:** a camera on a drone and detection measured on real rides. Cropping around the expected rider exists in the simulation and the camera page, but it has not run on a drone.
 
 ## The detector
 

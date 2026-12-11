@@ -1202,3 +1202,9 @@ resolving any BG gate or claiming survey acceptance.
 - **Hashes:** harness `9f0618960cdc79b887acf7e86324b7503de576bc78cc15338ec79da10b3f624a`, setup `039c68a81fe17abbf0521ffcb540dcc58180b0a2cfe5af64c6f8931c7fa06ab3`.
 - **Offline gates:** `docs_sync --check`; `git diff --check`.
 - **Not claimed:** no commit, push, tag or `main` change; no hardware, real flight or owner review.
+
+## 2026-12-11 sitl-fence-001 plan and documentation housekeeping (`agy/sitl-fence-001`)
+
+- **Scope:** Wave 0 and Wave 1A on a fresh branch from `origin/main` `c52a87daacbcb900a554a4d3fd785e1a6b0963dc`. Correct stale documentation, restore the replay log's `role="status"`, and keep this as its own local commit. Then add an additive opt-in autopilot-fence SITL scenario without changing the default 90-of-90 gate or its `FENCE_ENABLE 0` configuration. No push, PR, tag, or merge.
+- **Housekeeping:** `architecture.md` now says the adapter and opt-in SITL harness exist; `sitl-bridge.md` and `FRONTIER_VS_ESTABLISHED.md` say the harness and setup script are tracked and still use hashes for run identity; `camera.md` moves cropping out of the missing list; `site/replay.html` restores `role="status"` on the log note.
+- **Not claimed:** no fence behavior or gate closure is claimed until the new live scenario passes.
