@@ -1,6 +1,8 @@
 """Offline MAVLink 2 bridge tests: synthetic fixtures only; the live SITL gate is separate and opt-in."""
 
+import copy
 import importlib.util
+import json
 import math
 import socket
 import struct
@@ -1270,7 +1272,7 @@ def test_altitude_refresh_counts_decode_failures_and_delegates() -> None:
         transport.send(good)
 
 
-def test_harness_threads_stop_safely_before_start_and_stop_twice() -> None:
+def load_harness():
     try:
         import pymavlink  # noqa: F401
     except ImportError:
@@ -1282,7 +1284,14 @@ def test_harness_threads_stop_safely_before_start_and_stop_twice() -> None:
     spec = importlib.util.spec_from_file_location("sitl_bridge_live_harness", path)
     assert spec is not None and spec.loader is not None
     harness = importlib.util.module_from_spec(spec)
+    assert spec.name is not None
+    sys.modules[spec.name] = harness
     spec.loader.exec_module(harness)
+    return harness
+
+
+def test_harness_threads_stop_safely_before_start_and_stop_twice() -> None:
+    harness = load_harness()
 
     adapter = bridge.MavlinkAdapter(FakeTransport())
     poller = harness.Poller(adapter, threading.RLock())
@@ -1319,3 +1328,156 @@ def test_accept_component_id_one_filters_component_190_synthetic_altitude() -> N
     assert other.poll(now=100.0) == 0
     assert other.frames_filtered == 1
     assert other.altitude_m() == 0.0
+
+
+def passing_fence_observation(harness):
+    return harness.FenceObservation(
+        initial_status_seen=True,
+        breach_status_seen=True,
+        breach_type=harness.FENCE_BREACH_BOUNDARY,
+        breach_count=1,
+        breach_distance_m=30.12,
+        statustexts=["Circle fence breached"],
+        mode_rtl=True,
+        mode_rtl_last=True,
+        armed=True,
+        supervisor_clamped=False,
+        supervisor_kill=False,
+        supervisor_forward_at_breach=1.0,
+        forward_frame_beyond_fence=True,
+        return_decrease_m=3.0,
+        breach_cleared=True,
+        final_distance_m=20.0,
+    )
+
+
+def test_harness_scenario_parser_defaults_to_default_and_accepts_fence() -> None:
+    harness = load_harness()
+    assert harness.parse_args([]).scenario == "default"
+    assert harness.parse_args(["--scenario", "fence"]).scenario == "fence"
+    assert harness.parse_args(["--report", "/tmp/x.json", "--scenario", "fence"]).report == "/tmp/x.json"
+    with pytest.raises(SystemExit):
+        harness.parse_args(["--scenario", "other"])
+
+
+def test_harness_fence_params_are_additive_and_replace_fence_enable() -> None:
+    harness = load_harness()
+    base = harness.param_lines("default")
+    assert base == harness.PARAM_LINES
+    assert "FENCE_ENABLE 0" in base
+    fence = harness.param_lines("fence")
+    assert "FENCE_ENABLE 0" not in fence
+    assert "FENCE_ENABLE 1" in fence
+    for name, expected in (
+        ("FENCE_TYPE", "2"),
+        ("FENCE_ACTION", "1"),
+        ("FENCE_RADIUS", "30"),
+        ("FENCE_MARGIN", "2"),
+        ("AVOID_ENABLE", "0"),
+        ("RTL_ALT", "500"),
+        ("RTL_SPEED", "500"),
+    ):
+        assert f"{name} {expected}" in fence
+    for line in base:
+        if line != "FENCE_ENABLE 0":
+            assert line in fence
+    with pytest.raises(ValueError):
+        harness.param_lines("other")
+
+
+def test_harness_fence_param_readback_mismatches_fail_closed() -> None:
+    harness = load_harness()
+    values = {name: expected for name, expected in harness.FENCE_EXPECTED.items()}
+    assert harness.fence_param_mismatches(values) == []
+    values["FENCE_ENABLE"] = 0.0
+    values["FENCE_RADIUS"] = None
+    values["AVOID_ENABLE"] = 4.0
+    mismatches = harness.fence_param_mismatches(values)
+    assert any(item.startswith("FENCE_ENABLE=") for item in mismatches)
+    assert any(item.startswith("FENCE_RADIUS=") for item in mismatches)
+    assert any(item.startswith("AVOID_ENABLE=") for item in mismatches)
+    assert not any(item.startswith("FENCE_ACTION=") for item in mismatches)
+
+
+def test_harness_fence_status_and_statustext_helpers() -> None:
+    harness = load_harness()
+    msg = types.SimpleNamespace(breach_status=1, breach_count=3, breach_type=3, breach_time=1234)
+    assert harness.fence_status_fields(msg) == {
+        "breach_status": 1,
+        "breach_count": 3,
+        "breach_type": 3,
+        "breach_time_ms": 1234,
+    }
+    assert harness.is_fence_breach_text("Circle fence breached")
+    assert harness.is_fence_breach_text("FENCE BREACHED")
+    assert not harness.is_fence_breach_text("Arming motors")
+    assert not harness.is_fence_breach_text("fence active")
+
+
+def test_harness_fence_evaluation_passes_a_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "fence"
+    report.report_path = tmp_path / "report.json"
+    assert harness.evaluate_fence_observation(report, passing_fence_observation(harness), 30.0) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True
+    assert payload["scenario"] == "fence"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("initial_status_seen", False, "fence_status_stream_clear_before_breach"),
+        ("breach_status_seen", False, "fence_breach_status"),
+        ("breach_type", 2, "fence_breach_type_boundary"),
+        ("breach_count", 0, "fence_breach_count"),
+        ("breach_distance_m", 29.5, "fence_breach_distance_over_radius"),
+        ("statustexts", ["Arming motors"], "fence_statustext_breach"),
+        ("mode_rtl", False, "fence_mode_rtl"),
+        ("mode_rtl_last", False, "fence_mode_stays_rtl"),
+        ("armed", False, "fence_still_armed"),
+        ("supervisor_clamped", True, "fence_supervisor_no_clamp"),
+        ("supervisor_kill", True, "fence_supervisor_no_kill"),
+        ("supervisor_forward_at_breach", 0.0, "fence_supervisor_forward_at_breach"),
+        ("forward_frame_beyond_fence", False, "fence_forward_frame_beyond_fence"),
+        ("return_decrease_m", 1.99, "fence_return_motion_2m"),
+        ("breach_cleared", False, "fence_breach_cleared"),
+        ("final_distance_m", 30.01, "fence_final_inside_radius"),
+    ],
+)
+def test_harness_fence_evaluation_fails_closed_for_each_missing_reaction(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_fence_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_fence_observation(report, obs, 30.0)
+    assert report.checks[check] is False
+
+
+def test_harness_report_write_requires_a_path_and_require_raises() -> None:
+    harness = load_harness()
+    report = harness.Report()
+    with pytest.raises(RuntimeError):
+        report.write()
+    with pytest.raises(harness.HarnessFailure):
+        report.require("fence_missing", False, "no breach")
+    assert report.checks["fence_missing"] is False
+
+
+def test_harness_report_failure_path_is_serialized(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.report_path = tmp_path / "report.json"
+    report.scenario = "fence"
+    report.check("fence_ok", True)
+    report.check("fence_bad", False, "no reaction")
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is False
+    assert payload["scenario"] == "fence"
+    assert any(item.startswith("fence_bad") for item in payload["failures"])

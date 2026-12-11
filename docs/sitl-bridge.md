@@ -1,6 +1,6 @@
 # MAVLink v2 bridge and opt-in SITL gate
 
-**Status: SITL-tested against one pinned, synthetic ArduPilot run (repeated agent-run passes across harness revisions and one current-hash pass after a failed jitter run, recorded below). Pre-flight software only: never flight-ready. No hardware, real autopilot, or human flight review has happened.**
+**Status: SITL-tested against one pinned, synthetic ArduPilot binary (repeated agent-run passes across harness revisions, recorded below), including an additive autopilot-owned fence scenario. Pre-flight software only: never flight-ready. No hardware, real autopilot, or human flight review has happened.**
 
 `sitl_bridge.py` is the tested byte and state layer for SITL. It is a pure-standard-library MAVLink 2 subset written by an AI coding agent, with no `pymavlink`, `MAVSDK`, autopilot process, or hardware driver inside the module. The opt-in live harness module described below is the only tool/runtime Python module that requires `pymavlink`; `tests/test_sitl_bridge.py` imports it only optionally and stubs it when absent, and the setup script also imports it for a version guard. The bridge and runtime stay standard-library.
 
@@ -171,6 +171,23 @@ ArduPilot streams `LOCAL_POSITION_NED` but not `ALTITUDE` (141), so the adapter'
 
 The bridge runs as system 1, component 190 rather than component 1. Component 190 is required for two reasons: ArduPilot's `MAVLink_routing::check_and_forward` returns early for packets whose system id and component id both equal its own (1/1), so the bridge's outbound 1/1 frames are silently dropped, and the separate component id keeps the synthetic altitude sequence from colliding with the autopilot's. The harness asserts the literal 190 in the report.
 
+### Autopilot fence scenario (`--scenario fence`)
+
+The default gate stays byte-for-byte on `FENCE_ENABLE 0`. The additive `--scenario fence` mode writes only extra parameters: `FENCE_ENABLE 1`, circle-only `FENCE_TYPE 2`, `FENCE_ACTION 1` (RTL), `FENCE_RADIUS 30`, `FENCE_MARGIN 2`, `FENCE_ALT_MAX 30`, `FENCE_AUTOENABLE 0`, `AVOID_ENABLE 0`, `RTL_ALT 500` cm, `RTL_SPEED 500` cm/s and `RTL_CONE_SLOPE 3`. Fence avoidance is disabled so the commanded forward setpoint crosses the circle instead of stopping at its margin.
+
+After takeoff and a clear initial `FENCE_STATUS`, the harness ticks a 500 m `SafetySupervisor` envelope with a full-forward command and keeps sending that command through the breach. The software clamp therefore cannot be what stops the vehicle. The run requires, fail-closed:
+
+- every read-back fence parameter at its exact value;
+- a `FENCE_STATUS` breach with `breach_status 1`, `breach_type 3` (boundary), `breach_count` at least 1, and the adapter pose at least 30 m from the centre within a 0.25 m sampling tolerance;
+- a `STATUSTEXT` containing the autopilot's fence-breach message;
+- mode `RTL` and the vehicle still armed, with the last autopilot heartbeat (system 1, component 1) on RTL;
+- no software supervisor clamp, kill or geofence/altitude reason, and a nonzero forward frame beyond the radius;
+- at least 2 m of return motion, a cleared breach after re-entering the circle, and a final position inside the radius.
+
+A no-reaction autopilot fails the run; the assertions are not softened to pass. The scenario also checks zero transport and known-frame decode failures, an idempotent close, and the normal clean `SIGTERM`/no-orphan cleanup.
+
+Bring-up exposed two harness-level issues, both fixed without weakening the response checks. The first implementation used `FENCE_TYPE 1`, which is the altitude bit, not circle; the vehicle flew past 214 m with no breach. The circle bit is 2. A later run sampled the first breach pose at 29.983 m, just under the radius because status and pose samples straddle the boundary; the distance check now allows 0.25 m while still requiring the status, boundary type and count. With those fixed, two consecutive final-hash runs passed 69 of 69 checks each (`/tmp/follow-me-fence-14/report.json`, 76.8 s; `/tmp/follow-me-fence-15/report.json`, 76.8 s). They measured a 30.399 m and 30.400 m breach, one boundary breach each, RTL in 0.9120 s and 0.4019 s, 2.451 m and 2.625 m return, 27.948 m and 27.776 m final distance, `fence_supervisor_clamped=false`, forward 1.0 at breach, the `Circle fence breached` STATUSTEXT, zero transport errors, and clean `SIGTERM` with no surviving arducopter. The final wrapper run also passed the default gate at 90 of 90 (`/tmp/follow-me-sitl-_5mha00x/report.json`) and the fence gate at 69 of 69 (`/tmp/follow-me-sitl-p0gjhyf1/report.json`). Harness SHA-256 `38d7fad195174290eccfa661f307ef73d8bf67f3bbe7defdb94fe6378d0c2185`, setup SHA-256 `039c68a81fe17abbf0521ffcb540dcc58180b0a2cfe5af64c6f8931c7fa06ab3`, pinned assets above.
+
 ### Measured pass (2026-12-11, agent-run)
 
 The harness and setup script are tracked, but run identity is still recorded by their SHA-256 values because the branch also moves for docs and other work. The current harness SHA-256 `9f0618960cdc79b887acf7e86324b7503de576bc78cc15338ec79da10b3f624a`, setup SHA-256 `039c68a81fe17abbf0521ffcb540dcc58180b0a2cfe5af64c6f8931c7fa06ab3`, and the pinned assets above. The current gate run is `/tmp/follow-me-sitl-final7/report.json`: 90 of 90 checks true in a 68.3 s report span (`started_at` 16:13:03.055219Z, `finished_at` 16:14:11.344380Z; 69.5 s external process time), `non_fatal=[]`, a clean `SIGTERM`, returncode 0, `sigkill_used=false`, and no spawned arducopter process left. It measured 251 synthetic altitudes, zero known-frame and zero outbound decode failures, and adapter decode errors 1,603 / 106 (unsupported message IDs and short non-frame startup fragments are counted there, so they are not a health signal). The measured hover was 4.997 m over a 0.052 m range; 1.952 m along track at mask `0x05C7` with `vx` 0.5206 m/s, `vy` 0 and `yaw_rate` 0; radius clamp forward 0.5; the temporary altitude ceiling was recorded at full precision as 4.7177 m against a sampled 4.968 m with climb 0; kill velocity 0.489 m/s, first zero 0.1031 s after the RC kill request and 0.290 m drift in 1 s; first stale zero at 2.0073 s, fresh 1.0052 s after `SIGCONT`, 1.915 m recovery motion in 2 s and 236 recovered position frames; 1,039 adapter-A and 145 adapter-B frames, zero transport errors, one injected older frame dropped, one duplicate counted and one spoofed sender rejected.
@@ -187,11 +204,12 @@ It proves the bridge, adapter, supervisor and council can complete one scripted,
 
 ## Safety gate
 
-`docs/safety.md` gate 1 (simulation) is met only for this pinned, synthetic SITL run. Gate 2 (autopilot-enforced fence/geofence) is still open: the harness sets `FENCE_ENABLE 0`, so every geofence clip proven here is the software supervisor's, not an autopilot fence. Gate 3 (kill path) is half-tested from the software side only: an RC value is injected and echoed through SITL, but no real receiver or bench kill exists. `ARMING_CHECK`, `FS_THR_ENABLE`, `FS_GCS_ENABLE` and `FENCE_ENABLE` are all disabled in the harness parameters. Hardware-in-the-loop and human flight review remain. The safety gate is **not closed**.
+`docs/safety.md` gate 1 (simulation) is met only for this pinned, synthetic SITL run. Gate 2 (autopilot-enforced fence/geofence) is met only for the separate synthetic fence scenario: the default gate still sets `FENCE_ENABLE 0`, so its geofence clips are the software supervisor's, while the fence scenario breaches a real autopilot circle fence and requires the autopilot's RTL. The configured altitude cap is not what was exercised; the breach was the radius. Gate 3 (kill path) is half-tested from the software side only: an RC value is injected and echoed through SITL, but no real receiver or bench kill exists. The default gate disables `ARMING_CHECK`, `FS_THR_ENABLE`, `FS_GCS_ENABLE` and `FENCE_ENABLE`; the fence scenario enables fence and avoidance-off only. Hardware-in-the-loop and human flight review remain. The safety gate is **not fully closed**, and none of this is hardware or flight evidence.
 
 ## Explicit non-claims
 
-- Repeated pinned ArduPilot Copter SITL harness passes, not a PX4 driver and not hardware.
+- Repeated pinned ArduPilot Copter SITL harness passes, including an autopilot-owned fence response, not a PX4 driver and not hardware.
+- The fence scenario proves one configured circle/RTL response on one binary; it does not prove another action, polygon or altitude fences, hardware fence behavior, or a real flight.
 - No MAVLink signing, so signed frames are rejected as incompatible.
 - Mode switching, arming, takeoff, parameter reads and stream rates exist only in the external harness, not in the bridge.
 - No hardware, radio, timing, packet-loss, aerodynamic, or real-autopilot validation.

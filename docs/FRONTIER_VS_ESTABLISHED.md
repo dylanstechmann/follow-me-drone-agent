@@ -133,7 +133,7 @@ A later fleet-review pass made the sequence contract tolerate duplicate/constant
 Gate status, using the list in [safety.md](safety.md):
 
 - **Gate 1 (simulation): met only for this pinned, synthetic SITL run.** No PX4 and no other ArduPilot tag or version.
-- **Gate 2 (autopilot-enforced fence/geofence): still open.** The harness sets `FENCE_ENABLE 0`; the radius clamp proven here is the software supervisor's, not an autopilot fence.
+- **Gate 2 (autopilot-enforced fence/geofence): met by the separate additive fence entry below, only for that synthetic scenario.** The default gate still sets `FENCE_ENABLE 0`; its radius clamp is the software supervisor's.
 - **Gate 3 (kill path): half-tested, software side only.** An RC channel value is injected and echoed through SITL; no real receiver and no bench kill exists.
 
 The harness also disables `ARMING_CHECK`, `FS_THR_ENABLE` and `FS_GCS_ENABLE`.
@@ -141,3 +141,13 @@ The harness also disables `ARMING_CHECK`, `FS_THR_ENABLE` and `FS_GCS_ENABLE`.
 The tested behavior is the bridge byte/state layer, adapter heartbeat/sequence/source handling, the synthetic `ALTITUDE` refresh, supervisor latching and clamping, and the scripted SITL handshake and lifecycle. It is still synthetic: the council's input is a placed phone-GNSS reading, not a camera or radio, and the vehicle model is SITL.
 
 **Still frontier:** PX4 SITL, any other ArduPilot version or tag, hardware-in-the-loop, a real receiver and bench RC kill, real flight, aerodynamic and radio validation, and the human flight review. The safety gate is not closed. No hardware was attached and nothing flew.
+
+## Update — pinned synthetic autopilot fence gate (2026-12-11, agent-run)
+
+**Established only for one pinned binary and host.** The additive `--scenario fence` mode leaves the default 90-of-90 gate and its `FENCE_ENABLE 0` base untouched. It writes extra parameters for a circle-only `FENCE_TYPE 2`, `FENCE_ACTION 1` (RTL), `FENCE_RADIUS 30`, `FENCE_MARGIN 2`, `FENCE_ALT_MAX 30`, `FENCE_AUTOENABLE 0`, `AVOID_ENABLE 0`, `RTL_ALT 500` cm, `RTL_SPEED 500` cm/s and `RTL_CONE_SLOPE 3`. Avoidance is off so a forward setpoint crosses the boundary; the software supervisor uses a 500 m envelope and only commands forward, so its clamp cannot stop the vehicle.
+
+The run requires an initial clear `FENCE_STATUS`, then a boundary breach (`breach_status 1`, `breach_type 3`, count at least 1, pose at least 30 m out within a 0.25 m sampling tolerance), the autopilot fence `STATUSTEXT`, mode RTL with the vehicle armed and the last autopilot heartbeat (1/1) on RTL, no software clamp/kill, a forward frame beyond the radius, at least 2 m of return, a cleared breach and a final position inside the circle. It fails closed if any is absent.
+
+Final-hash evidence on the same pinned ArduPilot Copter `Copter-4.6.3` (`92b0cd788ec29406f26c6f9c31d5ceedbd1cc538`), binary SHA-256 `373f7ab8f3b5e843aebbe6a925b7a1c74e76785d20ab293c32df2023d45d778f`, `pymavlink==2.4.50`: `/tmp/follow-me-fence-14/report.json` and `/tmp/follow-me-fence-15/report.json`, **69 of 69 checks true each** in 76.8 s and 76.8 s external time, `non_fatal=[]`, breach at 30.399 m and 30.400 m, RTL in 0.9120 s and 0.4019 s, return 2.451 m and 2.625 m, final 27.948 m and 27.776 m, `Circle fence breached`, zero transport errors, clean `SIGTERM`, returncode 0 and no spawned arducopter. The same final wrapper run passed the unchanged default gate at **90 of 90** (`/tmp/follow-me-sitl-_5mha00x/report.json`) and the fence gate at 69 of 69 (`/tmp/follow-me-sitl-p0gjhyf1/report.json`); the external-`SIGTERM` cleanup test passed 8 of 8 final-hash repetitions with returncode -15, `sitl_terminated`/`no_spawned_sitl_remains` true and no arducopter. Harness SHA-256 `38d7fad195174290eccfa661f307ef73d8bf67f3bbe7defdb94fe6378d0c2185`, setup unchanged at `039c68a81fe17abbf0521ffcb540dcc58180b0a2cfe5af64c6f8931c7fa06ab3`.
+
+Gate 2 is therefore met **only** for this pinned synthetic circle/RTL scenario; the altitude-cap parameter is configured but the exercised breach was the radius. Still frontier: PX4, other ArduPilot versions, other fence types and actions, hardware fences, hardware-in-the-loop, real flight and human review. The overall safety gate is not fully closed and nothing flew.

@@ -9,8 +9,16 @@ over serial1. It checks heartbeat/frame/EKF/GUIDED/arm/takeoff, forward motion, 
 kill and release, adapter-B staleness via SIGSTOP/SIGCONT, recovery, and clean close,
 then writes one JSON pass/fail report.
 
+The additive `--scenario fence` mode configures only the autopilot's Copter circle
+fence (30 m, RTL action), disables fence avoidance, flies through the circle under
+a 500 m software-supervisor envelope, and requires FENCE_STATUS, a fence STATUSTEXT,
+RTL, return motion and breach clearing. The default scenario and its parameters are
+unchanged.
+
 Nothing here is flight evidence. The run is synthetic SITL only.
 """
+
+from __future__ import annotations
 
 import argparse
 import hashlib
@@ -28,6 +36,7 @@ import tempfile
 import threading
 import time
 import traceback
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -73,6 +82,20 @@ TICK_S = 0.25
 BOOT_TIMEOUT_S = 120.0
 RC_HZ = 20.0
 ALLOW_OTHER = os.environ.get("FOLLOW_ME_SITL_ALLOW_OTHER") == "1"
+SCENARIOS = ("default", "fence")
+
+FENCE_RADIUS_M = 30.0
+FENCE_MARGIN_M = 2.0
+FENCE_ALT_MAX_M = 30.0
+FENCE_ACTION_RTL = 1
+FENCE_TYPE_CIRCLE = 2
+FENCE_BREACH_BOUNDARY = 3
+FENCE_RTL_ALT_CM = 500
+FENCE_RTL_SPEED_CM_S = 500
+FENCE_AVOID_ENABLE = 0
+AUTOPILOT_COMPONENT = 1
+FENCE_SUPERVISOR_RADIUS_M = 500.0
+FENCE_BREACH_DISTANCE_TOLERANCE_M = 0.25
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -99,6 +122,136 @@ PARAM_LINES = (
     "SYSID_MYGCS 255",
     "GUID_TIMEOUT 5",
 )
+
+# Additive fence scenario only; PARAM_LINES (including FENCE_ENABLE 0) stays the
+# default gate's exact base. FENCE_ENABLE is replaced, not duplicated, and the
+# rest are appended. AVOID_ENABLE=0 removes GUIDED's fence velocity limiting so a
+# commanded forward setpoint crosses the circle instead of stopping at its
+# margin; FENCE_ACTION 1 is then the only thing that can turn the vehicle around.
+FENCE_PARAM_LINES = (
+    "FENCE_ENABLE 1",
+    f"FENCE_TYPE {FENCE_TYPE_CIRCLE}",
+    f"FENCE_ACTION {FENCE_ACTION_RTL}",
+    f"FENCE_RADIUS {FENCE_RADIUS_M:.0f}",
+    f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+    f"FENCE_ALT_MAX {FENCE_ALT_MAX_M:.0f}",
+    "FENCE_AUTOENABLE 0",
+    f"AVOID_ENABLE {FENCE_AVOID_ENABLE}",
+    f"RTL_ALT {FENCE_RTL_ALT_CM}",
+    f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+    "RTL_CONE_SLOPE 3",
+)
+
+FENCE_EXPECTED = {
+    "FENCE_ENABLE": 1.0,
+    "FENCE_TYPE": float(FENCE_TYPE_CIRCLE),
+    "FENCE_ACTION": float(FENCE_ACTION_RTL),
+    "FENCE_RADIUS": FENCE_RADIUS_M,
+    "FENCE_MARGIN": FENCE_MARGIN_M,
+    "FENCE_ALT_MAX": FENCE_ALT_MAX_M,
+    "AVOID_ENABLE": float(FENCE_AVOID_ENABLE),
+    "RTL_ALT": float(FENCE_RTL_ALT_CM),
+    "RTL_SPEED": float(FENCE_RTL_SPEED_CM_S),
+}
+
+
+def param_lines(scenario: str) -> tuple[str, ...]:
+    if scenario == "default":
+        return PARAM_LINES
+    if scenario != "fence":
+        raise ValueError(f"unknown scenario: {scenario}")
+    lines = tuple("FENCE_ENABLE 1" if line == "FENCE_ENABLE 0" else line for line in PARAM_LINES)
+    return lines + FENCE_PARAM_LINES
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", help="report path (default: <temp>/report.json)")
+    parser.add_argument("--scenario", choices=SCENARIOS, default="default")
+    return parser.parse_args(argv)
+
+
+def fence_status_fields(msg: object) -> dict[str, int]:
+    """Normalize one FENCE_STATUS message into report-safe integers."""
+    return {
+        "breach_status": int(getattr(msg, "breach_status", 0)),
+        "breach_count": int(getattr(msg, "breach_count", 0)),
+        "breach_type": int(getattr(msg, "breach_type", 0)),
+        "breach_time_ms": int(getattr(msg, "breach_time", 0)),
+    }
+
+
+def is_fence_breach_text(text: str) -> bool:
+    lowered = text.lower()
+    return "fence" in lowered and "breach" in lowered
+
+
+def fence_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    mismatches: list[str] = []
+    for name, expected in FENCE_EXPECTED.items():
+        got = values.get(name)
+        if got is None or not math.isfinite(got) or abs(got - expected) > 0.01:
+            mismatches.append(f"{name}={got!r} expected {expected:g}")
+    return mismatches
+
+
+@dataclass
+class FenceObservation:
+    initial_status_seen: bool = False
+    breach_status_seen: bool = False
+    breach_type: int | None = None
+    breach_count: int = 0
+    breach_distance_m: float | None = None
+    breach_event: dict[str, int] | None = None
+    clear_event: dict[str, int] | None = None
+    statustexts: list[str] = field(default_factory=list)
+    mode_rtl: bool = False
+    mode_rtl_last: bool = False
+    last_custom_mode: int | None = None
+    armed: bool = True
+    supervisor_clamped: bool = False
+    supervisor_kill: bool = False
+    supervisor_forward_at_breach: float | None = None
+    forward_frame_beyond_fence: bool = False
+    return_decrease_m: float = 0.0
+    breach_cleared: bool = False
+    final_distance_m: float | None = None
+
+
+def evaluate_fence_observation(report: Report, obs: FenceObservation, radius_m: float) -> bool:
+    """Apply the fence checks; every one must hold for the scenario to pass."""
+    results = [
+        report.check("fence_status_stream_clear_before_breach", obs.initial_status_seen),
+        report.check("fence_breach_status", obs.breach_status_seen),
+        report.check("fence_breach_type_boundary", obs.breach_type == FENCE_BREACH_BOUNDARY, obs.breach_type),
+        report.check("fence_breach_count", obs.breach_count >= 1, obs.breach_count),
+        report.check(
+            "fence_breach_distance_over_radius",
+            obs.breach_distance_m is not None
+            and obs.breach_distance_m >= radius_m - FENCE_BREACH_DISTANCE_TOLERANCE_M,
+            obs.breach_distance_m,
+        ),
+        report.check("fence_statustext_breach", any(is_fence_breach_text(text) for text in obs.statustexts)),
+        report.check("fence_mode_rtl", obs.mode_rtl),
+        report.check("fence_mode_stays_rtl", obs.mode_rtl_last),
+        report.check("fence_still_armed", obs.armed),
+        report.check("fence_supervisor_no_clamp", not obs.supervisor_clamped),
+        report.check("fence_supervisor_no_kill", not obs.supervisor_kill),
+        report.check(
+            "fence_supervisor_forward_at_breach",
+            obs.supervisor_forward_at_breach is not None and obs.supervisor_forward_at_breach > 0.5,
+            obs.supervisor_forward_at_breach,
+        ),
+        report.check("fence_forward_frame_beyond_fence", obs.forward_frame_beyond_fence),
+        report.check("fence_return_motion_2m", obs.return_decrease_m >= 2.0, round(obs.return_decrease_m, 3)),
+        report.check("fence_breach_cleared", obs.breach_cleared),
+        report.check(
+            "fence_final_inside_radius",
+            obs.final_distance_m is not None and obs.final_distance_m < radius_m,
+            obs.final_distance_m,
+        ),
+    ]
+    return all(results)
 
 
 class HarnessFailure(RuntimeError):
@@ -154,6 +307,7 @@ class Report:
         self.report_path: Path | None = None
         self.fatal: str | None = None
         self.non_fatal: set[str] = set()
+        self.scenario = "default"
 
     def check(self, name: str, ok: bool, detail: str | None = None) -> bool:
         self.checks[name] = bool(ok)
@@ -185,6 +339,7 @@ class Report:
         payload = {
             "harness": "follow-me-drone-agent/tools/sitl_bridge_live_harness.py",
             "schema": 1,
+            "scenario": self.scenario,
             "pass": self.pass_,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -607,14 +762,35 @@ class Runner:
             time.sleep(0.05)
         raise HarnessFailure("adapter telemetry never became fresh")
 
-    def setup_supervisor(self) -> SafetySupervisor:
+    def setup_supervisor(
+        self, *, max_radius_m: float = 30.0, max_altitude_m: float = 10.0
+    ) -> SafetySupervisor:
         pose = self.adapter.pose()
         supervisor = SafetySupervisor(
-            SafetyEnvelope(max_radius_m=30.0, min_altitude_m=1.5, max_altitude_m=10.0, home_en=(pose.east, pose.north))
+            SafetyEnvelope(
+                max_radius_m=max_radius_m,
+                min_altitude_m=1.5,
+                max_altitude_m=max_altitude_m,
+                home_en=(pose.east, pose.north),
+            )
         )
         supervisor.reset_kill(confirmed_disarmed=True)
         self.supervisor = supervisor
         return supervisor
+
+    def fence_params(self, report: Report) -> dict[str, float | None]:
+        values = {name: self.param(name) for name in FENCE_EXPECTED}
+        report.metric("fence_params", values)
+        mismatches = fence_param_mismatches(values)
+        for name, expected in FENCE_EXPECTED.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - expected) <= 0.01
+            report.check(f"fence_param_{name.lower()}", ok, f"{values[name]!r} expected {expected:g}")
+        report.require("fence_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def fence_tick(self, command: Command):
+        with self.lock:
+            return self.supervisor.step_adapter(self.adapter, command, now=self.adapter.now())
 
     def clamp_phase(self) -> None:
         """Exercise a temporary supervisor against live pose/altitude.
@@ -820,7 +996,180 @@ class Runner:
             self.takeoff()
 
 
+def _drain_messages(master) -> list[object]:
+    messages: list[object] = []
+    while True:
+        msg = master.recv_msg()
+        if msg is None:
+            return messages
+        messages.append(msg)
+
+
+def _fence_ingest(
+    obs: FenceObservation,
+    events: list[dict[str, int]],
+    messages: list[object],
+    distance_m: float,
+    radius_m: float,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            fields = fence_status_fields(msg)
+            events.append(fields)
+            if fields["breach_status"]:
+                if not obs.breach_status_seen:
+                    obs.breach_status_seen = True
+                    obs.breach_type = fields["breach_type"]
+                    obs.breach_distance_m = distance_m
+                    obs.breach_event = fields
+                obs.breach_count = max(obs.breach_count, fields["breach_count"])
+            else:
+                if not obs.initial_status_seen:
+                    obs.initial_status_seen = True
+                if obs.breach_status_seen and distance_m < radius_m:
+                    if not obs.breach_cleared:
+                        obs.clear_event = fields
+                    obs.breach_cleared = True
+        elif kind == "STATUSTEXT":
+            obs.statustexts.append(str(getattr(msg, "text", "")))
+
+
+def _track_fence_heartbeat(obs: FenceObservation, master, rtl_custom_mode: int, msg: object) -> None:
+    # The bridge also sends system 1 heartbeats; unlike the autopilot its
+    # component is 190 and its base/custom mode are zero. Only component 1 is
+    # the vehicle state.
+    if msg.get_type() != "HEARTBEAT":
+        return
+    if msg.get_srcSystem() != master.target_system or msg.get_srcComponent() != AUTOPILOT_COMPONENT:
+        return
+    obs.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+    obs.last_custom_mode = int(msg.custom_mode)
+    obs.mode_rtl_last = obs.last_custom_mode == rtl_custom_mode
+    if obs.mode_rtl_last:
+        obs.mode_rtl = True
+
+
+def run_fence_phase(runner: Runner, report: Report, adapter_a: MavlinkAdapter, transport, master) -> None:
+    """Prove the autopilot's own fence response, not the software supervisor's.
+
+    The supervisor uses a 500 m envelope and only ever commands forward, so its
+    clamp cannot stop the vehicle. With avoidance disabled, the forward setpoint
+    crosses the 30 m circle; only the autopilot fence can trigger RTL. The
+    observation is evaluated fail-closed: every field must be present.
+    """
+    radius = FENCE_RADIUS_M
+    with runner.lock:
+        home = adapter_a.pose()
+    report.metric("fence_center_en", [round(home.east, 3), round(home.north, 3)])
+    report.metric("fence_radius_m", radius)
+    report.metric("fence_margin_m", FENCE_MARGIN_M)
+    report.metric("fence_breach_distance_tolerance_m", FENCE_BREACH_DISTANCE_TOLERANCE_M)
+    report.metric("fence_supervisor_radius_m", FENCE_SUPERVISOR_RADIUS_M)
+
+    def distance_m() -> float:
+        with runner.lock:
+            pose = adapter_a.pose()
+        return math.hypot(pose.east - home.east, pose.north - home.north)
+
+    obs = FenceObservation()
+    events: list[dict[str, int]] = []
+    breach_t: float | None = None
+
+    preflight_deadline = time.monotonic() + 5.0
+    while time.monotonic() < preflight_deadline and not obs.initial_status_seen:
+        runner.fence_tick(Command(0.0, 0.0, 0.0))
+        _fence_ingest(obs, events, _drain_messages(master), distance_m(), radius)
+        time.sleep(0.05)
+    report.require("fence_initial_status_seen_required", obs.initial_status_seen)
+
+    fly_deadline = time.monotonic() + 45.0
+    while time.monotonic() < fly_deadline and not obs.breach_status_seen:
+        mark = len(transport.sent_log)
+        safe = runner.fence_tick(Command(0.0, 1.0, 0.0))
+        current = distance_m()
+        if safe.clamped or any(reason.startswith(("geofence", "altitude")) for reason in safe.reasons):
+            obs.supervisor_clamped = True
+        if safe.kill_latched:
+            obs.supervisor_kill = True
+        _fence_ingest(obs, events, _drain_messages(master), current, radius)
+        if obs.breach_status_seen:
+            obs.supervisor_forward_at_breach = safe.command.forward
+            for _stamp, _datagram, fields in runner.id84_since(mark):
+                if fields["vx"] > 0.0:
+                    obs.forward_frame_beyond_fence = True
+            breach_t = time.monotonic()
+        time.sleep(TICK_S)
+
+    report.metric("fence_status_events", events[:20])
+    report.metric("fence_statustexts", obs.statustexts[:20])
+    report.metric("fence_breach_distance_m", None if obs.breach_distance_m is None else round(obs.breach_distance_m, 3))
+    report.metric("fence_breach_count", obs.breach_count)
+    report.metric("fence_breach_type", obs.breach_type)
+    report.metric("fence_breach_event", obs.breach_event)
+
+    mapping = master.mode_mapping() or {}
+    rtl_custom_mode = mapping.get("RTL")
+    report.require("fence_rtl_mode_available", rtl_custom_mode is not None)
+
+    mode_start = time.monotonic()
+    report.metric("fence_master_target", [master.target_system, master.target_component])
+    heartbeat_components: set[tuple[int, int]] = set()
+    mode_deadline = mode_start + 8.0
+    while time.monotonic() < mode_deadline and not obs.mode_rtl:
+        runner.fence_tick(Command(0.0, 1.0, 0.0))
+        messages = _drain_messages(master)
+        _fence_ingest(obs, events, messages, distance_m(), radius)
+        for msg in messages:
+            if msg.get_type() == "HEARTBEAT":
+                heartbeat_components.add((msg.get_srcSystem(), msg.get_srcComponent()))
+            _track_fence_heartbeat(obs, master, int(rtl_custom_mode), msg)
+        time.sleep(0.05)
+    report.timing("fence_mode_switch_s", time.monotonic() - (breach_t or mode_start))
+    report.metric("fence_heartbeat_components", sorted(heartbeat_components))
+
+    peak = obs.breach_distance_m if obs.breach_distance_m is not None else distance_m()
+    return_t = time.monotonic()
+    return_deadline = return_t + 30.0
+    while time.monotonic() < return_deadline:
+        runner.fence_tick(Command(0.0, 1.0, 0.0))
+        current = distance_m()
+        obs.return_decrease_m = max(obs.return_decrease_m, peak - current)
+        messages = _drain_messages(master)
+        _fence_ingest(obs, events, messages, current, radius)
+        for msg in messages:
+            _track_fence_heartbeat(obs, master, int(rtl_custom_mode), msg)
+        if obs.return_decrease_m >= 2.0:
+            break
+        time.sleep(TICK_S)
+    report.timing("fence_return_2m_s", time.monotonic() - return_t)
+
+    clear_deadline = time.monotonic() + 25.0
+    while time.monotonic() < clear_deadline and not obs.breach_cleared:
+        runner.fence_tick(Command(0.0, 1.0, 0.0))
+        current = distance_m()
+        obs.final_distance_m = current
+        messages = _drain_messages(master)
+        _fence_ingest(obs, events, messages, current, radius)
+        for msg in messages:
+            _track_fence_heartbeat(obs, master, int(rtl_custom_mode), msg)
+        time.sleep(0.05)
+    obs.final_distance_m = distance_m()
+    obs.mode_rtl = obs.mode_rtl and obs.mode_rtl_last
+
+    report.metric("fence_return_decrease_m", round(obs.return_decrease_m, 3))
+    report.metric("fence_final_distance_m", round(obs.final_distance_m, 3))
+    report.metric("fence_last_custom_mode", obs.last_custom_mode)
+    report.metric("fence_armed_final", obs.armed)
+    report.metric("fence_clear_event", obs.clear_event)
+    report.metric("fence_supervisor_clamped", obs.supervisor_clamped)
+    report.metric("fence_supervisor_forward_at_breach", obs.supervisor_forward_at_breach)
+    report.metric("gcs_flightmode_final", str(master.flightmode))
+    report.require("fence_response_complete", evaluate_fence_observation(report, obs, radius))
+
+
 def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
+    report.scenario = args.scenario
     report.report_path.parent.mkdir(parents=True, exist_ok=True)
     report.paths["report"] = str(report.report_path)
     report.paths["sitl_stdout"] = str(temp / "sitl.stdout.log")
@@ -912,7 +1261,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             report.require("preflight_binary_hash_fatal", False, "binary SHA-256 mismatch")
     report.preflight["binary_size"] = binary.stat().st_size if binary.is_file() else 0
 
-    (temp / "harness.parm").write_text("\n".join(PARAM_LINES) + "\n", encoding="utf-8")
+    (temp / "harness.parm").write_text("\n".join(param_lines(args.scenario)) + "\n", encoding="utf-8")
     tools_link = temp / "Tools"
     if not tools_link.exists():
         tools_link.symlink_to(ardupilot_root / "Tools", target_is_directory=True)
@@ -1035,9 +1384,45 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.metric("adapter_a_decode_errors", adapter_a.decode_error_count)
         report.metric("unknown_frames", transport.unknown_frames)
 
+        if args.scenario == "fence":
+            runner.fence_params(report)
         runner.guided()
         runner.arm()
         runner.takeoff()
+        if args.scenario == "fence":
+            runner.setup_supervisor(
+                max_radius_m=FENCE_SUPERVISOR_RADIUS_M, max_altitude_m=FENCE_ALT_MAX_M
+            )
+            report.check(
+                "fence_supervisor_envelope_500",
+                runner.supervisor.envelope.max_radius_m == FENCE_SUPERVISOR_RADIUS_M,
+                runner.supervisor.envelope.max_radius_m,
+            )
+            run_fence_phase(runner, report, adapter_a, transport, master)
+            adapter_a.close()
+            adapter_a.close()
+            report.check("a_close_idempotent", adapter_a.link_state == "closed")
+            report.check("a_closed_send_raises", _send_raises(adapter_a))
+            report.check("transport_errors_zero", transport.transport_errors == 0, transport.transport_errors)
+            report.check(
+                "outbound_decode_failures_zero",
+                transport.outbound_decode_failures == 0,
+                transport.outbound_decode_failures,
+            )
+            report.check(
+                "known_decode_failures_final_zero",
+                transport.known_decode_failures == 0,
+                transport.known_decode_failures,
+            )
+            report.metric("transport_errors", transport.transport_errors)
+            report.metric("source_rejected", transport.source_rejected)
+            report.metric("adapter_a_frames", adapter_a.frames_decoded)
+            report.metric("adapter_a_decode_errors_final", adapter_a.decode_error_count)
+            report.metric("synthetic_altitudes", transport.synthetic_altitudes)
+            report.metric("known_decode_failures", transport.known_decode_failures)
+            report.metric("unknown_frames_final", transport.unknown_frames)
+            report.metric("outbound_decode_failures", transport.outbound_decode_failures)
+            return
         runner.setup_supervisor()
         supervisor = runner.supervisor
 
@@ -1397,9 +1782,7 @@ def _send_raises(adapter: MavlinkAdapter) -> bool:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--report", help="report path (default: <temp>/report.json)")
-    args = parser.parse_args(argv)
+    args = parse_args(argv)
     report = Report()
     report.report_path = (
         Path(args.report).resolve()
