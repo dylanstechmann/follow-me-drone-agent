@@ -1610,3 +1610,300 @@ def test_harness_report_failure_path_is_serialized(tmp_path: Path) -> None:
     assert payload["pass"] is False
     assert payload["scenario"] == "fence"
     assert any(item.startswith("fence_bad") for item in payload["failures"])
+
+
+def test_harness_scenario_parser_accepts_failsafe_scenarios() -> None:
+    harness = load_harness()
+    assert harness.parse_args(["--scenario", "rc_loss"]).scenario == "rc_loss"
+    assert harness.parse_args(["--scenario", "gcs_loss"]).scenario == "gcs_loss"
+    args = harness.parse_args(["--report", "/tmp/failsafe.json", "--scenario", "rc_loss"])
+    assert args.report == "/tmp/failsafe.json"
+    report = harness.new_report(args)
+    assert report.scenario == "rc_loss"
+    assert report.report_path == Path("/tmp/failsafe.json")
+
+
+def test_harness_failsafe_params_enable_arming_checks_and_one_failsafe() -> None:
+    harness = load_harness()
+    default = harness.param_lines("default")
+    assert "ARMING_CHECK 0" in default
+    assert "FS_THR_ENABLE 0" in default
+    assert "FS_GCS_ENABLE 0" in default
+    for scenario in harness.FAILSAFE_SCENARIOS:
+        lines = harness.param_lines(scenario)
+        assert lines.count("ARMING_CHECK 1") == 1
+        assert "ARMING_CHECK 0" not in lines
+        assert lines.count("FS_THR_ENABLE 0") + lines.count("FS_THR_ENABLE 1") == 1
+        assert lines.count("FS_GCS_ENABLE 0") + lines.count("FS_GCS_ENABLE 1") == 1
+        assert "SIM_RC_FAIL 0" not in lines
+        assert len(lines) == len(set(lines))
+    rc_lines = harness.param_lines("rc_loss")
+    assert "FS_THR_ENABLE 1" in rc_lines
+    assert "FS_THR_VALUE 975" in rc_lines
+    assert "RC_FS_TIMEOUT 1" in rc_lines
+    assert "FS_GCS_ENABLE 0" in rc_lines
+    gcs_lines = harness.param_lines("gcs_loss")
+    assert "FS_GCS_ENABLE 1" in gcs_lines
+    assert "FS_GCS_TIMEOUT 2" in gcs_lines
+    assert "FS_THR_ENABLE 0" in gcs_lines
+    assert "SYSID_MYGCS 255" in gcs_lines
+
+
+def test_harness_failsafe_param_readback_mismatches_fail_closed() -> None:
+    harness = load_harness()
+    for scenario in harness.FAILSAFE_SCENARIOS:
+        assert harness.failsafe_param_mismatches(dict(harness.failsafe_expected(scenario)), scenario) == []
+    assert harness.failsafe_expected("rc_loss")["ARMING_CHECK"] == 1.0
+    assert harness.failsafe_expected("rc_loss")["FS_THR_ENABLE"] == 1.0
+    assert harness.failsafe_expected("rc_loss")["FS_GCS_ENABLE"] == 0.0
+    assert harness.failsafe_expected("gcs_loss")["FS_GCS_ENABLE"] == 1.0
+    assert harness.failsafe_expected("gcs_loss")["FS_GCS_TIMEOUT"] == 2.0
+    for scenario, name in (
+        ("rc_loss", "FS_THR_ENABLE"),
+        ("rc_loss", "RC_FS_TIMEOUT"),
+        ("gcs_loss", "FS_GCS_ENABLE"),
+        ("gcs_loss", "FS_GCS_TIMEOUT"),
+        ("rc_loss", "ARMING_CHECK"),
+    ):
+        values = dict(harness.failsafe_expected(scenario))
+        values[name] = None
+        assert any(item.startswith(f"{name}=") for item in harness.failsafe_param_mismatches(values, scenario))
+    with pytest.raises(ValueError):
+        harness.failsafe_expected("other")
+
+
+class FakeMaster:
+    target_system = 1
+    target_component = 1
+
+    def __init__(self) -> None:
+        self.inbox: list[object] = []
+
+    def recv_msg(self) -> object | None:
+        return self.inbox.pop(0) if self.inbox else None
+
+
+def heartbeat_message(harness, *, compid: int = 1, armed: bool = True, status: int = 5, mode: int = 6):
+    return types.SimpleNamespace(
+        get_type=lambda: "HEARTBEAT",
+        get_srcSystem=lambda: 1,
+        get_srcComponent=lambda: compid,
+        base_mode=128 if armed else 0,
+        system_status=status,
+        custom_mode=mode,
+    )
+
+
+def statustext_message(text: str, compid: int = 1):
+    return types.SimpleNamespace(
+        get_type=lambda: "STATUSTEXT",
+        get_srcSystem=lambda: 1,
+        get_srcComponent=lambda: compid,
+        text=text,
+    )
+
+
+def bare_runner(harness, master: FakeMaster | None = None) -> object:
+    runner = object.__new__(harness.Runner)
+    runner.master = master or FakeMaster()
+    runner.lock = threading.RLock()
+    runner.adapter = types.SimpleNamespace(now=lambda: time.monotonic())
+    runner.supervisor = types.SimpleNamespace(
+        step_adapter=lambda adapter, command, now=None: types.SimpleNamespace(
+            clamped=False, reasons=[], kill_latched=False, command=command
+        )
+    )
+    return runner
+
+
+def test_harness_failsafe_ingest_filters_to_component_one_autopilot() -> None:
+    harness = load_harness()
+    runner = bare_runner(harness)
+    obs = harness.FailsafeObservation(marker="radio failsafe")
+    runner.ingest_failsafe(
+        obs,
+        [
+            heartbeat_message(harness, compid=190),
+            heartbeat_message(harness, compid=1, armed=True, status=5, mode=6),
+        ],
+        phase="active",
+        rtl_custom_mode=6,
+    )
+    assert obs.armed is True
+    assert obs.status_critical_seen is True
+    assert obs.last_custom_mode == 6
+    assert obs.mode_response is True and obs.mode_response_last is True
+    assert len(obs.statustexts) == 0
+
+    other = harness.FailsafeObservation(marker="radio failsafe")
+    runner.ingest_failsafe(other, [heartbeat_message(harness, compid=1, armed=False, status=3, mode=3)], phase="active", rtl_custom_mode=6)
+    assert other.armed is False
+    assert other.mode_response is False
+
+
+def test_harness_failsafe_ingest_marks_statustexts_per_phase() -> None:
+    harness = load_harness()
+    runner = bare_runner(harness)
+    obs = harness.FailsafeObservation(marker="gcs failsafe")
+    runner.ingest_failsafe(
+        obs,
+        [
+            statustext_message("GCS Failsafe"),
+            statustext_message("PreArm: GCS failsafe on"),
+            statustext_message("GCS Failsafe Cleared"),
+        ],
+        phase="negative",
+    )
+    assert obs.negative_failsafe_seen is True
+    assert obs.prearm_statustext_seen is True
+    assert obs.cleared_statustext_seen is True
+    assert obs.failsafe_statustext_seen is False
+    runner.ingest_failsafe(obs, [statustext_message("GCS Failsafe")], phase="active")
+    assert obs.failsafe_statustext_seen is True
+    runner.ingest_failsafe(obs, [heartbeat_message(harness, status=3)], phase="clear")
+    assert obs.clear_status_ok is True
+
+
+def test_harness_failsafe_negative_evaluation_passes_and_fails_closed() -> None:
+    harness = load_harness()
+    report = harness.Report()
+    obs = harness.FailsafeObservation(
+        marker="radio failsafe",
+        negative_failsafe_seen=True,
+        negative_status_critical=True,
+        negative_arming_result=4,
+        negative_armed=False,
+        statustexts=["PreArm: Radio failsafe on"],
+    )
+    assert harness.evaluate_negative_arming(report, obs, "rc_loss") is True
+    assert all(report.checks.values())
+    for field, value, check in (
+        ("negative_failsafe_seen", False, "rc_loss_negative_failsafe_observed"),
+        ("negative_status_critical", False, "rc_loss_negative_status_critical"),
+        ("negative_arming_result", 0, "rc_loss_negative_arming_rejected"),
+        ("negative_arming_result", None, "rc_loss_negative_arming_rejected"),
+        ("negative_armed", True, "rc_loss_negative_arming_not_armed"),
+        ("statustexts", [], "rc_loss_negative_arming_statustext"),
+    ):
+        broken = copy.copy(obs)
+        setattr(broken, field, value)
+        fresh = harness.Report()
+        harness.evaluate_negative_arming(fresh, broken, "rc_loss")
+        assert fresh.checks[check] is False
+
+
+def test_harness_failsafe_clear_evaluation_passes_and_fails_closed() -> None:
+    harness = load_harness()
+    report = harness.Report()
+    obs = harness.FailsafeObservation(
+        marker="gcs failsafe", cleared_statustext_seen=True, clear_status_ok=True
+    )
+    assert harness.evaluate_failsafe_clear(report, obs, "gcs_loss") is True
+    broken = copy.copy(obs)
+    broken.cleared_statustext_seen = False
+    broken.clear_status_ok = False
+    fresh = harness.Report()
+    harness.evaluate_failsafe_clear(fresh, broken, "gcs_loss")
+    assert fresh.checks["gcs_loss_negative_failsafe_cleared"] is False
+    assert fresh.checks["gcs_loss_negative_clear_status_ok"] is False
+
+
+def passing_failsafe_observation(harness, marker: str = "radio failsafe"):
+    return harness.FailsafeObservation(
+        marker=marker,
+        failsafe_statustext_seen=True,
+        status_critical_seen=True,
+        mode_response=True,
+        mode_response_last=True,
+        armed=True,
+        supervisor_clamped=False,
+        supervisor_kill=False,
+        supervisor_tick_count=4,
+        adapter_kill_reason=None,
+        adapter_fresh=True,
+        response_s=1.4,
+    )
+
+
+def test_harness_failsafe_evaluation_passes_a_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "rc_loss"
+    report.report_path = tmp_path / "report.json"
+    obs = passing_failsafe_observation(harness)
+    assert harness.evaluate_failsafe_observation(report, obs, "rc_loss", 6.0) is True
+    assert all(report.checks.values())
+    report.write()
+    assert json.loads(report.report_path.read_text(encoding="utf-8"))["pass"] is True
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("failsafe_statustext_seen", False, "rc_loss_failsafe_statustext"),
+        ("status_critical_seen", False, "rc_loss_failsafe_status_critical"),
+        ("mode_response", False, "rc_loss_failsafe_mode_rtl"),
+        ("mode_response_last", False, "rc_loss_failsafe_mode_stays_rtl"),
+        ("armed", False, "rc_loss_failsafe_still_armed"),
+        ("supervisor_clamped", True, "rc_loss_supervisor_no_clamp"),
+        ("supervisor_kill", True, "rc_loss_supervisor_no_kill"),
+        ("supervisor_tick_count", 2, "rc_loss_supervisor_ticking_after_failsafe"),
+        ("adapter_kill_reason", "rc", "rc_loss_adapter_not_killed"),
+        ("adapter_fresh", False, "rc_loss_adapter_fresh"),
+        ("response_s", None, "rc_loss_failsafe_response_time"),
+        ("response_s", 6.01, "rc_loss_failsafe_response_time"),
+    ],
+)
+def test_harness_failsafe_evaluation_fails_closed_for_each_missing_reaction(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_failsafe_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_failsafe_observation(report, obs, "rc_loss", 6.0)
+    assert report.checks[check] is False
+
+
+def test_harness_gcs_heartbeat_pauses_and_resumes() -> None:
+    harness = load_harness()
+    sent: list[tuple] = []
+    master = types.SimpleNamespace(
+        mav=types.SimpleNamespace(heartbeat_send=lambda *args: sent.append(args))
+    )
+    heartbeat = harness.GcsHeartbeat(master)
+    heartbeat.start()
+    deadline = time.monotonic() + 2.0
+    while not sent and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sent
+    heartbeat.pause()
+    time.sleep(0.6)
+    paused_count = len(sent)
+    time.sleep(0.6)
+    assert len(sent) == paused_count
+    heartbeat.resume()
+    deadline = time.monotonic() + 2.0
+    while len(sent) == paused_count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(sent) > paused_count
+    heartbeat.stop()
+    assert heartbeat.error is None
+
+
+def test_harness_failsafe_tick_records_supervisor_reactions() -> None:
+    harness = load_harness()
+    runner = bare_runner(harness)
+    runner.supervisor = types.SimpleNamespace(
+        step_adapter=lambda adapter, command, now=None: types.SimpleNamespace(
+            clamped=True,
+            reasons=["geofence_radius"],
+            kill_latched=True,
+            command=command,
+        )
+    )
+    obs = harness.FailsafeObservation(marker="rc_loss")
+    runner.failsafe_tick(obs, phase="active")
+    assert obs.supervisor_tick_count == 1
+    assert obs.supervisor_clamped is True
+    assert obs.supervisor_kill is True
