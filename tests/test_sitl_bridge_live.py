@@ -306,3 +306,115 @@ def test_live_sitl_harness_early_sigterm_writes_report() -> None:
     assert report_path.is_file(), _dump(stdout, stderr, "no report after early SIGTERM")
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report.get("fatal") and "SIGTERM" in report["fatal"], report.get("fatal")
+
+
+FAILSAFE_PARAM_CHECKS = (
+    "failsafe_params_applied",
+    "failsafe_param_arming_check",
+    "failsafe_param_fs_thr_enable",
+    "failsafe_param_fs_gcs_enable",
+    "failsafe_param_sysid_mygcs",
+)
+
+RC_FAILSAFE_REQUIRED_CHECKS = FAILSAFE_PARAM_CHECKS + (
+    "failsafe_param_fs_thr_value",
+    "failsafe_param_rc_fs_timeout",
+    "rc_loss_supervisor_envelope_500",
+    "rc_loss_sim_rc_fail_set",
+    "rc_loss_negative_failsafe_detected",
+    "rc_loss_negative_failsafe_observed",
+    "rc_loss_negative_status_critical",
+    "rc_loss_negative_arming_evaluated",
+    "rc_loss_negative_arming_rejected",
+    "rc_loss_negative_arming_not_armed",
+    "rc_loss_negative_arming_statustext",
+    "rc_loss_sim_rc_fail_restored",
+    "rc_loss_negative_clear_evaluated",
+    "rc_loss_negative_failsafe_cleared",
+    "rc_loss_negative_clear_status_ok",
+    "rc_loss_negative_failsafe_cleared_in_time",
+    "rc_loss_valid_arming_ack",
+    "rc_loss_valid_arming_accepted",
+    "rc_loss_rtl_mode_available",
+    "rc_loss_failsafe_statustext",
+    "rc_loss_failsafe_status_critical",
+    "rc_loss_failsafe_mode_rtl",
+    "rc_loss_failsafe_mode_stays_rtl",
+    "rc_loss_failsafe_still_armed",
+    "rc_loss_supervisor_no_clamp",
+    "rc_loss_supervisor_no_kill",
+    "rc_loss_supervisor_ticking_after_failsafe",
+    "rc_loss_adapter_not_killed",
+    "rc_loss_adapter_fresh",
+    "rc_loss_failsafe_response_time",
+    "rc_loss_response_complete",
+)
+
+GCS_FAILSAFE_REQUIRED_CHECKS = FAILSAFE_PARAM_CHECKS + (
+    "failsafe_param_fs_gcs_timeout",
+    "gcs_loss_supervisor_envelope_500",
+    "gcs_loss_negative_failsafe_detected",
+    "gcs_loss_negative_failsafe_observed",
+    "gcs_loss_negative_status_critical",
+    "gcs_loss_negative_arming_evaluated",
+    "gcs_loss_negative_arming_rejected",
+    "gcs_loss_negative_arming_not_armed",
+    "gcs_loss_negative_arming_statustext",
+    "gcs_loss_negative_clear_evaluated",
+    "gcs_loss_negative_failsafe_cleared",
+    "gcs_loss_negative_clear_status_ok",
+    "gcs_loss_negative_failsafe_cleared_in_time",
+    "gcs_loss_valid_arming_ack",
+    "gcs_loss_valid_arming_accepted",
+    "gcs_loss_rtl_mode_available",
+    "gcs_loss_failsafe_statustext",
+    "gcs_loss_failsafe_status_critical",
+    "gcs_loss_failsafe_mode_rtl",
+    "gcs_loss_failsafe_mode_stays_rtl",
+    "gcs_loss_failsafe_still_armed",
+    "gcs_loss_supervisor_no_clamp",
+    "gcs_loss_supervisor_no_kill",
+    "gcs_loss_supervisor_ticking_after_failsafe",
+    "gcs_loss_adapter_not_killed",
+    "gcs_loss_adapter_fresh",
+    "gcs_loss_failsafe_response_time",
+    "gcs_loss_response_complete",
+)
+
+
+def _run_failsafe_gate(scenario: str, required: tuple[str, ...]) -> None:
+    proc = _start_harness(["--scenario", scenario])
+    try:
+        stdout, stderr = proc.communicate(timeout=TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _signal_group(proc, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+        pytest.fail(_dump(stdout, stderr, f"{scenario} harness timed out after {TIMEOUT_S} s"))
+
+    if proc.returncode != 0:
+        pytest.fail(_dump(stdout, stderr, f"{scenario} harness exited {proc.returncode}"))
+
+    combined = stdout + "\n" + stderr
+    report_path = _marker(combined, "REPORT_PATH")
+    assert report_path is not None and report_path.is_file(), f"{scenario} harness did not write a report"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    print(f"live SITL {scenario} report: {report_path}")
+    print(json.dumps(report.get("checks", {}), indent=2, sort_keys=True))
+    print(json.dumps(report.get("metrics", {}), indent=2, sort_keys=True))
+    assert report.get("scenario") == scenario, report.get("scenario")
+    assert report.get("pass") is True, _dump(stdout, stderr, f"{scenario} report did not pass")
+    checks = report.get("checks", {})
+    for name in required:
+        assert checks.get(name) is True, f"{name} was not true: {checks.get(name)!r}"
+
+
+def test_live_sitl_rc_failsafe_gate() -> None:
+    _run_failsafe_gate("rc_loss", RC_FAILSAFE_REQUIRED_CHECKS)
+
+
+def test_live_sitl_gcs_failsafe_gate() -> None:
+    _run_failsafe_gate("gcs_loss", GCS_FAILSAFE_REQUIRED_CHECKS)

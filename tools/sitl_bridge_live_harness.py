@@ -18,6 +18,15 @@ through it, and requires MAXALT, RTL and descent back below the cap. FENCE_ACTIO
 is ArduPilot's RTL_AND_LAND; these runs observe RTL, not a landing. The default
 scenario and its parameters are unchanged.
 
+Two further additive scenarios exercise autopilot failsafes with ARMING_CHECK
+enabled. `rc_loss` uses SITL's supported `SIM_RC_FAIL` switch (no RC pulses) to
+trigger ArduPilot's radio/throttle failsafe with FS_THR_ENABLE at RTL; `gcs_loss`
+stops a real GCS heartbeat with FS_GCS_ENABLE at RTL and FS_GCS_TIMEOUT 2 s. Both
+first prove a checked arm is rejected while the failsafe is active, then clear it,
+arm with checks, take off and require the component-1 status/STATUSTEXT/RTL
+response. The supervisor stays on a 500 m/50 m envelope and only sends zero
+setpoints. Failures to observe the autopilot reaction fail closed.
+
 Nothing here is flight evidence. The run is synthetic SITL only.
 """
 
@@ -49,6 +58,14 @@ try:
 except ImportError as exc:  # pragma: no cover - only run under the SITL venv
     print(f"pymavlink import failed: {exc}", file=sys.stderr)
     raise SystemExit(2)
+
+_MAVLINK = getattr(mavutil, "mavlink", None)
+MAV_RESULT_ACCEPTED = getattr(_MAVLINK, "MAV_RESULT_ACCEPTED", 0)
+MAV_STATE_CRITICAL = getattr(_MAVLINK, "MAV_STATE_CRITICAL", 5)
+PARAM_TYPE_INT8 = getattr(_MAVLINK, "MAV_PARAM_TYPE_INT8", 2)
+MAV_MODE_FLAG_SAFETY_ARMED = getattr(_MAVLINK, "MAV_MODE_FLAG_SAFETY_ARMED", 128)
+MAV_TYPE_GCS = getattr(_MAVLINK, "MAV_TYPE_GCS", 6)
+MAV_AUTOPILOT_INVALID = getattr(_MAVLINK, "MAV_AUTOPILOT_INVALID", 8)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -85,7 +102,7 @@ TICK_S = 0.25
 BOOT_TIMEOUT_S = 120.0
 RC_HZ = 20.0
 ALLOW_OTHER = os.environ.get("FOLLOW_ME_SITL_ALLOW_OTHER") == "1"
-SCENARIOS = ("default", "fence", "altitude")
+SCENARIOS = ("default", "fence", "altitude", "rc_loss", "gcs_loss")
 
 FENCE_RADIUS_M = 30.0
 FENCE_MARGIN_M = 2.0
@@ -103,6 +120,18 @@ FENCE_RTL_CONE_SLOPE = 3
 AUTOPILOT_COMPONENT = 1
 FENCE_SUPERVISOR_RADIUS_M = 500.0
 ALT_FENCE_SUPERVISOR_ALT_M = 50.0
+
+FAILSAFE_SCENARIOS = ("rc_loss", "gcs_loss")
+ARMING_CHECK_ALL = 1
+FS_THR_ENABLE_RTL = 1
+FS_THR_VALUE = 975
+RC_FS_TIMEOUT_S = 1.0
+FS_GCS_ENABLE_RTL = 1
+FS_GCS_TIMEOUT_S = 2.0
+FAILSAFE_SUPERVISOR_RADIUS_M = 500.0
+FAILSAFE_SUPERVISOR_ALT_M = 50.0
+FAILSAFE_RESPONSE_LIMIT_S = {"rc_loss": 6.0, "gcs_loss": 8.0}
+FAILSAFE_MARKER = {"rc_loss": "radio failsafe", "gcs_loss": "gcs failsafe"}
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -153,6 +182,32 @@ FENCE_SCENARIO_PARAM_LINES = {
     "altitude": (f"FENCE_TYPE {FENCE_TYPE_ALT_MAX}", f"FENCE_ALT_MAX {ALT_FENCE_ALT_MAX_M:.0f}"),
 }
 
+# Failsafe scenarios replace the default's ARMING_CHECK 0 and both disabled
+# failsafes with an all-checks arm and exactly one enabled failsafe; the other
+# failsafe stays disabled. FS_OPTIONS stays 0. RC_FS_TIMEOUT is ArduPilot's
+# no-pulse timeout; SIM_RC_FAIL is switched at runtime, so its boot value stays 0.
+FAILSAFE_BASE_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line not in ("ARMING_CHECK 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0")
+    )
+    + (f"ARMING_CHECK {ARMING_CHECK_ALL}",)
+)
+FAILSAFE_SCENARIO_PARAM_LINES = {
+    "rc_loss": (
+        f"FS_THR_ENABLE {FS_THR_ENABLE_RTL}",
+        f"FS_THR_VALUE {FS_THR_VALUE}",
+        f"RC_FS_TIMEOUT {RC_FS_TIMEOUT_S:g}",
+        "FS_GCS_ENABLE 0",
+    ),
+    "gcs_loss": (
+        f"FS_GCS_ENABLE {FS_GCS_ENABLE_RTL}",
+        f"FS_GCS_TIMEOUT {FS_GCS_TIMEOUT_S:g}",
+        "FS_THR_ENABLE 0",
+    ),
+}
+
 
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
@@ -175,9 +230,35 @@ def fence_expected(scenario: str) -> dict[str, float]:
     return expected
 
 
+def failsafe_expected(scenario: str) -> dict[str, float]:
+    if scenario not in FAILSAFE_SCENARIOS:
+        raise ValueError(f"unknown failsafe scenario: {scenario}")
+    expected = {"ARMING_CHECK": float(ARMING_CHECK_ALL), "SYSID_MYGCS": 255.0}
+    if scenario == "rc_loss":
+        expected.update(
+            {
+                "FS_THR_ENABLE": float(FS_THR_ENABLE_RTL),
+                "FS_THR_VALUE": float(FS_THR_VALUE),
+                "RC_FS_TIMEOUT": RC_FS_TIMEOUT_S,
+                "FS_GCS_ENABLE": 0.0,
+            }
+        )
+    else:
+        expected.update(
+            {
+                "FS_GCS_ENABLE": float(FS_GCS_ENABLE_RTL),
+                "FS_GCS_TIMEOUT": FS_GCS_TIMEOUT_S,
+                "FS_THR_ENABLE": 0.0,
+            }
+        )
+    return expected
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
+    if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
+        return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
         raise ValueError(f"unknown scenario: {scenario}")
     base = tuple(line for line in PARAM_LINES if line != "FENCE_ENABLE 0")
@@ -211,13 +292,21 @@ def is_maxalt_breach_text(text: str) -> bool:
     return "max alt" in lowered and "breach" in lowered
 
 
-def fence_param_mismatches(values: dict[str, float | None], scenario: str) -> list[str]:
+def param_mismatches(values: dict[str, float | None], expected: dict[str, float]) -> list[str]:
     mismatches: list[str] = []
-    for name, expected in fence_expected(scenario).items():
+    for name, want in expected.items():
         got = values.get(name)
-        if got is None or not math.isfinite(got) or abs(got - expected) > 0.01:
-            mismatches.append(f"{name}={got!r} expected {expected:g}")
+        if got is None or not math.isfinite(got) or abs(got - want) > 0.01:
+            mismatches.append(f"{name}={got!r} expected {want:g}")
     return mismatches
+
+
+def fence_param_mismatches(values: dict[str, float | None], scenario: str) -> list[str]:
+    return param_mismatches(values, fence_expected(scenario))
+
+
+def failsafe_param_mismatches(values: dict[str, float | None], scenario: str) -> list[str]:
+    return param_mismatches(values, failsafe_expected(scenario))
 
 
 @dataclass
@@ -340,6 +429,108 @@ def evaluate_altitude_fence_observation(
             "altitude_fence_final_below_cap",
             obs.final_altitude_m is not None and obs.final_altitude_m < cap_m,
             obs.final_altitude_m,
+        ),
+    ]
+    return all(results)
+
+
+@dataclass
+class FailsafeObservation:
+    marker: str
+    statustexts: list[str] = field(default_factory=list)
+    prearm_statustext_seen: bool = False
+    negative_failsafe_seen: bool = False
+    negative_status_critical: bool = False
+    negative_arming_result: int | None = None
+    negative_armed: bool = True
+    cleared_statustext_seen: bool = False
+    clear_status_ok: bool = False
+    failsafe_statustext_seen: bool = False
+    status_critical_seen: bool = False
+    mode_response: bool = False
+    mode_response_last: bool = False
+    last_custom_mode: int | None = None
+    armed: bool = True
+    supervisor_clamped: bool = False
+    supervisor_kill: bool = False
+    supervisor_tick_count: int = 0
+    adapter_kill_reason: str | None = None
+    adapter_fresh: bool = False
+    response_s: float | None = None
+
+
+def _is_failsafe_text(marker: str, text: str) -> bool:
+    lowered = text.lower()
+    return marker in lowered and "cleared" not in lowered
+
+
+def _is_prearm_text(marker: str, text: str) -> bool:
+    lowered = text.lower()
+    return marker + " on" in lowered
+
+
+def _is_cleared_text(marker: str, text: str) -> bool:
+    return marker + " cleared" in text.lower()
+
+
+def evaluate_negative_arming(
+    report: Report, obs: FailsafeObservation, prefix: str
+) -> bool:
+    """The armed-with-checks path must reject the active autopilot failsafe."""
+    marker = obs.marker
+    results = [
+        report.check(f"{prefix}_negative_failsafe_observed", obs.negative_failsafe_seen),
+        report.check(f"{prefix}_negative_status_critical", obs.negative_status_critical),
+        report.check(
+            f"{prefix}_negative_arming_rejected",
+            obs.negative_arming_result is not None
+            and obs.negative_arming_result != MAV_RESULT_ACCEPTED,
+            obs.negative_arming_result,
+        ),
+        report.check(f"{prefix}_negative_arming_not_armed", not obs.negative_armed),
+        report.check(
+            f"{prefix}_negative_arming_statustext",
+            any(_is_prearm_text(marker, text) for text in obs.statustexts),
+        ),
+    ]
+    return all(results)
+
+
+def evaluate_failsafe_clear(report: Report, obs: FailsafeObservation, prefix: str) -> bool:
+    results = [
+        report.check(f"{prefix}_negative_failsafe_cleared", obs.cleared_statustext_seen),
+        report.check(f"{prefix}_negative_clear_status_ok", obs.clear_status_ok),
+    ]
+    return all(results)
+
+
+def evaluate_failsafe_observation(
+    report: Report, obs: FailsafeObservation, prefix: str, response_limit_s: float
+) -> bool:
+    """Apply the in-air autopilot-failsafe checks; every one must hold."""
+    results = [
+        report.check(f"{prefix}_failsafe_statustext", obs.failsafe_statustext_seen),
+        report.check(f"{prefix}_failsafe_status_critical", obs.status_critical_seen),
+        report.check(f"{prefix}_failsafe_mode_rtl", obs.mode_response),
+        report.check(f"{prefix}_failsafe_mode_stays_rtl", obs.mode_response_last),
+        report.check(f"{prefix}_failsafe_still_armed", obs.armed),
+        report.check(f"{prefix}_supervisor_no_clamp", not obs.supervisor_clamped),
+        report.check(f"{prefix}_supervisor_no_kill", not obs.supervisor_kill),
+        report.check(
+            f"{prefix}_supervisor_ticking_after_failsafe",
+            obs.supervisor_tick_count >= 3,
+            obs.supervisor_tick_count,
+        ),
+        report.check(
+            f"{prefix}_adapter_not_killed",
+            obs.adapter_kill_reason is None,
+            obs.adapter_kill_reason,
+        ),
+        report.check(f"{prefix}_adapter_fresh", obs.adapter_fresh),
+        report.check(
+            f"{prefix}_failsafe_response_time",
+            obs.response_s is not None and obs.response_s <= response_limit_s,
+            obs.response_s,
         ),
     ]
     return all(results)
@@ -549,6 +740,7 @@ class RcSender(threading.Thread):
         super().__init__(name="rc-sender", daemon=True)
         self.port = port
         self.kill = False
+        self.neutral = False
         self._stop_event = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._was_started = False
@@ -562,6 +754,7 @@ class RcSender(threading.Thread):
         next_t = time.monotonic()
         while not self._stop_event.is_set():
             values = [1500] * 16
+            values[2] = 1000 if self.neutral else 1500
             values[5] = 1800 if self.kill else 1000
             try:
                 self._sock.sendto(struct.pack("<16H", *values), ("127.0.0.1", self.port))
@@ -580,6 +773,58 @@ class RcSender(threading.Thread):
         if not self._closed:
             self._closed = True
             self._sock.close()
+
+
+class GcsHeartbeat(threading.Thread):
+    """Send a real GCS heartbeat from the connected master, pausable for failsafe.
+
+    The bridge heartbeat is system 1 component 190, so only this system-255
+    heartbeat updates ArduPilot's `SYSID_MYGCS` last-seen time. Pausing stops the
+    sends but leaves the GCS TCP connection and every non-GCS process running.
+    """
+
+    def __init__(self, master) -> None:
+        super().__init__(name="gcs-heartbeat", daemon=True)
+        self.master = master
+        self.error: str | None = None
+        self.sent = 0
+        self._paused = threading.Event()
+        self._stop_event = threading.Event()
+        self._was_started = False
+
+    def start(self) -> None:
+        self._was_started = True
+        super().start()
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            if not self._paused.is_set():
+                try:
+                    self.master.mav.heartbeat_send(
+                        MAV_TYPE_GCS,
+                        MAV_AUTOPILOT_INVALID,
+                        0,
+                        0,
+                        0,
+                    )
+                    self.sent += 1
+                except Exception as exc:  # pragma: no cover - diagnostic only
+                    self.error = f"{type(exc).__name__}: {exc}"
+            self._stop_event.wait(0.5)
+
+    def pause(self) -> None:
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._was_started:
+            try:
+                self.join(timeout=2.0)
+            except RuntimeError:
+                pass
 
 
 class Poller(threading.Thread):
@@ -708,6 +953,96 @@ class Runner:
                 return float(msg.param_value)
         return None
 
+    def set_param(self, name: str, value: float, param_type: int, timeout: float = 3.0) -> float | None:
+        self.master.mav.param_set_send(
+            self.master.target_system,
+            self.master.target_component,
+            name.encode(),
+            float(value),
+            param_type,
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.5)
+            if msg is not None and msg.param_id.rstrip("\x00") == name:
+                return float(msg.param_value)
+        return None
+
+    def arm_checked(
+        self,
+        obs: FailsafeObservation | None = None,
+        phase: str = "negative",
+        timeout: float = 10.0,
+    ) -> tuple[int | None, bool]:
+        """Arm with GCS arming checks enabled (no force bit).
+
+        STATUSTEXT pre-arm messages are fed to `obs` so the rejection reason is
+        observable instead of being swallowed by `recv_match`.
+        """
+        self.master.mav.command_long_send(
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        deadline = time.monotonic() + timeout
+        result: int | None = None
+        last_send = time.monotonic()
+        while time.monotonic() < deadline:
+            msg = self.master.recv_msg()
+            if msg is None:
+                if result is not None:
+                    break
+                if time.monotonic() - last_send > 2.0:
+                    self.master.mav.command_long_send(
+                        self.master.target_system,
+                        self.master.target_component,
+                        mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
+                    last_send = time.monotonic()
+                time.sleep(0.02)
+                continue
+            if obs is not None:
+                self.ingest_failsafe(obs, [msg], phase=phase)
+            if (
+                msg.get_type() == "COMMAND_ACK"
+                and msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM
+            ):
+                result = int(msg.result)
+                if result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
+                    break
+        deadline = time.monotonic() + 5.0
+        armed = False
+        while time.monotonic() < deadline:
+            msg = self.master.recv_msg()
+            if msg is None:
+                time.sleep(0.02)
+                continue
+            if obs is not None:
+                self.ingest_failsafe(obs, [msg], phase=phase)
+            if msg.get_type() == "HEARTBEAT" and msg.get_srcSystem() == self.master.target_system:
+                if msg.get_srcComponent() != AUTOPILOT_COMPONENT:
+                    continue
+                armed = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+                if armed:
+                    break
+        return result, armed
+
     def wait_ekf(self) -> None:
         required = mavutil.mavlink.EKF_POS_HORIZ_ABS | mavutil.mavlink.EKF_POS_VERT_ABS
         deadline = time.monotonic() + BOOT_TIMEOUT_S
@@ -745,13 +1080,13 @@ class Runner:
             if msg is not None and msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
                 ack = msg
                 break
-        self.report.require("arm_ack_accepted", ack is not None and ack.result == mavutil.mavlink.MAV_RESULT_ACCEPTED)
+        self.report.require("arm_ack_accepted", ack is not None and ack.result == MAV_RESULT_ACCEPTED)
         deadline = time.monotonic() + 5.0
         armed = False
         while time.monotonic() < deadline:
             hb = self.master.recv_match(type="HEARTBEAT", blocking=True, timeout=0.5)
             if hb is not None and hb.get_srcSystem() == self.master.target_system:
-                armed = bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                armed = bool(hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
                 if armed:
                     break
         self.report.require("armed_bit", armed)
@@ -777,7 +1112,7 @@ class Runner:
             if msg is not None and msg.command == mavutil.mavlink.MAV_CMD_NAV_TAKEOFF:
                 ack = msg
                 break
-        self.report.require("takeoff_ack", ack is not None and ack.result == mavutil.mavlink.MAV_RESULT_ACCEPTED)
+        self.report.require("takeoff_ack", ack is not None and ack.result == MAV_RESULT_ACCEPTED)
 
         deadline = time.monotonic() + 40.0
         reached = False
@@ -806,7 +1141,7 @@ class Runner:
             hb = self.master.recv_match(type="HEARTBEAT", blocking=True, timeout=0.5)
             if hb is None or hb.get_srcSystem() != self.master.target_system:
                 continue
-            armed = bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+            armed = bool(hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
             if armed and hb.system_status == mavutil.mavlink.MAV_STATE_ACTIVE:
                 return True
         return False
@@ -883,6 +1218,108 @@ class Runner:
     def fence_tick(self, command: Command):
         with self.lock:
             return self.supervisor.step_adapter(self.adapter, command, now=self.adapter.now())
+
+    def failsafe_params(self, report: Report, scenario: str) -> dict[str, float | None]:
+        expected = failsafe_expected(scenario)
+        values = {name: self.param(name) for name in expected}
+        report.metric("failsafe_params", values)
+        mismatches = failsafe_param_mismatches(values, scenario)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"failsafe_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("failsafe_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def ingest_failsafe(
+        self,
+        obs: FailsafeObservation,
+        messages: list[object],
+        *,
+        phase: str,
+        rtl_custom_mode: int | None = None,
+    ) -> None:
+        for msg in messages:
+            kind = msg.get_type()
+            if kind == "STATUSTEXT":
+                if msg.get_srcSystem() != self.master.target_system:
+                    continue
+                if msg.get_srcComponent() != AUTOPILOT_COMPONENT:
+                    continue
+                text = str(getattr(msg, "text", ""))
+                obs.statustexts.append(text)
+                if _is_failsafe_text(obs.marker, text):
+                    if phase == "negative":
+                        obs.negative_failsafe_seen = True
+                    else:
+                        obs.failsafe_statustext_seen = True
+                if _is_prearm_text(obs.marker, text):
+                    obs.prearm_statustext_seen = True
+                if _is_cleared_text(obs.marker, text):
+                    obs.cleared_statustext_seen = True
+            elif kind == "HEARTBEAT":
+                if msg.get_srcSystem() != self.master.target_system:
+                    continue
+                if msg.get_srcComponent() != AUTOPILOT_COMPONENT:
+                    continue
+                status = int(msg.system_status)
+                if status == MAV_STATE_CRITICAL:
+                    if phase == "negative":
+                        obs.negative_status_critical = True
+                    else:
+                        obs.status_critical_seen = True
+                elif phase == "clear":
+                    obs.clear_status_ok = True
+                obs.armed = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+                obs.last_custom_mode = int(msg.custom_mode)
+                if rtl_custom_mode is not None:
+                    obs.mode_response_last = obs.last_custom_mode == rtl_custom_mode
+                    if obs.mode_response_last:
+                        obs.mode_response = True
+
+    def failsafe_tick(
+        self, obs: FailsafeObservation, *, phase: str, rtl_custom_mode: int | None = None
+    ) -> None:
+        if self.supervisor is not None:
+            safe = self.fence_tick(Command(0.0, 0.0, 0.0))
+            obs.supervisor_tick_count += 1
+            if safe.clamped or any(
+                reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+            ):
+                obs.supervisor_clamped = True
+            if safe.kill_latched:
+                obs.supervisor_kill = True
+        self.ingest_failsafe(
+            obs, _drain_messages(self.master), phase=phase, rtl_custom_mode=rtl_custom_mode
+        )
+
+    def wait_failsafe_event(
+        self,
+        obs: FailsafeObservation,
+        *,
+        phase: str,
+        timeout: float,
+        rtl_custom_mode: int | None = None,
+    ) -> float | None:
+        start = time.monotonic()
+        deadline = start + timeout
+        while time.monotonic() < deadline:
+            self.failsafe_tick(obs, phase=phase, rtl_custom_mode=rtl_custom_mode)
+            if phase == "negative":
+                if obs.negative_failsafe_seen and obs.negative_status_critical:
+                    return time.monotonic() - start
+            elif obs.failsafe_statustext_seen and obs.status_critical_seen:
+                return time.monotonic() - start
+            time.sleep(TICK_S)
+        return None
+
+    def wait_failsafe_clear(self, obs: FailsafeObservation, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.failsafe_tick(obs, phase="clear")
+            if obs.cleared_statustext_seen and obs.clear_status_ok:
+                return True
+            time.sleep(TICK_S)
+        return False
 
     def clamp_phase(self) -> None:
         """Exercise a temporary supervisor against live pose/altitude.
@@ -1135,7 +1572,7 @@ def _track_fence_heartbeat(obs: FenceObservation, master, rtl_custom_mode: int, 
         return
     if msg.get_srcSystem() != master.target_system or msg.get_srcComponent() != AUTOPILOT_COMPONENT:
         return
-    obs.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+    obs.armed = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
     obs.last_custom_mode = int(msg.custom_mode)
     obs.mode_rtl_last = obs.last_custom_mode == rtl_custom_mode
     if obs.mode_rtl_last:
@@ -1384,6 +1821,152 @@ def run_altitude_phase(runner: Runner, report: Report, adapter_a: MavlinkAdapter
     )
 
 
+def run_failsafe_negative_phase(
+    runner: Runner,
+    report: Report,
+    master,
+    scenario: str,
+    rc: RcSender,
+    gcs_heartbeat: GcsHeartbeat | None,
+) -> None:
+    """Induce the configured autopilot failsafe on the ground and prove ARMING_CHECK.
+
+    The failsafe is autopilot-owned: `SIM_RC_FAIL` removes RC pulses for the RC
+    case and a paused system-255 heartbeat removes the GCS heartbeat for the GCS
+    case. A checked (non-forced) arm must be rejected with the matching pre-arm
+    text, then accepted after the failsafe is cleared.
+    """
+    marker = FAILSAFE_MARKER[scenario]
+    obs = FailsafeObservation(marker=marker)
+    report.metric(f"{scenario}_negative_marker", marker)
+    report.metric(f"{scenario}_arming_check", runner.param("ARMING_CHECK"))
+
+    rc.neutral = True
+    if scenario == "rc_loss":
+        value = runner.set_param("SIM_RC_FAIL", 1.0, PARAM_TYPE_INT8)
+        report.require("rc_loss_sim_rc_fail_set", value == 1.0, value)
+    else:
+        assert gcs_heartbeat is not None
+        gcs_heartbeat.pause()
+        report.metric("gcs_loss_heartbeats_at_pause", gcs_heartbeat.sent)
+        report.metric("gcs_loss_heartbeats_before_pause", gcs_heartbeat.sent)
+
+    detect_start = time.monotonic()
+    detected = runner.wait_failsafe_event(obs, phase="negative", timeout=8.0)
+    report.timing(f"{scenario}_negative_detect_s", time.monotonic() - detect_start)
+    report.metric(f"{scenario}_negative_statustexts", obs.statustexts[:20])
+    report.require(
+        f"{scenario}_negative_failsafe_detected",
+        detected is not None and obs.negative_failsafe_seen and obs.negative_status_critical,
+        detected,
+    )
+
+    attempt_start = time.monotonic()
+    result, armed = runner.arm_checked(obs=obs, phase="negative")
+    report.timing(f"{scenario}_negative_arm_s", time.monotonic() - attempt_start)
+    obs.negative_arming_result = result
+    obs.negative_armed = armed
+    report.metric(f"{scenario}_negative_arm_result", result)
+    report.metric(f"{scenario}_negative_prearm_text", obs.prearm_statustext_seen)
+    report.require(
+        f"{scenario}_negative_arming_evaluated",
+        evaluate_negative_arming(report, obs, scenario),
+    )
+
+    if scenario == "rc_loss":
+        value = runner.set_param("SIM_RC_FAIL", 0.0, PARAM_TYPE_INT8)
+        report.require("rc_loss_sim_rc_fail_restored", value == 0.0, value)
+    else:
+        assert gcs_heartbeat is not None
+        gcs_heartbeat.resume()
+
+    clear_start = time.monotonic()
+    cleared = runner.wait_failsafe_clear(obs, timeout=8.0)
+    report.timing(f"{scenario}_negative_clear_s", time.monotonic() - clear_start)
+    report.require(
+        f"{scenario}_negative_clear_evaluated",
+        evaluate_failsafe_clear(report, obs, scenario),
+    )
+    report.require(f"{scenario}_negative_failsafe_cleared_in_time", cleared)
+
+    result, armed = runner.arm_checked(obs=obs, phase="clear")
+    report.metric(f"{scenario}_valid_arm_result", result)
+    report.metric(f"{scenario}_valid_arm_statustexts", obs.statustexts[-30:])
+    report.check(
+        f"{scenario}_valid_arming_ack",
+        result == MAV_RESULT_ACCEPTED,
+        result,
+    )
+    report.require(f"{scenario}_valid_arming_accepted", result == MAV_RESULT_ACCEPTED and armed)
+    rc.neutral = False
+
+
+def run_failsafe_in_air(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    master,
+    scenario: str,
+    rc: RcSender,
+    gcs_heartbeat: GcsHeartbeat | None,
+) -> None:
+    """Induce the failsafe in the air and require the autopilot's own RTL response.
+
+    The supervisor envelope is 500 m/50 m and only zero setpoints are sent, so a
+    supervisor clamp or kill cannot be the cause. Only component-1 autopilot
+    heartbeats and STATUSTEXT are trusted; the bridge heartbeat stays component 190.
+    """
+    marker = FAILSAFE_MARKER[scenario]
+    response_limit = FAILSAFE_RESPONSE_LIMIT_S[scenario]
+    report.metric(f"{scenario}_supervisor_radius_m", FAILSAFE_SUPERVISOR_RADIUS_M)
+    report.metric(f"{scenario}_supervisor_alt_m", FAILSAFE_SUPERVISOR_ALT_M)
+    report.metric(f"{scenario}_response_limit_s", response_limit)
+
+    mapping = master.mode_mapping() or {}
+    rtl_custom_mode = mapping.get("RTL")
+    report.require(f"{scenario}_rtl_mode_available", rtl_custom_mode is not None)
+
+    obs = FailsafeObservation(marker=marker)
+    report.metric(f"{scenario}_heading_before_deg", round(runner.adapter.pose().heading_deg, 3))
+    if scenario == "rc_loss":
+        value = runner.set_param("SIM_RC_FAIL", 1.0, PARAM_TYPE_INT8)
+        report.require("rc_loss_sim_rc_fail_set_in_air", value == 1.0, value)
+    else:
+        assert gcs_heartbeat is not None
+        gcs_heartbeat.pause()
+        report.metric("gcs_loss_heartbeats_at_pause", gcs_heartbeat.sent)
+
+    trigger = time.monotonic()
+    response = runner.wait_failsafe_event(
+        obs, phase="active", timeout=response_limit + 2.0, rtl_custom_mode=int(rtl_custom_mode)
+    )
+    obs.response_s = response
+    report.timing(f"{scenario}_failsafe_response_s", time.monotonic() - trigger)
+
+    stable_deadline = time.monotonic() + 3.0
+    while time.monotonic() < stable_deadline:
+        runner.failsafe_tick(
+            obs, phase="active", rtl_custom_mode=int(rtl_custom_mode)
+        )
+        time.sleep(TICK_S)
+
+    obs.adapter_kill_reason = adapter_a.kill_reason()
+    obs.adapter_fresh = adapter_a.fresh()
+    obs.mode_response = obs.mode_response and obs.mode_response_last
+    report.metric(f"{scenario}_statustexts", obs.statustexts[:20])
+    report.metric(f"{scenario}_last_custom_mode", obs.last_custom_mode)
+    report.metric(f"{scenario}_armed_final", obs.armed)
+    report.metric(f"{scenario}_supervisor_clamped", obs.supervisor_clamped)
+    report.metric(f"{scenario}_supervisor_kill", obs.supervisor_kill)
+    report.metric(f"{scenario}_supervisor_ticks", obs.supervisor_tick_count)
+    report.metric(f"{scenario}_adapter_kill_reason", obs.adapter_kill_reason)
+    report.metric(f"{scenario}_adapter_fresh", obs.adapter_fresh)
+    report.require(
+        f"{scenario}_response_complete",
+        evaluate_failsafe_observation(report, obs, scenario, response_limit),
+    )
+
+
 def finish_adapter_a(
     report: Report, poller: Poller, adapter: MavlinkAdapter, transport: AltitudeRefreshTransport
 ) -> None:
@@ -1527,6 +2110,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
     adapter_b: MavlinkAdapter | None = None
     poller_a: Poller | None = None
     poller_b: Poller | None = None
+    gcs_heartbeat: GcsHeartbeat | None = None
     master = None
     sitl_sigterm_clean = False
     sitl_sigkill_used = False
@@ -1604,6 +2188,14 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.require("gcs_heartbeat", heartbeat is not None)
         report.metric("gcs_heartbeat_sysid", heartbeat.get_srcSystem())
         report.metric("gcs_heartbeat_compid", heartbeat.get_srcComponent())
+        if args.scenario == "gcs_loss":
+            gcs_heartbeat = GcsHeartbeat(master)
+            gcs_heartbeat.start()
+            report.metric("gcs_heartbeat_started", True)
+            report.metric(
+                "gcs_heartbeat_source",
+                [master.source_system, master.source_component],
+            )
 
         runner = Runner(report, temp, proc, master, transport, adapter_a, lock)
         runner.master = master
@@ -1631,8 +2223,32 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.metric("adapter_a_decode_errors", adapter_a.decode_error_count)
         report.metric("unknown_frames", transport.unknown_frames)
 
-        if args.scenario != "default":
+        if args.scenario in FENCE_SCENARIO_PARAM_LINES:
             runner.fence_params(report, args.scenario)
+        elif args.scenario in FAILSAFE_SCENARIOS:
+            runner.failsafe_params(report, args.scenario)
+        if args.scenario in FAILSAFE_SCENARIOS:
+            runner.setup_supervisor(
+                max_radius_m=FAILSAFE_SUPERVISOR_RADIUS_M,
+                max_altitude_m=FAILSAFE_SUPERVISOR_ALT_M,
+            )
+            report.check(
+                f"{args.scenario}_supervisor_envelope_500",
+                runner.supervisor.envelope.max_radius_m == FAILSAFE_SUPERVISOR_RADIUS_M
+                and runner.supervisor.envelope.max_altitude_m == FAILSAFE_SUPERVISOR_ALT_M,
+                [
+                    runner.supervisor.envelope.max_radius_m,
+                    runner.supervisor.envelope.max_altitude_m,
+                ],
+            )
+            runner.guided()
+            run_failsafe_negative_phase(runner, report, master, args.scenario, rc, gcs_heartbeat)
+            runner.takeoff()
+            run_failsafe_in_air(
+                runner, report, adapter_a, master, args.scenario, rc, gcs_heartbeat
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
         runner.guided()
         runner.arm()
         runner.takeoff()
@@ -1967,6 +2583,15 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                     adapter.close()
                 except Exception:
                     pass
+        if gcs_heartbeat is not None:
+            gcs_heartbeat.stop()
+            if "gcs_heartbeat_error_none" not in report.checks:
+                report.check(
+                    "gcs_heartbeat_error_none",
+                    gcs_heartbeat.error is None,
+                    gcs_heartbeat.error,
+                )
+            report.metric("gcs_heartbeats_sent", gcs_heartbeat.sent)
         if rc is not None:
             rc.stop()
         if master is not None:
