@@ -333,6 +333,7 @@ class SafetySupervisor:
         self._kill_latched = False
         self._kill_cause: str | None = None
         self._rtl_requested = False
+        self._rtl_command_sent = False
         self._last_step_s: float | None = None
 
     @property
@@ -345,9 +346,10 @@ class SafetySupervisor:
 
     def reset_rtl(self, *, confirmed_disarmed: bool = False) -> None:
         """Clear the latched mission-RTL escalation only after explicit disarm confirmation."""
-        if not confirmed_disarmed:
+        if confirmed_disarmed is not True:
             raise ValueError("explicit confirmed_disarmed=True is required to reset mission RTL")
         self._rtl_requested = False
+        self._rtl_command_sent = False
 
     def reset_kill(
         self, *, manual_kill_active: bool = False, confirmed_disarmed: bool = False
@@ -399,6 +401,10 @@ class SafetySupervisor:
         """
         if mode is not None and not isinstance(mode, Mode):
             raise ValueError("mode must be a Mode or None")
+        if not isinstance(request_return_home, bool):
+            raise ValueError("request_return_home must be a bool")
+        if not isinstance(autopilot_non_guided, bool):
+            raise ValueError("autopilot_non_guided must be a bool")
         if manual_kill:
             self._latch_kill(kill_reason)
         if self._kill_latched:
@@ -410,7 +416,7 @@ class SafetySupervisor:
             )
 
         if self.escalate_return_home and (
-            bool(request_return_home) or mode is Mode.RETURN_HOME_REQUESTED
+            request_return_home or mode is Mode.RETURN_HOME_REQUESTED
         ):
             self._rtl_requested = True
         if self._rtl_requested:
@@ -601,9 +607,11 @@ class SafetySupervisor:
         Fakes without polling or limits keep the old lookahead behavior.
         When opt-in `escalate_return_home=True` is enabled, triggers
         `adapter.request_return_to_launch()` once on `Mode.RETURN_HOME_REQUESTED`
-        / `request_return_home=True` unless a kill is latched. When opt-in
-        `suppress_non_guided=True` is enabled, suppresses non-zero commands while
-        the adapter reports a fresh non-GUIDED autopilot `custom_mode`.
+        / `request_return_home=True` unless a kill is latched (retrying on a
+        subsequent tick only if the local transmit failed with a transport error
+        or raised before sending). When opt-in `suppress_non_guided=True` is
+        enabled, fails closed by suppressing non-zero commands whenever the
+        adapter does not report a fresh autopilot `custom_mode == guided_custom_mode`.
         """
         poll = getattr(adapter, "poll", None)
         if callable(poll):
@@ -644,7 +652,9 @@ class SafetySupervisor:
         if self.suppress_non_guided:
             ap_getter = getattr(adapter, "autopilot_state", None)
             ap_state = ap_getter() if callable(ap_getter) else None
-            if ap_state is not None:
+            if ap_state is None:
+                autopilot_non_guided = True
+            else:
                 fresh_getter = getattr(adapter, "autopilot_state_fresh", None)
                 if callable(fresh_getter):
                     ap_fresh = (
@@ -652,10 +662,9 @@ class SafetySupervisor:
                     )
                 else:
                     ap_fresh = True
-                if ap_fresh and ap_state.custom_mode != self.guided_custom_mode:
+                if not ap_fresh or ap_state.custom_mode != self.guided_custom_mode:
                     autopilot_non_guided = True
 
-        was_rtl_requested = self._rtl_requested
         safe = self.filter(
             command=command,
             pose=adapter.pose(),
@@ -673,12 +682,20 @@ class SafetySupervisor:
         if (
             self.escalate_return_home
             and self._rtl_requested
-            and not was_rtl_requested
+            and not self._rtl_command_sent
             and not safe.kill_latched
         ):
             rtl_sender = getattr(adapter, "request_return_to_launch", None)
             if callable(rtl_sender):
+                err_before = getattr(adapter, "transport_error_count", None)
                 rtl_sender()
+                err_after = getattr(adapter, "transport_error_count", None)
+                if not (
+                    isinstance(err_before, int)
+                    and isinstance(err_after, int)
+                    and err_after > err_before
+                ):
+                    self._rtl_command_sent = True
         adapter.send(safe.command)
         return safe
 

@@ -502,6 +502,7 @@ POLYGON_REQUIRED_CHECKS = (
     "polygon_adapter_sys_status_received",
     "polygon_adapter_breach_status",
     "polygon_adapter_breach_type_boundary",
+    "polygon_adapter_breach_mitigation_rtl",
     "polygon_adapter_breach_count",
     "polygon_pose_crossed_boundary",
     "polygon_statustext_breach",

@@ -1564,6 +1564,37 @@ def encode_sys_status(
     compid: int = 1,
 ) -> bytes:
     """Encode SYS_STATUS (MAVLink 2 common dialect; trailing zero extension bytes strip cleanly)."""
+    _check_int(onboard_control_sensors_present, "onboard_control_sensors_present", 0, 0xFFFFFFFF)
+    _check_int(onboard_control_sensors_enabled, "onboard_control_sensors_enabled", 0, 0xFFFFFFFF)
+    _check_int(onboard_control_sensors_health, "onboard_control_sensors_health", 0, 0xFFFFFFFF)
+    _check_int(load, "load", 0, 0xFFFF)
+    _check_int(voltage_battery, "voltage_battery", 0, 0xFFFF)
+    _check_int(current_battery, "current_battery", -0x8000, 0x7FFF)
+    _check_int(drop_rate_comm, "drop_rate_comm", 0, 0xFFFF)
+    _check_int(errors_comm, "errors_comm", 0, 0xFFFF)
+    _check_int(errors_count1, "errors_count1", 0, 0xFFFF)
+    _check_int(errors_count2, "errors_count2", 0, 0xFFFF)
+    _check_int(errors_count3, "errors_count3", 0, 0xFFFF)
+    _check_int(errors_count4, "errors_count4", 0, 0xFFFF)
+    _check_int(battery_remaining, "battery_remaining", -128, 127)
+    _check_int(
+        onboard_control_sensors_present_extended,
+        "onboard_control_sensors_present_extended",
+        0,
+        0xFFFFFFFF,
+    )
+    _check_int(
+        onboard_control_sensors_enabled_extended,
+        "onboard_control_sensors_enabled_extended",
+        0,
+        0xFFFFFFFF,
+    )
+    _check_int(
+        onboard_control_sensors_health_extended,
+        "onboard_control_sensors_health_extended",
+        0,
+        0xFFFFFFFF,
+    )
     return encode_message(
         MSG_SYS_STATUS,
         (

@@ -3230,8 +3230,14 @@ def test_harness_polygon_upload_and_helpers() -> None:
     assert len(good_master.items_sent) == 4
     assert all(item[4] == harness.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION for item in good_master.items_sent)
 
-    # Rejected MISSION_ACK fails closed.
-    bad_master = FakeUploadMaster([req_msg("MISSION_REQUEST", 0), ack_msg(1)])
+    # Rejected MISSION_ACK fails closed; messages lacking mission_type are ignored.
+    no_mtype_ack = types.SimpleNamespace(
+        get_type=lambda: "MISSION_ACK",
+        get_srcSystem=lambda: 1,
+        get_srcComponent=lambda: 1,
+        type=0,
+    )
+    bad_master = FakeUploadMaster([req_msg("MISSION_REQUEST", 0), no_mtype_ack, ack_msg(1)])
     ok2, _, ack_t2, _ = harness.upload_inclusion_polygon(bad_master, verts, timeout=2.0)
     assert ok2 is False and ack_t2 == 1
 
@@ -3352,6 +3358,7 @@ def passing_polygon_observation(harness):
         return_decrease_m=3.5,
         adapter_breach_cleared=True,
         final_inside_polygon=True,
+        adapter_framing_errors_startup=3,
         adapter_framing_errors_delta=0,
         adapter_unknown_msgid_count=100,
         adapter_decode_counter_consistent=True,
@@ -3383,6 +3390,8 @@ def test_harness_polygon_evaluation_passes_complete_observation(tmp_path: Path) 
         ("adapter_sys_status_seen", False, "polygon_adapter_sys_status_received"),
         ("adapter_breach_status_seen", False, "polygon_adapter_breach_status"),
         ("adapter_breach_type", 2, "polygon_adapter_breach_type_boundary"),
+        ("adapter_breach_mitigation", 0, "polygon_adapter_breach_mitigation_rtl"),
+        ("adapter_breach_mitigation", None, "polygon_adapter_breach_mitigation_rtl"),
         ("adapter_breach_count", 0, "polygon_adapter_breach_count"),
         ("pose_outside_polygon_seen", False, "polygon_pose_crossed_boundary"),
         ("statustexts", ["Circle fence breached", "Fence breach cleared"], "polygon_statustext_breach"),
@@ -3399,6 +3408,8 @@ def test_harness_polygon_evaluation_passes_complete_observation(tmp_path: Path) 
         ("adapter_breach_cleared", False, "polygon_adapter_breach_cleared"),
         ("statustexts", ["Polygon fence breached"], "polygon_statustext_cleared"),
         ("final_inside_polygon", False, "polygon_final_inside_polygon"),
+        ("adapter_framing_errors_startup", -1, "polygon_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_startup", 6, "polygon_adapter_framing_errors_zero"),
         ("adapter_framing_errors_delta", 1, "polygon_adapter_framing_errors_zero"),
         ("adapter_unknown_msgid_count", 0, "polygon_adapter_unknown_msgid_split"),
         ("adapter_decode_counter_consistent", False, "polygon_adapter_unknown_msgid_split"),
@@ -3433,7 +3444,7 @@ def passing_dynamic_rtl_observation(harness):
         hold_seen=True,
         return_home_requested_seen=True,
         escalation_order=["tracking", "dead_reckoning", "hold", "return_home_requested"],
-        command_long_rtl_sent=True,
+        command_long_rtl_count=1,
         supervisor_rtl_latched=True,
         command_ack_command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
         command_ack_result=bridge.MAV_RESULT_ACCEPTED,
@@ -3462,6 +3473,7 @@ def passing_dynamic_rtl_observation(harness):
         supervisor_tick_count=50,
         adapter_kill_reason=None,
         adapter_fresh=True,
+        adapter_framing_errors_startup=3,
         adapter_framing_errors_delta=0,
         adapter_unknown_msgid_count=200,
         adapter_decode_counter_consistent=True,
@@ -3497,7 +3509,8 @@ def test_harness_dynamic_rtl_evaluation_passes_complete_observation(tmp_path: Pa
         ("hold_seen", False, "dynamic_rtl_mode_hold_seen"),
         ("return_home_requested_seen", False, "dynamic_rtl_mode_return_home_seen"),
         ("escalation_order", ["tracking", "hold", "return_home_requested"], "dynamic_rtl_escalation_order_valid"),
-        ("command_long_rtl_sent", False, "dynamic_rtl_command_long_sent"),
+        ("command_long_rtl_count", 0, "dynamic_rtl_command_long_sent"),
+        ("command_long_rtl_count", 2, "dynamic_rtl_command_long_sent"),
         ("supervisor_rtl_latched", False, "dynamic_rtl_supervisor_rtl_latched"),
         ("command_ack_result", 4, "dynamic_rtl_command_ack_accepted"),
         ("command_ack_target_component", 1, "dynamic_rtl_command_ack_accepted"),
@@ -3524,6 +3537,8 @@ def test_harness_dynamic_rtl_evaluation_passes_complete_observation(tmp_path: Pa
         ("supervisor_tick_count", 4, "dynamic_rtl_supervisor_ticking_during_rtl"),
         ("adapter_kill_reason", "stale", "dynamic_rtl_adapter_not_killed"),
         ("adapter_fresh", False, "dynamic_rtl_adapter_fresh"),
+        ("adapter_framing_errors_startup", -1, "dynamic_rtl_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_startup", 6, "dynamic_rtl_adapter_framing_errors_zero"),
         ("adapter_framing_errors_delta", 1, "dynamic_rtl_adapter_framing_errors_zero"),
         ("adapter_unknown_msgid_count", 0, "dynamic_rtl_adapter_unknown_msgid_split"),
         ("adapter_decode_counter_consistent", False, "dynamic_rtl_adapter_unknown_msgid_split"),
@@ -3538,3 +3553,123 @@ def test_harness_dynamic_rtl_evaluation_fails_closed_for_each_missing_reaction(
     report = harness.Report()
     harness.evaluate_dynamic_rtl_observation(report, obs)
     assert report.checks[check] is False
+
+
+def test_wave2_sys_status_validation_partial_extensions_and_frame_vs_unknown_precedence():
+    # encode_sys_status rejects non-integer / out-of-range fields with FrameError.
+    with pytest.raises(bridge.FrameError, match="voltage_battery"):
+        bridge.encode_sys_status(seq=0, voltage_battery=12600.0)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="voltage_battery"):
+        bridge.encode_sys_status(seq=0, voltage_battery=-1)
+    with pytest.raises(bridge.FrameError, match="battery_remaining"):
+        bridge.encode_sys_status(seq=0, battery_remaining=128)
+    with pytest.raises(bridge.FrameError, match="onboard_control_sensors_health_extended"):
+        bridge.encode_sys_status(seq=0, onboard_control_sensors_health_extended=0x100000000)
+
+    # Partial MAVLink 2 extension lengths (32..42 bytes) decode cleanly via zero-extension.
+    for ext_len in (32, 35, 38, 42):
+        payload = bytes(range(1, ext_len + 1))
+        raw = frame_with(bridge.MSG_SYS_STATUS, payload, crc_extra=124)
+        dec = bridge.decode_frame(raw)
+        assert dec.msgid == bridge.MSG_SYS_STATUS
+        assert len(dec.payload) == 43
+        assert dec.payload[:ext_len] == payload
+        assert dec.payload[ext_len:] == b"\x00" * (43 - ext_len)
+
+    # Framing errors on unknown message IDs still raise FrameError, NOT UnknownMessageError.
+    unknown_incompat = bytearray(frame_with(250, b"\x01\x02", seq=0))
+    unknown_incompat[2] = 0x01
+    with pytest.raises(bridge.FrameError, match="incompat_flags"):
+        bridge.decode_frame(bytes(unknown_incompat))
+
+    unknown_truncated = frame_with(250, b"\x01\x02", seq=0)[:-1]
+    with pytest.raises(bridge.FrameError, match="frame length"):
+        bridge.decode_frame(unknown_truncated)
+
+    unknown_bad_magic = b"\xfe" + frame_with(250, b"\x01\x02", seq=0)[1:]
+    with pytest.raises(bridge.FrameError, match="bad magic"):
+        bridge.decode_frame(unknown_bad_magic)
+
+
+def test_wave2_adapter_supervisor_integration_oserror_rtl_retry_and_stale_ap_suppression():
+    from follow_me.mode import Mode
+
+    class FlakyCmdLongTransport(FakeTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_cmd_long_once = True
+
+        def send(self, datagram: bytes) -> None:
+            frame = bridge.decode_frame(datagram)
+            if frame.msgid == bridge.MSG_COMMAND_LONG and self.fail_cmd_long_once:
+                self.fail_cmd_long_once = False
+                raise OSError("transient ENOBUFS")
+            super().send(datagram)
+
+    clock = Clock(100.0)
+    transport = FlakyCmdLongTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=clock,
+        system_id=1,
+        component_id=190,
+        target_system=1,
+        target_component=1,
+        heartbeat_interval_s=None,
+    )
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0, custom_mode=4, type=2, autopilot=3, base_mode=0x81),
+            bridge.encode_local_position_ned(seq=1, time_boot_ms=1000, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0),
+            bridge.encode_altitude(seq=2, time_usec=1000000, altitude_relative=5.0),
+        ]
+    )
+    sup = SafetySupervisor(
+        SafetyEnvelope(max_radius_m=50.0),
+        escalate_return_home=True,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    # First RTL escalation fails locally with OSError; next tick retries and succeeds once.
+    s1 = sup.step_adapter(adapter, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s1.command == Command(0.0, 0.0, 0.0)
+    assert adapter.transport_error_count == 1
+    assert sum(1 for d in transport.sent if bridge.decode_frame(d).msgid == bridge.MSG_COMMAND_LONG) == 0
+
+    s2 = sup.step_adapter(adapter, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    s3 = sup.step_adapter(adapter, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s2.command == Command(0.0, 0.0, 0.0) and s3.command == Command(0.0, 0.0, 0.0)
+    assert sum(1 for d in transport.sent if bridge.decode_frame(d).msgid == bridge.MSG_COMMAND_LONG) == 1
+
+    # Fresh GCS heartbeat cannot bypass suppress_non_guided when autopilot heartbeat goes stale.
+    sup_ng = SafetySupervisor(
+        SafetyEnvelope(max_radius_m=50.0),
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    transport.inbox.append(
+        bridge.encode_heartbeat(seq=3, custom_mode=6, type=2, autopilot=3, base_mode=0x81)
+    )
+    in_rtl = sup_ng.step_adapter(adapter, Command(0.1, 0.6, 0.0))
+    assert in_rtl.clamped is True and in_rtl.reasons == ("autopilot_non_guided",)
+
+    clock.t = 103.0
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(
+                seq=0,
+                type=bridge.MAV_TYPE_GCS,
+                autopilot=bridge.MAV_AUTOPILOT_INVALID,
+                sysid=255,
+                compid=190,
+            ),
+            bridge.encode_local_position_ned(seq=4, time_boot_ms=4000, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0),
+            bridge.encode_altitude(seq=5, time_usec=4000000, altitude_relative=5.0),
+        ]
+    )
+    stale_ap = sup_ng.step_adapter(adapter, Command(0.1, 0.6, 0.0))
+    assert adapter.fresh() is True
+    assert adapter.autopilot_state_fresh() is False
+    assert stale_ap.clamped is True
+    assert stale_ap.command == Command(0.0, 0.0, 0.0)
+    assert stale_ap.reasons == ("autopilot_non_guided",)

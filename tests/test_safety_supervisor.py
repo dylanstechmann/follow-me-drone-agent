@@ -441,7 +441,7 @@ def test_supervisor_opt_in_mission_rtl_escalation_sends_once_and_kill_outranks()
     assert safe_legacy.reasons == ("mission_rtl_requested",)
 
 
-def test_supervisor_opt_in_suppress_non_guided_zeroes_only_when_fresh_non_guided():
+def test_supervisor_opt_in_suppress_non_guided_fails_closed_unless_fresh_guided():
     adapter = FakeMissionAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0, custom_mode=4)
     sup = SafetySupervisor(
         SafetyEnvelope(max_radius_m=50.0),
@@ -467,12 +467,119 @@ def test_supervisor_opt_in_suppress_non_guided_zeroes_only_when_fresh_non_guided
     assert rtl_zero.clamped is False
     assert rtl_zero.command == Command(0.0, 0.0, 0.0)
 
-    # Stale autopilot_state does not falsely suppress (freshness is still gated separately).
+    # Stale autopilot_state fails CLOSED (still suppresses even if last mode was GUIDED or RTL).
+    adapter.custom_mode = 4
     adapter.state_fresh = False
     stale_ap = sup.step_adapter(adapter, Command(0.1, 0.5, 0.0))
-    assert stale_ap.clamped is False
-    assert stale_ap.command == Command(0.1, 0.5, 0.0)
+    assert stale_ap.clamped is True
+    assert stale_ap.command == Command(0.0, 0.0, 0.0)
+    assert stale_ap.reasons == ("autopilot_non_guided",)
 
-    # Invalid mode type raises ValueError.
+    # Missing autopilot_state (None) or legacy adapter lacking autopilot_state() also fails CLOSED.
+    class NoStateAutopilot(FakeMissionAutopilot):
+        def autopilot_state(self):
+            return None
+
+    none_adapter = NoStateAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0)
+    none_safe = sup.step_adapter(none_adapter, Command(0.0, 0.5, 0.0))
+    assert none_safe.clamped is True
+    assert none_safe.command == Command(0.0, 0.0, 0.0)
+    assert none_safe.reasons == ("autopilot_non_guided",)
+
+    legacy = FakeAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0)
+    legacy_safe = sup.step_adapter(legacy, Command(0.2, 0.0, 0.0))
+    assert legacy_safe.clamped is True
+    assert legacy_safe.command == Command(0.0, 0.0, 0.0)
+    assert legacy_safe.reasons == ("autopilot_non_guided",)
+
+    # Invalid mode / boolean flag types raise ValueError.
     with pytest.raises(ValueError, match="mode"):
         sup.filter(Command(0.0, 0.0, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, mode="rtl")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="request_return_home"):
+        sup.filter(
+            Command(0.0, 0.0, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, request_return_home="false"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="autopilot_non_guided"):
+        sup.filter(
+            Command(0.0, 0.0, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, autopilot_non_guided="false"  # type: ignore[arg-type]
+        )
+
+
+def test_supervisor_mission_rtl_retries_after_local_send_failure_and_filter_precall():
+    # 1) Transport OSError (counted via transport_error_count) retries on the next tick, then stays single-shot.
+    class FlakyErrorCountAutopilot(FakeMissionAutopilot):
+        def __init__(self) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), altitude_m=5.0, custom_mode=4)
+            self.transport_error_count = 0
+            self.fail_first = True
+
+        def request_return_to_launch(self, confirmation: int = 0) -> None:
+            if self.fail_first:
+                self.fail_first = False
+                self.transport_error_count += 1
+                return
+            super().request_return_to_launch(confirmation)
+
+    flaky = FlakyErrorCountAutopilot()
+    sup = SafetySupervisor(SafetyEnvelope(max_radius_m=50.0), escalate_return_home=True)
+    s1 = sup.step_adapter(flaky, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s1.command == Command(0.0, 0.0, 0.0)
+    assert sup.rtl_requested is True
+    assert flaky.transport_error_count == 1
+    assert flaky.rtl_calls == []
+
+    # Next tick succeeds locally, then subsequent ticks do not spam duplicates.
+    s2 = sup.step_adapter(flaky, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    s3 = sup.step_adapter(flaky, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s2.command == Command(0.0, 0.0, 0.0)
+    assert s3.command == Command(0.0, 0.0, 0.0)
+    assert flaky.rtl_calls == [0]
+
+    # 2) Exception raised by request_return_to_launch (e.g. MavlinkError no peer yet) also allows retry.
+    class RaisingOnceAutopilot(FakeMissionAutopilot):
+        def __init__(self) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), altitude_m=5.0, custom_mode=4)
+            self.raise_once = True
+
+        def request_return_to_launch(self, confirmation: int = 0) -> None:
+            if self.raise_once:
+                self.raise_once = False
+                raise RuntimeError("no peer yet")
+            super().request_return_to_launch(confirmation)
+
+    raising = RaisingOnceAutopilot()
+    sup2 = SafetySupervisor(SafetyEnvelope(max_radius_m=50.0), escalate_return_home=True)
+    with pytest.raises(RuntimeError, match="no peer yet"):
+        sup2.step_adapter(raising, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup2.rtl_requested is True
+    assert raising.rtl_calls == []
+    sup2.step_adapter(raising, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    sup2.step_adapter(raising, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert raising.rtl_calls == [0]
+
+    # 3) Direct filter() call before step_adapter() still transmits request_return_to_launch() once.
+    adapter3 = FakeMissionAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0, custom_mode=4)
+    sup3 = SafetySupervisor(SafetyEnvelope(max_radius_m=50.0), escalate_return_home=True)
+    pre = sup3.filter(Command(0.0, 0.5, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, mode=Mode.RETURN_HOME_REQUESTED)
+    assert pre.reasons == ("mission_rtl_requested",)
+    assert sup3.rtl_requested is True
+    sup3.step_adapter(adapter3, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    sup3.step_adapter(adapter3, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert adapter3.rtl_calls == [0]
+
+    # 4) reset_rtl requires literal True (rejects truthy non-bools) and re-arms single-shot sending.
+    for bad in ("no", "true", 1, False):
+        with pytest.raises(ValueError, match="confirmed_disarmed"):
+            sup3.reset_rtl(confirmed_disarmed=bad)  # type: ignore[arg-type]
+    assert sup3.rtl_requested is True
+    sup3.reset_rtl(confirmed_disarmed=True)
+    assert sup3.rtl_requested is False
+    sup3.step_adapter(adapter3, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert adapter3.rtl_calls == [0, 0]
+
+    # 5) Manual kill arriving AFTER mission RTL latch still outranks mission RTL.
+    adapter3._manual_kill = True
+    killed_after_rtl = sup3.step_adapter(adapter3, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert killed_after_rtl.kill_latched is True
+    assert killed_after_rtl.reasons == ("manual_kill_latched",)
+    assert adapter3.rtl_calls == [0, 0]
