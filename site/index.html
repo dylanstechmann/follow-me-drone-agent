@@ -33,7 +33,7 @@
       <h1>A drone that follows a skater, worked out one part at a time</h1>
       <p class="lede">The idea is a drone that keeps one rider in frame while they ride a pennyboard, and films them. Today it is plans, a cost model, tested Python that runs on recorded or made-up data, and models of parts to print, all developed with AI coding agents.</p>
       <div class="notice" role="note">
-        <p><strong>Nothing has flown.</strong> No hardware has been built or tested, and nothing has been ordered. The code has not been run on a drone or in a flight simulator yet. Nothing here should be used to fly anything near people.</p>
+        <p><strong>Nothing has flown.</strong> No hardware has been built or tested, and nothing has been ordered. The code has never run on a real drone — only offline and in opt-in synthetic ArduPilot Copter SITL runs (no PX4, hardware, or human review). Nothing here is flight-ready or should be used to fly anything near people.</p>
       </div>
     </section>
 
@@ -84,8 +84,8 @@
           </li>
           <li>
             <span class="gate-num">3</span>
-            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. No real hardware.</p></div>
-            <span class="chip">○ Not started</span>
+            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary (bridge, circle/altitude fences, RC/GCS/battery failsafes, and RTL landing/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
+            <span class="chip"><span class="dot" style="background: var(--warning)"></span>◐ Pinned ArduPilot SITL only</span>
           </li>
           <li>
             <span class="gate-num">4</span>

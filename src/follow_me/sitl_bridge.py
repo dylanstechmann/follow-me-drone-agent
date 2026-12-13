@@ -4,7 +4,7 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against one pinned ArduPilot Copter SITL build through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for five
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for six
 messages, a loopback-only UDP transport, and a `MavlinkAdapter` implementing
 `safety_supervisor.AutopilotAdapter`.
 
@@ -21,6 +21,7 @@ accepted, because some harnesses never increment it; duplicates are applied and
 counted. Only genuinely older frames (modular delta above 128) are dropped.
 """
 
+import inspect
 import math
 import socket
 import struct
@@ -45,6 +46,7 @@ MAX_FRAME_LEN: Final[int] = 280
 MAX_PAYLOAD_LEN: Final[int] = 255
 
 MSG_HEARTBEAT: Final[int] = 0
+MSG_ATTITUDE: Final[int] = 30
 MSG_LOCAL_POSITION_NED: Final[int] = 32
 MSG_RC_CHANNELS: Final[int] = 65
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
@@ -52,7 +54,10 @@ MSG_ALTITUDE: Final[int] = 141
 
 MAV_FRAME_BODY_NED: Final[int] = 8
 MAV_TYPE_QUADROTOR: Final[int] = 2
+MAV_TYPE_GCS: Final[int] = 6
 MAV_AUTOPILOT_GENERIC: Final[int] = 0
+MAV_AUTOPILOT_INVALID: Final[int] = 8
+MAV_MODE_FLAG_SAFETY_ARMED: Final[int] = 0x80
 MAV_STATE_ACTIVE: Final[int] = 4
 # Position, acceleration and yaw are ignored; velocity and yaw rate are used.
 TYPE_MASK_VELOCITY_YAW_RATE: Final[int] = 0x05C7
@@ -99,6 +104,14 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ("custom_mode", "type", "autopilot", "base_mode", "system_status", "mavlink_version"),
         9,
         50,
+    ),
+    MSG_ATTITUDE: _MessageDef(
+        MSG_ATTITUDE,
+        "ATTITUDE",
+        "<I6f",
+        ("time_boot_ms", "roll", "pitch", "yaw", "rollspeed", "pitchspeed", "yawspeed"),
+        28,
+        39,
     ),
     MSG_LOCAL_POSITION_NED: _MessageDef(
         MSG_LOCAL_POSITION_NED,
@@ -253,6 +266,49 @@ class MavlinkFrame:
     fields: Mapping[str, float]
     incompat_flags: int
     compat_flags: int
+
+
+@dataclass(frozen=True)
+class AutopilotState:
+    """Read-only autopilot state snapshot decoded from accepted HEARTBEAT frames."""
+
+    armed: bool
+    custom_mode: int
+    system_status: int
+    base_mode: int
+    updated_s: float
+
+
+def _normalize_heading_deg(rad: float) -> float:
+    deg = math.degrees(rad % math.tau)
+    return 0.0 if deg >= 360.0 else deg
+
+
+def _resolve_poll_mode(poll_fn: object) -> str:
+    try:
+        params = tuple(inspect.signature(poll_fn).parameters.values())
+    except (TypeError, ValueError):
+        return "pos"
+    if any(
+        param.name == "max_datagrams"
+        and param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for param in params
+    ):
+        return "kw"
+    if any(
+        param.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for param in params
+    ):
+        return "pos"
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params):
+        return "kw"
+    return "none"
 
 
 def decode_frame(datagram: bytes) -> MavlinkFrame:
@@ -438,6 +494,7 @@ class AltitudeRefreshTransport:
         self._last_synthetic_s: float | None = None
         self._synthetic_seq = 0
         self._injected: deque[bytes] = deque()
+        self.recent_frames: deque[tuple[int, int, int, bytes]] = deque(maxlen=2048)
         self.recent_positions: deque[tuple[int, int, int, bytes]] = deque(maxlen=2048)
         self._closed = False
         self.synthetic_altitudes = 0
@@ -546,6 +603,9 @@ class AltitudeRefreshTransport:
                     self._classify_failure(datagram, exc)
                 else:
                     self._count(self.inbound_msg_counts, frame.msgid)
+                    self.recent_frames.append(
+                        (frame.sysid, frame.compid, frame.seq, bytes(datagram))
+                    )
                     if frame.msgid == MSG_LOCAL_POSITION_NED:
                         self._last_z = frame.fields["z"]
                         self._sysid = frame.sysid
@@ -627,6 +687,9 @@ class MavlinkAdapter:
     `frames_filtered` for accepted-ID mismatches, `frames_source_rejected` for
     datagrams from a spoofed source, and `link_state` (`no_peer`, `peer_seen`,
     `closed`). `kill_reason()` separates `rc`, `rc_invalid` and `stale`.
+    `attitude_fresh()` tracks true nose yaw from `ATTITUDE`, and
+    `autopilot_state()`/`autopilot_state_fresh()` expose read-only `HEARTBEAT`
+    state (`armed`, `custom_mode`, `system_status`) without changing kill semantics.
     """
 
     def __init__(
@@ -687,6 +750,8 @@ class MavlinkAdapter:
         self._last_heartbeat_sent_s: float | None = None
         self._last_position_s: float | None = None
         self._last_altitude_s: float | None = None
+        self._last_attitude_s: float | None = None
+        self._autopilot_state: AutopilotState | None = None
         self._manual_kill = False
         self._kill_cause: str | None = None
         self._seq = 0
@@ -696,6 +761,9 @@ class MavlinkAdapter:
         self._peer_seen = False
         self._closed = False
         self._observed_transport_errors = 0
+        self._cached_poll_target: object = None
+        self._cached_poll_self: object = None
+        self._cached_poll_mode: str | None = None
         self.decode_error_count = 0
         self.last_decode_error: str | None = None
         self.transport_error_count = 0
@@ -760,12 +828,58 @@ class MavlinkAdapter:
             raise MavlinkError("now must be finite")
         return value
 
+    def _poll_transport(self, max_datagrams: int) -> list[bytes]:
+        poll_fn = self._transport.poll
+        target = getattr(poll_fn, "__func__", poll_fn)
+        bound_self = getattr(poll_fn, "__self__", None)
+        if (
+            self._cached_poll_mode is None
+            or target is not self._cached_poll_target
+            or bound_self is not self._cached_poll_self
+        ):
+            self._cached_poll_mode = _resolve_poll_mode(poll_fn)
+            self._cached_poll_target = target
+            self._cached_poll_self = bound_self
+        if self._cached_poll_mode == "kw":
+            return poll_fn(max_datagrams=max_datagrams)
+        if self._cached_poll_mode == "pos":
+            return poll_fn(max_datagrams)
+        return poll_fn()
+
+    def _is_autopilot_source(self, frame: MavlinkFrame) -> bool:
+        expected_sysid = (
+            self._accept_system_id
+            if self._accept_system_id is not None
+            else (self._target_system if self._target_system != 0 else None)
+        )
+        expected_compid = (
+            self._accept_component_id
+            if self._accept_component_id is not None
+            else (self._target_component if self._target_component != 0 else None)
+        )
+        if expected_sysid is not None and frame.sysid != expected_sysid:
+            return False
+        if expected_compid is not None and frame.compid != expected_compid:
+            return False
+        return True
+
+    def _is_autopilot_heartbeat(self, frame: MavlinkFrame) -> bool:
+        if not self._is_autopilot_source(frame):
+            return False
+        if int(frame.fields["type"]) == MAV_TYPE_GCS:
+            return False
+        if int(frame.fields["autopilot"]) == MAV_AUTOPILOT_INVALID:
+            return False
+        return True
+
     def poll(self, *, now: float | None = None, max_datagrams: int = 64) -> int:
         """Drain the transport and apply valid telemetry.
 
         `max_datagrams` must be at least 1, so `poll(max_datagrams=0)` is invalid.
-        Malformed frames increment `decode_error_count` and accepted-ID mismatches
-        increment `frames_filtered`.
+        `max_datagrams` is forwarded to `transport.poll(...)` when the transport
+        accepts it; zero-argument custom transports still have excess datagrams
+        sliced off. Malformed frames increment `decode_error_count` and
+        accepted-ID mismatches increment `frames_filtered`.
         """
         _check_int(max_datagrams, "max_datagrams", 1, 4096)
         if self._closed:
@@ -784,7 +898,7 @@ class MavlinkAdapter:
                     # No peer yet on a fresh UDP transport; retry on the next poll.
                     pass
         try:
-            datagrams = self._transport.poll()
+            datagrams = self._poll_transport(max_datagrams)
         except OSError as exc:
             self._record_transport_error(exc)
             datagrams = []
@@ -838,20 +952,57 @@ class MavlinkAdapter:
     def _apply(self, frame: MavlinkFrame, now: float) -> None:
         if frame.msgid == MSG_HEARTBEAT:
             self._last_heartbeat_s = now
+            if self._is_autopilot_heartbeat(frame):
+                base_mode = int(frame.fields["base_mode"])
+                self._autopilot_state = AutopilotState(
+                    armed=bool(base_mode & MAV_MODE_FLAG_SAFETY_ARMED),
+                    custom_mode=int(frame.fields["custom_mode"]),
+                    system_status=int(frame.fields["system_status"]),
+                    base_mode=base_mode,
+                    updated_s=now,
+                )
+        elif frame.msgid == MSG_ATTITUDE:
+            if not self._is_autopilot_source(frame):
+                return
+            yaw = frame.fields["yaw"]
+            if not math.isfinite(yaw):
+                return
+            self._last_pose = Pose(
+                east=self._last_pose.east,
+                north=self._last_pose.north,
+                heading_deg=_normalize_heading_deg(yaw),
+            )
+            self._last_attitude_s = now
         elif frame.msgid == MSG_LOCAL_POSITION_NED:
+            x = frame.fields["x"]
+            y = frame.fields["y"]
+            z = frame.fields["z"]
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                return
             vx = frame.fields["vx"]
             vy = frame.fields["vy"]
-            # LOCAL_POSITION_NED: x is north, y is east; heading is course over ground.
-            self._last_pose = Pose(
-                east=frame.fields["y"],
-                north=frame.fields["x"],
-                heading_deg=(
-                    math.degrees(math.atan2(vy, vx)) % 360.0
-                    if math.hypot(vx, vy) >= MIN_HEADING_SPEED_MPS
-                    else self._last_pose.heading_deg
-                ),
+            # LOCAL_POSITION_NED: x is north, y is east; fall back to course over
+            # ground only when no fresh ATTITUDE nose yaw is available.
+            attitude_fresh = (
+                self._last_attitude_s is not None
+                and now - self._last_attitude_s <= self.stale_after_s
             )
-            self._altitude_m = -frame.fields["z"]
+            if attitude_fresh:
+                heading_deg = self._last_pose.heading_deg
+            elif (
+                math.isfinite(vx)
+                and math.isfinite(vy)
+                and math.hypot(vx, vy) >= MIN_HEADING_SPEED_MPS
+            ):
+                heading_deg = _normalize_heading_deg(math.atan2(vy, vx))
+            else:
+                heading_deg = self._last_pose.heading_deg
+            self._last_pose = Pose(
+                east=y,
+                north=x,
+                heading_deg=heading_deg,
+            )
+            self._altitude_m = -z
             self._last_position_s = now
         elif frame.msgid == MSG_ALTITUDE:
             # Prefer relative, then local; if neither is finite keep the previous altitude.
@@ -893,6 +1044,26 @@ class MavlinkAdapter:
     def altitude_m(self) -> float:
         """Last decoded altitude; defaults to 0.0 until telemetry arrives."""
         return self._altitude_m
+
+    def attitude_fresh(self, now: float | None = None) -> bool:
+        """True when a finite ATTITUDE yaw frame arrived within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._last_attitude_s is not None
+            and current - self._last_attitude_s <= self.stale_after_s
+        )
+
+    def autopilot_state(self) -> AutopilotState | None:
+        """Read-only autopilot HEARTBEAT snapshot, or None until one is accepted."""
+        return self._autopilot_state
+
+    def autopilot_state_fresh(self, now: float | None = None) -> bool:
+        """True when the read-only autopilot HEARTBEAT snapshot is within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._autopilot_state is not None
+            and current - self._autopilot_state.updated_s <= self.stale_after_s
+        )
 
     def manual_kill_latched(self) -> bool:
         """True once an RC kill (over threshold or 0xFFFF) has latched."""
@@ -1004,6 +1175,29 @@ def encode_heartbeat(
     return encode_message(
         MSG_HEARTBEAT,
         (custom_mode, type, autopilot, base_mode, system_status, mavlink_version),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_attitude(
+    *,
+    seq: int,
+    time_boot_ms: int,
+    roll: float = 0.0,
+    pitch: float = 0.0,
+    yaw: float = 0.0,
+    rollspeed: float = 0.0,
+    pitchspeed: float = 0.0,
+    yawspeed: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode ATTITUDE (radians and rad/s; yaw is NED clockwise from north)."""
+    return encode_message(
+        MSG_ATTITUDE,
+        (time_boot_ms, roll, pitch, yaw, rollspeed, pitchspeed, yawspeed),
         seq=seq,
         sysid=sysid,
         compid=compid,

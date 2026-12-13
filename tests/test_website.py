@@ -186,7 +186,11 @@ def test_pages_carry_the_honest_framing(site):
         assert "written by AI coding agents" in text, page
         assert "No review of the code by the owner is recorded" in text, page
         assert 'href="scenario.html"' in text, page
-    assert "Nothing has flown" in (site / "index.html").read_text(encoding="utf-8")
+    index_text = (site / "index.html").read_text(encoding="utf-8")
+    assert "Nothing has flown" in index_text
+    assert "not been run on a drone or in a flight simulator" not in index_text
+    assert "Pinned ArduPilot SITL only" in index_text
+    assert "flight-ready" in index_text
 
 
 def test_builder_replaces_only_a_directory_it_made(tmp_path):
