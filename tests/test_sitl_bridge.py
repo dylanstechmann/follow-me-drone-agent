@@ -221,6 +221,122 @@ def test_attitude_non_finite_yaw_keeps_previous_heading_and_does_not_refresh_fre
     assert adapter.pose().heading_deg == pytest.approx(90.0)
     assert adapter._last_attitude_s == 100.0
     assert adapter.attitude_fresh(now=102.1) is False
+    # Huge finite radians normalize cleanly to [0, 360) without overflowing math.degrees.
+    huge_deg = bridge._normalize_heading_deg(1e308)
+    assert math.isfinite(huge_deg) and 0.0 <= huge_deg < 360.0
+
+
+def test_attitude_ignores_non_autopilot_components_and_honors_wildcard_targets():
+    # Live SITL config: accept_system_id=1, accept_component_id=None (allows synthetic compid=190 ALTITUDE).
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=Clock(100.0),
+        accept_system_id=1,
+        target_system=1,
+        target_component=1,
+        heartbeat_interval_s=None,
+    )
+    transport.inbox.append(bridge.encode_attitude(seq=0, time_boot_ms=0, yaw=0.0, sysid=1, compid=1))
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.pose().heading_deg == pytest.approx(0.0)
+    assert adapter._last_attitude_s == 100.0
+
+    # Gimbal (154) and companion (190) ATTITUDE frames must not overwrite autopilot nose yaw or freshness.
+    transport.inbox.extend(
+        [
+            bridge.encode_attitude(seq=0, time_boot_ms=50, yaw=math.pi / 2, sysid=1, compid=154),
+            bridge.encode_attitude(seq=0, time_boot_ms=60, yaw=math.pi, sysid=1, compid=190),
+        ]
+    )
+    assert adapter.poll(now=100.5) == 2
+    assert adapter.pose().heading_deg == pytest.approx(0.0)
+    assert adapter._last_attitude_s == 100.0
+
+    # Wildcard target_system=0, target_component=0 accepts autopilot frames from any sys/comp,
+    # while still rejecting GCS and MAV_AUTOPILOT_INVALID heartbeats.
+    wild_transport = FakeTransport()
+    wild = bridge.MavlinkAdapter(
+        wild_transport,
+        clock=Clock(100.0),
+        target_system=0,
+        target_component=0,
+        heartbeat_interval_s=None,
+    )
+    wild_transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(
+                seq=0,
+                custom_mode=9,
+                type=bridge.MAV_TYPE_GCS,
+                autopilot=3,
+                base_mode=0x80,
+                system_status=4,
+                sysid=255,
+                compid=190,
+            ),
+            bridge.encode_heartbeat(
+                seq=0,
+                custom_mode=9,
+                type=2,
+                autopilot=bridge.MAV_AUTOPILOT_INVALID,
+                base_mode=0x80,
+                system_status=4,
+                sysid=3,
+                compid=154,
+            ),
+            bridge.encode_heartbeat(
+                seq=0,
+                custom_mode=4,
+                type=2,
+                autopilot=3,
+                base_mode=0x81,
+                system_status=4,
+                sysid=5,
+                compid=7,
+            ),
+            bridge.encode_attitude(seq=1, time_boot_ms=10, yaw=math.pi / 2, sysid=5, compid=7),
+        ]
+    )
+    assert wild.poll(now=100.0) == 4
+    assert wild.autopilot_state() == bridge.AutopilotState(
+        armed=True, custom_mode=4, system_status=4, base_mode=0x81, updated_s=100.0
+    )
+    assert wild.pose().heading_deg == pytest.approx(90.0)
+
+
+def test_local_position_ned_non_finite_fields_do_not_poison_pose_or_freshness():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None, stale_after_s=2.0)
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=0, time_boot_ms=0, x=3.0, y=4.0, z=-5.0, vx=0.0, vy=2.0, vz=0.0
+        )
+    )
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.pose() == bridge.Pose(east=4.0, north=3.0, heading_deg=pytest.approx(90.0))
+    assert adapter.altitude_m() == pytest.approx(5.0)
+
+    # Non-finite vx/vy (nan, inf -> hypot=inf, atan2=nan) must keep previous finite heading.
+    bad_vel = struct.pack("<I6f", 100, 6.0, 7.0, -8.0, float("nan"), float("inf"), 0.0)
+    transport.inbox.append(frame_with(bridge.MSG_LOCAL_POSITION_NED, bad_vel, seq=1, crc_extra=185))
+    assert adapter.poll(now=100.5) == 1
+    assert adapter.pose() == bridge.Pose(east=7.0, north=6.0, heading_deg=pytest.approx(90.0))
+    assert adapter.altitude_m() == pytest.approx(8.0)
+    assert adapter._last_position_s == 100.5
+
+    # Non-finite x/y/z must keep previous pose/altitude and not refresh _last_position_s.
+    for seq, coords in (
+        (2, (float("nan"), 1.0, -2.0)),
+        (3, (1.0, float("inf"), -2.0)),
+        (4, (1.0, 2.0, float("-inf"))),
+    ):
+        bad_pos = struct.pack("<I6f", seq * 100, coords[0], coords[1], coords[2], 1.0, 0.0, 0.0)
+        transport.inbox.append(frame_with(bridge.MSG_LOCAL_POSITION_NED, bad_pos, seq=seq, crc_extra=185))
+    assert adapter.poll(now=101.5) == 3
+    assert adapter.pose() == bridge.Pose(east=7.0, north=6.0, heading_deg=pytest.approx(90.0))
+    assert adapter.altitude_m() == pytest.approx(8.0)
+    assert adapter._last_position_s == 100.5
 
 
 def test_autopilot_heartbeat_state_is_readonly_filtered_and_does_not_alter_kill():
@@ -370,6 +486,13 @@ def test_poll_forwards_max_datagrams_to_transport_and_keeps_zero_arg_compat():
     assert wrapped_adapter.pose().north == pytest.approx(5.0)
     assert wrapped.synthetic_altitudes == 0
     assert len(wrapped_inner.inbox) == 1
+    # Draining the remaining real frame and polling again delivers the due synthetic ALTITUDE.
+    assert wrapped_adapter.poll(now=50.0, max_datagrams=1) == 1
+    assert wrapped_adapter.pose().north == pytest.approx(6.0)
+    assert wrapped.synthetic_altitudes == 0
+    assert wrapped_adapter.poll(now=50.0, max_datagrams=1) == 1
+    assert wrapped.synthetic_altitudes == 1
+    assert wrapped_adapter.altitude_m() == pytest.approx(4.0)
 
     # Keyword-only max_datagrams transport is also forwarded.
     class KwOnlyTransport:
@@ -390,6 +513,38 @@ def test_poll_forwards_max_datagrams_to_transport_and_keeps_zero_arg_compat():
     assert kw_adapter.poll(now=100.0, max_datagrams=1) == 1
     assert kw_transport.seen == [1]
     assert len(kw_transport.inbox) == 1
+
+    # Mixed positional + keyword-only max_datagrams must pass max_datagrams by keyword, not into flag.
+    class MixedTransport:
+        def __init__(self) -> None:
+            self.calls: list[tuple[bool, int]] = []
+            self.inbox: list[bytes] = [bridge.encode_heartbeat(seq=0), bridge.encode_heartbeat(seq=1)]
+
+        def send(self, datagram: bytes) -> None:
+            pass
+
+        def poll(self, flag: bool = False, *, max_datagrams: int = 64) -> list[bytes]:
+            self.calls.append((flag, max_datagrams))
+            out, self.inbox = self.inbox[:max_datagrams], self.inbox[max_datagrams:]
+            return out
+
+    mixed_transport = MixedTransport()
+    mixed_adapter = bridge.MavlinkAdapter(mixed_transport, clock=Clock(), heartbeat_interval_s=None)
+    assert mixed_adapter.poll(now=100.0, max_datagrams=1) == 1
+    assert mixed_transport.calls == [(False, 1)]
+    assert len(mixed_transport.inbox) == 1
+
+    # Monkeypatching transport.poll post-construction invalidates the cached dispatch strategy.
+    patched_calls: list[int] = []
+
+    def patched_poll() -> list[bytes]:
+        patched_calls.append(1)
+        out, mixed_transport.inbox = mixed_transport.inbox, []
+        return out
+
+    mixed_transport.poll = patched_poll  # type: ignore[method-assign]
+    assert mixed_adapter.poll(now=100.1, max_datagrams=1) == 1
+    assert patched_calls == [1]
 
     # Internal TypeError inside a transport's poll() must not be swallowed.
     class BrokenTransport:
@@ -2386,7 +2541,13 @@ def test_harness_combined_text_angle_and_message_ingestion_helpers() -> None:
 
     # Component-1 RTL, critical, battery failsafe, disarm text, and disarmed heartbeat update obs.
     fence_breach = types.SimpleNamespace(
-        get_type=lambda: "FENCE_STATUS", breach_status=1, breach_count=1, breach_type=3, breach_time=500
+        get_type=lambda: "FENCE_STATUS",
+        get_srcSystem=lambda: 1,
+        get_srcComponent=lambda: 1,
+        breach_status=1,
+        breach_count=1,
+        breach_type=3,
+        breach_time=500,
     )
     harness._ingest_combined_messages(
         obs,
@@ -2411,6 +2572,80 @@ def test_harness_combined_text_angle_and_message_ingestion_helpers() -> None:
     assert obs.gcs_disarmed is True
     assert obs.no_fence_breach is False
     assert obs.rtl_response_s is not None and obs.disarm_time_s is not None
+
+    # Transient RTL exit (RTL -> GUIDED -> RTL) must permanently fail rtl_mode_stays_rtl.
+    flicker = harness.CombinedSafetyObservation()
+    harness._ingest_combined_messages(
+        flicker,
+        [
+            heartbeat_message(harness, compid=1, armed=True, status=5, mode=6),
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=4),
+            heartbeat_message(harness, compid=1, armed=False, status=5, mode=6),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+        t0=time.monotonic() - 1.0,
+    )
+    assert flicker.rtl_mode_exited is True
+    assert flicker.rtl_mode_stays_rtl is False
+
+    # Transient cleared fence breach (breach_status=0, breach_count=1) must fail no_fence_breach,
+    # while a non-autopilot FENCE_STATUS (compid=190) is ignored.
+    transient_fence = harness.CombinedSafetyObservation()
+    harness._ingest_combined_messages(
+        transient_fence,
+        [
+            types.SimpleNamespace(
+                get_type=lambda: "FENCE_STATUS",
+                get_srcSystem=lambda: 1,
+                get_srcComponent=lambda: 190,
+                breach_status=1,
+                breach_count=2,
+                breach_type=3,
+                breach_time=500,
+            ),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+    )
+    assert transient_fence.no_fence_breach is True
+    harness._ingest_combined_messages(
+        transient_fence,
+        [
+            types.SimpleNamespace(
+                get_type=lambda: "FENCE_STATUS",
+                get_srcSystem=lambda: 1,
+                get_srcComponent=lambda: 1,
+                breach_status=0,
+                breach_count=1,
+                breach_type=3,
+                breach_time=500,
+            ),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+    )
+    assert transient_fence.no_fence_breach is False
+
+    # Re-arming after disarm must permanently invalidate gcs_disarmed.
+    rearm = harness.CombinedSafetyObservation()
+    harness._ingest_combined_messages(
+        rearm,
+        [
+            heartbeat_message(harness, compid=1, armed=True, status=5, mode=6),
+            heartbeat_message(harness, compid=1, armed=False, status=5, mode=6),
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=6),
+            heartbeat_message(harness, compid=1, armed=False, status=5, mode=6),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+        t0=time.monotonic() - 1.0,
+    )
+    assert rearm.gcs_rearmed_after_disarm is True
+    assert rearm.gcs_disarmed is False
+
+    # HOME_HEADING_DEG stays coupled directly to HOME.
+    assert harness.HOME_HEADING_DEG == pytest.approx(float(harness.HOME.split(",")[3]))
 
 
 def passing_combined_observation(harness):
@@ -2484,25 +2719,34 @@ def test_harness_combined_evaluation_passes_complete_observation(tmp_path: Path)
         ("follow_council_positive", False, "combined_follow_council_positive"),
         ("follow_frame_sent", False, "combined_follow_frame_sent"),
         ("follow_motion_m", 1.99, "combined_follow_motion_2m"),
+        ("follow_motion_m", float("inf"), "combined_follow_motion_2m"),
         ("follow_attitude_fresh", False, "combined_follow_attitude_fresh"),
         ("follow_no_clamp_or_kill", False, "combined_follow_no_clamp_or_kill"),
         ("battery_failsafe_statustext", False, "combined_battery_failsafe_statustext"),
         ("status_critical_seen", False, "combined_status_critical_seen"),
         ("rtl_mode_gcs", False, "combined_rtl_mode_gcs"),
         ("rtl_mode_stays_rtl", False, "combined_rtl_mode_stays_rtl"),
+        ("rtl_mode_exited", True, "combined_rtl_mode_stays_rtl"),
         ("rtl_mode_adapter", False, "combined_rtl_mode_adapter"),
         ("rtl_response_s", None, "combined_rtl_response_time"),
+        ("rtl_response_s", -0.1, "combined_rtl_response_time"),
         ("rtl_response_s", 6.01, "combined_rtl_response_time"),
         ("no_fence_breach", False, "combined_no_fence_breach"),
         ("altitude_before_rtl_m", 3.9, "combined_altitude_before_rtl_4m"),
+        ("altitude_before_rtl_m", float("inf"), "combined_altitude_before_rtl_4m"),
         ("min_altitude_m", 0.5, "combined_rtl_descended_to_touchdown"),
+        ("min_altitude_m", -1.0, "combined_rtl_descended_to_touchdown"),
         ("final_altitude_m", 0.5, "combined_rtl_descended_to_touchdown"),
+        ("final_altitude_m", float("-inf"), "combined_rtl_descended_to_touchdown"),
         ("final_home_distance_m", 1.6, "combined_rtl_returned_home"),
+        ("final_home_distance_m", -0.1, "combined_rtl_returned_home"),
         ("final_home_distance_m", None, "combined_rtl_returned_home"),
         ("disarm_statustext", False, "combined_disarm_statustext"),
         ("gcs_disarmed", False, "combined_gcs_auto_disarmed"),
+        ("gcs_rearmed_after_disarm", True, "combined_gcs_auto_disarmed"),
         ("adapter_disarmed", False, "combined_adapter_auto_disarmed"),
         ("disarm_time_s", None, "combined_auto_disarm_time"),
+        ("disarm_time_s", -0.5, "combined_auto_disarm_time"),
         ("disarm_time_s", 45.1, "combined_auto_disarm_time"),
         ("supervisor_clamped", True, "combined_supervisor_no_clamp"),
         ("supervisor_kill", True, "combined_supervisor_no_kill"),

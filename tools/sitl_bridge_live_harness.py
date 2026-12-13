@@ -60,6 +60,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -148,7 +149,7 @@ FAILSAFE_SUPERVISOR_ALT_M = 50.0
 FAILSAFE_RESPONSE_LIMIT_S = {"rc_loss": 6.0, "gcs_loss": 8.0}
 FAILSAFE_MARKER = {"rc_loss": "radio failsafe", "gcs_loss": "gcs failsafe"}
 
-HOME_HEADING_DEG = 353.0
+HOME_HEADING_DEG = float(HOME.split(",")[3])
 FENCE_TYPE_ALT_AND_CIRCLE = FENCE_TYPE_ALT_MAX | FENCE_TYPE_CIRCLE
 BATT_MONITOR_ANALOG_VOLT_CURR = 4
 BATT_FS_LOW_ACT_RTL = 2
@@ -163,6 +164,7 @@ COMBINED_RTL_LOIT_TIME_MS = 0
 COMBINED_RTL_RESPONSE_LIMIT_S = 6.0
 COMBINED_DISARM_LIMIT_S = 45.0
 COMBINED_HEADING_TOL_DEG = 5.0
+COMBINED_TOUCHDOWN_MIN_ALT_M = -0.5
 COMBINED_TOUCHDOWN_ALT_M = 0.25
 COMBINED_HOME_RADIUS_M = 1.5
 
@@ -436,7 +438,7 @@ def is_disarming_text(text: str) -> bool:
 
 
 def select_injection_frames(
-    recent_frames: list[tuple[int, int, int, bytes]] | object,
+    recent_frames: Iterable[tuple[int, int, int, bytes]],
     last_seq: int | None,
 ) -> tuple[bytes | None, bytes | None, list[tuple[int, bytes]]]:
     """Pick a duplicate and an older (1, 1) frame matching `last_seq` from all known frames."""
@@ -708,6 +710,7 @@ class CombinedSafetyObservation:
     status_critical_seen: bool = False
     rtl_mode_gcs: bool = False
     rtl_mode_stays_rtl: bool = False
+    rtl_mode_exited: bool = False
     rtl_mode_adapter: bool = False
     rtl_response_s: float | None = None
     no_fence_breach: bool = True
@@ -717,6 +720,7 @@ class CombinedSafetyObservation:
     final_home_distance_m: float | None = None
     disarm_statustext: bool = False
     gcs_disarmed: bool = False
+    gcs_rearmed_after_disarm: bool = False
     adapter_disarmed: bool = False
     disarm_time_s: float | None = None
     supervisor_clamped: bool = False
@@ -737,6 +741,7 @@ def evaluate_combined_observation(
     heading_tol_deg: float = COMBINED_HEADING_TOL_DEG,
     rtl_limit_s: float = COMBINED_RTL_RESPONSE_LIMIT_S,
     disarm_limit_s: float = COMBINED_DISARM_LIMIT_S,
+    touchdown_min_alt_m: float = COMBINED_TOUCHDOWN_MIN_ALT_M,
     touchdown_alt_m: float = COMBINED_TOUCHDOWN_ALT_M,
     home_radius_m: float = COMBINED_HOME_RADIUS_M,
 ) -> bool:
@@ -746,6 +751,31 @@ def evaluate_combined_observation(
         and math.isfinite(obs.attitude_heading_deg)
         and obs.attitude_heading_deg != 0.0
         and angular_diff_deg(obs.attitude_heading_deg, home_heading_deg) <= heading_tol_deg
+    )
+    follow_motion_ok = math.isfinite(obs.follow_motion_m) and obs.follow_motion_m >= 2.0
+    altitude_before_ok = (
+        math.isfinite(obs.altitude_before_rtl_m) and obs.altitude_before_rtl_m >= 4.0
+    )
+    rtl_time_ok = (
+        obs.rtl_response_s is not None
+        and math.isfinite(obs.rtl_response_s)
+        and 0.0 <= obs.rtl_response_s <= rtl_limit_s
+    )
+    touchdown_ok = (
+        math.isfinite(obs.min_altitude_m)
+        and math.isfinite(obs.final_altitude_m)
+        and touchdown_min_alt_m <= obs.min_altitude_m <= touchdown_alt_m
+        and touchdown_min_alt_m <= obs.final_altitude_m <= touchdown_alt_m
+    )
+    home_ok = (
+        obs.final_home_distance_m is not None
+        and math.isfinite(obs.final_home_distance_m)
+        and 0.0 <= obs.final_home_distance_m <= home_radius_m
+    )
+    disarm_time_ok = (
+        obs.disarm_time_s is not None
+        and math.isfinite(obs.disarm_time_s)
+        and 0.0 <= obs.disarm_time_s <= disarm_limit_s
     )
     results = [
         report.check("combined_attitude_received", obs.attitude_received),
@@ -769,43 +799,43 @@ def evaluate_combined_observation(
         report.check("combined_follow_autopilot_guided_armed", obs.follow_autopilot_guided_armed),
         report.check("combined_follow_council_positive", obs.follow_council_positive),
         report.check("combined_follow_frame_sent", obs.follow_frame_sent),
-        report.check("combined_follow_motion_2m", obs.follow_motion_m >= 2.0, round(obs.follow_motion_m, 3)),
+        report.check(
+            "combined_follow_motion_2m",
+            follow_motion_ok,
+            round(obs.follow_motion_m, 3) if math.isfinite(obs.follow_motion_m) else obs.follow_motion_m,
+        ),
         report.check("combined_follow_attitude_fresh", obs.follow_attitude_fresh),
         report.check("combined_follow_no_clamp_or_kill", obs.follow_no_clamp_or_kill),
         report.check("combined_battery_failsafe_statustext", obs.battery_failsafe_statustext),
         report.check("combined_status_critical_seen", obs.status_critical_seen),
         report.check("combined_rtl_mode_gcs", obs.rtl_mode_gcs),
-        report.check("combined_rtl_mode_stays_rtl", obs.rtl_mode_stays_rtl),
-        report.check("combined_rtl_mode_adapter", obs.rtl_mode_adapter),
         report.check(
-            "combined_rtl_response_time",
-            obs.rtl_response_s is not None and obs.rtl_response_s <= rtl_limit_s,
-            obs.rtl_response_s,
+            "combined_rtl_mode_stays_rtl",
+            obs.rtl_mode_stays_rtl and not obs.rtl_mode_exited,
         ),
+        report.check("combined_rtl_mode_adapter", obs.rtl_mode_adapter),
+        report.check("combined_rtl_response_time", rtl_time_ok, obs.rtl_response_s),
         report.check("combined_no_fence_breach", obs.no_fence_breach),
         report.check(
             "combined_altitude_before_rtl_4m",
-            obs.altitude_before_rtl_m >= 4.0,
-            round(obs.altitude_before_rtl_m, 3),
+            altitude_before_ok,
+            round(obs.altitude_before_rtl_m, 3)
+            if math.isfinite(obs.altitude_before_rtl_m)
+            else obs.altitude_before_rtl_m,
         ),
         report.check(
             "combined_rtl_descended_to_touchdown",
-            obs.min_altitude_m <= touchdown_alt_m and obs.final_altitude_m <= touchdown_alt_m,
+            touchdown_ok,
             f"min={obs.min_altitude_m:.3f} final={obs.final_altitude_m:.3f}",
         ),
-        report.check(
-            "combined_rtl_returned_home",
-            obs.final_home_distance_m is not None and obs.final_home_distance_m <= home_radius_m,
-            obs.final_home_distance_m,
-        ),
+        report.check("combined_rtl_returned_home", home_ok, obs.final_home_distance_m),
         report.check("combined_disarm_statustext", obs.disarm_statustext),
-        report.check("combined_gcs_auto_disarmed", obs.gcs_disarmed),
-        report.check("combined_adapter_auto_disarmed", obs.adapter_disarmed),
         report.check(
-            "combined_auto_disarm_time",
-            obs.disarm_time_s is not None and obs.disarm_time_s <= disarm_limit_s,
-            obs.disarm_time_s,
+            "combined_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm,
         ),
+        report.check("combined_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check("combined_auto_disarm_time", disarm_time_ok, obs.disarm_time_s),
         report.check("combined_supervisor_no_clamp", not obs.supervisor_clamped),
         report.check("combined_supervisor_no_kill", not obs.supervisor_kill),
         report.check(
@@ -2265,6 +2295,16 @@ def run_failsafe_in_air(
     )
 
 
+def _is_autopilot_msg(msg: object, target_system: int) -> bool:
+    src_sys = getattr(msg, "get_srcSystem", None)
+    src_comp = getattr(msg, "get_srcComponent", None)
+    if callable(src_sys) and src_sys() != target_system:
+        return False
+    if callable(src_comp) and src_comp() != AUTOPILOT_COMPONENT:
+        return False
+    return True
+
+
 def _ingest_combined_messages(
     obs: CombinedSafetyObservation,
     messages: list[object],
@@ -2276,8 +2316,10 @@ def _ingest_combined_messages(
     for msg in messages:
         kind = msg.get_type()
         if kind == "FENCE_STATUS":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
             fields = fence_status_fields(msg)
-            if fields["breach_status"]:
+            if fields["breach_status"] or fields["breach_count"] > 0:
                 obs.no_fence_breach = False
         elif kind == "STATUSTEXT":
             if msg.get_srcSystem() != target_system or msg.get_srcComponent() != AUTOPILOT_COMPONENT:
@@ -2298,15 +2340,23 @@ def _ingest_combined_messages(
                 obs.status_critical_seen = True
             obs.armed_last = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
             obs.last_custom_mode = int(msg.custom_mode)
-            obs.rtl_mode_stays_rtl = obs.last_custom_mode == rtl_custom_mode
-            if obs.rtl_mode_stays_rtl:
+            if obs.last_custom_mode == rtl_custom_mode:
                 if not obs.rtl_mode_gcs and t0 is not None:
                     obs.rtl_response_s = time.monotonic() - t0
                 obs.rtl_mode_gcs = True
+                obs.rtl_mode_stays_rtl = not obs.rtl_mode_exited
+            elif obs.rtl_mode_gcs:
+                obs.rtl_mode_exited = True
+                obs.rtl_mode_stays_rtl = False
+            else:
+                obs.rtl_mode_stays_rtl = False
             if obs.rtl_mode_gcs and not obs.armed_last:
-                if not obs.gcs_disarmed and t0 is not None:
+                if not obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm and t0 is not None:
                     obs.disarm_time_s = time.monotonic() - t0
-                obs.gcs_disarmed = True
+                obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+            elif obs.gcs_disarmed and obs.armed_last:
+                obs.gcs_rearmed_after_disarm = True
+                obs.gcs_disarmed = False
 
 
 def run_combined_phase(
@@ -2455,8 +2505,10 @@ def run_combined_phase(
         )
         runner.forward_unlatched = runner.forward_unlatched and not safe.kill_latched
         for msg in _drain_messages(master):
-            if msg.get_type() == "FENCE_STATUS" and fence_status_fields(msg)["breach_status"]:
-                obs.no_fence_breach = False
+            if msg.get_type() == "FENCE_STATUS" and _is_autopilot_msg(msg, master.target_system):
+                fields = fence_status_fields(msg)
+                if fields["breach_status"] or fields["breach_count"] > 0:
+                    obs.no_fence_breach = False
         if runner.forward_raw_positive and runner.forward_frame and runner.along_track_max >= 2.0:
             break
         next_t += TICK_S
@@ -2486,6 +2538,8 @@ def run_combined_phase(
 
     rtl_deadline = t_trigger + COMBINED_DISARM_LIMIT_S + 5.0
     disarm_seen_t: float | None = None
+    adapter_rtl_exited = False
+    adapter_rearmed = False
     next_t = time.monotonic()
     while time.monotonic() < rtl_deadline:
         _result, safe = runner.tick()
@@ -2516,8 +2570,13 @@ def run_combined_phase(
         if ap_now is not None:
             if ap_now.custom_mode == rtl_mode and ap_now.system_status == MAV_STATE_CRITICAL:
                 obs.rtl_mode_adapter = True
+            elif obs.rtl_mode_adapter and ap_now.custom_mode != rtl_mode:
+                adapter_rtl_exited = True
             if obs.rtl_mode_adapter and not ap_now.armed and ap_now.custom_mode == rtl_mode:
-                obs.adapter_disarmed = True
+                obs.adapter_disarmed = not adapter_rearmed
+            elif obs.adapter_disarmed and ap_now.armed:
+                adapter_rearmed = True
+                obs.adapter_disarmed = False
         if obs.gcs_disarmed and obs.adapter_disarmed:
             if disarm_seen_t is None:
                 disarm_seen_t = time.monotonic()
@@ -2530,7 +2589,24 @@ def run_combined_phase(
         obs.adapter_kill_reason = adapter_a.kill_reason()
         obs.adapter_fresh = adapter_a.fresh()
         ap_final = adapter_a.autopilot_state()
+    obs.rtl_mode_stays_rtl = obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl and not obs.rtl_mode_exited
     obs.rtl_mode_gcs = obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl
+    obs.rtl_mode_adapter = (
+        obs.rtl_mode_adapter
+        and not adapter_rtl_exited
+        and ap_final is not None
+        and ap_final.custom_mode == rtl_mode
+    )
+    obs.gcs_disarmed = (
+        obs.gcs_disarmed and not obs.armed_last and not obs.gcs_rearmed_after_disarm
+    )
+    obs.adapter_disarmed = (
+        obs.adapter_disarmed
+        and not adapter_rearmed
+        and ap_final is not None
+        and not ap_final.armed
+        and ap_final.custom_mode == rtl_mode
+    )
 
     if obs.rtl_response_s is not None:
         report.timing("combined_rtl_response_s", obs.rtl_response_s)

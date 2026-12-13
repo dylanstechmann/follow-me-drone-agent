@@ -280,8 +280,35 @@ class AutopilotState:
 
 
 def _normalize_heading_deg(rad: float) -> float:
-    deg = math.degrees(rad) % 360.0
+    deg = math.degrees(rad % math.tau)
     return 0.0 if deg >= 360.0 else deg
+
+
+def _resolve_poll_mode(poll_fn: object) -> str:
+    try:
+        params = tuple(inspect.signature(poll_fn).parameters.values())
+    except (TypeError, ValueError):
+        return "pos"
+    if any(
+        param.name == "max_datagrams"
+        and param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for param in params
+    ):
+        return "kw"
+    if any(
+        param.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for param in params
+    ):
+        return "pos"
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params):
+        return "kw"
+    return "none"
 
 
 def decode_frame(datagram: bytes) -> MavlinkFrame:
@@ -734,6 +761,9 @@ class MavlinkAdapter:
         self._peer_seen = False
         self._closed = False
         self._observed_transport_errors = 0
+        self._cached_poll_target: object = None
+        self._cached_poll_self: object = None
+        self._cached_poll_mode: str | None = None
         self.decode_error_count = 0
         self.last_decode_error: str | None = None
         self.transport_error_count = 0
@@ -800,29 +830,23 @@ class MavlinkAdapter:
 
     def _poll_transport(self, max_datagrams: int) -> list[bytes]:
         poll_fn = self._transport.poll
-        try:
-            params = inspect.signature(poll_fn).parameters.values()
-        except (TypeError, ValueError):
-            return poll_fn(max_datagrams)
-        if any(
-            param.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.VAR_POSITIONAL,
-            )
-            for param in params
+        target = getattr(poll_fn, "__func__", poll_fn)
+        bound_self = getattr(poll_fn, "__self__", None)
+        if (
+            self._cached_poll_mode is None
+            or target is not self._cached_poll_target
+            or bound_self is not self._cached_poll_self
         ):
-            return poll_fn(max_datagrams)
-        if any(
-            (param.kind is inspect.Parameter.KEYWORD_ONLY and param.name == "max_datagrams")
-            or param.kind is inspect.Parameter.VAR_KEYWORD
-            for param in params
-        ):
+            self._cached_poll_mode = _resolve_poll_mode(poll_fn)
+            self._cached_poll_target = target
+            self._cached_poll_self = bound_self
+        if self._cached_poll_mode == "kw":
             return poll_fn(max_datagrams=max_datagrams)
+        if self._cached_poll_mode == "pos":
+            return poll_fn(max_datagrams)
         return poll_fn()
 
-    def _is_autopilot_heartbeat(self, frame: MavlinkFrame) -> bool:
+    def _is_autopilot_source(self, frame: MavlinkFrame) -> bool:
         expected_sysid = (
             self._accept_system_id
             if self._accept_system_id is not None
@@ -836,6 +860,11 @@ class MavlinkAdapter:
         if expected_sysid is not None and frame.sysid != expected_sysid:
             return False
         if expected_compid is not None and frame.compid != expected_compid:
+            return False
+        return True
+
+    def _is_autopilot_heartbeat(self, frame: MavlinkFrame) -> bool:
+        if not self._is_autopilot_source(frame):
             return False
         if int(frame.fields["type"]) == MAV_TYPE_GCS:
             return False
@@ -933,6 +962,8 @@ class MavlinkAdapter:
                     updated_s=now,
                 )
         elif frame.msgid == MSG_ATTITUDE:
+            if not self._is_autopilot_source(frame):
+                return
             yaw = frame.fields["yaw"]
             if not math.isfinite(yaw):
                 return
@@ -943,6 +974,11 @@ class MavlinkAdapter:
             )
             self._last_attitude_s = now
         elif frame.msgid == MSG_LOCAL_POSITION_NED:
+            x = frame.fields["x"]
+            y = frame.fields["y"]
+            z = frame.fields["z"]
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                return
             vx = frame.fields["vx"]
             vy = frame.fields["vy"]
             # LOCAL_POSITION_NED: x is north, y is east; fall back to course over
@@ -953,16 +989,20 @@ class MavlinkAdapter:
             )
             if attitude_fresh:
                 heading_deg = self._last_pose.heading_deg
-            elif math.hypot(vx, vy) >= MIN_HEADING_SPEED_MPS:
+            elif (
+                math.isfinite(vx)
+                and math.isfinite(vy)
+                and math.hypot(vx, vy) >= MIN_HEADING_SPEED_MPS
+            ):
                 heading_deg = _normalize_heading_deg(math.atan2(vy, vx))
             else:
                 heading_deg = self._last_pose.heading_deg
             self._last_pose = Pose(
-                east=frame.fields["y"],
-                north=frame.fields["x"],
+                east=y,
+                north=x,
                 heading_deg=heading_deg,
             )
-            self._altitude_m = -frame.fields["z"]
+            self._altitude_m = -z
             self._last_position_s = now
         elif frame.msgid == MSG_ALTITUDE:
             # Prefer relative, then local; if neither is finite keep the previous altitude.
