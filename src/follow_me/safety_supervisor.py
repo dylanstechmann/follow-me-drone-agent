@@ -399,13 +399,19 @@ class SafetySupervisor:
         lookahead_m: float = 0.5,
         *,
         escalate_return_home: bool = False,
+        escalate_action: str = "rtl",
         suppress_non_guided: bool = False,
         guided_custom_mode: int | None = None,
+        require_gps_3d_fix: bool = False,
+        escalate_on_gps_loss: bool = False,
+        min_battery_voltage_v: float | None = None,
     ) -> None:
         self.envelope = envelope or SafetyEnvelope()
         self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
         if not isinstance(escalate_return_home, bool):
             raise ValueError("escalate_return_home must be a bool")
+        if escalate_action not in ("rtl", "land"):
+            raise ValueError("escalate_action must be 'rtl' or 'land'")
         if not isinstance(suppress_non_guided, bool):
             raise ValueError("suppress_non_guided must be a bool")
         if guided_custom_mode is not None and (
@@ -416,13 +422,29 @@ class SafetySupervisor:
             raise ValueError("guided_custom_mode must be a non-negative integer")
         if suppress_non_guided and guided_custom_mode is None:
             raise ValueError("guided_custom_mode is required when suppress_non_guided=True")
+        if not isinstance(require_gps_3d_fix, bool):
+            raise ValueError("require_gps_3d_fix must be a bool")
+        if not isinstance(escalate_on_gps_loss, bool):
+            raise ValueError("escalate_on_gps_loss must be a bool")
+        if escalate_on_gps_loss and not require_gps_3d_fix:
+            raise ValueError("require_gps_3d_fix=True is required when escalate_on_gps_loss=True")
+        if min_battery_voltage_v is not None:
+            min_battery_voltage_v = _check_finite_positive(
+                min_battery_voltage_v, "min_battery_voltage_v"
+            )
         self.escalate_return_home = escalate_return_home
+        self.escalate_action = escalate_action
         self.suppress_non_guided = suppress_non_guided
         self.guided_custom_mode = guided_custom_mode
+        self.require_gps_3d_fix = require_gps_3d_fix
+        self.escalate_on_gps_loss = escalate_on_gps_loss
+        self.min_battery_voltage_v = min_battery_voltage_v
         self._kill_latched = False
         self._kill_cause: str | None = None
         self._rtl_requested = False
         self._rtl_command_sent = False
+        self._land_requested = False
+        self._land_command_sent = False
         self._last_step_s: float | None = None
 
     @property
@@ -433,12 +455,22 @@ class SafetySupervisor:
     def rtl_requested(self) -> bool:
         return self._rtl_requested
 
+    @property
+    def land_requested(self) -> bool:
+        return self._land_requested
+
     def reset_rtl(self, *, confirmed_disarmed: bool = False) -> None:
-        """Clear the latched mission-RTL escalation only after explicit disarm confirmation."""
+        """Clear latched mission RTL/LAND escalations only after explicit disarm confirmation."""
         if confirmed_disarmed is not True:
             raise ValueError("explicit confirmed_disarmed=True is required to reset mission RTL")
         self._rtl_requested = False
         self._rtl_command_sent = False
+        self._land_requested = False
+        self._land_command_sent = False
+
+    def reset_escalation(self, *, confirmed_disarmed: bool = False) -> None:
+        """Alias for `reset_rtl(confirmed_disarmed=True)` clearing RTL and LAND latches."""
+        self.reset_rtl(confirmed_disarmed=confirmed_disarmed)
 
     def reset_kill(
         self, *, manual_kill_active: bool = False, confirmed_disarmed: bool = False
@@ -475,6 +507,9 @@ class SafetySupervisor:
         request_return_home: bool = False,
         mode: Mode | None = None,
         autopilot_non_guided: bool = False,
+        gps_unhealthy: bool = False,
+        battery_low: bool = False,
+        battery_telemetry_stale: bool = False,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
 
@@ -484,9 +519,12 @@ class SafetySupervisor:
         `max_yaw_rate_dps`) are supplied, `forward` and `climb` are clamped proportionally
         so the next kinematic step stays within the geofence and altitude bounds.
         When opt-in `escalate_return_home=True` is configured, `request_return_home=True`
-        or `mode=Mode.RETURN_HOME_REQUESTED` latches mission RTL and zeroes commands.
-        When opt-in `suppress_non_guided=True` is configured, `autopilot_non_guided=True`
-        suppresses non-zero commands to zero. Manual kill always takes highest priority.
+        or `mode=Mode.RETURN_HOME_REQUESTED` latches mission escalation (RTL or LAND per
+        `escalate_action`) and zeroes commands. Opt-in `require_gps_3d_fix=True` (with
+        optional `escalate_on_gps_loss=True` latching LAND) and `min_battery_voltage_v`
+        fail closed to zero commands on unhealthy telemetry. When opt-in
+        `suppress_non_guided=True` is configured, `autopilot_non_guided=True` suppresses
+        non-zero commands to zero. Manual kill always takes highest priority.
         """
         if mode is not None and not isinstance(mode, Mode):
             raise ValueError("mode must be a Mode or None")
@@ -494,6 +532,12 @@ class SafetySupervisor:
             raise ValueError("request_return_home must be a bool")
         if not isinstance(autopilot_non_guided, bool):
             raise ValueError("autopilot_non_guided must be a bool")
+        if not isinstance(gps_unhealthy, bool):
+            raise ValueError("gps_unhealthy must be a bool")
+        if not isinstance(battery_low, bool):
+            raise ValueError("battery_low must be a bool")
+        if not isinstance(battery_telemetry_stale, bool):
+            raise ValueError("battery_telemetry_stale must be a bool")
         if manual_kill:
             self._latch_kill(kill_reason)
         if self._kill_latched:
@@ -508,15 +552,25 @@ class SafetySupervisor:
             request_return_home or mode is Mode.RETURN_HOME_REQUESTED
         ):
             self._rtl_requested = True
-        if self._rtl_requested:
-            rtl_reasons = ["mission_rtl_requested"]
+        if self.require_gps_3d_fix and self.escalate_on_gps_loss and gps_unhealthy:
+            self._land_requested = True
+        if self._rtl_requested or self._land_requested:
+            esc_reasons: list[str] = []
+            if self._rtl_requested:
+                esc_reasons.append(
+                    "mission_land_requested"
+                    if self.escalate_action == "land"
+                    else "mission_rtl_requested"
+                )
+            if self._land_requested:
+                esc_reasons.append("gps_loss_land_requested")
             if self.suppress_non_guided and autopilot_non_guided:
-                rtl_reasons.append("autopilot_non_guided")
+                esc_reasons.append("autopilot_non_guided")
             return SafeCommand(
                 command=Command(0.0, 0.0, 0.0),
                 clamped=True,
                 kill_latched=False,
-                reasons=tuple(rtl_reasons),
+                reasons=tuple(esc_reasons),
             )
 
         numeric_values = (
@@ -547,6 +601,24 @@ class SafetySupervisor:
         ):
             if val is not None and val <= 0.0:
                 raise ValueError(f"{name} must be finite and positive")
+
+        health_reasons: list[str] = []
+        if self.require_gps_3d_fix and gps_unhealthy:
+            health_reasons.append("gps_no_3d_fix")
+        if self.min_battery_voltage_v is not None:
+            if battery_telemetry_stale:
+                health_reasons.append("battery_telemetry_stale")
+            elif battery_low:
+                health_reasons.append("battery_low")
+        if health_reasons:
+            if self.suppress_non_guided and autopilot_non_guided:
+                health_reasons.append("autopilot_non_guided")
+            return SafeCommand(
+                command=Command(0.0, 0.0, 0.0),
+                clamped=True,
+                kill_latched=False,
+                reasons=tuple(health_reasons),
+            )
 
         if self.suppress_non_guided and autopilot_non_guided:
             if command.yaw != 0.0 or command.forward != 0.0 or command.climb != 0.0:
@@ -732,12 +804,19 @@ class SafetySupervisor:
         altitude clipping predict with the same m/s scale that `send()` transmits.
         Fakes without polling or limits keep the old lookahead behavior.
         When opt-in `escalate_return_home=True` is enabled, triggers
-        `adapter.request_return_to_launch()` once on `Mode.RETURN_HOME_REQUESTED`
-        / `request_return_home=True` unless a kill is latched (retrying on a
-        subsequent tick only if the local transmit failed with a transport error
-        or raised before sending). When opt-in `suppress_non_guided=True` is
-        enabled, fails closed by suppressing non-zero commands whenever the
-        adapter does not report a fresh autopilot `custom_mode == guided_custom_mode`.
+        `adapter.request_return_to_launch()` (or `adapter.request_land()` when
+        `escalate_action="land"`) once on `Mode.RETURN_HOME_REQUESTED` /
+        `request_return_home=True` unless a kill or GPS-loss LAND is latched
+        (retrying on a subsequent tick only if the local transmit failed with a
+        transport error or raised before sending). When opt-in
+        `require_gps_3d_fix=True` is enabled, fails closed to zero commands
+        whenever `gps_raw()` is missing, stale, or lacks a 3D fix, and with
+        `escalate_on_gps_loss=True` latches single-shot `adapter.request_land()`
+        (outranking mission RTL). When opt-in `min_battery_voltage_v` is set,
+        fails closed whenever `sys_status()` is missing, stale, invalid, or
+        below threshold. When opt-in `suppress_non_guided=True` is enabled,
+        fails closed by suppressing non-zero commands whenever the adapter does
+        not report a fresh autopilot `custom_mode == guided_custom_mode`.
         """
         poll = getattr(adapter, "poll", None)
         if callable(poll):
@@ -791,6 +870,49 @@ class SafetySupervisor:
                 if not ap_fresh or ap_state.custom_mode != self.guided_custom_mode:
                     autopilot_non_guided = True
 
+        gps_unhealthy = False
+        if self.require_gps_3d_fix:
+            gps_getter = getattr(adapter, "gps_raw", None)
+            gps = gps_getter() if callable(gps_getter) else None
+            if gps is None:
+                gps_unhealthy = True
+            else:
+                gps_fresh_getter = getattr(adapter, "gps_raw_fresh", None)
+                if callable(gps_fresh_getter):
+                    gps_fresh = (
+                        gps_fresh_getter(current) if current is not None else gps_fresh_getter()
+                    )
+                else:
+                    gps_fresh = True
+                if not gps_fresh or not bool(getattr(gps, "has_3d_fix", False)):
+                    gps_unhealthy = True
+
+        battery_low = False
+        battery_telemetry_stale = False
+        if self.min_battery_voltage_v is not None:
+            ss_getter = getattr(adapter, "sys_status", None)
+            ss = ss_getter() if callable(ss_getter) else None
+            if ss is None:
+                battery_telemetry_stale = True
+            else:
+                ss_fresh_getter = getattr(adapter, "sys_status_fresh", None)
+                if callable(ss_fresh_getter):
+                    ss_fresh = (
+                        ss_fresh_getter(current) if current is not None else ss_fresh_getter()
+                    )
+                else:
+                    ss_fresh = True
+                volts = getattr(ss, "voltage_battery_v", None)
+                if (
+                    not ss_fresh
+                    or volts is None
+                    or isinstance(volts, bool)
+                    or not math.isfinite(volts)
+                ):
+                    battery_telemetry_stale = True
+                elif volts < self.min_battery_voltage_v:
+                    battery_low = True
+
         safe = self.filter(
             command=command,
             pose=adapter.pose(),
@@ -804,17 +926,39 @@ class SafetySupervisor:
             request_return_home=request_return_home,
             mode=mode,
             autopilot_non_guided=autopilot_non_guided,
+            gps_unhealthy=gps_unhealthy,
+            battery_low=battery_low,
+            battery_telemetry_stale=battery_telemetry_stale,
         )
-        if (
+        if self._land_requested and not safe.kill_latched:
+            if not self._land_command_sent and not (
+                self.escalate_action == "land" and self._rtl_command_sent
+            ):
+                land_sender = getattr(adapter, "request_land", None)
+                if callable(land_sender):
+                    err_before = getattr(adapter, "transport_error_count", None)
+                    land_sender()
+                    err_after = getattr(adapter, "transport_error_count", None)
+                    if not (
+                        isinstance(err_before, int)
+                        and isinstance(err_after, int)
+                        and err_after > err_before
+                    ):
+                        self._land_command_sent = True
+        elif (
             self.escalate_return_home
             and self._rtl_requested
             and not self._rtl_command_sent
+            and not self._land_requested
             and not safe.kill_latched
         ):
-            rtl_sender = getattr(adapter, "request_return_to_launch", None)
-            if callable(rtl_sender):
+            sender_name = (
+                "request_land" if self.escalate_action == "land" else "request_return_to_launch"
+            )
+            esc_sender = getattr(adapter, sender_name, None)
+            if callable(esc_sender):
                 err_before = getattr(adapter, "transport_error_count", None)
-                rtl_sender()
+                esc_sender()
                 err_after = getattr(adapter, "transport_error_count", None)
                 if not (
                     isinstance(err_before, int)
@@ -822,6 +966,8 @@ class SafetySupervisor:
                     and err_after > err_before
                 ):
                     self._rtl_command_sent = True
+                    if self.escalate_action == "land":
+                        self._land_command_sent = True
         adapter.send(safe.command)
         return safe
 

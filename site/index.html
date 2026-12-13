@@ -84,7 +84,7 @@
           </li>
           <li>
             <span class="gate-num">3</span>
-            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across ten scenarios (bridge, circle/altitude/inclusion-polygon/exclusion-polygon fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, MAVLink 2 SHA-256-48 signing with multi-sensor BLE/ToF/camera-gate follow, and RTL landing/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
+            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across twelve scenarios (bridge, circle/altitude/inclusion-polygon/exclusion-polygon fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, MAVLink 2 SHA-256-48 signing with multi-sensor BLE/ToF/camera-gate follow, GNSS-loss EKF LAND with live <code>GLOBAL_POSITION_INT</code>/<code>EXTENDED_SYS_STATE</code> + places, signed RF drop/reorder/blackout with <code>BRAKE</code>-&gt;<code>GUIDED</code> fence recovery and two-tier battery <code>RTL</code>-&gt;<code>LAND</code>, and touchdown/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
             <span class="chip"><span class="dot" style="background: var(--warning)"></span>◐ Pinned ArduPilot SITL only</span>
           </li>
           <li>
@@ -182,9 +182,21 @@
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>
+                <td><code>gnss_land</code></td>
+                <td>15-message GNSS/global/landed telemetry, companion+places follow &amp; EKF LAND</td>
+                <td><code>request_message_interval(245)</code>, <code>GPS_RAW_INT</code> + <code>GLOBAL_POSITION_INT</code> -&gt; <code>drone_pose()</code> + <code>companion_estimate()</code> + <code>places</code>, <code>SIM_GPS_DISABLE 1</code> caught ~7.5 s early by <code>gps_no_3d_fix</code>, EKF failsafe <code>LAND</code>, <code>LOCAL_POSITION_NED</code> stale fail-closed while <code>GLOBAL_POSITION_INT</code>/<code>EXTENDED_SYS_STATE</code> track touchdown &amp; auto-disarm</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>link_recovery</code></td>
+                <td>Signed RF drop/reorder/blackout, <code>BRAKE</code>-&gt;<code>GUIDED</code> recovery &amp; 2-tier battery</td>
+                <td>Deterministic <code>LinkImpairmentTransport</code> (15% in/out drop, 5% reorder -&gt; signed replay rejection, 0.7 s non-stale fade), <code>FENCE_ACTION 4</code> (<code>BRAKE</code>) non-GUIDED suppression + signed <code>request_mode(4)</code> breach-clear recovery, 2-tier battery (<code>LOW</code>-&gt;<code>RTL</code> + software voltage gate, <code>CRT</code>-&gt;<code>LAND</code> -&gt; auto-disarm), 2.6 s transport blackout stale fail-closed &amp; latched recovery</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
                 <td><strong>Open gaps</strong></td>
                 <td>PX4, other ArduPilot versions, hardware &amp; flight</td>
-                <td>Hardware key provisioning, real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>
+                <td>Hardware key provisioning, real RF/GPS/IMU hardware, real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>
                 <td><span class="chip">○ Open / not started</span></td>
               </tr>
             </tbody>
