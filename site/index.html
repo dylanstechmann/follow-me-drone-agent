@@ -184,13 +184,13 @@
               <tr>
                 <td><code>gnss_land</code></td>
                 <td>15-message GNSS/global/landed telemetry, companion+places follow &amp; EKF LAND</td>
-                <td><code>request_message_interval(245)</code>, <code>GPS_RAW_INT</code> + <code>GLOBAL_POSITION_INT</code> -&gt; <code>drone_pose()</code> + <code>companion_estimate()</code> + <code>places</code>, <code>SIM_GPS_DISABLE 1</code> caught ~7.5 s early by <code>gps_no_3d_fix</code>, EKF failsafe <code>LAND</code>, <code>LOCAL_POSITION_NED</code> stale fail-closed while <code>GLOBAL_POSITION_INT</code>/<code>EXTENDED_SYS_STATE</code> track touchdown &amp; auto-disarm</td>
+                <td><code>request_message_interval(245)</code>, <code>GPS_RAW_INT</code> + <code>GLOBAL_POSITION_INT</code> -&gt; <code>drone_pose(require_gps_3d_fix=True)</code> + <code>companion_estimate()</code> + <code>places</code>, <code>SIM_GPS_DISABLE 1</code> caught ~7.5 s early by <code>gps_no_3d_fix</code>, EKF failsafe <code>LAND</code> + live non-GUIDED suppression, <code>LOCAL_POSITION_NED</code> stale fail-closed while <code>GLOBAL_POSITION_INT</code>/<code>EXTENDED_SYS_STATE</code> track touchdown &amp; auto-disarm</td>
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>
                 <td><code>link_recovery</code></td>
                 <td>Signed RF drop/reorder/blackout, <code>BRAKE</code>-&gt;<code>GUIDED</code> recovery &amp; 2-tier battery</td>
-                <td>Deterministic <code>LinkImpairmentTransport</code> (15% in/out drop, 5% reorder -&gt; signed replay rejection, 0.7 s non-stale fade), <code>FENCE_ACTION 4</code> (<code>BRAKE</code>) non-GUIDED suppression + signed <code>request_mode(4)</code> breach-clear recovery, 2-tier battery (<code>LOW</code>-&gt;<code>RTL</code> + software voltage gate, <code>CRT</code>-&gt;<code>LAND</code> -&gt; auto-disarm), 2.6 s transport blackout stale fail-closed &amp; latched recovery</td>
+                <td>Deterministic <code>LinkImpairmentTransport</code> (15% in/out drop, 5% reorder -&gt; signed replay rejection, 0.7 s non-stale fade), <code>FENCE_ACTION 4</code> (<code>BRAKE</code>) non-GUIDED suppression + signed <code>request_mode(4)</code> breach-clear recovery + live signed <code>request_land()</code> ACK/LAND check, 2-tier battery (<code>LOW</code>-&gt;<code>RTL</code> + software voltage gate, <code>CRT</code>-&gt;<code>LAND</code> -&gt; auto-disarm), 2.6 s transport blackout stale fail-closed &amp; latched recovery</td>
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>

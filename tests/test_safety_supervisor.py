@@ -856,6 +856,7 @@ def test_wave4_supervisor_escalate_action_land_and_retry():
     assert s1.command == Command(0.0, 0.0, 0.0)
     assert "mission_land_requested" in s1.reasons
     assert sup.rtl_requested is True
+    assert sup.land_requested is True
     assert ap.land_calls == 1 and ap.rtl_calls == 0
 
     s2 = sup.step_adapter(ap, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
@@ -973,14 +974,24 @@ def test_wave4_supervisor_battery_gate_and_manual_kill_priority():
     assert s_miss.clamped is True and s_miss.command == Command(0.0, 0.0, 0.0)
     assert s_miss.reasons == ("battery_telemetry_stale",)
 
-    # Invalid voltage (None / NaN) or stale sys_status fails closed with battery_telemetry_stale.
+    # Invalid voltage (None / NaN / bool / non-numeric string) or stale sys_status fails closed.
     ap.ss = _FakeSysStatus(None)
     assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
     ap.ss = _FakeSysStatus(float("nan"))
     assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+    ap.ss = _FakeSysStatus(True)  # type: ignore[arg-type]
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+    ap.ss = _FakeSysStatus("11.5")  # type: ignore[arg-type]
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
     ap.ss = _FakeSysStatus(12.2)
     ap.ss_fresh = False
     assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+
+    # Non-bool truthy has_3d_fix (e.g. "false") must fail closed on require_gps_3d_fix.
+    sup_gps_strict = SafetySupervisor(require_gps_3d_fix=True)
+    ap_bad_gps = TelemetryFakeAutopilot()
+    ap_bad_gps.gps = _FakeGps("false")  # type: ignore[arg-type]
+    assert sup_gps_strict.step_adapter(ap_bad_gps, Command(0.0, 0.5, 0.0)).reasons == ("gps_no_3d_fix",)
 
     # Below threshold fails closed with battery_low.
     ap.ss_fresh = True

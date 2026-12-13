@@ -457,7 +457,9 @@ class SafetySupervisor:
 
     @property
     def land_requested(self) -> bool:
-        return self._land_requested
+        return self._land_requested or (
+            self._rtl_requested and self.escalate_action == "land"
+        )
 
     def reset_rtl(self, *, confirmed_disarmed: bool = False) -> None:
         """Clear latched mission RTL/LAND escalations only after explicit disarm confirmation."""
@@ -884,7 +886,7 @@ class SafetySupervisor:
                     )
                 else:
                     gps_fresh = True
-                if not gps_fresh or not bool(getattr(gps, "has_3d_fix", False)):
+                if not gps_fresh or getattr(gps, "has_3d_fix", False) is not True:
                     gps_unhealthy = True
 
         battery_low = False
@@ -907,6 +909,7 @@ class SafetySupervisor:
                     not ss_fresh
                     or volts is None
                     or isinstance(volts, bool)
+                    or not isinstance(volts, (int, float))
                     or not math.isfinite(volts)
                 ):
                     battery_telemetry_stale = True
@@ -940,7 +943,9 @@ class SafetySupervisor:
                     land_sender()
                     err_after = getattr(adapter, "transport_error_count", None)
                     if not (
-                        isinstance(err_before, int)
+                        not isinstance(err_before, bool)
+                        and not isinstance(err_after, bool)
+                        and isinstance(err_before, int)
                         and isinstance(err_after, int)
                         and err_after > err_before
                     ):
@@ -961,7 +966,9 @@ class SafetySupervisor:
                 esc_sender()
                 err_after = getattr(adapter, "transport_error_count", None)
                 if not (
-                    isinstance(err_before, int)
+                    not isinstance(err_before, bool)
+                    and not isinstance(err_after, bool)
+                    and isinstance(err_before, int)
                     and isinstance(err_after, int)
                     and err_after > err_before
                 ):

@@ -838,8 +838,8 @@ class GpsRaw:
 
     @property
     def cog_deg(self) -> float | None:
-        """Course over ground in degrees [0, 360), or None when UINT16_MAX."""
-        return None if self.cog_raw == UINT16_UNKNOWN else (self.cog_raw / 100.0) % 360.0
+        """Course over ground in degrees [0, 360), or None when unknown/out-of-range."""
+        return None if self.cog_raw > 36000 else (self.cog_raw / 100.0) % 360.0
 
 
 @dataclass(frozen=True)
@@ -859,8 +859,8 @@ class GlobalPosition:
 
     @property
     def hdg_deg(self) -> float | None:
-        """Vehicle heading in degrees [0, 360), or None when UINT16_MAX."""
-        return None if self.hdg_raw == UINT16_UNKNOWN else (self.hdg_raw / 100.0) % 360.0
+        """Vehicle heading in degrees [0, 360), or None when unknown/out-of-range."""
+        return None if self.hdg_raw > 36000 else (self.hdg_raw / 100.0) % 360.0
 
 
 @dataclass(frozen=True)
@@ -1482,24 +1482,27 @@ class LinkImpairmentTransport:
     ) -> None:
         """Atomically update drop/reorder probabilities (all validated before mutation)."""
         in_drop = (
-            self._inbound_drop_rate
+            None
             if inbound_drop_rate is None
             else _check_probability(inbound_drop_rate, "inbound_drop_rate")
         )
         out_drop = (
-            self._outbound_drop_rate
+            None
             if outbound_drop_rate is None
             else _check_probability(outbound_drop_rate, "outbound_drop_rate")
         )
         reorder = (
-            self._inbound_reorder_rate
+            None
             if inbound_reorder_rate is None
             else _check_probability(inbound_reorder_rate, "inbound_reorder_rate")
         )
         with self._lock:
-            self._inbound_drop_rate = in_drop
-            self._outbound_drop_rate = out_drop
-            self._inbound_reorder_rate = reorder
+            if in_drop is not None:
+                self._inbound_drop_rate = in_drop
+            if out_drop is not None:
+                self._outbound_drop_rate = out_drop
+            if reorder is not None:
+                self._inbound_reorder_rate = reorder
 
     def start_blackout(self, duration_s: float, *, drop_outbound: bool = True) -> float:
         """Drop all inbound (and optionally outbound) traffic for `duration_s` seconds."""
@@ -1507,6 +1510,8 @@ class LinkImpairmentTransport:
         if not isinstance(drop_outbound, bool):
             raise ValueError("drop_outbound must be a bool")
         with self._lock:
+            if self._closed:
+                raise MavlinkError("transport is closed")
             raw_now = self._clock()
             if (
                 isinstance(raw_now, bool)
@@ -1516,6 +1521,8 @@ class LinkImpairmentTransport:
                 raise MavlinkError("now must be finite")
             now = float(raw_now)
             until = now + dur
+            if not math.isfinite(until):
+                raise ValueError("duration_s overflows clock timestamp")
             self._blackout_until_s = until
             self._blackout_drop_outbound = drop_outbound
             if self._delayed:
@@ -1533,12 +1540,7 @@ class LinkImpairmentTransport:
             raise MavlinkError("now must be finite")
         current = float(raw)
         with self._lock:
-            if self._blackout_until_s is None:
-                return False
-            if current >= self._blackout_until_s:
-                self._blackout_until_s = None
-                return False
-            return True
+            return self._blackout_until_s is not None and current < self._blackout_until_s
 
     def _poll_inner(self, max_datagrams: int) -> list[bytes]:
         poll_fn = self._transport.poll
@@ -1562,7 +1564,7 @@ class LinkImpairmentTransport:
         with self._lock:
             if self._closed:
                 raise MavlinkError("transport is closed")
-            if getattr(self._transport, "link_state", None) == "no_peer":
+            if getattr(self._transport, "link_state", None) in ("no_peer", "closed"):
                 self._transport.send(datagram)
                 return
             self.outbound_seen += 1
@@ -1729,6 +1731,7 @@ class MavlinkAdapter:
         self._last_position_s: float | None = None
         self._last_altitude_s: float | None = None
         self._last_attitude_s: float | None = None
+        self._attitude_yaw_deg: float | None = None
         self._autopilot_state: AutopilotState | None = None
         self._last_command_ack: CommandAck | None = None
         self._command_acks: dict[int, CommandAck] = {}
@@ -1990,11 +1993,13 @@ class MavlinkAdapter:
             yaw = frame.fields["yaw"]
             if not math.isfinite(yaw):
                 return
+            yaw_deg = _normalize_heading_deg(yaw)
             self._last_pose = Pose(
                 east=self._last_pose.east,
                 north=self._last_pose.north,
-                heading_deg=_normalize_heading_deg(yaw),
+                heading_deg=yaw_deg,
             )
+            self._attitude_yaw_deg = yaw_deg
             self._last_attitude_s = now
         elif frame.msgid == MSG_LOCAL_POSITION_NED:
             x = frame.fields["x"]
@@ -2260,21 +2265,33 @@ class MavlinkAdapter:
             and current - self._global_position.updated_s <= self.stale_after_s
         )
 
-    def drone_pose(self, now: float | None = None) -> DronePose | None:
+    def drone_pose(
+        self, now: float | None = None, *, require_gps_3d_fix: bool = False
+    ) -> DronePose | None:
         """Build a `companion.DronePose` from fresh GLOBAL_POSITION_INT + nose heading, or None.
 
         Prefers fresh `ATTITUDE` nose yaw when available, falls back to
         `GLOBAL_POSITION_INT.hdg_deg` when valid, and finally `pose().heading_deg`.
-        Fails closed to None when `GLOBAL_POSITION_INT` is absent, stale, or out of range.
+        Fails closed to None when `GLOBAL_POSITION_INT` is absent, stale, or out of range,
+        or (when opt-in `require_gps_3d_fix=True`) when fresh `GPS_RAW_INT` does not report
+        a 3D fix (`fix_type >= 3`).
         """
+        if not isinstance(require_gps_3d_fix, bool):
+            raise ValueError("require_gps_3d_fix must be a bool")
         current = self._now(now)
         gp = self._global_position
         if gp is None or not self.global_position_fresh(current):
             return None
+        if require_gps_3d_fix and (
+            not self.gps_raw_fresh(current)
+            or self._gps_raw is None
+            or not self._gps_raw.has_3d_fix
+        ):
+            return None
         if not (-90.0 <= gp.lat_deg <= 90.0 and -180.0 <= gp.lon_deg <= 180.0):
             return None
-        if self.attitude_fresh(current):
-            heading_deg = self._last_pose.heading_deg
+        if self.attitude_fresh(current) and self._attitude_yaw_deg is not None:
+            heading_deg = self._attitude_yaw_deg
         elif gp.hdg_deg is not None:
             heading_deg = gp.hdg_deg
         else:
