@@ -94,16 +94,345 @@ def test_module_is_marked_synthetic_pre_sitl_and_not_flight_ready():
 
 
 def test_reference_crc_extra_table_and_independent_crc_agree():
-    assert bridge.CRC_EXTRA == {0: 50, 32: 185, 65: 118, 84: 143, 141: 47}
+    assert bridge.CRC_EXTRA == {0: 50, 30: 39, 32: 185, 65: 118, 84: 143, 141: 47}
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
+        30: "ATTITUDE",
         32: "LOCAL_POSITION_NED",
         65: "RC_CHANNELS",
         84: "SET_POSITION_TARGET_LOCAL_NED",
         141: "ALTITUDE",
     }
-    for body, extra in ((b"", 50), (bytes(range(64)), 185), (b"heartbeat", 47)):
+    assert bridge.MESSAGE_LENGTHS == {0: 9, 30: 28, 32: 28, 65: 42, 84: 53, 141: 32}
+    for body, extra in ((b"", 50), (b"attitude", 39), (bytes(range(64)), 185), (b"heartbeat", 47)):
         assert bridge.mavlink_crc(body, extra) == reference_crc(body, extra)
+
+
+def test_attitude_golden_frame_round_trip_and_truncation():
+    encoded = bridge.encode_attitude(
+        seq=7,
+        time_boot_ms=1234,
+        roll=0.1,
+        pitch=-0.2,
+        yaw=math.pi / 2,
+        rollspeed=0.01,
+        pitchspeed=-0.02,
+        yawspeed=0.03,
+    )
+    assert encoded.hex() == (
+        "fd1c00000701011e0000d2040000cdcccc3dcdcc4cbedb0fc93f0ad7233c0ad7a3bc8fc2f53cfa52"
+    )
+    decoded = bridge.decode_frame(encoded)
+    assert decoded.msgid == bridge.MSG_ATTITUDE
+    assert decoded.seq == 7 and decoded.sysid == 1 and decoded.compid == 1
+    assert decoded.fields["time_boot_ms"] == 1234
+    assert decoded.fields["roll"] == pytest.approx(0.1)
+    assert decoded.fields["pitch"] == pytest.approx(-0.2)
+    assert decoded.fields["yaw"] == pytest.approx(math.pi / 2)
+    assert decoded.fields["rollspeed"] == pytest.approx(0.01)
+    assert decoded.fields["pitchspeed"] == pytest.approx(-0.02)
+    assert decoded.fields["yawspeed"] == pytest.approx(0.03)
+
+    zero_frame = bridge.encode_attitude(seq=8, time_boot_ms=0)
+    assert zero_frame[1] == 1
+    zero_decoded = bridge.decode_frame(zero_frame)
+    assert all(value == 0.0 for value in zero_decoded.fields.values())
+
+    oversized = frame_with(bridge.MSG_ATTITUDE, b"\x00" * 29, crc_extra=39)
+    with pytest.raises(bridge.FrameError, match="exceeds expected"):
+        bridge.decode_frame(oversized)
+
+
+def test_attitude_yaw_updates_heading_and_overrides_cog_until_stale():
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, heartbeat_interval_s=None, stale_after_s=2.0)
+    assert adapter.attitude_fresh(now=100.0) is False
+
+    # Position establishes coordinates; ATTITUDE sets true nose yaw across cardinal angles.
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=0, time_boot_ms=0, x=3.0, y=4.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+        )
+    )
+    assert adapter.poll(now=100.0) == 1
+    seq = 1
+    for yaw_rad, expected_deg in (
+        (0.0, 0.0),
+        (math.pi / 2, 90.0),
+        (math.pi, 180.0),
+        (-math.pi, 180.0),
+        (-math.pi / 2, 270.0),
+        (-1e-18, 0.0),
+    ):
+        transport.inbox.append(bridge.encode_attitude(seq=seq, time_boot_ms=seq * 100, yaw=yaw_rad))
+        seq += 1
+        assert adapter.poll(now=100.1) == 1
+        assert 0.0 <= adapter.pose().heading_deg < 360.0
+        assert adapter.pose().heading_deg == pytest.approx(expected_deg)
+        assert adapter.pose().east == pytest.approx(4.0)
+        assert adapter.pose().north == pytest.approx(3.0)
+        assert adapter.attitude_fresh(now=100.1) is True
+
+    # While ATTITUDE is fresh, backing south (COG 180 deg) must NOT overwrite true nose yaw (0 deg).
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=seq, time_boot_ms=1000, x=2.0, y=4.0, z=-5.0, vx=-2.0, vy=0.0, vz=0.0
+        )
+    )
+    seq += 1
+    assert adapter.poll(now=101.0) == 1
+    assert adapter.pose().heading_deg == pytest.approx(0.0)
+    assert adapter.pose().north == pytest.approx(2.0)
+
+    # Once ATTITUDE is stale (> stale_after_s), LOCAL_POSITION_NED falls back seamlessly to COG.
+    assert adapter.attitude_fresh(now=102.2) is False
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=seq, time_boot_ms=2200, x=2.0, y=6.0, z=-5.0, vx=0.0, vy=2.0, vz=0.0
+        )
+    )
+    seq += 1
+    assert adapter.poll(now=102.2) == 1
+    assert adapter.pose().heading_deg == pytest.approx(90.0)
+
+    # Slow velocity with stale ATTITUDE preserves the last heading.
+    transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=seq, time_boot_ms=2300, x=2.0, y=6.1, z=-5.0, vx=0.1, vy=0.1, vz=0.0
+        )
+    )
+    assert adapter.poll(now=102.3) == 1
+    assert adapter.pose().heading_deg == pytest.approx(90.0)
+
+
+def test_attitude_non_finite_yaw_keeps_previous_heading_and_does_not_refresh_freshness():
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None, stale_after_s=2.0)
+    transport.inbox.append(bridge.encode_attitude(seq=0, time_boot_ms=0, yaw=math.pi / 2))
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.pose().heading_deg == pytest.approx(90.0)
+    assert adapter._last_attitude_s == 100.0
+
+    for seq, bad_yaw in ((1, float("nan")), (2, float("inf"))):
+        payload = struct.pack("<I6f", seq * 100, 0.0, 0.0, bad_yaw, 0.0, 0.0, 0.0)
+        transport.inbox.append(frame_with(bridge.MSG_ATTITUDE, payload, seq=seq, crc_extra=39))
+    assert adapter.poll(now=101.5) == 2
+    assert adapter.pose().heading_deg == pytest.approx(90.0)
+    assert adapter._last_attitude_s == 100.0
+    assert adapter.attitude_fresh(now=102.1) is False
+
+
+def test_autopilot_heartbeat_state_is_readonly_filtered_and_does_not_alter_kill():
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=clock, accept_system_id=1, heartbeat_interval_s=None
+    )
+    assert adapter.autopilot_state() is None
+    assert adapter.autopilot_state_fresh(now=100.0) is False
+
+    # Accepted autopilot component (1, 1) populates read-only AutopilotState.
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(
+                seq=0, custom_mode=4, type=2, autopilot=3, base_mode=0x81, system_status=4, sysid=1, compid=1
+            ),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=0, x=0.0, y=0.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=3.0),
+        ]
+    )
+    assert adapter.poll(now=100.0) == 3
+    state = adapter.autopilot_state()
+    assert state == bridge.AutopilotState(
+        armed=True, custom_mode=4, system_status=4, base_mode=0x81, updated_s=100.0
+    )
+    assert adapter.autopilot_state_fresh(now=102.0) is True
+    assert adapter.autopilot_state_fresh(now=102.001) is False
+    with pytest.raises(AttributeError):
+        state.armed = False  # type: ignore[misc]
+
+    # Non-autopilot component (1, 190) and GCS/invalid heartbeats do not overwrite autopilot state.
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(
+                seq=0, custom_mode=0, type=2, autopilot=0, base_mode=0, system_status=4, sysid=1, compid=190
+            ),
+            bridge.encode_heartbeat(
+                seq=3,
+                custom_mode=99,
+                type=bridge.MAV_TYPE_GCS,
+                autopilot=bridge.MAV_AUTOPILOT_INVALID,
+                base_mode=0,
+                system_status=3,
+                sysid=1,
+                compid=1,
+            ),
+        ]
+    )
+    assert adapter.poll(now=100.5) == 2
+    assert adapter.autopilot_state() == state
+
+    # Autopilot entering RTL + MAV_STATE_CRITICAL updates read-only telemetry without killing/clamping.
+    transport.inbox.append(
+        bridge.encode_heartbeat(
+            seq=4, custom_mode=6, type=2, autopilot=3, base_mode=0x81, system_status=5, sysid=1, compid=1
+        )
+    )
+    assert adapter.poll(now=101.0) == 1
+    rtl_state = adapter.autopilot_state()
+    assert rtl_state == bridge.AutopilotState(
+        armed=True, custom_mode=6, system_status=5, base_mode=0x81, updated_s=101.0
+    )
+    assert adapter.manual_kill_active(now=101.0) is False
+    assert adapter.kill_reason(now=101.0) is None
+    supervisor = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0))
+    clock.t = 101.0
+    safe = supervisor.step_adapter(adapter, Command(0.0, 0.5, 0.0), now=101.0)
+    assert safe.kill_latched is False
+    assert safe.clamped is False
+    assert safe.command.forward == pytest.approx(0.5)
+
+    # Disarmed standby update clears armed bit cleanly.
+    transport.inbox.append(
+        bridge.encode_heartbeat(
+            seq=5, custom_mode=6, type=2, autopilot=3, base_mode=0x01, system_status=3, sysid=1, compid=1
+        )
+    )
+    assert adapter.poll(now=101.5) == 1
+    assert adapter.autopilot_state() == bridge.AutopilotState(
+        armed=False, custom_mode=6, system_status=3, base_mode=0x01, updated_s=101.5
+    )
+
+    # Explicit accept_system_id / accept_component_id matches custom component IDs.
+    custom = bridge.MavlinkAdapter(
+        FakeTransport(),
+        clock=Clock(),
+        accept_system_id=7,
+        accept_component_id=42,
+        heartbeat_interval_s=None,
+    )
+    custom._transport.inbox.append(
+        bridge.encode_heartbeat(
+            seq=0, custom_mode=4, type=2, autopilot=3, base_mode=0x80, system_status=4, sysid=7, compid=42
+        )
+    )
+    assert custom.poll(now=100.0) == 1
+    assert custom.autopilot_state() == bridge.AutopilotState(
+        armed=True, custom_mode=4, system_status=4, base_mode=0x80, updated_s=100.0
+    )
+
+
+def test_poll_forwards_max_datagrams_to_transport_and_keeps_zero_arg_compat():
+    # Transport accepting positional max_datagrams keeps unread frames queued.
+    inner = WrapperTransport()
+    adapter = bridge.MavlinkAdapter(inner, clock=Clock(), heartbeat_interval_s=None)
+    inner.inbox.extend(
+        [
+            bridge.encode_local_position_ned(
+                seq=0, time_boot_ms=0, x=1.0, y=0.0, z=-2.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=100, x=2.0, y=0.0, z=-2.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_local_position_ned(
+                seq=2, time_boot_ms=200, x=3.0, y=0.0, z=-2.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ]
+    )
+    assert adapter.poll(now=100.0, max_datagrams=1) == 1
+    assert adapter.pose().north == pytest.approx(1.0)
+    assert len(inner.inbox) == 2
+    assert adapter.poll(now=100.1, max_datagrams=1) == 1
+    assert adapter.pose().north == pytest.approx(2.0)
+    assert len(inner.inbox) == 1
+    assert adapter.poll(now=100.2, max_datagrams=2) == 1
+    assert adapter.pose().north == pytest.approx(3.0)
+    assert len(inner.inbox) == 0
+
+    # AltitudeRefreshTransport forwards max_datagrams cleanly through MavlinkAdapter.
+    wrapped_inner = WrapperTransport()
+    wrapped = bridge.AltitudeRefreshTransport(wrapped_inner, clock=Clock(50.0))
+    wrapped_adapter = bridge.MavlinkAdapter(wrapped, clock=Clock(50.0), heartbeat_interval_s=None)
+    wrapped_inner.inbox.extend(
+        [
+            bridge.encode_local_position_ned(
+                seq=0, time_boot_ms=0, x=5.0, y=0.0, z=-4.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=100, x=6.0, y=0.0, z=-4.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ]
+    )
+    assert wrapped_adapter.poll(now=50.0, max_datagrams=1) == 1
+    assert wrapped_adapter.pose().north == pytest.approx(5.0)
+    assert wrapped.synthetic_altitudes == 0
+    assert len(wrapped_inner.inbox) == 1
+
+    # Keyword-only max_datagrams transport is also forwarded.
+    class KwOnlyTransport:
+        def __init__(self) -> None:
+            self.seen: list[int] = []
+            self.inbox: list[bytes] = [bridge.encode_heartbeat(seq=0), bridge.encode_heartbeat(seq=1)]
+
+        def send(self, datagram: bytes) -> None:
+            pass
+
+        def poll(self, *, max_datagrams: int = 64) -> list[bytes]:
+            self.seen.append(max_datagrams)
+            out, self.inbox = self.inbox[:max_datagrams], self.inbox[max_datagrams:]
+            return out
+
+    kw_transport = KwOnlyTransport()
+    kw_adapter = bridge.MavlinkAdapter(kw_transport, clock=Clock(), heartbeat_interval_s=None)
+    assert kw_adapter.poll(now=100.0, max_datagrams=1) == 1
+    assert kw_transport.seen == [1]
+    assert len(kw_transport.inbox) == 1
+
+    # Internal TypeError inside a transport's poll() must not be swallowed.
+    class BrokenTransport:
+        def send(self, datagram: bytes) -> None:
+            pass
+
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            raise TypeError("internal bug")
+
+    broken = bridge.MavlinkAdapter(BrokenTransport(), clock=Clock(), heartbeat_interval_s=None)
+    with pytest.raises(TypeError, match="internal bug"):
+        broken.poll(now=100.0, max_datagrams=1)
+
+    # Real loopback UdpTransport preserves remaining datagrams across poll(max_datagrams=1).
+    with bridge.UdpTransport() as udp:
+        udp_adapter = bridge.MavlinkAdapter(udp, clock=time.monotonic, heartbeat_interval_s=None)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.bind(("127.0.0.1", 0))
+            sender.sendto(
+                bridge.encode_local_position_ned(
+                    seq=0, time_boot_ms=0, x=11.0, y=0.0, z=-2.0, vx=0.0, vy=0.0, vz=0.0
+                ),
+                udp.local_address,
+            )
+            sender.sendto(
+                bridge.encode_local_position_ned(
+                    seq=1, time_boot_ms=100, x=22.0, y=0.0, z=-2.0, vx=0.0, vy=0.0, vz=0.0
+                ),
+                udp.local_address,
+            )
+            deadline = time.monotonic() + 5.0
+            while udp_adapter.frames_decoded < 1 and time.monotonic() < deadline:
+                udp_adapter.poll(max_datagrams=1)
+                if udp_adapter.frames_decoded < 1:
+                    time.sleep(0.01)
+            assert udp_adapter.frames_decoded == 1
+            assert udp_adapter.pose().north == pytest.approx(11.0)
+            while udp_adapter.frames_decoded < 2 and time.monotonic() < deadline:
+                udp_adapter.poll(max_datagrams=1)
+                if udp_adapter.frames_decoded < 2:
+                    time.sleep(0.01)
+            assert udp_adapter.frames_decoded == 2
+            assert udp_adapter.pose().north == pytest.approx(22.0)
 
 
 def test_golden_set_position_target_frame_is_byte_exact_and_round_trips():
@@ -1272,6 +1601,28 @@ def test_altitude_refresh_counts_decode_failures_and_delegates() -> None:
         transport.send(good)
 
 
+def test_altitude_refresh_records_recent_frames_for_all_known_messages() -> None:
+    inner = WrapperTransport()
+    transport = bridge.AltitudeRefreshTransport(inner, clock=Clock(50.0))
+    hb = bridge.encode_heartbeat(seq=10)
+    att = bridge.encode_attitude(seq=11, time_boot_ms=100, yaw=0.5)
+    pos = bridge.encode_local_position_ned(
+        seq=12, time_boot_ms=200, x=1.0, y=2.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0
+    )
+    rc = bridge.encode_rc_channels(seq=13, time_boot_ms=300, channels=[1500] * 18)
+    inner.inbox.extend([hb, att, pos, rc])
+    frames = transport.poll()
+    assert len(frames) == 5  # 4 inbound + 1 synthetic ALTITUDE
+    assert [(s, c, q) for s, c, q, _ in transport.recent_frames] == [
+        (1, 1, 10),
+        (1, 1, 11),
+        (1, 1, 12),
+        (1, 1, 13),
+    ]
+    assert [(s, c, q) for s, c, q, _ in transport.recent_positions] == [(1, 1, 12)]
+    assert transport.inbound_msg_counts[bridge.MSG_ATTITUDE] == 1
+
+
 def load_harness():
     try:
         import pymavlink  # noqa: F401
@@ -1907,3 +2258,265 @@ def test_harness_failsafe_tick_records_supervisor_reactions() -> None:
     assert obs.supervisor_tick_count == 1
     assert obs.supervisor_clamped is True
     assert obs.supervisor_kill is True
+
+
+def test_harness_select_injection_frames_handles_attitude_last_seq_race() -> None:
+    harness = load_harness()
+    pos_old = bridge.encode_local_position_ned(
+        seq=5, time_boot_ms=0, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+    )
+    pos_new = bridge.encode_local_position_ned(
+        seq=10, time_boot_ms=100, x=1.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+    )
+    att_last = bridge.encode_attitude(seq=11, time_boot_ms=150, yaw=0.25)
+    synth_alt = bridge.encode_altitude(seq=11, time_usec=150000, altitude_relative=5.0, compid=190)
+    recent_frames = [
+        (1, 1, 5, pos_old),
+        (1, 1, 10, pos_new),
+        (1, 1, 11, att_last),
+        (1, 190, 11, synth_alt),
+    ]
+    # Even though last_seq=11 is an ATTITUDE frame (absent from recent_positions),
+    # select_injection_frames finds the exact (1, 1) duplicate and an older (1, 1) frame.
+    dup, old, captured = harness.select_injection_frames(recent_frames, 11)
+    assert dup == att_last
+    assert old == pos_new
+    assert len(captured) == 3
+
+    # Wrapping across 255 -> 0 also selects an older frame (delta > 128).
+    wrap_old = bridge.encode_heartbeat(seq=250)
+    wrap_last = bridge.encode_attitude(seq=2, time_boot_ms=200, yaw=0.0)
+    dup2, old2, _ = harness.select_injection_frames(
+        [(1, 1, 250, wrap_old), (1, 1, 2, wrap_last)], 2
+    )
+    assert dup2 == wrap_last
+    assert old2 == wrap_old
+
+
+def test_harness_scenario_parser_accepts_combined_scenario() -> None:
+    harness = load_harness()
+    assert harness.parse_args(["--scenario", "combined"]).scenario == "combined"
+    args = harness.parse_args(["--report", "/tmp/combined.json", "--scenario", "combined"])
+    report = harness.new_report(args)
+    assert report.scenario == "combined"
+    assert report.report_path == Path("/tmp/combined.json")
+
+
+def test_harness_combined_params_enable_all_safety_layers_without_duplicates() -> None:
+    harness = load_harness()
+    lines = harness.param_lines("combined")
+    names = [line.split()[0] for line in lines]
+    assert len(names) == len(set(names)), "duplicate parameter in combined scenario"
+    for removed in ("ARMING_CHECK 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0", "FENCE_ENABLE 0"):
+        assert removed not in lines
+    for required in (
+        "ARMING_CHECK 1",
+        "FENCE_ENABLE 1",
+        "FENCE_TYPE 3",
+        "FENCE_ACTION 1",
+        "FENCE_RADIUS 30",
+        "FENCE_ALT_MAX 30",
+        "RTL_ALT 500",
+        "RTL_ALT_FINAL 0",
+        "RTL_LOIT_TIME 0",
+        "FS_THR_ENABLE 1",
+        "FS_THR_VALUE 975",
+        "RC_FS_TIMEOUT 1",
+        "FS_GCS_ENABLE 1",
+        "FS_GCS_TIMEOUT 2",
+        "SYSID_MYGCS 255",
+        "BATT_FS_LOW_ACT 2",
+        "BATT_LOW_TIMER 1",
+        "BATT_LOW_VOLT 10.5",
+        "BATT_ARM_VOLT 11.2",
+    ):
+        assert required in lines
+
+
+def test_harness_combined_param_readback_mismatches_fail_closed() -> None:
+    harness = load_harness()
+    expected = harness.combined_expected()
+    assert harness.combined_param_mismatches(dict(expected)) == []
+    assert expected["FENCE_TYPE"] == 3.0
+    assert expected["BATT_FS_LOW_ACT"] == 2.0
+    assert expected["BATT_LOW_TIMER"] == 1.0
+    for name in (
+        "ARMING_CHECK",
+        "FENCE_TYPE",
+        "FS_THR_ENABLE",
+        "FS_GCS_ENABLE",
+        "BATT_FS_LOW_ACT",
+        "BATT_LOW_VOLT",
+        "BATT_ARM_VOLT",
+        "RTL_ALT_FINAL",
+    ):
+        broken = dict(expected)
+        broken[name] = None
+        mismatches = harness.combined_param_mismatches(broken)
+        assert any(item.startswith(f"{name}=") for item in mismatches)
+
+
+def test_harness_combined_text_angle_and_message_ingestion_helpers() -> None:
+    harness = load_harness()
+    assert harness.angular_diff_deg(355.0, 353.0) == pytest.approx(2.0)
+    assert harness.angular_diff_deg(1.0, 353.0) == pytest.approx(8.0)
+    assert harness.angular_diff_deg(0.0, 353.0) == pytest.approx(7.0)
+    assert harness.is_battery_prearm_text("PreArm: Battery 1 below minimum arming voltage")
+    assert not harness.is_battery_prearm_text("PreArm: Radio failsafe on")
+    assert harness.is_battery_failsafe_text("Battery Failsafe")
+    assert not harness.is_battery_failsafe_text("Radio Failsafe")
+    assert harness.is_disarming_text("Disarming motors")
+    assert not harness.is_disarming_text("Arming motors")
+
+    obs = harness.CombinedSafetyObservation()
+    # Non-autopilot component 190 messages are ignored.
+    harness._ingest_combined_messages(
+        obs,
+        [
+            statustext_message("Battery Failsafe", compid=190),
+            heartbeat_message(harness, compid=190, armed=False, status=5, mode=6),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+        t0=time.monotonic() - 1.0,
+    )
+    assert obs.battery_failsafe_statustext is False
+    assert obs.rtl_mode_gcs is False
+    assert obs.gcs_disarmed is False
+
+    # Component-1 RTL, critical, battery failsafe, disarm text, and disarmed heartbeat update obs.
+    fence_breach = types.SimpleNamespace(
+        get_type=lambda: "FENCE_STATUS", breach_status=1, breach_count=1, breach_type=3, breach_time=500
+    )
+    harness._ingest_combined_messages(
+        obs,
+        [
+            statustext_message("Battery Failsafe", compid=1),
+            heartbeat_message(harness, compid=1, armed=True, status=5, mode=6),
+            statustext_message("SIM Hit ground at 0.50 m/s", compid=1),
+            statustext_message("Disarming motors", compid=1),
+            heartbeat_message(harness, compid=1, armed=False, status=5, mode=6),
+            fence_breach,
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+        t0=time.monotonic() - 2.0,
+    )
+    assert obs.battery_failsafe_statustext is True
+    assert obs.status_critical_seen is True
+    assert obs.rtl_mode_gcs is True
+    assert obs.rtl_mode_stays_rtl is True
+    assert obs.disarm_statustext is True
+    assert obs.sim_hit_ground_seen is True
+    assert obs.gcs_disarmed is True
+    assert obs.no_fence_breach is False
+    assert obs.rtl_response_s is not None and obs.disarm_time_s is not None
+
+
+def passing_combined_observation(harness):
+    return harness.CombinedSafetyObservation(
+        attitude_received=True,
+        attitude_heading_deg=352.8,
+        initial_autopilot_guided_disarmed=True,
+        negative_arm_result=4,
+        negative_armed=False,
+        negative_statustexts=["PreArm: Battery 1 below minimum arming voltage"],
+        valid_arm_result=0,
+        valid_armed=True,
+        follow_autopilot_guided_armed=True,
+        follow_council_positive=True,
+        follow_frame_sent=True,
+        follow_motion_m=2.1,
+        follow_attitude_fresh=True,
+        follow_no_clamp_or_kill=True,
+        statustexts=["Battery Failsafe", "Disarming motors"],
+        battery_failsafe_statustext=True,
+        status_critical_seen=True,
+        rtl_mode_gcs=True,
+        rtl_mode_stays_rtl=True,
+        rtl_mode_adapter=True,
+        rtl_response_s=1.3,
+        no_fence_breach=True,
+        altitude_before_rtl_m=4.96,
+        min_altitude_m=0.0,
+        final_altitude_m=0.0,
+        final_home_distance_m=0.02,
+        disarm_statustext=True,
+        gcs_disarmed=True,
+        adapter_disarmed=True,
+        disarm_time_s=20.1,
+        supervisor_clamped=False,
+        supervisor_kill=False,
+        supervisor_tick_count=60,
+        adapter_kill_reason=None,
+        adapter_fresh=True,
+    )
+
+
+def test_harness_combined_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "combined"
+    report.report_path = tmp_path / "combined-report.json"
+    assert harness.evaluate_combined_observation(report, passing_combined_observation(harness)) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True
+    assert payload["scenario"] == "combined"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("attitude_received", False, "combined_attitude_received"),
+        ("attitude_heading_deg", 0.0, "combined_attitude_heading_aligned"),
+        ("attitude_heading_deg", 90.0, "combined_attitude_heading_aligned"),
+        ("attitude_heading_deg", None, "combined_attitude_heading_aligned"),
+        ("initial_autopilot_guided_disarmed", False, "combined_initial_autopilot_guided_disarmed"),
+        ("negative_arm_result", 0, "combined_negative_arm_rejected"),
+        ("negative_arm_result", None, "combined_negative_arm_rejected"),
+        ("negative_armed", True, "combined_negative_arm_not_armed"),
+        ("negative_statustexts", [], "combined_negative_arm_prearm_text"),
+        ("valid_arm_result", 4, "combined_valid_arm_accepted"),
+        ("valid_armed", False, "combined_valid_arm_accepted"),
+        ("follow_autopilot_guided_armed", False, "combined_follow_autopilot_guided_armed"),
+        ("follow_council_positive", False, "combined_follow_council_positive"),
+        ("follow_frame_sent", False, "combined_follow_frame_sent"),
+        ("follow_motion_m", 1.99, "combined_follow_motion_2m"),
+        ("follow_attitude_fresh", False, "combined_follow_attitude_fresh"),
+        ("follow_no_clamp_or_kill", False, "combined_follow_no_clamp_or_kill"),
+        ("battery_failsafe_statustext", False, "combined_battery_failsafe_statustext"),
+        ("status_critical_seen", False, "combined_status_critical_seen"),
+        ("rtl_mode_gcs", False, "combined_rtl_mode_gcs"),
+        ("rtl_mode_stays_rtl", False, "combined_rtl_mode_stays_rtl"),
+        ("rtl_mode_adapter", False, "combined_rtl_mode_adapter"),
+        ("rtl_response_s", None, "combined_rtl_response_time"),
+        ("rtl_response_s", 6.01, "combined_rtl_response_time"),
+        ("no_fence_breach", False, "combined_no_fence_breach"),
+        ("altitude_before_rtl_m", 3.9, "combined_altitude_before_rtl_4m"),
+        ("min_altitude_m", 0.5, "combined_rtl_descended_to_touchdown"),
+        ("final_altitude_m", 0.5, "combined_rtl_descended_to_touchdown"),
+        ("final_home_distance_m", 1.6, "combined_rtl_returned_home"),
+        ("final_home_distance_m", None, "combined_rtl_returned_home"),
+        ("disarm_statustext", False, "combined_disarm_statustext"),
+        ("gcs_disarmed", False, "combined_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "combined_adapter_auto_disarmed"),
+        ("disarm_time_s", None, "combined_auto_disarm_time"),
+        ("disarm_time_s", 45.1, "combined_auto_disarm_time"),
+        ("supervisor_clamped", True, "combined_supervisor_no_clamp"),
+        ("supervisor_kill", True, "combined_supervisor_no_kill"),
+        ("supervisor_tick_count", 4, "combined_supervisor_ticking_during_rtl"),
+        ("adapter_kill_reason", "stale", "combined_adapter_not_killed"),
+        ("adapter_fresh", False, "combined_adapter_fresh"),
+    ],
+)
+def test_harness_combined_evaluation_fails_closed_for_each_missing_reaction(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_combined_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_combined_observation(report, obs)
+    assert report.checks[check] is False

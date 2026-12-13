@@ -1,14 +1,14 @@
 # MAVLink v2 bridge and opt-in SITL gate
 
-**Status: SITL-tested against one pinned, synthetic ArduPilot binary (repeated agent-run passes across harness revisions, recorded below), including additive autopilot-owned fence and autopilot RC-loss/GCS-loss failsafe scenarios with arming checks enabled. Pre-flight software only: never flight-ready. No hardware, real autopilot, real receiver, bench kill, or human flight review has happened.**
+**Status: SITL-tested against one pinned, synthetic ArduPilot binary (repeated agent-run passes across harness revisions, recorded below), including additive autopilot-owned fence, RC-loss/GCS-loss failsafe, and unified combined-safety (circle+altitude fences, RC/GCS failsafes, low-battery RTL, descent, touchdown and auto-disarm) scenarios with arming checks enabled. Pre-flight software only: never flight-ready. No hardware, real autopilot, real receiver, bench kill, or human flight review has happened.**
 
 `sitl_bridge.py` is the tested byte and state layer for SITL. It is a pure-standard-library MAVLink 2 subset written by an AI coding agent, with no `pymavlink`, `MAVSDK`, autopilot process, or hardware driver inside the module. The opt-in live harness module described below is the only tool/runtime Python module that requires `pymavlink`; `tests/test_sitl_bridge.py` imports it only optionally and stubs it when absent, and the setup script also imports it for a version guard. The bridge and runtime stay standard-library.
 
 ## What it does
 
-- CRC-16/MCRF4XX and strict MAVLink 2 framing for five common messages.
+- CRC-16/MCRF4XX and strict MAVLink 2 framing for six common messages.
 - Encodes `SET_POSITION_TARGET_LOCAL_NED` from normalized `Command(yaw, forward, climb)` values.
-- Decodes `HEARTBEAT`, `LOCAL_POSITION_NED`, `ALTITUDE`, and `RC_CHANNELS` into adapter state.
+- Decodes `HEARTBEAT`, `ATTITUDE`, `LOCAL_POSITION_NED`, `ALTITUDE`, and `RC_CHANNELS` into adapter state (including true nose yaw with course-over-ground fallback and read-only autopilot state).
 - Implements the `safety_supervisor.AutopilotAdapter` contract (`poll`, `send`, `close`, `pose`, `altitude_m`, `manual_kill_active`, `kill_reason`).
 - Provides a non-blocking, loopback-only UDP transport for tests (`127.0.0.1`; no external network).
 
@@ -16,8 +16,9 @@
 
 | ID | Message | Direction | Fields used |
 |---|---|---|---|
-| 0 | `HEARTBEAT` | both ways | Incoming: link freshness only; other fields decoded but ignored. Outgoing: automatic rate-limited adapter heartbeat. |
-| 32 | `LOCAL_POSITION_NED` | autopilot to adapter | `x` is north and `y` is east, `z` becomes `-altitude`, and `vx`/`vy` give the course-over-ground heading (clockwise from north) while horizontal speed is at least 0.3 m/s. |
+| 0 | `HEARTBEAT` | both ways | Incoming: link freshness plus read-only `AutopilotState` (`armed`, `custom_mode`, `system_status`, `base_mode`, `updated_s`) from the accepted autopilot component (non-autopilot components and GCS/invalid-autopilot heartbeats do not overwrite it). Outgoing: automatic rate-limited adapter heartbeat. |
+| 30 | `ATTITUDE` | autopilot to adapter | Finite `yaw` (NED radians, clockwise from north) normalized to `[0, 360)` degrees for true nose heading in `Pose`. Non-finite `yaw` keeps the previous heading and does not refresh attitude freshness. |
+| 32 | `LOCAL_POSITION_NED` | autopilot to adapter | `x` is north and `y` is east, `z` becomes `-altitude`, and `vx`/`vy` provide the course-over-ground heading fallback (clockwise from north, speed >= 0.3 m/s) only when no fresh `ATTITUDE` frame has arrived. |
 | 65 | `RC_CHANNELS` | autopilot to adapter | `chancount` and the declared kill channel; `0xFFFF` is invalid and kills. RSSI is ignored. |
 | 84 | `SET_POSITION_TARGET_LOCAL_NED` | adapter to autopilot | `vx`, `vz`, `yaw_rate`, `type_mask`, target IDs, frame 8. Positions, accelerations, and `yaw` are zero. |
 | 141 | `ALTITUDE` | autopilot to adapter | `altitude_relative` preferred, `altitude_local` fallback. Other altitudes decoded but unused. |
@@ -25,7 +26,8 @@
 ## Receive conventions
 
 - `LOCAL_POSITION_NED` is NED: `x` increases north, `y` increases east. `Pose` stores `(east, north)`, so `x` maps to `north` and `y` maps to `east`.
-- Heading is course over ground, clockwise from north, from `atan2(vy, vx)`. It is only updated while horizontal speed is at least `MIN_HEADING_SPEED_MPS` (0.3 m/s); slower frames keep the previous heading. This is not a yaw estimate.
+- Heading prefers true nose yaw from `ATTITUDE` (normalized clockwise from north on `[0, 360)`) whenever a finite `ATTITUDE` frame arrived within `stale_after_s` (`attitude_fresh()`). While `ATTITUDE` is fresh, `LOCAL_POSITION_NED` does not overwrite `Pose.heading_deg` during hover, sideslip, or reverse motion. When `ATTITUDE` is absent or stale, `LOCAL_POSITION_NED` falls back seamlessly to course over ground (`atan2(vy, vx)`) while horizontal speed is at least `MIN_HEADING_SPEED_MPS` (0.3 m/s), keeping the previous heading below that speed. `fresh()` does not require `ATTITUDE`.
+- Read-only `HEARTBEAT` autopilot state (`autopilot_state()` / `autopilot_state_fresh()`) exposes a frozen `AutopilotState(armed, custom_mode, system_status, base_mode, updated_s)` from the accepted autopilot component (matching `accept_system_id`/`accept_component_id`, or `target_system`/`target_component` when unset, and ignoring `MAV_TYPE_GCS` and `MAV_AUTOPILOT_INVALID`). It is strictly observational and never alters `manual_kill_active()`, `kill_reason()`, or default `SafetySupervisor` behavior.
 - `ALTITUDE` prefers `altitude_relative` when finite, falls back to `altitude_local` when finite, and otherwise keeps the previous altitude without refreshing altitude freshness. A truncated frame pads missing bytes with zeros, so a 1-byte `ALTITUDE` legitimately reports relative altitude `0.0`.
 - Optional `accept_system_id` (1..255) and `accept_component_id` (0..255) drop decoded known frames from other sources before they reach adapter state. Each such drop increments `frames_filtered`; unsupported or unknown message IDs are rejected during decode and count in `decode_error_count` instead.
 
@@ -39,7 +41,7 @@ A telemetry sender must increment `seq` by one for every MAVLink message it send
 
 `poll()` also sends an automatic adapter `HEARTBEAT` at most once per `heartbeat_interval_s` (default 1 s; `None` or `0` disables it). `send_heartbeat()` sends one manually. The automatic heartbeat is quadrotor (`type=2`), generic autopilot (`0`), `base_mode=0`, `system_status=4` (active), MAVLink version 3.
 
-`poll(max_datagrams=N)` processes at most `N` datagrams already drained from the transport and discards any extras in that batch; extras are not carried into the next poll. `N` must be at least 1; `poll(max_datagrams=0)` is invalid and raises `ValueError`.
+`poll(max_datagrams=N)` forwards `N` to `transport.poll(N)` whenever the transport accepts a `max_datagrams` parameter (keeping unread UDP/transport datagrams queued for subsequent polls instead of dropping them), while preserving backward compatibility with zero-argument custom/fake transports by slicing the returned batch to `N`. `N` must be in `1..4096`; `poll(max_datagrams=0)` is invalid and raises `ValueError`.
 
 ### Lifecycle
 
@@ -67,6 +69,8 @@ A telemetry sender must increment `seq` by one for every MAVLink message it send
 | `transport_error_count` / `last_transport_error` | transport `OSError`s and the last reason |
 | `link_state` | `no_peer`, `peer_seen`, or `closed` |
 | `kill_reason()` | `rc`, `rc_invalid`, `stale`, or `None` |
+| `attitude_fresh()` | whether a finite `ATTITUDE` nose-yaw frame arrived within `stale_after_s` |
+| `autopilot_state()` / `autopilot_state_fresh()` | read-only frozen `AutopilotState` (`armed`, `custom_mode`, `system_status`, `base_mode`, `updated_s`) from accepted autopilot heartbeats |
 
 Unsupported or unknown message IDs are rejected during decode and count in `decode_error_count`, not in the source or freshness counters.
 
@@ -86,7 +90,7 @@ Unsupported or unknown message IDs are rejected during decode and count in `deco
 - `SafetySupervisor` latches either cause unchanged and reports `manual_kill_latched` for an RC kill or `telemetry_stale` for staleness; a later RC kill upgrades a stale reason. An explicit `reset_kill(confirmed_disarmed=True)` clears both the latch and its cause.
 - Sending while stale is allowed; `SafetySupervisor` decides whether to zero the command. With a stale adapter, `step_adapter` therefore latches a kill and sends zeros.
 - Malformed datagrams increment `decode_error_count` and never raise out of `poll()`. Bad magic, exact-length mismatch, zero-length payloads, bad CRC, unknown message IDs, padding overruns, and any incompatible flag are rejected.
-- **Known limitation:** only five message IDs exist. Every other message an autopilot emits (for example `ATTITUDE` or `GLOBAL_POSITION_INT`) is decoded as unknown and inflates `decode_error_count`; this is not packet-loss measurement.
+- **Known limitation:** only six message IDs exist. Every other message an autopilot emits (for example `GLOBAL_POSITION_INT` or `SERVO_OUTPUT_RAW`) is decoded as unknown and inflates `decode_error_count`; this is not packet-loss measurement.
 
 ## Loopback usage
 
@@ -201,6 +205,34 @@ Final-hash evidence (harness SHA-256 `e93edca90d116e4598c684ccd0bc665372db24d306
 
 The full final opt-in wrapper passed **7 of 7 in 355.37 s** on that hash: unchanged default **90 of 90** (`/tmp/follow-me-sitl-p_asigrq/report.json`, 67.58 s), circle **71 of 71** (`/tmp/follow-me-sitl-wzwyna_a/report.json`, 74.85 s), altitude **71 of 71** (`/tmp/follow-me-sitl-8v1swdcp/report.json`, 74.72 s), both failsafe gates, the external-`SIGTERM` cleanup test (`/tmp/follow-me-sitl-gipmjyw_/report.json`, 12 of 12 cleanup checks, returncode -15) and the early-`SIGTERM` report test (`/tmp/follow-me-sitl-report-76160.json`). The external-`SIGTERM` cleanup test also passed **8 of 8** additional repetitions, each with `sitl_terminated`/`no_spawned_sitl_remains` true, returncode -15, `sigkill_used=false`, an empty spawned-PID list and no arducopter. Setup `--check` verified the pinned assets.
 
+### Unified combined-safety scenario (`--scenario combined`, 2026-12-13)
+
+The additive `--scenario combined` gate leaves the 5 earlier scenarios (`default`, `fence`, `altitude`, `rc_loss`, `gcs_loss`) and their parameter sets and check counts untouched, and enables all configured autopilot safety layers concurrently on the same pinned `Copter-4.6.3` binary: `ARMING_CHECK 1`, circle + altitude fences (`FENCE_ENABLE 1`, `FENCE_TYPE 3`, `FENCE_ACTION 1`, `FENCE_RADIUS 30`, `FENCE_MARGIN 2`, `FENCE_ALT_MAX 30`, `FENCE_AUTOENABLE 0`, `AVOID_ENABLE 0`), `RTL_ALT 500`, `RTL_ALT_FINAL 0`, `RTL_LOIT_TIME 0`, `RTL_SPEED 500`, `RTL_CONE_SLOPE 3`, RC loss (`FS_THR_ENABLE 1`, `FS_THR_VALUE 975`, `RC_FS_TIMEOUT 1`), GCS loss (`FS_GCS_ENABLE 1`, `FS_GCS_TIMEOUT 2`, `SYSID_MYGCS 255`), and low-battery RTL (`BATT_FS_LOW_ACT 2`, `BATT_LOW_TIMER 1`, `BATT_LOW_VOLT 10.5`, `BATT_ARM_VOLT 11.2`). A dedicated system-255 `GcsHeartbeat` thread runs continuously so GCS failsafe stays quiescent while the combined scenario runs.
+
+What `--scenario combined` checks fail-closed:
+
+1. Exact parameter read-back for all 26 combined parameters (`combined_params_applied`).
+2. Decoded `ATTITUDE` frames on serial1 (`SR1_EXTRA1 2`) aligned within 5° of the `353°` home heading (explicitly rejecting `0.0°` defaults) and read-only `HEARTBEAT` `AutopilotState` showing GUIDED disarmed before arming.
+3. Ground checked-arming negative proof: setting `SIM_BATT_VOLTAGE` to `10.8 V` (above `BATT_LOW_VOLT`, below `BATT_ARM_VOLT`) rejects checked arming with `PreArm: Battery 1 below minimum arming voltage`; restoring `12.6 V` passes checked arming with all safety layers enabled concurrently, followed by takeoff to 5 m and armed GUIDED `AutopilotState`.
+4. Live `Council -> SafetySupervisor -> MavlinkAdapter` follow inside the 30 m / 30 m fence envelope using decoded `ATTITUDE` nose yaw, requiring `>= 2.0 m` along-track travel, valid ID 84 velocity setpoints (`mask 0x05C7`), zero fence breaches, and zero supervisor clamps or kills.
+5. Autopilot-driven low-battery RTL triggered via `SIM_BATT_VOLTAGE 9.8` (< `BATT_LOW_VOLT 10.5`): requires `Battery Failsafe` STATUSTEXT, `MAV_STATE_CRITICAL`, component-1 RTL on both GCS serial0 and bridge `AutopilotState` within 6 s, zero fence breaches, autonomous return within 1.5 m of home, descent from >= 4 m to <= 0.25 m, `Disarming motors` STATUSTEXT, and auto-disarm (`armed=False`) observed on both GCS and bridge `AutopilotState` within 45 s while the supervisor keeps ticking cleanly with zero clamps, zero false adapter kills, fresh telemetry, zero transport/known-decode/outbound-decode failures, clean `SIGTERM`, and zero surviving `arducopter` processes.
+
+The latent `default` duplicate-injection race (`last_seq` matching an `ATTITUDE` or other non-position `(1, 1)` frame absent from `recent_positions`) was also closed by selecting `(1, 1)` injection frames from `AltitudeRefreshTransport.recent_frames` (capturing all decoded known frames while keeping `recent_positions` intact for the `recovered_position_frames` metric).
+
+Final-hash evidence (2026-12-13, `sitl_bridge.py` SHA-256 `dd6a34dbc863147fda006abd40a422269f202aab6a6854ae9966339b6d3e83fe`, harness SHA-256 `972a11d5f9b4d98b714a17f4e8c0fcd418a93944f335a1c199744343d821f599`, setup unchanged `039c68a81fe17abbf0521ffcb540dcc58180b0a2cfe5af64c6f8931c7fa06ab3`, same pinned `Copter-4.6.3` binary and `pymavlink==2.4.50`):
+
+- Standalone combined runs (2 consecutive passes):
+  - `/tmp/fm-combined-final1.json`: **104 of 104 checks true** (`91.05 s`, SHA-256 `89c2dd307c1cdd05c9ac02c975c4e5721ca7c47482f61b03422100273396f7f5`), takeoff heading `352.749°` (177 decoded `ATTITUDE` frames), `2.123 m` follow motion, RTL in `1.2558 s`, `SIM Hit ground`, auto-disarm in `20.5063 s` at `-0.015 m` altitude and `0.013 m` from home, `non_fatal=[]`, zero transport/known-decode/outbound-decode failures, clean `SIGTERM`, returncode 0, no surviving `arducopter`.
+  - `/tmp/fm-combined-final2.json`: **104 of 104 checks true** (`91.04 s`, SHA-256 `27161106e934d4d2476dad1860d93c42e7ea4399307cae14a3185811bec28d78`), takeoff heading `352.747°` (177 decoded `ATTITUDE` frames), `2.071 m` follow motion, RTL in `1.2513 s`, `SIM Hit ground`, auto-disarm in `20.5019 s` at `-0.011 m` altitude and `0.013 m` from home.
+- Full opt-in wrapper suite (`FOLLOW_ME_SITL=1`): **8 of 8 passed in 447.29 s** on the same final hashes:
+  - `default` **90 of 90** (`/tmp/follow-me-sitl-_57fxdm9/report.json`, SHA-256 `bee94172ccdb9987d5dfe68583a5ad0ad64c50bcb68fad61e6e9be7e1c338814`; `124` decoded `ATTITUDE` frames, `dup_len=40` confirming the `ATTITUDE` duplicate-injection race fix in live execution).
+  - `fence` **71 of 71** (`/tmp/follow-me-sitl-mo6l542y/report.json`, SHA-256 `fc178c27ad8331b677dbc1e23e649a2d21e1d317e5578cd33de2dfcceb9ac02b`, breach `30.991 m`).
+  - `altitude` **71 of 71** (`/tmp/follow-me-sitl-4i3qt5v1/report.json`, SHA-256 `551562cc009d5766866da6e32dc1f2136c396e823e65a9dd7bb24300da847051`, breach `12.575 m`).
+  - `rc_loss` **74 of 74** (`/tmp/follow-me-sitl-dg_nl2jh/report.json`, SHA-256 `df2b7682637a5e8770c472c8a35d6cabcec6b9afc9e8198f5899f7b70a0ebc25`, response `1.0042 s`).
+  - `gcs_loss` **71 of 71** (`/tmp/follow-me-sitl-mwxcrqvv/report.json`, SHA-256 `2fd48a2c447f68b81190c13cb7acc279e062df504a1e8aa16790a8213e783305`, response `1.7574 s`).
+  - `combined` **104 of 104** (`/tmp/follow-me-sitl-65kubi9y/report.json`, SHA-256 `646014b3a7fdd659b9bd78996bb6b92362f5c375cdd97a0559aef1d9144a94f3`, RTL `1.2560 s`, auto-disarm `20.5064 s`, `final_alt=-0.016 m`, `home_dist=0.013 m`).
+  - Both SIGTERM tests passed with zero surviving `arducopter` processes (`pgrep -a arducopter` empty).
+
 ### Measured pass (2026-12-11, agent-run)
 
 This is **previous pre-fence historical evidence**, kept for the record. It used harness SHA-256 `9f0618960cdc79b887acf7e86324b7503de576bc78cc15338ec79da10b3f624a`, setup SHA-256 `039c68a81fe17abbf0521ffcb540dcc58180b0a2cfe5af64c6f8931c7fa06ab3` and the pinned assets above. The gate run is `/tmp/follow-me-sitl-final7/report.json`: 90 of 90 checks true in a 68.3 s report span (`started_at` 16:13:03.055219Z, `finished_at` 16:14:11.344380Z; 69.5 s external process time), `non_fatal=[]`, a clean `SIGTERM`, returncode 0, `sigkill_used=false`, and no spawned arducopter process left. It measured 251 synthetic altitudes, zero known-frame and zero outbound decode failures, and adapter decode errors 1,603 / 106 (unsupported message IDs and short non-frame startup fragments are counted there, so they are not a health signal). The measured hover was 4.997 m over a 0.052 m range; 1.952 m along track at mask `0x05C7` with `vx` 0.5206 m/s, `vy` 0 and `yaw_rate` 0; radius clamp forward 0.5; the temporary altitude ceiling was recorded at full precision as 4.7177 m against a sampled 4.968 m with climb 0; kill velocity 0.489 m/s, first zero 0.1031 s after the RC kill request and 0.290 m drift in 1 s; first stale zero at 2.0073 s, fresh 1.0052 s after `SIGCONT`, 1.915 m recovery motion in 2 s and 236 recovered position frames; 1,039 adapter-A and 145 adapter-B frames, zero transport errors, one injected older frame dropped, one duplicate counted and one spoofed sender rejected.
@@ -213,17 +245,17 @@ The pre-margin harness produced `/tmp/follow-me-sitl-final5/report.json`, which 
 
 ### What the harness does and does not prove
 
-It proves the bridge, adapter, supervisor and council can complete one scripted, synthetic SITL flight phase/sortie without landing on this exact binary and host (SITL is terminated armed, in the air), including a mode/arm/takeoff sequence, an RC kill echo through SITL, supervisor clamps, injected sequence/source edges, adapter staleness and recovery, autopilot-owned fence and RC/GCS failsafe responses, checked arming rejection and recovery, and a clean process close. It does not prove PX4, other ArduPilot versions or tags, hardware, radio timing, packet loss, real aerodynamics, outdoor behavior, flight safety, or that a human has reviewed the flight.
+It proves the bridge, adapter, supervisor and council can complete scripted, synthetic SITL flights on this exact binary and host — both in-air phases (default/fence/altitude/rc_loss/gcs_loss, where SITL is terminated armed) and a unified combined-safety flight through autonomous low-battery RTL descent, touchdown, and auto-disarm (`--scenario combined`), including true `ATTITUDE` nose yaw, read-only `HEARTBEAT` autopilot state, mode/arm/takeoff, RC kill echo, supervisor clamps, injected sequence/source edges, adapter staleness and recovery, autopilot-owned fence and RC/GCS/battery failsafe responses, checked arming rejection and recovery, and clean process close. It does not prove PX4, other ArduPilot versions or tags, hardware, radio timing, packet loss, real aerodynamics, outdoor behavior, flight safety, or that a human has reviewed the flight.
 
 ## Safety gate
 
-`docs/safety.md` gate 1 (simulation) is met only for this pinned, synthetic SITL run. Gate 2 (autopilot-enforced fence/geofence) is met only for the two separate synthetic fence scenarios: the default gate still sets `FENCE_ENABLE 0`, so its geofence clips are the software supervisor's, while the scenarios breach a real autopilot circle fence and a real autopilot altitude cap and require the autopilot's RTL and recovery. Gate 3 (kill path) now has software-only SITL evidence beyond the injected RC kill: the two failsafe scenarios enable all arming checks, prove a checked arm is rejected while an autopilot RC-loss or GCS-loss failsafe is active, prove checked arming works after it clears, and require the autopilot's RTL response in the air. A real receiver, a bench kill, hardware-in-the-loop and human review are still missing, so gate 3 is only **partly** met from the software side. The default gate disables `ARMING_CHECK`, `FS_THR_ENABLE`, `FS_GCS_ENABLE` and `FENCE_ENABLE`; the fence scenarios enable fence and avoidance-off only, while the failsafe scenarios enable arming checks plus exactly one failsafe. Hardware-in-the-loop and human flight review remain. The safety gate is **not fully closed**, and none of this is hardware or flight evidence.
+`docs/safety.md` gate 1 (simulation) is met only for this pinned, synthetic ArduPilot Copter SITL binary. Gate 2 (autopilot-enforced fence/geofence) is met only for the pinned synthetic circle and altitude fence scenarios (and verified active concurrently without false breach in `--scenario combined`); the default gate still sets `FENCE_ENABLE 0`, so its geofence clips are the software supervisor's. Gate 3 (kill path) now has software-only SITL evidence for the injected RC kill, autopilot RC-loss and GCS-loss failsafes, and concurrent checked arming + low-battery RTL landing/auto-disarm with circle+altitude fences and RC/GCS failsafes enabled together. A real receiver, a bench kill, hardware-in-the-loop and human review are still missing, so gate 3 is only **partly** met from the software side. The safety gate is **not fully closed**, and none of this is hardware or flight evidence.
 
 ## Explicit non-claims
 
-- Repeated pinned ArduPilot Copter SITL harness passes, including autopilot-owned fence and RC-loss/GCS-loss failsafe responses, not a PX4 driver and not hardware.
+- Repeated pinned ArduPilot Copter SITL harness passes, including autopilot-owned fence, RC-loss/GCS-loss failsafe, and unified combined-safety RTL landing/auto-disarm runs, not a PX4 driver and not hardware.
 - The fence scenarios prove one configured circle/RTL response and one altitude-cap/RTL response on one binary; they do not prove another action, polygon fences, hardware fence behavior, or a real flight.
-- The failsafe scenarios prove the pinned SITL `SIM_RC_FAIL` no-pulse mechanism and a paused system-255 SITL GCS heartbeat, each with `ARMING_CHECK 1` and RTL, on one binary. They do not prove a real receiver loss, a real radio link, a bench kill, other failsafe actions, FS_OPTIONS, landing, or recovery to the original mode.
+- The failsafe and combined scenarios prove SITL's `SIM_RC_FAIL`, paused system-255 GCS heartbeat, and `SIM_BATT_VOLTAGE` mechanisms with `ARMING_CHECK 1` and RTL on one binary. They do not prove a real receiver loss, a real radio link, a real battery sag curve, a bench kill, other failsafe actions, `FS_OPTIONS`, or recovery to the original mode.
 - No MAVLink signing, so signed frames are rejected as incompatible.
 - Mode switching, arming, takeoff, parameter reads and stream rates exist only in the external harness, not in the bridge.
 - No hardware, radio, timing, packet-loss, aerodynamic, or real-autopilot validation.

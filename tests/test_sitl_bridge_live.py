@@ -3,12 +3,13 @@
 The test itself never imports pymavlink. It runs the live harness under the pinned
 SITL virtual environment, with the repository src on PYTHONPATH, a 480 s timeout and
 its own process group, then dumps the JSON report plus both SITL output logs on
-failure. A second test runs the additive `--scenario fence` mode and requires the
-autopilot-owned circle breach/RTL/return/clear checks. A third runs the additive
-`--scenario altitude` mode and requires the MAXALT breach/RTL/descent/clear checks.
-A fourth sends one external SIGTERM once SITL is running and proves the harness
-still cleans up the recorded SITL PID and writes its report. A fifth sends SIGTERM
-as soon as the handlers are installed and only requires a report.
+failure. Separate opt-in tests cover:
+- default bridge/supervisor/council gate (`--scenario default`)
+- autopilot circle fence (`--scenario fence`) and altitude cap (`--scenario altitude`)
+- autopilot RC-loss (`--scenario rc_loss`) and GCS-loss (`--scenario gcs_loss`) failsafes
+- unified combined-safety gate with live follow, ATTITUDE yaw, read-only HEARTBEAT
+  state, low-battery RTL, descent, touchdown and auto-disarm (`--scenario combined`)
+- external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
 import json
@@ -418,3 +419,59 @@ def test_live_sitl_rc_failsafe_gate() -> None:
 
 def test_live_sitl_gcs_failsafe_gate() -> None:
     _run_failsafe_gate("gcs_loss", GCS_FAILSAFE_REQUIRED_CHECKS)
+
+
+COMBINED_REQUIRED_CHECKS = (
+    "combined_params_applied",
+    "combined_param_arming_check",
+    "combined_param_fence_enable",
+    "combined_param_fence_type",
+    "combined_param_fence_action",
+    "combined_param_fs_thr_enable",
+    "combined_param_fs_gcs_enable",
+    "combined_param_batt_fs_low_act",
+    "combined_param_batt_low_timer",
+    "combined_param_batt_low_volt",
+    "combined_param_batt_arm_volt",
+    "combined_sim_batt_low_arm_set",
+    "combined_sim_batt_nominal_restored",
+    "combined_valid_arm_required",
+    "combined_sim_batt_failsafe_set",
+    "combined_attitude_received",
+    "combined_attitude_heading_aligned",
+    "combined_initial_autopilot_guided_disarmed",
+    "combined_negative_arm_rejected",
+    "combined_negative_arm_not_armed",
+    "combined_negative_arm_prearm_text",
+    "combined_valid_arm_accepted",
+    "combined_follow_autopilot_guided_armed",
+    "combined_follow_council_positive",
+    "combined_follow_frame_sent",
+    "combined_follow_motion_2m",
+    "combined_follow_attitude_fresh",
+    "combined_follow_no_clamp_or_kill",
+    "combined_battery_failsafe_statustext",
+    "combined_status_critical_seen",
+    "combined_rtl_mode_gcs",
+    "combined_rtl_mode_stays_rtl",
+    "combined_rtl_mode_adapter",
+    "combined_rtl_response_time",
+    "combined_no_fence_breach",
+    "combined_altitude_before_rtl_4m",
+    "combined_rtl_descended_to_touchdown",
+    "combined_rtl_returned_home",
+    "combined_disarm_statustext",
+    "combined_gcs_auto_disarmed",
+    "combined_adapter_auto_disarmed",
+    "combined_auto_disarm_time",
+    "combined_supervisor_no_clamp",
+    "combined_supervisor_no_kill",
+    "combined_supervisor_ticking_during_rtl",
+    "combined_adapter_not_killed",
+    "combined_adapter_fresh",
+    "combined_response_complete",
+)
+
+
+def test_live_sitl_combined_gate() -> None:
+    _run_failsafe_gate("combined", COMBINED_REQUIRED_CHECKS)

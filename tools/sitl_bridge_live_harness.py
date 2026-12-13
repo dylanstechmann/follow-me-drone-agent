@@ -27,6 +27,18 @@ arm with checks, take off and require the component-1 status/STATUSTEXT/RTL
 response. The supervisor stays on a 500 m/50 m envelope and only sends zero
 setpoints. Failures to observe the autopilot reaction fail closed.
 
+One further additive scenario (`combined`) enables ARMING_CHECK, circle + altitude
+fences (`FENCE_TYPE 3`, `FENCE_ACTION 1`), RC-loss (`FS_THR_ENABLE 1`), GCS-loss
+(`FS_GCS_ENABLE 1`), and low-battery RTL (`BATT_FS_LOW_ACT 2`, `BATT_LOW_TIMER 1`,
+`BATT_LOW_VOLT`, `BATT_ARM_VOLT`) concurrently under live
+`Council -> SafetySupervisor -> MavlinkAdapter` follow control. It reads back every
+emitted parameter, proves checked arming rejection below `BATT_ARM_VOLT` and checked
+arming above it, verifies live `ATTITUDE` nose yaw and read-only `HEARTBEAT`
+autopilot state over the bridge during active follow, triggers low-battery RTL via
+`SIM_BATT_VOLTAGE`, and verifies autonomous RTL return, descent, touchdown, and
+auto-disarm with zero fence breaches, zero supervisor clamps/kills, and clean
+teardown.
+
 Nothing here is flight evidence. The run is synthetic SITL only.
 """
 
@@ -61,8 +73,10 @@ except ImportError as exc:  # pragma: no cover - only run under the SITL venv
 
 _MAVLINK = getattr(mavutil, "mavlink", None)
 MAV_RESULT_ACCEPTED = getattr(_MAVLINK, "MAV_RESULT_ACCEPTED", 0)
+MAV_STATE_ACTIVE = getattr(_MAVLINK, "MAV_STATE_ACTIVE", 4)
 MAV_STATE_CRITICAL = getattr(_MAVLINK, "MAV_STATE_CRITICAL", 5)
 PARAM_TYPE_INT8 = getattr(_MAVLINK, "MAV_PARAM_TYPE_INT8", 2)
+PARAM_TYPE_REAL32 = getattr(_MAVLINK, "MAV_PARAM_TYPE_REAL32", 9)
 MAV_MODE_FLAG_SAFETY_ARMED = getattr(_MAVLINK, "MAV_MODE_FLAG_SAFETY_ARMED", 128)
 MAV_TYPE_GCS = getattr(_MAVLINK, "MAV_TYPE_GCS", 6)
 MAV_AUTOPILOT_INVALID = getattr(_MAVLINK, "MAV_AUTOPILOT_INVALID", 8)
@@ -86,6 +100,7 @@ from follow_me.sitl_bridge import (  # noqa: E402
     UdpTransport,
     decode_frame,
     encode_heartbeat,
+    MSG_ATTITUDE,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
     TYPE_MASK_VELOCITY_YAW_RATE,
 )
@@ -102,7 +117,7 @@ TICK_S = 0.25
 BOOT_TIMEOUT_S = 120.0
 RC_HZ = 20.0
 ALLOW_OTHER = os.environ.get("FOLLOW_ME_SITL_ALLOW_OTHER") == "1"
-SCENARIOS = ("default", "fence", "altitude", "rc_loss", "gcs_loss")
+SCENARIOS = ("default", "fence", "altitude", "rc_loss", "gcs_loss", "combined")
 
 FENCE_RADIUS_M = 30.0
 FENCE_MARGIN_M = 2.0
@@ -132,6 +147,24 @@ FAILSAFE_SUPERVISOR_RADIUS_M = 500.0
 FAILSAFE_SUPERVISOR_ALT_M = 50.0
 FAILSAFE_RESPONSE_LIMIT_S = {"rc_loss": 6.0, "gcs_loss": 8.0}
 FAILSAFE_MARKER = {"rc_loss": "radio failsafe", "gcs_loss": "gcs failsafe"}
+
+HOME_HEADING_DEG = 353.0
+FENCE_TYPE_ALT_AND_CIRCLE = FENCE_TYPE_ALT_MAX | FENCE_TYPE_CIRCLE
+BATT_MONITOR_ANALOG_VOLT_CURR = 4
+BATT_FS_LOW_ACT_RTL = 2
+BATT_LOW_TIMER_S = 1.0
+BATT_LOW_VOLT = 10.5
+BATT_ARM_VOLT = 11.2
+COMBINED_LOW_ARM_TEST_VOLT = 10.8
+COMBINED_NOMINAL_VOLT = 12.6
+COMBINED_FAILSAFE_VOLT = 9.8
+COMBINED_RTL_ALT_FINAL_CM = 0
+COMBINED_RTL_LOIT_TIME_MS = 0
+COMBINED_RTL_RESPONSE_LIMIT_S = 6.0
+COMBINED_DISARM_LIMIT_S = 45.0
+COMBINED_HEADING_TOL_DEG = 5.0
+COMBINED_TOUCHDOWN_ALT_M = 0.25
+COMBINED_HOME_RADIUS_M = 1.5
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -208,6 +241,43 @@ FAILSAFE_SCENARIO_PARAM_LINES = {
     ),
 }
 
+# Combined scenario enables ARMING_CHECK, circle + altitude fences, RC-loss,
+# GCS-loss, and low-battery RTL concurrently on the same default base, with
+# RTL_ALT_FINAL 0 and RTL_LOIT_TIME 0 so RTL proceeds directly through descent,
+# touchdown, and auto-disarm.
+COMBINED_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line not in ("ARMING_CHECK 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0", "FENCE_ENABLE 0")
+    )
+    + (
+        f"ARMING_CHECK {ARMING_CHECK_ALL}",
+        "FENCE_ENABLE 1",
+        f"FENCE_TYPE {FENCE_TYPE_ALT_AND_CIRCLE}",
+        f"FENCE_ACTION {FENCE_ACTION_RTL_AND_LAND}",
+        f"FENCE_RADIUS {FENCE_RADIUS_M:.0f}",
+        f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+        f"FENCE_ALT_MAX {FENCE_ALT_MAX_M:.0f}",
+        "FENCE_AUTOENABLE 0",
+        f"AVOID_ENABLE {FENCE_AVOID_ENABLE}",
+        f"RTL_ALT {FENCE_RTL_ALT_CM}",
+        f"RTL_ALT_FINAL {COMBINED_RTL_ALT_FINAL_CM}",
+        f"RTL_LOIT_TIME {COMBINED_RTL_LOIT_TIME_MS}",
+        f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+        f"RTL_CONE_SLOPE {FENCE_RTL_CONE_SLOPE}",
+        f"FS_THR_ENABLE {FS_THR_ENABLE_RTL}",
+        f"FS_THR_VALUE {FS_THR_VALUE}",
+        f"RC_FS_TIMEOUT {RC_FS_TIMEOUT_S:g}",
+        f"FS_GCS_ENABLE {FS_GCS_ENABLE_RTL}",
+        f"FS_GCS_TIMEOUT {FS_GCS_TIMEOUT_S:g}",
+        f"BATT_FS_LOW_ACT {BATT_FS_LOW_ACT_RTL}",
+        f"BATT_LOW_TIMER {BATT_LOW_TIMER_S:g}",
+        f"BATT_LOW_VOLT {BATT_LOW_VOLT:g}",
+        f"BATT_ARM_VOLT {BATT_ARM_VOLT:g}",
+    )
+)
+
 
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
@@ -254,9 +324,42 @@ def failsafe_expected(scenario: str) -> dict[str, float]:
     return expected
 
 
+def combined_expected() -> dict[str, float]:
+    return {
+        "ARMING_CHECK": float(ARMING_CHECK_ALL),
+        "FENCE_ENABLE": 1.0,
+        "FENCE_TYPE": float(FENCE_TYPE_ALT_AND_CIRCLE),
+        "FENCE_ACTION": float(FENCE_ACTION_RTL_AND_LAND),
+        "FENCE_RADIUS": FENCE_RADIUS_M,
+        "FENCE_MARGIN": FENCE_MARGIN_M,
+        "FENCE_ALT_MAX": FENCE_ALT_MAX_M,
+        "FENCE_AUTOENABLE": 0.0,
+        "AVOID_ENABLE": float(FENCE_AVOID_ENABLE),
+        "RTL_ALT": float(FENCE_RTL_ALT_CM),
+        "RTL_ALT_FINAL": float(COMBINED_RTL_ALT_FINAL_CM),
+        "RTL_LOIT_TIME": float(COMBINED_RTL_LOIT_TIME_MS),
+        "RTL_SPEED": float(FENCE_RTL_SPEED_CM_S),
+        "RTL_CONE_SLOPE": float(FENCE_RTL_CONE_SLOPE),
+        "FS_THR_ENABLE": float(FS_THR_ENABLE_RTL),
+        "FS_THR_VALUE": float(FS_THR_VALUE),
+        "RC_FS_TIMEOUT": RC_FS_TIMEOUT_S,
+        "FS_GCS_ENABLE": float(FS_GCS_ENABLE_RTL),
+        "FS_GCS_TIMEOUT": FS_GCS_TIMEOUT_S,
+        "SYSID_MYGCS": 255.0,
+        "FS_OPTIONS": 0.0,
+        "BATT_MONITOR": float(BATT_MONITOR_ANALOG_VOLT_CURR),
+        "BATT_FS_LOW_ACT": float(BATT_FS_LOW_ACT_RTL),
+        "BATT_LOW_TIMER": BATT_LOW_TIMER_S,
+        "BATT_LOW_VOLT": BATT_LOW_VOLT,
+        "BATT_ARM_VOLT": BATT_ARM_VOLT,
+    }
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
+    if scenario == "combined":
+        return COMBINED_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -307,6 +410,54 @@ def fence_param_mismatches(values: dict[str, float | None], scenario: str) -> li
 
 def failsafe_param_mismatches(values: dict[str, float | None], scenario: str) -> list[str]:
     return param_mismatches(values, failsafe_expected(scenario))
+
+
+def combined_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, combined_expected())
+
+
+def angular_diff_deg(a: float, b: float) -> float:
+    """Smallest absolute angular difference in degrees on [0, 180]."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def is_battery_prearm_text(text: str) -> bool:
+    lowered = text.lower()
+    return "battery" in lowered and "minimum arming voltage" in lowered
+
+
+def is_battery_failsafe_text(text: str) -> bool:
+    lowered = text.lower()
+    return "battery failsafe" in lowered
+
+
+def is_disarming_text(text: str) -> bool:
+    return "disarming motors" in text.lower()
+
+
+def select_injection_frames(
+    recent_frames: list[tuple[int, int, int, bytes]] | object,
+    last_seq: int | None,
+) -> tuple[bytes | None, bytes | None, list[tuple[int, bytes]]]:
+    """Pick a duplicate and an older (1, 1) frame matching `last_seq` from all known frames."""
+    captured = [
+        (seq, datagram)
+        for sysid, compid, seq, datagram in recent_frames
+        if (sysid, compid) == (1, AUTOPILOT_COMPONENT)
+    ]
+    duplicate_frame = next(
+        (datagram for seq, datagram in reversed(captured) if last_seq is not None and seq == last_seq),
+        None,
+    )
+    older_frame = next(
+        (
+            datagram
+            for seq, datagram in reversed(captured)
+            if last_seq is not None and (seq - last_seq) % 256 > 128
+        ),
+        None,
+    )
+    return duplicate_frame, older_frame, captured
 
 
 @dataclass
@@ -532,6 +683,142 @@ def evaluate_failsafe_observation(
             obs.response_s is not None and obs.response_s <= response_limit_s,
             obs.response_s,
         ),
+    ]
+    return all(results)
+
+
+@dataclass
+class CombinedSafetyObservation:
+    attitude_received: bool = False
+    attitude_heading_deg: float | None = None
+    initial_autopilot_guided_disarmed: bool = False
+    negative_arm_result: int | None = None
+    negative_armed: bool = True
+    negative_statustexts: list[str] = field(default_factory=list)
+    valid_arm_result: int | None = None
+    valid_armed: bool = False
+    follow_autopilot_guided_armed: bool = False
+    follow_council_positive: bool = False
+    follow_frame_sent: bool = False
+    follow_motion_m: float = 0.0
+    follow_attitude_fresh: bool = False
+    follow_no_clamp_or_kill: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    battery_failsafe_statustext: bool = False
+    status_critical_seen: bool = False
+    rtl_mode_gcs: bool = False
+    rtl_mode_stays_rtl: bool = False
+    rtl_mode_adapter: bool = False
+    rtl_response_s: float | None = None
+    no_fence_breach: bool = True
+    altitude_before_rtl_m: float = 0.0
+    min_altitude_m: float = 999.0
+    final_altitude_m: float = 999.0
+    final_home_distance_m: float | None = None
+    disarm_statustext: bool = False
+    gcs_disarmed: bool = False
+    adapter_disarmed: bool = False
+    disarm_time_s: float | None = None
+    supervisor_clamped: bool = False
+    supervisor_kill: bool = False
+    supervisor_tick_count: int = 0
+    adapter_kill_reason: str | None = None
+    adapter_fresh: bool = False
+    last_custom_mode: int | None = None
+    armed_last: bool = True
+    sim_hit_ground_seen: bool = False
+
+
+def evaluate_combined_observation(
+    report: Report,
+    obs: CombinedSafetyObservation,
+    *,
+    home_heading_deg: float = HOME_HEADING_DEG,
+    heading_tol_deg: float = COMBINED_HEADING_TOL_DEG,
+    rtl_limit_s: float = COMBINED_RTL_RESPONSE_LIMIT_S,
+    disarm_limit_s: float = COMBINED_DISARM_LIMIT_S,
+    touchdown_alt_m: float = COMBINED_TOUCHDOWN_ALT_M,
+    home_radius_m: float = COMBINED_HOME_RADIUS_M,
+) -> bool:
+    """Apply the unified combined-safety + landing/disarm checks fail-closed."""
+    heading_ok = (
+        obs.attitude_heading_deg is not None
+        and math.isfinite(obs.attitude_heading_deg)
+        and obs.attitude_heading_deg != 0.0
+        and angular_diff_deg(obs.attitude_heading_deg, home_heading_deg) <= heading_tol_deg
+    )
+    results = [
+        report.check("combined_attitude_received", obs.attitude_received),
+        report.check("combined_attitude_heading_aligned", heading_ok, obs.attitude_heading_deg),
+        report.check("combined_initial_autopilot_guided_disarmed", obs.initial_autopilot_guided_disarmed),
+        report.check(
+            "combined_negative_arm_rejected",
+            obs.negative_arm_result is not None and obs.negative_arm_result != MAV_RESULT_ACCEPTED,
+            obs.negative_arm_result,
+        ),
+        report.check("combined_negative_arm_not_armed", not obs.negative_armed),
+        report.check(
+            "combined_negative_arm_prearm_text",
+            any(is_battery_prearm_text(text) for text in obs.negative_statustexts),
+        ),
+        report.check(
+            "combined_valid_arm_accepted",
+            obs.valid_arm_result == MAV_RESULT_ACCEPTED and obs.valid_armed,
+            obs.valid_arm_result,
+        ),
+        report.check("combined_follow_autopilot_guided_armed", obs.follow_autopilot_guided_armed),
+        report.check("combined_follow_council_positive", obs.follow_council_positive),
+        report.check("combined_follow_frame_sent", obs.follow_frame_sent),
+        report.check("combined_follow_motion_2m", obs.follow_motion_m >= 2.0, round(obs.follow_motion_m, 3)),
+        report.check("combined_follow_attitude_fresh", obs.follow_attitude_fresh),
+        report.check("combined_follow_no_clamp_or_kill", obs.follow_no_clamp_or_kill),
+        report.check("combined_battery_failsafe_statustext", obs.battery_failsafe_statustext),
+        report.check("combined_status_critical_seen", obs.status_critical_seen),
+        report.check("combined_rtl_mode_gcs", obs.rtl_mode_gcs),
+        report.check("combined_rtl_mode_stays_rtl", obs.rtl_mode_stays_rtl),
+        report.check("combined_rtl_mode_adapter", obs.rtl_mode_adapter),
+        report.check(
+            "combined_rtl_response_time",
+            obs.rtl_response_s is not None and obs.rtl_response_s <= rtl_limit_s,
+            obs.rtl_response_s,
+        ),
+        report.check("combined_no_fence_breach", obs.no_fence_breach),
+        report.check(
+            "combined_altitude_before_rtl_4m",
+            obs.altitude_before_rtl_m >= 4.0,
+            round(obs.altitude_before_rtl_m, 3),
+        ),
+        report.check(
+            "combined_rtl_descended_to_touchdown",
+            obs.min_altitude_m <= touchdown_alt_m and obs.final_altitude_m <= touchdown_alt_m,
+            f"min={obs.min_altitude_m:.3f} final={obs.final_altitude_m:.3f}",
+        ),
+        report.check(
+            "combined_rtl_returned_home",
+            obs.final_home_distance_m is not None and obs.final_home_distance_m <= home_radius_m,
+            obs.final_home_distance_m,
+        ),
+        report.check("combined_disarm_statustext", obs.disarm_statustext),
+        report.check("combined_gcs_auto_disarmed", obs.gcs_disarmed),
+        report.check("combined_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check(
+            "combined_auto_disarm_time",
+            obs.disarm_time_s is not None and obs.disarm_time_s <= disarm_limit_s,
+            obs.disarm_time_s,
+        ),
+        report.check("combined_supervisor_no_clamp", not obs.supervisor_clamped),
+        report.check("combined_supervisor_no_kill", not obs.supervisor_kill),
+        report.check(
+            "combined_supervisor_ticking_during_rtl",
+            obs.supervisor_tick_count >= 5,
+            obs.supervisor_tick_count,
+        ),
+        report.check(
+            "combined_adapter_not_killed",
+            obs.adapter_kill_reason is None,
+            obs.adapter_kill_reason,
+        ),
+        report.check("combined_adapter_fresh", obs.adapter_fresh),
     ]
     return all(results)
 
@@ -1228,6 +1515,17 @@ class Runner:
             ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
             report.check(f"failsafe_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
         report.require("failsafe_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def combined_params(self, report: Report) -> dict[str, float | None]:
+        expected = combined_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("combined_params", values)
+        mismatches = combined_param_mismatches(values)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"combined_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("combined_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
     def ingest_failsafe(
@@ -1967,6 +2265,303 @@ def run_failsafe_in_air(
     )
 
 
+def _ingest_combined_messages(
+    obs: CombinedSafetyObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+    t0: float | None = None,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            fields = fence_status_fields(msg)
+            if fields["breach_status"]:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            if msg.get_srcSystem() != target_system or msg.get_srcComponent() != AUTOPILOT_COMPONENT:
+                continue
+            text = str(getattr(msg, "text", ""))
+            obs.statustexts.append(text)
+            if is_battery_failsafe_text(text):
+                obs.battery_failsafe_statustext = True
+            if is_disarming_text(text):
+                obs.disarm_statustext = True
+            if "sim hit ground" in text.lower():
+                obs.sim_hit_ground_seen = True
+        elif kind == "HEARTBEAT":
+            if msg.get_srcSystem() != target_system or msg.get_srcComponent() != AUTOPILOT_COMPONENT:
+                continue
+            status = int(msg.system_status)
+            if status == MAV_STATE_CRITICAL:
+                obs.status_critical_seen = True
+            obs.armed_last = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.last_custom_mode = int(msg.custom_mode)
+            obs.rtl_mode_stays_rtl = obs.last_custom_mode == rtl_custom_mode
+            if obs.rtl_mode_stays_rtl:
+                if not obs.rtl_mode_gcs and t0 is not None:
+                    obs.rtl_response_s = time.monotonic() - t0
+                obs.rtl_mode_gcs = True
+            if obs.rtl_mode_gcs and not obs.armed_last:
+                if not obs.gcs_disarmed and t0 is not None:
+                    obs.disarm_time_s = time.monotonic() - t0
+                obs.gcs_disarmed = True
+
+
+def run_combined_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    master,
+    rc: RcSender,
+) -> None:
+    """Run all autopilot safety layers concurrently under live follow through RTL touchdown/disarm."""
+    obs = CombinedSafetyObservation()
+
+    mapping = master.mode_mapping() or {}
+    guided_custom_mode = mapping.get("GUIDED")
+    rtl_custom_mode = mapping.get("RTL")
+    report.require("combined_guided_mode_available", guided_custom_mode is not None)
+    report.require("combined_rtl_mode_available", rtl_custom_mode is not None)
+    guided_mode = int(guided_custom_mode)
+    rtl_mode = int(rtl_custom_mode)
+
+    # Confirm ATTITUDE and read-only HEARTBEAT state arrive over serial1.
+    att_deadline = time.monotonic() + 5.0
+    while time.monotonic() < att_deadline:
+        with runner.lock:
+            att_ready = (
+                transport.inbound_msg_counts.get(MSG_ATTITUDE, 0) > 0
+                and adapter_a.attitude_fresh()
+                and adapter_a.autopilot_state() is not None
+            )
+        if att_ready:
+            break
+        time.sleep(0.05)
+
+    runner.guided()
+    guided_deadline = time.monotonic() + 5.0
+    ap_initial = None
+    while time.monotonic() < guided_deadline:
+        with runner.lock:
+            ap_initial = adapter_a.autopilot_state()
+            ap_fresh = adapter_a.autopilot_state_fresh()
+        if (
+            ap_initial is not None
+            and ap_fresh
+            and not ap_initial.armed
+            and ap_initial.custom_mode == guided_mode
+        ):
+            obs.initial_autopilot_guided_disarmed = True
+            break
+        time.sleep(0.05)
+    report.metric(
+        "combined_initial_autopilot_state",
+        None
+        if ap_initial is None
+        else {
+            "armed": ap_initial.armed,
+            "custom_mode": ap_initial.custom_mode,
+            "system_status": ap_initial.system_status,
+        },
+    )
+
+    # Checked arming negative proof below BATT_ARM_VOLT, then valid checked arm at 12.6 V.
+    rc.neutral = True
+    low_arm_v = runner.set_param("SIM_BATT_VOLTAGE", COMBINED_LOW_ARM_TEST_VOLT, PARAM_TYPE_REAL32)
+    report.require(
+        "combined_sim_batt_low_arm_set",
+        low_arm_v is not None and abs(low_arm_v - COMBINED_LOW_ARM_TEST_VOLT) <= 0.05,
+        low_arm_v,
+    )
+    time.sleep(1.0)
+    neg_obs = FailsafeObservation(marker="battery")
+    neg_res, neg_armed = runner.arm_checked(obs=neg_obs, phase="negative")
+    obs.negative_arm_result = neg_res
+    obs.negative_armed = neg_armed
+    obs.negative_statustexts = list(neg_obs.statustexts)
+    report.metric("combined_negative_arm_result", neg_res)
+    report.metric("combined_negative_statustexts", obs.negative_statustexts[:20])
+
+    nom_v = runner.set_param("SIM_BATT_VOLTAGE", COMBINED_NOMINAL_VOLT, PARAM_TYPE_REAL32)
+    report.require(
+        "combined_sim_batt_nominal_restored",
+        nom_v is not None and abs(nom_v - COMBINED_NOMINAL_VOLT) <= 0.05,
+        nom_v,
+    )
+    time.sleep(1.0)
+    pos_obs = FailsafeObservation(marker="battery")
+    pos_res, pos_armed = runner.arm_checked(obs=pos_obs, phase="clear")
+    obs.valid_arm_result = pos_res
+    obs.valid_armed = pos_armed
+    report.metric("combined_valid_arm_result", pos_res)
+    report.require("combined_valid_arm_required", pos_res == MAV_RESULT_ACCEPTED and pos_armed)
+    rc.neutral = False
+
+    runner.takeoff()
+    with runner.lock:
+        obs.attitude_received = (
+            transport.inbound_msg_counts.get(MSG_ATTITUDE, 0) > 0 and adapter_a.attitude_fresh()
+        )
+        takeoff_pose = adapter_a.pose()
+        obs.attitude_heading_deg = takeoff_pose.heading_deg
+    report.metric("combined_attitude_count_takeoff", transport.inbound_msg_counts.get(MSG_ATTITUDE, 0))
+    report.metric("combined_takeoff_heading_deg", round(takeoff_pose.heading_deg, 3))
+
+    air_ap_deadline = time.monotonic() + 3.0
+    ap_air = None
+    while time.monotonic() < air_ap_deadline:
+        with runner.lock:
+            ap_air = adapter_a.autopilot_state()
+        if (
+            ap_air is not None
+            and ap_air.armed
+            and ap_air.custom_mode == guided_mode
+            and ap_air.system_status == MAV_STATE_ACTIVE
+        ):
+            obs.follow_autopilot_guided_armed = True
+            break
+        time.sleep(0.05)
+
+    # Live Council -> SafetySupervisor -> MavlinkAdapter follow inside the enabled 30 m / 30 m fence.
+    runner.setup_supervisor(max_radius_m=FENCE_RADIUS_M, max_altitude_m=FENCE_ALT_MAX_M)
+    adapter_a.hover_speed_mps = 1.0
+    with runner.lock:
+        home_pose = adapter_a.pose()
+    runner.start_e = home_pose.east
+    runner.start_n = home_pose.north
+    runner.anchor_t = adapter_a.now()
+    runner.anchor_heading = home_pose.heading_deg
+    runner.anchor_e = home_pose.east + 12.0 * math.sin(math.radians(home_pose.heading_deg))
+    runner.anchor_n = home_pose.north + 12.0 * math.cos(math.radians(home_pose.heading_deg))
+
+    _drain_messages(master)
+    follow_deadline = time.monotonic() + 18.0
+    next_t = time.monotonic()
+    while time.monotonic() < follow_deadline:
+        mark = len(transport.sent_log)
+        result, safe = runner.tick()
+        runner.observe_setpoints(mark, "forward")
+        runner.update_along()
+        if result.command.forward > 0.0:
+            runner.forward_raw_positive = True
+        runner.forward_no_kill = (
+            runner.forward_no_kill and not safe.kill_latched and adapter_a.kill_reason() is None
+        )
+        runner.forward_no_geofence = runner.forward_no_geofence and not any(
+            reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+        )
+        runner.forward_unlatched = runner.forward_unlatched and not safe.kill_latched
+        for msg in _drain_messages(master):
+            if msg.get_type() == "FENCE_STATUS" and fence_status_fields(msg)["breach_status"]:
+                obs.no_fence_breach = False
+        if runner.forward_raw_positive and runner.forward_frame and runner.along_track_max >= 2.0:
+            break
+        next_t += TICK_S
+        time.sleep(max(0.0, next_t - time.monotonic()))
+
+    with runner.lock:
+        obs.follow_attitude_fresh = adapter_a.attitude_fresh()
+        obs.altitude_before_rtl_m = adapter_a.altitude_m()
+    obs.follow_council_positive = runner.forward_raw_positive
+    obs.follow_frame_sent = runner.forward_frame
+    obs.follow_motion_m = runner.along_track_max
+    obs.follow_no_clamp_or_kill = (
+        runner.forward_no_kill and runner.forward_no_geofence and runner.forward_unlatched
+    )
+    report.metric("combined_follow_motion_m", round(obs.follow_motion_m, 3))
+    report.metric("combined_altitude_before_rtl_m", round(obs.altitude_before_rtl_m, 3))
+
+    # Trigger low-battery failsafe -> autonomous RTL return, descent, touchdown, and auto-disarm.
+    _drain_messages(master)
+    t_trigger = time.monotonic()
+    trig_v = runner.set_param("SIM_BATT_VOLTAGE", COMBINED_FAILSAFE_VOLT, PARAM_TYPE_REAL32)
+    report.require(
+        "combined_sim_batt_failsafe_set",
+        trig_v is not None and abs(trig_v - COMBINED_FAILSAFE_VOLT) <= 0.05,
+        trig_v,
+    )
+
+    rtl_deadline = t_trigger + COMBINED_DISARM_LIMIT_S + 5.0
+    disarm_seen_t: float | None = None
+    next_t = time.monotonic()
+    while time.monotonic() < rtl_deadline:
+        _result, safe = runner.tick()
+        obs.supervisor_tick_count += 1
+        if safe.clamped or any(
+            reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+        ):
+            obs.supervisor_clamped = True
+        if safe.kill_latched:
+            obs.supervisor_kill = True
+
+        _ingest_combined_messages(
+            obs,
+            _drain_messages(master),
+            target_system=master.target_system,
+            rtl_custom_mode=rtl_mode,
+            t0=t_trigger,
+        )
+        with runner.lock:
+            alt_now = adapter_a.altitude_m()
+            pose_now = adapter_a.pose()
+            ap_now = adapter_a.autopilot_state()
+        obs.min_altitude_m = min(obs.min_altitude_m, alt_now)
+        obs.final_altitude_m = alt_now
+        obs.final_home_distance_m = math.hypot(
+            pose_now.east - home_pose.east, pose_now.north - home_pose.north
+        )
+        if ap_now is not None:
+            if ap_now.custom_mode == rtl_mode and ap_now.system_status == MAV_STATE_CRITICAL:
+                obs.rtl_mode_adapter = True
+            if obs.rtl_mode_adapter and not ap_now.armed and ap_now.custom_mode == rtl_mode:
+                obs.adapter_disarmed = True
+        if obs.gcs_disarmed and obs.adapter_disarmed:
+            if disarm_seen_t is None:
+                disarm_seen_t = time.monotonic()
+            elif time.monotonic() - disarm_seen_t >= 1.5:
+                break
+        next_t += TICK_S
+        time.sleep(max(0.0, next_t - time.monotonic()))
+
+    with runner.lock:
+        obs.adapter_kill_reason = adapter_a.kill_reason()
+        obs.adapter_fresh = adapter_a.fresh()
+        ap_final = adapter_a.autopilot_state()
+    obs.rtl_mode_gcs = obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl
+
+    if obs.rtl_response_s is not None:
+        report.timing("combined_rtl_response_s", obs.rtl_response_s)
+    if obs.disarm_time_s is not None:
+        report.timing("combined_auto_disarm_s", obs.disarm_time_s)
+    report.metric("combined_statustexts", obs.statustexts[:30])
+    report.metric("combined_min_altitude_m", round(obs.min_altitude_m, 3))
+    report.metric("combined_final_altitude_m", round(obs.final_altitude_m, 3))
+    report.metric(
+        "combined_final_home_distance_m",
+        None if obs.final_home_distance_m is None else round(obs.final_home_distance_m, 3),
+    )
+    report.metric("combined_sim_hit_ground", obs.sim_hit_ground_seen)
+    report.metric("combined_last_custom_mode", obs.last_custom_mode)
+    report.metric("combined_armed_final_gcs", obs.armed_last)
+    report.metric(
+        "combined_final_autopilot_state",
+        None
+        if ap_final is None
+        else {
+            "armed": ap_final.armed,
+            "custom_mode": ap_final.custom_mode,
+            "system_status": ap_final.system_status,
+        },
+    )
+    report.metric("combined_supervisor_ticks", obs.supervisor_tick_count)
+    report.metric("combined_adapter_kill_reason", obs.adapter_kill_reason)
+    report.metric("combined_attitude_count_final", transport.inbound_msg_counts.get(MSG_ATTITUDE, 0))
+    report.require("combined_response_complete", evaluate_combined_observation(report, obs))
+
+
 def finish_adapter_a(
     report: Report, poller: Poller, adapter: MavlinkAdapter, transport: AltitudeRefreshTransport
 ) -> None:
@@ -2188,7 +2783,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.require("gcs_heartbeat", heartbeat is not None)
         report.metric("gcs_heartbeat_sysid", heartbeat.get_srcSystem())
         report.metric("gcs_heartbeat_compid", heartbeat.get_srcComponent())
-        if args.scenario == "gcs_loss":
+        if args.scenario in ("gcs_loss", "combined"):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
             report.metric("gcs_heartbeat_started", True)
@@ -2227,6 +2822,12 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.fence_params(report, args.scenario)
         elif args.scenario in FAILSAFE_SCENARIOS:
             runner.failsafe_params(report, args.scenario)
+        elif args.scenario == "combined":
+            runner.combined_params(report)
+        if args.scenario == "combined":
+            run_combined_phase(runner, report, adapter_a, transport, master, rc)
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
         if args.scenario in FAILSAFE_SCENARIOS:
             runner.setup_supervisor(
                 max_radius_m=FAILSAFE_SUPERVISOR_RADIUS_M,
@@ -2459,29 +3060,20 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             while adapter_b.poll():
                 pass
         last_seq = adapter_b._last_seqs.get((1, 1))
-        captured = [
+        captured_positions = [
             (seq, datagram)
             for sysid, compid, seq, datagram in transport.recent_positions
             if (sysid, compid) == (1, 1)
         ]
-        duplicate_frame = next(
-            (datagram for seq, datagram in reversed(captured) if last_seq is not None and seq == last_seq),
-            None,
-        )
-        older_frame = next(
-            (
-                datagram
-                for seq, datagram in reversed(captured)
-                if last_seq is not None and (seq - last_seq) % 256 > 128
-            ),
-            None,
+        duplicate_frame, older_frame, captured = select_injection_frames(
+            transport.recent_frames, last_seq
         )
         report.check(
             "injection_frames_available",
             duplicate_frame is not None and older_frame is not None,
             f"captured={len(captured)}",
         )
-        report.metric("recovered_position_frames", len(captured))
+        report.metric("recovered_position_frames", len(captured_positions))
         dup_seq = next((seq for seq, datagram in reversed(captured) if datagram == duplicate_frame), None)
         old_seq = next((seq for seq, datagram in reversed(captured) if datagram == older_frame), None)
         report.metric("injection_last_decode_error", adapter_b.last_decode_error)
