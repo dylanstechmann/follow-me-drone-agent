@@ -2381,6 +2381,7 @@ class GcsHeartbeat(threading.Thread):
         self.sent = 0
         self._paused = threading.Event()
         self._stop_event = threading.Event()
+        self._send_lock = threading.RLock()
         self._was_started = False
 
     def start(self) -> None:
@@ -2391,20 +2392,24 @@ class GcsHeartbeat(threading.Thread):
         while not self._stop_event.is_set():
             if not self._paused.is_set():
                 try:
-                    self.master.mav.heartbeat_send(
-                        MAV_TYPE_GCS,
-                        MAV_AUTOPILOT_INVALID,
-                        0,
-                        0,
-                        0,
-                    )
-                    self.sent += 1
+                    with self._send_lock:
+                        if not self._paused.is_set() and not self._stop_event.is_set():
+                            self.master.mav.heartbeat_send(
+                                MAV_TYPE_GCS,
+                                MAV_AUTOPILOT_INVALID,
+                                0,
+                                0,
+                                0,
+                            )
+                            self.sent += 1
                 except Exception as exc:  # pragma: no cover - diagnostic only
                     self.error = f"{type(exc).__name__}: {exc}"
             self._stop_event.wait(0.5)
 
     def pause(self) -> None:
         self._paused.set()
+        with self._send_lock:
+            pass
 
     def resume(self) -> None:
         self._paused.clear()
@@ -4916,8 +4921,15 @@ def run_exclusion_phase(
     max_distance_m = 0.0
     fly_deadline = time.monotonic() + 30.0
     while time.monotonic() < fly_deadline and not obs.adapter_breach_status_seen:
-        mark = len(transport.sent_log)
-        safe = tick_and_record(Command(0.0, 1.0, 0.0))
+        with runner.lock:
+            mark = len(transport.sent_log)
+            safe = runner.fence_tick(Command(0.0, 1.0, 0.0))
+        if safe.clamped or any(
+            reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+        ):
+            obs.supervisor_clamped = True
+        if safe.kill_latched:
+            obs.supervisor_kill = True
         de, dn = rel_en()
         record_pose(de, dn)
         max_distance_m = max(max_distance_m, math.hypot(de, dn))
@@ -5160,7 +5172,8 @@ def run_signed_rtl_phase(
     )
     if gcs_heartbeat is not None:
         gcs_heartbeat.pause()
-        time.sleep(0.05)
+    setup_ok = False
+    orig_master_send = master.mav.send
     try:
         with runner.lock:
             adapter_a.poll()
@@ -5172,21 +5185,25 @@ def run_signed_rtl_phase(
             )
             obs.signing_active = adapter_a.signing_active
         master_send_lock = threading.RLock()
-        orig_master_send = master.mav.send
 
         def _locked_master_send(*args, **kwargs):
             with master_send_lock:
                 return orig_master_send(*args, **kwargs)
 
-        master.mav.send = _locked_master_send
-        master.setup_signing(
-            SIGNED_RTL_TEST_KEY,
-            sign_outgoing=True,
-            initial_timestamp=adapter_signing.timestamp,
-            link_id=SIGNED_RTL_GCS_LINK_ID,
-        )
+        with master_send_lock:
+            master.mav.send = _locked_master_send
+            master.setup_signing(
+                SIGNED_RTL_TEST_KEY,
+                sign_outgoing=True,
+                initial_timestamp=adapter_signing.timestamp,
+                link_id=SIGNED_RTL_GCS_LINK_ID,
+            )
+        setup_ok = True
+    except Exception:
+        master.mav.send = orig_master_send
+        raise
     finally:
-        if gcs_heartbeat is not None:
+        if setup_ok and gcs_heartbeat is not None:
             gcs_heartbeat.resume()
     report.metric("signed_rtl_initial_timestamp", init_ts)
     report.require("signed_rtl_setup_required", obs.setup_signing_sent and obs.signing_active)
@@ -5276,24 +5293,29 @@ def run_signed_rtl_phase(
         verified_after_tamper >= verified_before_tamper + 3 and sig_after_wait == sig_after
     )
 
-    # Negative proof 3: exact replay of previously accepted signed frame is rejected fail-closed.
+    # Negative proof 3: exact replay of previously accepted signed frame is rejected fail-closed
+    # on both AltitudeRefreshTransport (blocking replay-to-synthetic-ALTITUDE laundering) and MavlinkAdapter.
     with runner.lock:
         sig_before = adapter_a.signature_error_count
+        transport_sig_before = transport.signature_failures
         transport.inject(sample_signed)
         adapter_a.poll()
         sig_after = adapter_a.signature_error_count
-    obs.replayed_rejected = sig_after == sig_before + 1
+        transport_sig_after = transport.signature_failures
+    obs.replayed_rejected = (
+        sig_after == sig_before + 1 and transport_sig_after == transport_sig_before + 1
+    )
 
     # Negative proof 4: ArduPilot on serial1 rejects raw unsigned COMMAND_LONG(RTL).
-    unsigned_rtl = encode_command_long(
-        seq=adapter_a._seq,
-        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
-        target_system=1,
-        target_component=1,
-        sysid=1,
-        compid=190,
-    )
     with runner.lock:
+        unsigned_rtl = encode_command_long(
+            seq=adapter_a._seq,
+            command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            target_system=1,
+            target_component=1,
+            sysid=1,
+            compid=190,
+        )
         transport.inner.send(unsigned_rtl)
     uns_cmd_deadline = time.monotonic() + 1.5
     stayed_guided_no_ack = True
@@ -5491,8 +5513,8 @@ def run_signed_rtl_phase(
     ungated_fwd_sample: float | None = None
     gated_fwd_sample: float | None = None
     for _ in range(2):
-        mark = len(transport.sent_log)
         with runner.lock:
+            mark = len(transport.sent_log)
             now = adapter_a.now()
             pose = adapter_a.pose()
             h_now = math.radians(pose.heading_deg)
@@ -5599,8 +5621,8 @@ def run_signed_rtl_phase(
     dropout_deadline = time.monotonic() + SIGNED_RTL_RETURN_HOME_S + SIGNED_RTL_DISARM_LIMIT_S + 15.0
     next_t = time.monotonic()
     while time.monotonic() < dropout_deadline:
-        mark = len(transport.sent_log)
         with runner.lock:
+            mark = len(transport.sent_log)
             now = adapter_a.now()
             pose = adapter_a.pose()
             result = council.tick([], Conditions(), now=now, pose=pose)

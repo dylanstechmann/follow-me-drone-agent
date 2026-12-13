@@ -3945,6 +3945,146 @@ def test_wave3_adapter_signing_statustext_seq_stats_and_altitude_transport():
     assert s_test.timestamp == 500
 
 
+def test_wave3_review_replay_laundering_nonfinite_z_validation_and_gcs_pause() -> None:
+    key = bytes(range(1, 33))
+
+    # 1. Replay-to-synthetic-ALTITUDE laundering regression (both derived and shared signing).
+    for share_signing in (False, True):
+        clock = Clock(100.0)
+        raw = FakeTransport()
+        alt_t = bridge.AltitudeRefreshTransport(raw, clock=clock)
+        ad_sig = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=20_000_000)
+        alt_t.set_signing(ad_sig if share_signing else ad_sig.derive_link(bridge.SYNTHETIC_ALTITUDE_COMPID))
+        adapter = bridge.MavlinkAdapter(
+            alt_t, clock=clock, system_id=1, component_id=190, heartbeat_interval_s=None, signing=ad_sig
+        )
+        ap_sig = bridge.MavlinkSigning(key, link_id=1, initial_timestamp=20_000_000)
+
+        hb = bridge.encode_heartbeat(seq=0, signing=ap_sig)
+        pos_old_99 = bridge.encode_local_position_ned(
+            seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-99.0, vx=1.0, vy=0.0, vz=0.0, signing=ap_sig
+        )
+        pos_now_5 = bridge.encode_local_position_ned(
+            seq=2, time_boot_ms=200, x=0.0, y=0.0, z=-5.0, vx=0.5, vy=0.0, vz=0.0, signing=ap_sig
+        )
+        raw.inbox.extend([hb, pos_old_99, pos_now_5])
+        adapter.poll(now=100.0)
+        assert adapter.altitude_m() == pytest.approx(5.0)
+        assert alt_t.signature_failures == 0
+
+        # Replay earlier validly-signed 99 m position frame after synthetic-altitude interval elapses.
+        clock.t = 100.2
+        raw.inbox.append(pos_old_99)
+        adapter.poll(now=100.2)
+        assert adapter.altitude_m() == pytest.approx(5.0)
+        assert alt_t.last_synthetic_altitude_m == pytest.approx(5.0)
+        assert alt_t.last_velocity_ne == (0.5, 0.0)
+        assert alt_t.signature_failures == 1
+        assert adapter.signature_error_count == 1
+
+    # 2. Non-finite z (-inf, NaN) in LOCAL_POSITION_NED must not crash or zero synthetic altitude.
+    clock_nf = Clock(100.0)
+    raw_nf = FakeTransport()
+    alt_nf = bridge.AltitudeRefreshTransport(raw_nf, clock=clock_nf)
+    raw_nf.inbox.append(
+        bridge.encode_local_position_ned(seq=0, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=1.0, vy=2.0, vz=0.0)
+    )
+    alt_nf.poll()
+    assert alt_nf.last_synthetic_altitude_m == pytest.approx(5.0)
+    assert alt_nf.last_velocity_ne == (1.0, 2.0)
+
+    for bad_seq, bad_z in ((1, float("-inf")), (2, float("nan"))):
+        clock_nf.t += 0.2
+        payload = struct.pack("<I6f", 200 + bad_seq, 0.0, 0.0, bad_z, float("nan"), 0.0, 0.0)
+        hdr = bytes((0xFD, len(payload), 0, 0, bad_seq, 1, 1)) + (32).to_bytes(3, "little")
+        crc = bridge.mavlink_crc(hdr[1:] + payload, bridge.CRC_EXTRA[32])
+        raw_nf.inbox.append(hdr + payload + bytes((crc & 0xFF, crc >> 8)))
+        alt_nf.poll()
+        assert alt_nf.last_synthetic_altitude_m == pytest.approx(5.0)
+        assert alt_nf.last_velocity_ne == (1.0, 2.0)
+
+    # 3. AltitudeRefreshTransport.send() must not overcount outbound_msg_counts on transport error.
+    class FailSendTransport(FakeTransport):
+        def send(self, datagram: bytes) -> None:
+            raise OSError("send failed")
+
+    alt_fail = bridge.AltitudeRefreshTransport(FailSendTransport(), clock=Clock())
+    with pytest.raises(OSError, match="send failed"):
+        alt_fail.send(bridge.encode_heartbeat(seq=0))
+    assert alt_fail.outbound_msg_counts.get(bridge.MSG_HEARTBEAT, 0) == 0
+    assert len(alt_fail.sent_log) == 0
+
+    # 4. setup_signing(send_setup=False, initial_timestamp=...) syncs timestamp; no-peer error preserves seq.
+    s_nosend = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1000)
+    ad_nosend = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), heartbeat_interval_s=None)
+    assert ad_nosend.setup_signing(s_nosend, send_setup=False, initial_timestamp=50_000_000) == 50_000_000
+    assert s_nosend.timestamp == 50_000_000
+    with pytest.raises(bridge.MavlinkError, match="send_setup"):
+        ad_nosend.setup_signing(s_nosend, send_setup=1)  # type: ignore[arg-type]
+
+    class NoPeerTransport(FakeTransport):
+        def send(self, datagram: bytes) -> None:
+            raise bridge.MavlinkError("no peer yet")
+
+    ad_nopeer = bridge.MavlinkAdapter(NoPeerTransport(), clock=Clock(), heartbeat_interval_s=None)
+    s_nopeer = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1000)
+    with pytest.raises(bridge.MavlinkError, match="no peer yet"):
+        ad_nopeer.setup_signing(s_nopeer, send_setup=True)
+    assert ad_nopeer._seq == 0
+    assert ad_nopeer.signing_active is False
+
+    # 5. verify_frame short-frame guard, commit_frame bounds validation, and 48-bit exhaustion SignatureError.
+    s_val = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1000)
+    with pytest.raises(bridge.FrameError, match="too short"):
+        s_val.verify_frame(b"\xfd\x01", sysid=1, compid=1, msgid=0)
+    with pytest.raises(bridge.FrameError, match="link_id"):
+        s_val.commit_frame(-1, 1, 1, 2000)
+    with pytest.raises(bridge.FrameError, match="timestamp"):
+        s_val.commit_frame(1, 1, 1, bridge.SIGNATURE_TIMESTAMP_MAX + 1)
+    assert s_val.timestamp == 1000
+
+    s_max = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=bridge.SIGNATURE_TIMESTAMP_MAX)
+    _ = bridge.encode_heartbeat(seq=0, signing=s_max)
+    with pytest.raises(bridge.SignatureError, match="exhausted 48-bit"):
+        s_max.derive_link(190)
+    with pytest.raises(bridge.SignatureError, match="exhausted 48-bit"):
+        s_max.setup_signing_payload(seq=1)
+    ad_max = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), heartbeat_interval_s=None)
+    with pytest.raises(bridge.SignatureError, match="exhausted 48-bit"):
+        ad_max.setup_signing(s_max, send_setup=False)
+
+    # 6. GcsHeartbeat.pause() waits for an in-flight heartbeat_send() before returning.
+    harness = load_harness()
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_hb(*_args) -> None:
+        entered.set()
+        release.wait(timeout=2.0)
+        finished.set()
+
+    fake_master = types.SimpleNamespace(mav=types.SimpleNamespace(heartbeat_send=slow_hb))
+    gcs_hb = harness.GcsHeartbeat(fake_master)
+    gcs_hb.start()
+    assert entered.wait(timeout=2.0)
+    pause_done = threading.Event()
+
+    def do_pause() -> None:
+        gcs_hb.pause()
+        pause_done.set()
+
+    pauser = threading.Thread(target=do_pause)
+    pauser.start()
+    time.sleep(0.05)
+    assert not pause_done.is_set()
+    release.set()
+    pauser.join(timeout=2.0)
+    assert pause_done.is_set() and finished.is_set()
+    gcs_hb.stop()
+    assert gcs_hb.error is None
+
+
 def test_wave3_harness_exclusion_and_signed_rtl_params_and_multipolygon_upload() -> None:
     harness = load_harness()
     for scenario in ("exclusion", "signed_rtl"):

@@ -702,3 +702,35 @@ def test_concave_and_multiple_exclusion_polygons_with_3d_wind_rollout():
     assert all(env.inside_geofence(s.drone.east, s.drone.north) for s in ticks)
     assert max(s.drone.north for s in ticks) <= 8.0 + 1e-6
     assert any("geofence_exclusion" in s.safe.reasons for s in ticks)
+
+
+def test_exclusion_polygon_tuple_error_and_concave_vertex_and_adjacent_seam():
+    # Passing a list instead of tuple gives an accurate tuple error message.
+    with pytest.raises(ValueError, match="tuple"):
+        SafetyEnvelope(polygon_en=[(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)])  # type: ignore[arg-type]
+
+    # Concave L-shape exclusion: ray into reflex vertex (4, 14) clamps right at vertex;
+    # ray starting on boundary moving into open quadrant clamps at the opposite wall.
+    l_excl = ((0.0, 10.0), (10.0, 10.0), (10.0, 14.0), (4.0, 14.0), (4.0, 20.0), (0.0, 20.0))
+    sup_l = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0, exclusion_polygons_en=(l_excl,)))
+    into_reflex = sup_l.filter(
+        Command(0.0, 1.0, 0.0), Pose(6.0, 16.0, 225.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
+    )
+    assert into_reflex.clamped is True
+    assert into_reflex.reasons == ("geofence_exclusion",)
+    assert into_reflex.command.forward == pytest.approx(math.hypot(2.0, 2.0) / 10.0, abs=1e-6)
+
+    # Adjacent exclusion polygons sharing a seam at x=0: flying straight into the seam clamps at y=10.
+    excl_left = ((-10.0, 10.0), (0.0, 10.0), (0.0, 20.0), (-10.0, 20.0))
+    excl_right = ((0.0, 10.0), (10.0, 10.0), (10.0, 20.0), (0.0, 20.0))
+    sup_seam = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0, exclusion_polygons_en=(excl_left, excl_right)))
+    into_seam = sup_seam.filter(
+        Command(0.0, 1.0, 0.0), Pose(0.0, 8.0, 0.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
+    )
+    assert into_seam.clamped is True
+    assert into_seam.reasons == ("geofence_exclusion",)
+    assert into_seam.command.forward == pytest.approx(0.2, abs=1e-6)
+    on_seam = sup_seam.filter(
+        Command(0.0, 1.0, 0.0), Pose(0.0, 15.0, 0.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
+    )
+    assert on_seam.clamped is True and on_seam.command.forward == 0.0

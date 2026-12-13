@@ -320,7 +320,9 @@ def point_in_polygon(
 
 
 def _validate_polygon(polygon: tuple[tuple[float, float], ...], name: str) -> None:
-    if not isinstance(polygon, tuple) or len(polygon) < 3:
+    if not isinstance(polygon, tuple):
+        raise ValueError(f"{name} must be a tuple of at least 3 vertices")
+    if len(polygon) < 3:
         raise ValueError(f"{name} must have at least 3 vertices")
     for idx, vertex in enumerate(polygon):
         if not isinstance(vertex, tuple) or len(vertex) != 2:
