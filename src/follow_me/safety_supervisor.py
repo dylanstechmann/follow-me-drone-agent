@@ -140,17 +140,14 @@ def _is_simple_polygon(polygon: tuple[tuple[float, float], ...]) -> bool:
     return True
 
 
-def _max_safe_polygon_distance(
+def _ray_polygon_splits(
     ax: float,
     ay: float,
     ux: float,
     uy: float,
     max_dist: float,
     polygon: tuple[tuple[float, float], ...],
-) -> float:
-    """Maximum distance s in [0, max_dist] along ray A + s*u staying entirely inside polygon."""
-    if max_dist <= _EDGE_TOL:
-        return max_dist if point_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon) else 0.0
+) -> list[float]:
     splits = [0.0, max_dist]
     n = len(polygon)
     for i in range(n):
@@ -178,6 +175,21 @@ def _max_safe_polygon_distance(
     for s in splits[1:]:
         if s - unique[-1] > _EDGE_TOL:
             unique.append(s)
+    return unique
+
+
+def _max_safe_polygon_distance(
+    ax: float,
+    ay: float,
+    ux: float,
+    uy: float,
+    max_dist: float,
+    polygon: tuple[tuple[float, float], ...],
+) -> float:
+    """Maximum distance s in [0, max_dist] along ray A + s*u staying entirely inside polygon."""
+    if max_dist <= _EDGE_TOL:
+        return max_dist if point_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon) else 0.0
+    unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
     safe = 0.0
     for s0, s1 in zip(unique, unique[1:]):
         mid = 0.5 * (s0 + s1)
@@ -186,6 +198,69 @@ def _max_safe_polygon_distance(
         else:
             break
     return safe
+
+
+def _point_strictly_in_polygon(
+    east: float, north: float, polygon: tuple[tuple[float, float], ...]
+) -> bool:
+    """Return True iff (east, north) lies strictly inside polygon (excluding edges/vertices)."""
+    inside = False
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        if _point_on_segment(east, north, x1, y1, x2, y2):
+            return False
+        if (y1 > north) != (y2 > north):
+            x_intersect = (x2 - x1) * (north - y1) / (y2 - y1) + x1
+            if east < x_intersect:
+                inside = not inside
+    return inside
+
+
+def _max_safe_exclusion_distance(
+    ax: float,
+    ay: float,
+    ux: float,
+    uy: float,
+    max_dist: float,
+    polygon: tuple[tuple[float, float], ...],
+) -> float:
+    """Maximum distance s in [0, max_dist] along ray A + s*u staying outside exclusion polygon."""
+    if _point_strictly_in_polygon(ax, ay, polygon):
+        return 0.0
+    if max_dist <= _EDGE_TOL:
+        return (
+            0.0
+            if _point_strictly_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon)
+            else max_dist
+        )
+    unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
+    safe = 0.0
+    for s0, s1 in zip(unique, unique[1:]):
+        mid = 0.5 * (s0 + s1)
+        if not point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
+            safe = s1
+        else:
+            break
+    return safe
+
+
+def segment_outside_polygon(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    polygon: tuple[tuple[float, float], ...],
+) -> bool:
+    """Return True if segment AB never enters the interior or grazes along an edge of polygon."""
+    if _point_strictly_in_polygon(ax, ay, polygon) or _point_strictly_in_polygon(bx, by, polygon):
+        return False
+    dist = math.hypot(bx - ax, by - ay)
+    if dist <= _EDGE_TOL:
+        return True
+    safe = _max_safe_exclusion_distance(ax, ay, (bx - ax) / dist, (by - ay) / dist, dist, polygon)
+    return safe >= dist - _EDGE_TOL
 
 
 def segment_in_polygon(
@@ -244,15 +319,30 @@ def point_in_polygon(
     return inside
 
 
+def _validate_polygon(polygon: tuple[tuple[float, float], ...], name: str) -> None:
+    if not isinstance(polygon, tuple) or len(polygon) < 3:
+        raise ValueError(f"{name} must have at least 3 vertices")
+    for idx, vertex in enumerate(polygon):
+        if not isinstance(vertex, tuple) or len(vertex) != 2:
+            raise ValueError(f"{name}[{idx}] must be a 2-tuple (east, north)")
+        _check_finite(vertex[0], f"{name}[{idx}][0]")
+        _check_finite(vertex[1], f"{name}[{idx}][1]")
+    if _polygon_area(polygon) <= _EDGE_TOL:
+        raise ValueError(f"{name} must have positive area")
+    if not _is_simple_polygon(polygon):
+        raise ValueError(f"{name} must be a simple (non-self-intersecting) polygon")
+
+
 @dataclass(frozen=True)
 class SafetyEnvelope:
-    """Horizontal geofence (radius and optional polygon) and altitude bounds."""
+    """Horizontal geofence (radius, optional inclusion polygon, optional exclusion polygons) and altitude bounds."""
 
     max_radius_m: float = 100.0
     min_altitude_m: float = 1.5
     max_altitude_m: float = 30.0
     polygon_en: tuple[tuple[float, float], ...] | None = None
     home_en: tuple[float, float] = (0.0, 0.0)
+    exclusion_polygons_en: tuple[tuple[tuple[float, float], ...], ...] = ()
 
     def __post_init__(self) -> None:
         _check_finite_positive(self.max_radius_m, "max_radius_m")
@@ -265,17 +355,11 @@ class SafetyEnvelope:
         _check_finite(self.home_en[0], "home_en[0]")
         _check_finite(self.home_en[1], "home_en[1]")
         if self.polygon_en is not None:
-            if len(self.polygon_en) < 3:
-                raise ValueError("polygon_en must have at least 3 vertices")
-            for idx, vertex in enumerate(self.polygon_en):
-                if len(vertex) != 2:
-                    raise ValueError(f"polygon_en[{idx}] must be a 2-tuple (east, north)")
-                _check_finite(vertex[0], f"polygon_en[{idx}][0]")
-                _check_finite(vertex[1], f"polygon_en[{idx}][1]")
-            if _polygon_area(self.polygon_en) <= _EDGE_TOL:
-                raise ValueError("polygon_en must have positive area")
-            if not _is_simple_polygon(self.polygon_en):
-                raise ValueError("polygon_en must be a simple (non-self-intersecting) polygon")
+            _validate_polygon(self.polygon_en, "polygon_en")
+        if not isinstance(self.exclusion_polygons_en, tuple):
+            raise ValueError("exclusion_polygons_en must be a tuple of polygons")
+        for idx, excl in enumerate(self.exclusion_polygons_en):
+            _validate_polygon(excl, f"exclusion_polygons_en[{idx}]")
 
     def distance_from_home(self, east: float, north: float) -> float:
         return math.hypot(east - self.home_en[0], north - self.home_en[1])
@@ -288,6 +372,9 @@ class SafetyEnvelope:
             return False
         if self.polygon_en is not None and not point_in_polygon(east, north, self.polygon_en):
             return False
+        for excl in self.exclusion_polygons_en:
+            if _point_strictly_in_polygon(east, north, excl):
+                return False
         return True
 
 
@@ -529,6 +616,29 @@ class SafetySupervisor:
                             else math.copysign(min(abs(forward), safe_p / step_scale), forward)
                         )
                         reasons.append("geofence_polygon")
+
+            if env.exclusion_polygons_en:
+                if any(
+                    _point_strictly_in_polygon(pose.east, pose.north, excl)
+                    for excl in env.exclusion_polygons_en
+                ):
+                    forward = 0.0
+                    reasons.append("geofence_exclusion")
+                elif forward != 0.0:
+                    req_dist = abs(forward) * step_scale
+                    safe_e = min(
+                        _max_safe_exclusion_distance(
+                            pose.east, pose.north, ux, uy, req_dist, excl
+                        )
+                        for excl in env.exclusion_polygons_en
+                    )
+                    if safe_e < req_dist - _EDGE_TOL:
+                        forward = (
+                            0.0
+                            if safe_e <= _EDGE_TOL
+                            else math.copysign(min(abs(forward), safe_e / step_scale), forward)
+                        )
+                        reasons.append("geofence_exclusion")
         else:
             min_probe = min(0.25, self.lookahead_m)
             probe_dist = max(min_probe, abs(forward) * self.lookahead_m) if forward != 0.0 else 0.0
@@ -553,6 +663,20 @@ class SafetySupervisor:
                 ):
                     forward = 0.0
                     reasons.append("geofence_polygon")
+
+            if env.exclusion_polygons_en:
+                if any(
+                    _point_strictly_in_polygon(pose.east, pose.north, excl)
+                    for excl in env.exclusion_polygons_en
+                ):
+                    forward = 0.0
+                    reasons.append("geofence_exclusion")
+                elif forward != 0.0 and any(
+                    not segment_outside_polygon(pose.east, pose.north, next_e, next_n, excl)
+                    for excl in env.exclusion_polygons_en
+                ):
+                    forward = 0.0
+                    reasons.append("geofence_exclusion")
 
         # Altitude ceiling and floor (still permit recovery climb/descent back inside bounds)
         if dt is not None and max_climb_mps is not None:

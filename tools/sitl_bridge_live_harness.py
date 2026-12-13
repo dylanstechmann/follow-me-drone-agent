@@ -58,6 +58,30 @@ mission-RTL escalation:
   `COMMAND_ACK(MAV_RESULT_ACCEPTED)` on serial1 -> non-GUIDED setpoint suppression ->
   autonomous RTL return, descent, `SIM Hit ground`, and persistent auto-disarm.
 
+Two further additive scenarios cover multi-polygon exclusion fences and
+cryptographically signed MAVLink 2 links with multi-sensor follow:
+- `exclusion`: enables `ARMING_CHECK 1`, `FENCE_ENABLE 1`, `FENCE_TYPE 4`,
+  `FENCE_ACTION 1`, `AVOID_ENABLE 0`, and `SR1_EXT_STAT 2`, uploads an 8-item
+  `MAV_MISSION_TYPE_FENCE` set (4-vertex `[-40, +40] m` inclusion square +
+  4-vertex interior `[-10, +10] x [+12, +24] m` exclusion polygon), probes a
+  temporary software exclusion-polygon clamp (`geofence_exclusion`), then flies
+  north into the interior exclusion box with the main supervisor out of range
+  while staying strictly inside the outer inclusion square, verifying direct
+  `MavlinkAdapter` `FENCE_STATUS`, `STATUSTEXT`, and `SYS_STATUS`, component-1
+  RTL, return outside the exclusion zone, breach clear, and zero flight framing
+  errors.
+- `signed_rtl`: provisions pure-stdlib MAVLink 2 SHA-256-48 signing on serial1
+  via `MavlinkAdapter.setup_signing()` (`allow_unsigned=False`), verifies
+  bidirectional signed telemetry/commands, proves fail-closed rejection of
+  injected unsigned, tampered/future-timestamp (zero replay-window poisoning),
+  and replayed frames, proves `Copter-4.6.3` rejects unsigned `COMMAND_LONG(RTL)`
+  on serial1 and rejects armed `SETUP_SIGNING` via signed serial1 `STATUSTEXT`,
+  flies live multi-sensor signed follow (`phone_gnss` + `tag_gnss` + `range_only`
+  BLE/ToF consistency + `close_approach_camera_gate_m`), and completes signed
+  dropout escalation through `COMMAND_LONG(RTL)`, signed `COMMAND_ACK`,
+  non-GUIDED suppression, `SIM Hit ground`, signed `"Disarming motors"`
+  `STATUSTEXT`, and persistent auto-disarm.
+
 Nothing here is flight evidence. The run is synthetic SITL only.
 """
 
@@ -106,6 +130,9 @@ MAV_FRAME_GLOBAL_INT = getattr(_MAVLINK, "MAV_FRAME_GLOBAL_INT", 5)
 MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION = getattr(
     _MAVLINK, "MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION", 5001
 )
+MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION = getattr(
+    _MAVLINK, "MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION", 5002
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -118,23 +145,32 @@ from follow_me.controller import Command  # noqa: E402
 from follow_me.council import Council  # noqa: E402
 from follow_me.fusion import Reading  # noqa: E402
 from follow_me.mode import Mode, ModeMachine  # noqa: E402
+from follow_me.motion import Pose  # noqa: E402
+from follow_me.range_only import rssi_to_range, tof_range  # noqa: E402
 from follow_me.safety_supervisor import SafetyEnvelope, SafetySupervisor, point_in_polygon  # noqa: E402
 from follow_me.sitl_bridge import (  # noqa: E402
     AltitudeRefreshTransport,
+    MAVLINK_IFLAG_SIGNED,
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
     MavlinkAdapter,
     MavlinkError,
+    MavlinkSigning,
     MSG_ATTITUDE,
     MSG_COMMAND_ACK,
     MSG_COMMAND_LONG,
     MSG_FENCE_STATUS,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
+    MSG_SETUP_SIGNING,
+    MSG_STATUSTEXT,
     MSG_SYS_STATUS,
     SYNTHETIC_ALTITUDE_COMPID,
     TYPE_MASK_VELOCITY_YAW_RATE,
     UdpTransport,
     decode_frame,
+    encode_command_long,
     encode_heartbeat,
+    encode_local_position_ned,
+    encode_setup_signing,
 )
 
 PINNED_TAG = "Copter-4.6.3"
@@ -160,6 +196,8 @@ SCENARIOS = (
     "combined",
     "polygon",
     "dynamic_rtl",
+    "exclusion",
+    "signed_rtl",
 )
 
 FENCE_RADIUS_M = 30.0
@@ -240,6 +278,38 @@ DYNAMIC_RTL_ACK_LIMIT_S = 3.0
 DYNAMIC_RTL_RTL_RESPONSE_LIMIT_S = 6.0
 DYNAMIC_RTL_DISARM_LIMIT_S = 45.0
 DYNAMIC_RTL_HOME_RADIUS_M = 2.0
+
+EXCLUSION_INCLUSION_HALF_EXTENT_M = 40.0
+EXCLUSION_INCLUSION_VERTICES_EN: tuple[tuple[float, float], ...] = (
+    (-EXCLUSION_INCLUSION_HALF_EXTENT_M, -EXCLUSION_INCLUSION_HALF_EXTENT_M),
+    (EXCLUSION_INCLUSION_HALF_EXTENT_M, -EXCLUSION_INCLUSION_HALF_EXTENT_M),
+    (EXCLUSION_INCLUSION_HALF_EXTENT_M, EXCLUSION_INCLUSION_HALF_EXTENT_M),
+    (-EXCLUSION_INCLUSION_HALF_EXTENT_M, EXCLUSION_INCLUSION_HALF_EXTENT_M),
+)
+EXCLUSION_ZONE_VERTICES_EN: tuple[tuple[float, float], ...] = (
+    (-10.0, 12.0),
+    (10.0, 12.0),
+    (10.0, 24.0),
+    (-10.0, 24.0),
+)
+EXCLUSION_OUTER_CLEARANCE_M = 35.0
+EXCLUSION_SUPERVISOR_RADIUS_M = 500.0
+EXCLUSION_SUPERVISOR_ALT_M = 50.0
+
+# Synthetic non-secret test key for loopback SITL MAVLink 2 signing verification only.
+SIGNED_RTL_TEST_KEY = bytes(range(1, 33))
+SIGNED_RTL_ALT_TEST_KEY = bytes([9] * 32)
+SIGNED_RTL_LINK_ID = 2
+SIGNED_RTL_GCS_LINK_ID = 3
+SIGNED_RTL_MAX_TRANSITION_SIG_ERRORS = 40
+SIGNED_RTL_CLOSE_CAMERA_GATE_M = 9.0
+SIGNED_RTL_DEAD_RECKON_S = 2.0
+SIGNED_RTL_RETURN_HOME_S = 6.0
+SIGNED_RTL_MIN_MOTION_M = 2.0
+SIGNED_RTL_ACK_LIMIT_S = 3.0
+SIGNED_RTL_RTL_RESPONSE_LIMIT_S = 6.0
+SIGNED_RTL_DISARM_LIMIT_S = 45.0
+SIGNED_RTL_HOME_RADIUS_M = 2.0
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -413,6 +483,43 @@ DYNAMIC_RTL_PARAM_LINES = (
     )
 )
 
+# Multi-polygon exclusion fence scenario reuses the polygon-only fence base
+# with ARMING_CHECK 1 and SR1_EXT_STAT 2.
+EXCLUSION_PARAM_LINES = POLYGON_PARAM_LINES
+
+# Signed MAVLink 2 + multi-sensor follow + dropout mission-RTL scenario:
+# enables ARMING_CHECK 1, circle + altitude fences, RC/GCS failsafes,
+# SR1_EXT_STAT 2, and RTL touchdown/auto-disarm parameters.
+SIGNED_RTL_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line not in ("ARMING_CHECK 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0", "FENCE_ENABLE 0")
+    )
+    + (
+        f"ARMING_CHECK {ARMING_CHECK_ALL}",
+        "FENCE_ENABLE 1",
+        f"FENCE_TYPE {FENCE_TYPE_ALT_AND_CIRCLE}",
+        f"FENCE_ACTION {FENCE_ACTION_RTL_AND_LAND}",
+        f"FENCE_RADIUS {FENCE_RADIUS_M:.0f}",
+        f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+        f"FENCE_ALT_MAX {FENCE_ALT_MAX_M:.0f}",
+        "FENCE_AUTOENABLE 0",
+        f"AVOID_ENABLE {FENCE_AVOID_ENABLE}",
+        f"RTL_ALT {FENCE_RTL_ALT_CM}",
+        f"RTL_ALT_FINAL {COMBINED_RTL_ALT_FINAL_CM}",
+        f"RTL_LOIT_TIME {COMBINED_RTL_LOIT_TIME_MS}",
+        f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+        f"RTL_CONE_SLOPE {FENCE_RTL_CONE_SLOPE}",
+        f"FS_THR_ENABLE {FS_THR_ENABLE_RTL}",
+        f"FS_THR_VALUE {FS_THR_VALUE}",
+        f"RC_FS_TIMEOUT {RC_FS_TIMEOUT_S:g}",
+        f"FS_GCS_ENABLE {FS_GCS_ENABLE_RTL}",
+        f"FS_GCS_TIMEOUT {FS_GCS_TIMEOUT_S:g}",
+        f"SR1_EXT_STAT {SR1_EXT_STAT_HZ}",
+    )
+)
+
 
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
@@ -536,6 +643,37 @@ def dynamic_rtl_expected() -> dict[str, float]:
     }
 
 
+def exclusion_expected() -> dict[str, float]:
+    return polygon_expected()
+
+
+def signed_rtl_expected() -> dict[str, float]:
+    return {
+        "ARMING_CHECK": float(ARMING_CHECK_ALL),
+        "FENCE_ENABLE": 1.0,
+        "FENCE_TYPE": float(FENCE_TYPE_ALT_AND_CIRCLE),
+        "FENCE_ACTION": float(FENCE_ACTION_RTL_AND_LAND),
+        "FENCE_RADIUS": FENCE_RADIUS_M,
+        "FENCE_MARGIN": FENCE_MARGIN_M,
+        "FENCE_ALT_MAX": FENCE_ALT_MAX_M,
+        "FENCE_AUTOENABLE": 0.0,
+        "AVOID_ENABLE": float(FENCE_AVOID_ENABLE),
+        "RTL_ALT": float(FENCE_RTL_ALT_CM),
+        "RTL_ALT_FINAL": float(COMBINED_RTL_ALT_FINAL_CM),
+        "RTL_LOIT_TIME": float(COMBINED_RTL_LOIT_TIME_MS),
+        "RTL_SPEED": float(FENCE_RTL_SPEED_CM_S),
+        "RTL_CONE_SLOPE": float(FENCE_RTL_CONE_SLOPE),
+        "FS_THR_ENABLE": float(FS_THR_ENABLE_RTL),
+        "FS_THR_VALUE": float(FS_THR_VALUE),
+        "RC_FS_TIMEOUT": RC_FS_TIMEOUT_S,
+        "FS_GCS_ENABLE": float(FS_GCS_ENABLE_RTL),
+        "FS_GCS_TIMEOUT": FS_GCS_TIMEOUT_S,
+        "SYSID_MYGCS": 255.0,
+        "FS_OPTIONS": 0.0,
+        "SR1_EXT_STAT": float(SR1_EXT_STAT_HZ),
+    }
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
@@ -545,6 +683,10 @@ def param_lines(scenario: str) -> tuple[str, ...]:
         return POLYGON_PARAM_LINES
     if scenario == "dynamic_rtl":
         return DYNAMIC_RTL_PARAM_LINES
+    if scenario == "exclusion":
+        return EXCLUSION_PARAM_LINES
+    if scenario == "signed_rtl":
+        return SIGNED_RTL_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -609,6 +751,19 @@ def dynamic_rtl_param_mismatches(values: dict[str, float | None]) -> list[str]:
     return param_mismatches(values, dynamic_rtl_expected())
 
 
+def exclusion_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, exclusion_expected())
+
+
+def signed_rtl_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, signed_rtl_expected())
+
+
+def is_signing_armed_error_text(text: str) -> bool:
+    lowered = text.lower()
+    return "signing" in lowered and "armed" in lowered
+
+
 def en_to_latlon(
     home_lat: float, home_lon: float, east_m: float, north_m: float
 ) -> tuple[float, float]:
@@ -650,16 +805,28 @@ def dynamic_rider_position(
     return east, north, stopped
 
 
-def upload_inclusion_polygon(
+def upload_fence_polygons(
     master,
-    vertices_latlon: list[tuple[float, float]],
+    polygons: list[tuple[int, list[tuple[float, float]]]],
     *,
     timeout: float = 15.0,
 ) -> tuple[bool, list[int], int | None, list[str]]:
-    """Upload a MAV_MISSION_TYPE_FENCE inclusion polygon before checked arming."""
-    if len(vertices_latlon) < 3:
-        raise ValueError("inclusion polygon requires at least 3 vertices")
-    count = len(vertices_latlon)
+    """Upload one or more MAV_MISSION_TYPE_FENCE polygons (inclusion/exclusion)."""
+    if not polygons:
+        raise ValueError("at least one fence polygon is required")
+    items: list[tuple[int, float, float, float]] = []
+    for cmd_id, vertices_latlon in polygons:
+        if cmd_id not in (
+            MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+            MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION,
+        ):
+            raise ValueError(f"unsupported fence polygon command {cmd_id}")
+        if len(vertices_latlon) < 3:
+            raise ValueError("each fence polygon requires at least 3 vertices")
+        vcount = float(len(vertices_latlon))
+        for lat, lon in vertices_latlon:
+            items.append((cmd_id, vcount, lat, lon))
+    count = len(items)
     master.mav.mission_count_send(
         master.target_system,
         master.target_component,
@@ -686,16 +853,16 @@ def upload_inclusion_polygon(
             if not 0 <= seq < count:
                 continue
             requested.append(seq)
-            lat, lon = vertices_latlon[seq]
+            cmd_id, vcount, lat, lon = items[seq]
             master.mav.mission_item_int_send(
                 master.target_system,
                 master.target_component,
                 seq,
                 MAV_FRAME_GLOBAL_INT,
-                MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+                cmd_id,
                 0,
                 0,
-                float(count),
+                vcount,
                 0.0,
                 0.0,
                 0.0,
@@ -717,6 +884,22 @@ def upload_inclusion_polygon(
                 statustexts.append(str(getattr(msg, "text", "")))
     ok = ack_type == MAV_MISSION_ACCEPTED and set(requested) == set(range(count))
     return ok, requested, ack_type, statustexts
+
+
+def upload_inclusion_polygon(
+    master,
+    vertices_latlon: list[tuple[float, float]],
+    *,
+    timeout: float = 15.0,
+) -> tuple[bool, list[int], int | None, list[str]]:
+    """Upload a MAV_MISSION_TYPE_FENCE inclusion polygon before checked arming."""
+    if len(vertices_latlon) < 3:
+        raise ValueError("inclusion polygon requires at least 3 vertices")
+    return upload_fence_polygons(
+        master,
+        [(MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, vertices_latlon)],
+        timeout=timeout,
+    )
 
 
 def angular_diff_deg(a: float, b: float) -> float:
@@ -1516,6 +1699,434 @@ def evaluate_dynamic_rtl_observation(
     return all(results)
 
 
+@dataclass
+class ExclusionFenceObservation:
+    upload_accepted: bool = False
+    upload_item_count: int = 0
+    upload_ack_type: int | None = None
+    valid_arm_result: int | None = None
+    valid_armed: bool = False
+    software_exclusion_clamp_ok: bool = False
+    adapter_initial_clear_seen: bool = False
+    adapter_sys_status_seen: bool = False
+    adapter_breach_status_seen: bool = False
+    adapter_breach_type: int | None = None
+    adapter_breach_count: int = 0
+    adapter_breach_mitigation: int | None = None
+    pose_entered_exclusion_seen: bool = False
+    all_poses_inside_inclusion: bool = True
+    max_abs_coord_m: float = 0.0
+    statustexts: list[str] = field(default_factory=list)
+    adapter_statustexts: list[str] = field(default_factory=list)
+    mode_rtl: bool = False
+    mode_rtl_last: bool = False
+    mode_rtl_exited: bool = False
+    adapter_mode_rtl: bool = False
+    last_custom_mode: int | None = None
+    armed: bool = True
+    supervisor_clamped: bool = False
+    supervisor_kill: bool = False
+    supervisor_forward_at_breach: float | None = None
+    forward_frame_at_breach: bool = False
+    return_decrease_m: float = 0.0
+    adapter_breach_cleared: bool = False
+    final_outside_exclusion: bool = False
+    final_inside_inclusion: bool = False
+    adapter_framing_errors_startup: int = -1
+    adapter_framing_errors_delta: int = -1
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    adapter_fresh: bool = False
+    adapter_kill_reason: str | None = None
+
+
+def evaluate_exclusion_fence_observation(
+    report: Report, obs: ExclusionFenceObservation
+) -> bool:
+    """Apply the multi-polygon inclusion + exclusion fence checks fail-closed."""
+    framing_ok = (
+        0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
+        and obs.adapter_framing_errors_delta == 0
+    )
+    results = [
+        report.check("exclusion_upload_accepted", obs.upload_accepted, obs.upload_ack_type),
+        report.check(
+            "exclusion_upload_items_8",
+            obs.upload_item_count == 8,
+            obs.upload_item_count,
+        ),
+        report.check(
+            "exclusion_checked_arm_accepted",
+            obs.valid_arm_result == MAV_RESULT_ACCEPTED and obs.valid_armed,
+            obs.valid_arm_result,
+        ),
+        report.check("exclusion_software_clamp_probe", obs.software_exclusion_clamp_ok),
+        report.check(
+            "exclusion_adapter_fence_status_initial_clear", obs.adapter_initial_clear_seen
+        ),
+        report.check("exclusion_adapter_sys_status_received", obs.adapter_sys_status_seen),
+        report.check("exclusion_adapter_breach_status", obs.adapter_breach_status_seen),
+        report.check(
+            "exclusion_adapter_breach_type_boundary",
+            obs.adapter_breach_type == FENCE_BREACH_BOUNDARY,
+            obs.adapter_breach_type,
+        ),
+        report.check(
+            "exclusion_adapter_breach_mitigation_rtl",
+            obs.adapter_breach_mitigation == FENCE_MITIGATE_RTL,
+            obs.adapter_breach_mitigation,
+        ),
+        report.check(
+            "exclusion_adapter_breach_count",
+            obs.adapter_breach_count >= 1,
+            obs.adapter_breach_count,
+        ),
+        report.check(
+            "exclusion_pose_entered_exclusion_zone", obs.pose_entered_exclusion_seen
+        ),
+        report.check(
+            "exclusion_all_poses_inside_inclusion",
+            obs.all_poses_inside_inclusion
+            and math.isfinite(obs.max_abs_coord_m)
+            and obs.max_abs_coord_m < EXCLUSION_OUTER_CLEARANCE_M,
+            round(obs.max_abs_coord_m, 3)
+            if math.isfinite(obs.max_abs_coord_m)
+            else obs.max_abs_coord_m,
+        ),
+        report.check(
+            "exclusion_statustext_breach",
+            any(is_polygon_breach_text(text) for text in obs.statustexts),
+        ),
+        report.check(
+            "exclusion_adapter_statustext_breach",
+            any(is_polygon_breach_text(text) for text in obs.adapter_statustexts),
+        ),
+        report.check("exclusion_mode_rtl", obs.mode_rtl),
+        report.check(
+            "exclusion_mode_stays_rtl", obs.mode_rtl_last and not obs.mode_rtl_exited
+        ),
+        report.check("exclusion_adapter_mode_rtl", obs.adapter_mode_rtl),
+        report.check("exclusion_still_armed", obs.armed),
+        report.check("exclusion_supervisor_no_clamp", not obs.supervisor_clamped),
+        report.check("exclusion_supervisor_no_kill", not obs.supervisor_kill),
+        report.check(
+            "exclusion_supervisor_forward_at_breach",
+            obs.supervisor_forward_at_breach is not None
+            and obs.supervisor_forward_at_breach > 0.5,
+            obs.supervisor_forward_at_breach,
+        ),
+        report.check("exclusion_forward_frame_at_breach", obs.forward_frame_at_breach),
+        report.check(
+            "exclusion_return_motion_2m",
+            math.isfinite(obs.return_decrease_m) and obs.return_decrease_m >= 2.0,
+            round(obs.return_decrease_m, 3)
+            if math.isfinite(obs.return_decrease_m)
+            else obs.return_decrease_m,
+        ),
+        report.check("exclusion_adapter_breach_cleared", obs.adapter_breach_cleared),
+        report.check(
+            "exclusion_statustext_cleared",
+            any(is_fence_cleared_text(text) for text in obs.statustexts),
+        ),
+        report.check(
+            "exclusion_adapter_statustext_cleared",
+            any(is_fence_cleared_text(text) for text in obs.adapter_statustexts),
+        ),
+        report.check(
+            "exclusion_final_outside_exclusion_inside_inclusion",
+            obs.final_outside_exclusion and obs.final_inside_inclusion,
+        ),
+        report.check(
+            "exclusion_adapter_framing_errors_zero",
+            framing_ok,
+            f"startup={obs.adapter_framing_errors_startup} delta={obs.adapter_framing_errors_delta}",
+        ),
+        report.check(
+            "exclusion_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+        report.check("exclusion_adapter_fresh", obs.adapter_fresh),
+        report.check(
+            "exclusion_adapter_not_killed",
+            obs.adapter_kill_reason is None,
+            obs.adapter_kill_reason,
+        ),
+    ]
+    return all(results)
+
+
+@dataclass
+class SignedRtlObservation:
+    setup_signing_sent: bool = False
+    signing_active: bool = False
+    signed_frames_verified: int = 0
+    signed_frames_sent: int = 0
+    unsigned_rejected: bool = False
+    unsigned_pose_unchanged: bool = False
+    tampered_rejected: bool = False
+    post_tamper_stream_healthy: bool = False
+    replayed_rejected: bool = False
+    autopilot_rejected_unsigned_cmd: bool = False
+    valid_arm_result: int | None = None
+    valid_armed: bool = False
+    armed_setup_signing_rejected_statustext: bool = False
+    adapter_sys_status_seen: bool = False
+    multisensor_tracking_seen: bool = False
+    consistent_ble_checked: bool = False
+    follow_motion_m: float = 0.0
+    close_approach_camera_gate_blocked: bool = False
+    range_inconsistency_degraded: bool = False
+    follow_no_clamp_or_kill: bool = False
+    escalation_order: list[str] = field(default_factory=list)
+    command_long_rtl_count: int = 0
+    command_long_rtl_signed: bool = False
+    supervisor_rtl_latched: bool = False
+    command_ack_command: int | None = None
+    command_ack_result: int | None = None
+    command_ack_target_system: int | None = None
+    command_ack_target_component: int | None = None
+    command_ack_s: float | None = None
+    non_guided_suppressed: bool = False
+    post_rtl_nonzero_setpoints: int = 0
+    rtl_mode_gcs: bool = False
+    rtl_mode_stays_rtl: bool = False
+    rtl_mode_exited: bool = False
+    rtl_mode_adapter: bool = False
+    rtl_response_s: float | None = None
+    no_fence_breach: bool = True
+    altitude_before_rtl_m: float = 0.0
+    min_altitude_m: float = 999.0
+    final_altitude_m: float = 999.0
+    final_home_distance_m: float | None = None
+    sim_hit_ground_seen: bool = False
+    disarm_statustext: bool = False
+    adapter_disarm_statustext: bool = False
+    gcs_disarmed: bool = False
+    gcs_rearmed_after_disarm: bool = False
+    adapter_disarmed: bool = False
+    disarm_time_s: float | None = None
+    supervisor_kill: bool = False
+    supervisor_tick_count: int = 0
+    adapter_kill_reason: str | None = None
+    adapter_fresh: bool = False
+    signature_errors_transition: int = -1
+    signature_errors_delta: int = -1
+    adapter_framing_errors_startup: int = -1
+    adapter_framing_errors_delta: int = -1
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    adapter_statustexts: list[str] = field(default_factory=list)
+    last_custom_mode: int | None = None
+    armed_last: bool = True
+
+
+def evaluate_signed_rtl_observation(
+    report: Report,
+    obs: SignedRtlObservation,
+    *,
+    min_motion_m: float = SIGNED_RTL_MIN_MOTION_M,
+    ack_limit_s: float = SIGNED_RTL_ACK_LIMIT_S,
+    rtl_limit_s: float = SIGNED_RTL_RTL_RESPONSE_LIMIT_S,
+    disarm_limit_s: float = SIGNED_RTL_DISARM_LIMIT_S,
+    touchdown_min_alt_m: float = COMBINED_TOUCHDOWN_MIN_ALT_M,
+    touchdown_alt_m: float = COMBINED_TOUCHDOWN_ALT_M,
+    home_radius_m: float = SIGNED_RTL_HOME_RADIUS_M,
+) -> bool:
+    """Apply the signed MAVLink 2 + multi-sensor follow + RTL checks fail-closed."""
+    motion_ok = math.isfinite(obs.follow_motion_m) and obs.follow_motion_m >= min_motion_m
+    ack_ok = (
+        obs.command_ack_command == MAV_CMD_NAV_RETURN_TO_LAUNCH
+        and obs.command_ack_result == MAV_RESULT_ACCEPTED
+        and obs.command_ack_target_system == 1
+        and obs.command_ack_target_component == 190
+    )
+    ack_time_ok = (
+        obs.command_ack_s is not None
+        and math.isfinite(obs.command_ack_s)
+        and 0.0 <= obs.command_ack_s <= ack_limit_s
+    )
+    rtl_time_ok = (
+        obs.rtl_response_s is not None
+        and math.isfinite(obs.rtl_response_s)
+        and 0.0 <= obs.rtl_response_s <= rtl_limit_s
+    )
+    alt_before_ok = (
+        math.isfinite(obs.altitude_before_rtl_m) and obs.altitude_before_rtl_m >= 4.0
+    )
+    touchdown_ok = (
+        math.isfinite(obs.min_altitude_m)
+        and math.isfinite(obs.final_altitude_m)
+        and touchdown_min_alt_m <= obs.min_altitude_m <= touchdown_alt_m
+        and touchdown_min_alt_m <= obs.final_altitude_m <= touchdown_alt_m
+    )
+    home_ok = (
+        obs.final_home_distance_m is not None
+        and math.isfinite(obs.final_home_distance_m)
+        and 0.0 <= obs.final_home_distance_m <= home_radius_m
+    )
+    disarm_time_ok = (
+        obs.disarm_time_s is not None
+        and math.isfinite(obs.disarm_time_s)
+        and 0.0 <= obs.disarm_time_s <= disarm_limit_s
+    )
+    sig_err_ok = (
+        0 <= obs.signature_errors_transition <= SIGNED_RTL_MAX_TRANSITION_SIG_ERRORS
+        and obs.signature_errors_delta == 3
+    )
+    framing_ok = (
+        0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
+        and obs.adapter_framing_errors_delta == 0
+    )
+    results = [
+        report.check(
+            "signed_rtl_setup_signing_sent", obs.setup_signing_sent and obs.signing_active
+        ),
+        report.check(
+            "signed_rtl_inbound_signed_verified",
+            obs.signed_frames_verified >= 50,
+            obs.signed_frames_verified,
+        ),
+        report.check(
+            "signed_rtl_outbound_signed_sent",
+            obs.signed_frames_sent >= 20,
+            obs.signed_frames_sent,
+        ),
+        report.check(
+            "signed_rtl_unsigned_frame_rejected",
+            obs.unsigned_rejected and obs.unsigned_pose_unchanged,
+        ),
+        report.check(
+            "signed_rtl_tampered_frame_rejected_no_dos",
+            obs.tampered_rejected and obs.post_tamper_stream_healthy,
+        ),
+        report.check("signed_rtl_replayed_frame_rejected", obs.replayed_rejected),
+        report.check(
+            "signed_rtl_autopilot_rejected_unsigned_cmd",
+            obs.autopilot_rejected_unsigned_cmd,
+        ),
+        report.check(
+            "signed_rtl_checked_arm_accepted",
+            obs.valid_arm_result == MAV_RESULT_ACCEPTED and obs.valid_armed,
+            obs.valid_arm_result,
+        ),
+        report.check(
+            "signed_rtl_armed_setup_signing_rejected_statustext",
+            obs.armed_setup_signing_rejected_statustext,
+        ),
+        report.check("signed_rtl_adapter_sys_status_received", obs.adapter_sys_status_seen),
+        report.check(
+            "signed_rtl_multisensor_tracking_seen",
+            obs.multisensor_tracking_seen and obs.consistent_ble_checked,
+        ),
+        report.check(
+            "signed_rtl_follow_motion_2m",
+            motion_ok,
+            round(obs.follow_motion_m, 3)
+            if math.isfinite(obs.follow_motion_m)
+            else obs.follow_motion_m,
+        ),
+        report.check(
+            "signed_rtl_close_approach_camera_gate_blocked",
+            obs.close_approach_camera_gate_blocked,
+        ),
+        report.check(
+            "signed_rtl_range_inconsistency_degraded", obs.range_inconsistency_degraded
+        ),
+        report.check("signed_rtl_follow_no_clamp_or_kill", obs.follow_no_clamp_or_kill),
+        report.check(
+            "signed_rtl_escalation_order_valid",
+            obs.escalation_order
+            == ["tracking", "degraded", "dead_reckoning", "hold", "return_home_requested"],
+            obs.escalation_order,
+        ),
+        report.check(
+            "signed_rtl_command_long_signed_once",
+            obs.command_long_rtl_count == 1 and obs.command_long_rtl_signed,
+            f"count={obs.command_long_rtl_count} signed={obs.command_long_rtl_signed}",
+        ),
+        report.check("signed_rtl_supervisor_rtl_latched", obs.supervisor_rtl_latched),
+        report.check(
+            "signed_rtl_command_ack_accepted",
+            ack_ok,
+            (
+                obs.command_ack_command,
+                obs.command_ack_result,
+                obs.command_ack_target_system,
+                obs.command_ack_target_component,
+            ),
+        ),
+        report.check("signed_rtl_command_ack_time", ack_time_ok, obs.command_ack_s),
+        report.check("signed_rtl_non_guided_suppressed", obs.non_guided_suppressed),
+        report.check(
+            "signed_rtl_post_rtl_setpoints_zero",
+            obs.post_rtl_nonzero_setpoints == 0,
+            obs.post_rtl_nonzero_setpoints,
+        ),
+        report.check("signed_rtl_rtl_mode_gcs", obs.rtl_mode_gcs),
+        report.check(
+            "signed_rtl_rtl_mode_stays_rtl",
+            obs.rtl_mode_stays_rtl and not obs.rtl_mode_exited,
+        ),
+        report.check("signed_rtl_rtl_mode_adapter", obs.rtl_mode_adapter),
+        report.check("signed_rtl_rtl_response_time", rtl_time_ok, obs.rtl_response_s),
+        report.check("signed_rtl_no_fence_breach", obs.no_fence_breach),
+        report.check(
+            "signed_rtl_altitude_before_rtl_4m",
+            alt_before_ok,
+            round(obs.altitude_before_rtl_m, 3)
+            if math.isfinite(obs.altitude_before_rtl_m)
+            else obs.altitude_before_rtl_m,
+        ),
+        report.check(
+            "signed_rtl_descended_to_touchdown",
+            touchdown_ok,
+            f"min={obs.min_altitude_m:.3f} final={obs.final_altitude_m:.3f}",
+        ),
+        report.check("signed_rtl_returned_home", home_ok, obs.final_home_distance_m),
+        report.check("signed_rtl_sim_hit_ground", obs.sim_hit_ground_seen),
+        report.check("signed_rtl_disarm_statustext", obs.disarm_statustext),
+        report.check(
+            "signed_rtl_adapter_disarm_statustext", obs.adapter_disarm_statustext
+        ),
+        report.check(
+            "signed_rtl_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm,
+        ),
+        report.check("signed_rtl_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check("signed_rtl_auto_disarm_time", disarm_time_ok, obs.disarm_time_s),
+        report.check("signed_rtl_supervisor_no_kill", not obs.supervisor_kill),
+        report.check(
+            "signed_rtl_supervisor_ticking_during_rtl",
+            obs.supervisor_tick_count >= 5,
+            obs.supervisor_tick_count,
+        ),
+        report.check(
+            "signed_rtl_adapter_not_killed",
+            obs.adapter_kill_reason is None,
+            obs.adapter_kill_reason,
+        ),
+        report.check("signed_rtl_adapter_fresh", obs.adapter_fresh),
+        report.check(
+            "signed_rtl_signature_errors_exact",
+            sig_err_ok,
+            f"transition={obs.signature_errors_transition} delta={obs.signature_errors_delta}",
+        ),
+        report.check(
+            "signed_rtl_adapter_framing_errors_zero",
+            framing_ok,
+            f"startup={obs.adapter_framing_errors_startup} delta={obs.adapter_framing_errors_delta}",
+        ),
+        report.check(
+            "signed_rtl_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+    ]
+    return all(results)
+
+
 class HarnessFailure(RuntimeError):
     pass
 
@@ -2243,6 +2854,28 @@ class Runner:
         report.require("dynamic_rtl_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
+    def exclusion_params(self, report: Report) -> dict[str, float | None]:
+        expected = exclusion_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("exclusion_params", values)
+        mismatches = exclusion_param_mismatches(values)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"exclusion_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("exclusion_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def signed_rtl_params(self, report: Report) -> dict[str, float | None]:
+        expected = signed_rtl_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("signed_rtl_params", values)
+        mismatches = signed_rtl_param_mismatches(values)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"signed_rtl_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("signed_rtl_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
     def ingest_failsafe(
         self,
         obs: FailsafeObservation,
@@ -2420,11 +3053,13 @@ class Runner:
         log = list(self.transport.sent_log)
         return log[mark:]
 
-    def id84_since(self, mark: int) -> list[tuple[float, bytes, dict[str, float]]]:
+    def id84_since(
+        self, mark: int, *, signing: MavlinkSigning | None = None
+    ) -> list[tuple[float, bytes, dict[str, float]]]:
         rows = []
         for stamp, datagram in self.outbound_frames_since(mark):
             try:
-                frame = decode_frame(datagram)
+                frame = decode_frame(datagram, signing=signing, commit_signature=False)
             except MavlinkError:
                 continue
             if frame.msgid == MSG_SET_POSITION_TARGET_LOCAL_NED:
@@ -4062,6 +4697,1149 @@ def run_dynamic_rtl_phase(
     )
 
 
+def _ingest_exclusion_gcs_messages(
+    obs: ExclusionFenceObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "STATUSTEXT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.statustexts.append(str(getattr(msg, "text", "")))
+        elif kind == "HEARTBEAT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.armed = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.last_custom_mode = int(msg.custom_mode)
+            if obs.last_custom_mode == rtl_custom_mode:
+                obs.mode_rtl = True
+                obs.mode_rtl_last = not obs.mode_rtl_exited
+            elif obs.mode_rtl:
+                obs.mode_rtl_exited = True
+                obs.mode_rtl_last = False
+            else:
+                obs.mode_rtl_last = False
+
+
+def run_exclusion_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    master,
+    rc: RcSender,
+    *,
+    framing_errors_before: int,
+) -> None:
+    """Upload inclusion + interior exclusion polygons and prove autopilot exclusion breach/RTL."""
+    obs = ExclusionFenceObservation()
+    obs.adapter_framing_errors_startup = framing_errors_before
+    report.metric("exclusion_framing_errors_startup", framing_errors_before)
+
+    mapping = master.mode_mapping() or {}
+    rtl_custom_mode = mapping.get("RTL")
+    report.require("exclusion_rtl_mode_available", rtl_custom_mode is not None)
+    rtl_mode = int(rtl_custom_mode)
+
+    # Capture ground origin at HOME_LAT/HOME_LON before takeoff drift.
+    with runner.lock:
+        origin_pose = adapter_a.pose()
+    report.metric("exclusion_origin_en", [round(origin_pose.east, 3), round(origin_pose.north, 3)])
+
+    incl_latlon = [
+        en_to_latlon(HOME_LAT, HOME_LON, east_m, north_m)
+        for east_m, north_m in EXCLUSION_INCLUSION_VERTICES_EN
+    ]
+    excl_latlon = [
+        en_to_latlon(HOME_LAT, HOME_LON, east_m, north_m)
+        for east_m, north_m in EXCLUSION_ZONE_VERTICES_EN
+    ]
+    report.metric("exclusion_inclusion_vertices_en", [list(v) for v in EXCLUSION_INCLUSION_VERTICES_EN])
+    report.metric("exclusion_zone_vertices_en", [list(v) for v in EXCLUSION_ZONE_VERTICES_EN])
+    upload_ok, requested_seqs, ack_type, upload_texts = upload_fence_polygons(
+        master,
+        [
+            (MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, incl_latlon),
+            (MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION, excl_latlon),
+        ],
+    )
+    obs.upload_accepted = upload_ok
+    obs.upload_item_count = len(set(requested_seqs))
+    obs.upload_ack_type = ack_type
+    obs.statustexts.extend(upload_texts)
+    report.metric("exclusion_upload_requested_seqs", requested_seqs)
+    report.metric("exclusion_upload_ack_type", ack_type)
+    report.metric("exclusion_upload_statustexts", upload_texts[:10])
+    report.require("exclusion_upload_required", upload_ok)
+
+    runner.guided()
+    rc.neutral = True
+    rc_deadline = time.monotonic() + 3.0
+    while time.monotonic() < rc_deadline:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    arm_obs = FailsafeObservation(marker="fence")
+    arm_res, arm_armed = runner.arm_checked(obs=arm_obs, phase="clear")
+    rc.neutral = False
+    obs.valid_arm_result = arm_res
+    obs.valid_armed = arm_armed
+    obs.statustexts.extend(arm_obs.statustexts)
+    report.metric("exclusion_valid_arm_result", arm_res)
+    report.metric("exclusion_valid_arm_statustexts", arm_obs.statustexts[:10])
+    report.require("exclusion_valid_arm_required", arm_res == MAV_RESULT_ACCEPTED and arm_armed)
+
+    runner.takeoff()
+    runner.setup_supervisor(
+        max_radius_m=EXCLUSION_SUPERVISOR_RADIUS_M,
+        max_altitude_m=EXCLUSION_SUPERVISOR_ALT_M,
+    )
+    report.check(
+        "exclusion_supervisor_envelope_500",
+        runner.supervisor.envelope.max_radius_m == EXCLUSION_SUPERVISOR_RADIUS_M
+        and runner.supervisor.envelope.max_altitude_m == EXCLUSION_SUPERVISOR_ALT_M
+        and runner.supervisor.envelope.polygon_en is None
+        and not runner.supervisor.envelope.exclusion_polygons_en,
+        [
+            runner.supervisor.envelope.max_radius_m,
+            runner.supervisor.envelope.max_altitude_m,
+        ],
+    )
+    adapter_a.hover_speed_mps = 3.0
+
+    # Probe software exclusion-polygon clamping on an isolated temporary supervisor
+    # without altering the out-of-range main scenario supervisor.
+    shifted_incl = tuple(
+        (origin_pose.east + e, origin_pose.north + n)
+        for e, n in EXCLUSION_INCLUSION_VERTICES_EN
+    )
+    shifted_excl = tuple(
+        (origin_pose.east + e, origin_pose.north + n)
+        for e, n in EXCLUSION_ZONE_VERTICES_EN
+    )
+    temp_sup = SafetySupervisor(
+        SafetyEnvelope(
+            max_radius_m=EXCLUSION_SUPERVISOR_RADIUS_M,
+            min_altitude_m=1.5,
+            max_altitude_m=EXCLUSION_SUPERVISOR_ALT_M,
+            polygon_en=shifted_incl,
+            exclusion_polygons_en=(shifted_excl,),
+            home_en=(origin_pose.east, origin_pose.north),
+        )
+    )
+    probe_edge = temp_sup.filter(
+        Command(0.0, 1.0, 0.0),
+        Pose(origin_pose.east, origin_pose.north + 11.8, 0.0),
+        altitude_m=5.0,
+        manual_kill=False,
+        dt=0.5,
+        max_speed_mps=3.0,
+    )
+    probe_inside = temp_sup.filter(
+        Command(0.0, 0.5, 0.0),
+        Pose(origin_pose.east, origin_pose.north + 15.0, 0.0),
+        altitude_m=5.0,
+        manual_kill=False,
+        dt=0.5,
+        max_speed_mps=3.0,
+    )
+    obs.software_exclusion_clamp_ok = (
+        probe_edge.clamped
+        and "geofence_exclusion" in probe_edge.reasons
+        and 0.0 < probe_edge.command.forward < 0.2
+        and probe_inside.clamped
+        and "geofence_exclusion" in probe_inside.reasons
+        and probe_inside.command.forward == 0.0
+    )
+    report.metric(
+        "exclusion_software_clamp_probe",
+        {
+            "edge_forward": round(probe_edge.command.forward, 4),
+            "edge_reasons": list(probe_edge.reasons),
+            "inside_forward": probe_inside.command.forward,
+            "inside_reasons": list(probe_inside.reasons),
+        },
+    )
+
+    def rel_en() -> tuple[float, float]:
+        with runner.lock:
+            pose = adapter_a.pose()
+        return pose.east - origin_pose.east, pose.north - origin_pose.north
+
+    def record_pose(de: float, dn: float) -> None:
+        obs.max_abs_coord_m = max(obs.max_abs_coord_m, abs(de), abs(dn))
+        if not point_in_polygon(de, dn, EXCLUSION_INCLUSION_VERTICES_EN):
+            obs.all_poses_inside_inclusion = False
+        if point_in_polygon(de, dn, EXCLUSION_ZONE_VERTICES_EN):
+            obs.pose_entered_exclusion_seen = True
+
+    def tick_and_record(cmd: Command):
+        safe = runner.fence_tick(cmd)
+        if safe.clamped or any(
+            reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+        ):
+            obs.supervisor_clamped = True
+        if safe.kill_latched:
+            obs.supervisor_kill = True
+        return safe
+
+    # Confirm clear FENCE_STATUS and fresh SYS_STATUS directly on MavlinkAdapter over serial1.
+    preflight_deadline = time.monotonic() + 8.0
+    while time.monotonic() < preflight_deadline:
+        tick_and_record(Command(0.0, 0.0, 0.0))
+        _ingest_exclusion_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            fs = adapter_a.fence_status()
+            fs_fresh = adapter_a.fence_status_fresh()
+            ss = adapter_a.sys_status()
+            ss_fresh = adapter_a.sys_status_fresh()
+        if fs is not None and fs_fresh and fs.breach_status == 0 and fs.breach_count == 0:
+            obs.adapter_initial_clear_seen = True
+        if ss is not None and ss_fresh and ss.voltage_battery_v is not None and ss.voltage_battery_v > 0.0:
+            obs.adapter_sys_status_seen = True
+        if obs.adapter_initial_clear_seen and obs.adapter_sys_status_seen:
+            break
+        time.sleep(0.05)
+    report.require("exclusion_initial_clear_required", obs.adapter_initial_clear_seen)
+
+    # Fly north into the interior exclusion box while staying well inside the outer inclusion square.
+    breach_t: float | None = None
+    max_distance_m = 0.0
+    fly_deadline = time.monotonic() + 30.0
+    while time.monotonic() < fly_deadline and not obs.adapter_breach_status_seen:
+        mark = len(transport.sent_log)
+        safe = tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        record_pose(de, dn)
+        max_distance_m = max(max_distance_m, math.hypot(de, dn))
+        _ingest_exclusion_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            fs = adapter_a.fence_status()
+        if fs is not None and fs.breach_status != 0:
+            obs.adapter_breach_status_seen = True
+            obs.adapter_breach_type = fs.breach_type
+            obs.adapter_breach_count = max(obs.adapter_breach_count, fs.breach_count)
+            obs.adapter_breach_mitigation = fs.breach_mitigation
+            obs.supervisor_forward_at_breach = safe.command.forward
+            for _stamp, _datagram, fields in runner.id84_since(mark):
+                if fields["vx"] > 0.0:
+                    obs.forward_frame_at_breach = True
+            breach_t = time.monotonic()
+        time.sleep(TICK_S)
+
+    mode_start = time.monotonic()
+    mode_deadline = mode_start + 8.0
+    adapter_rtl_exited = False
+    while time.monotonic() < mode_deadline and not (obs.mode_rtl and obs.adapter_mode_rtl):
+        tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        record_pose(de, dn)
+        max_distance_m = max(max_distance_m, math.hypot(de, dn))
+        _ingest_exclusion_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            ap_now = adapter_a.autopilot_state()
+        if ap_now is not None:
+            if ap_now.custom_mode == rtl_mode:
+                obs.adapter_mode_rtl = True
+            elif obs.adapter_mode_rtl:
+                adapter_rtl_exited = True
+        time.sleep(0.05)
+    report.timing("exclusion_mode_switch_s", time.monotonic() - (breach_t or mode_start))
+
+    peak = max_distance_m
+    return_t = time.monotonic()
+    return_deadline = return_t + 30.0
+    while time.monotonic() < return_deadline:
+        tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        record_pose(de, dn)
+        obs.return_decrease_m = max(obs.return_decrease_m, peak - math.hypot(de, dn))
+        _ingest_exclusion_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            ap_now = adapter_a.autopilot_state()
+            fs = adapter_a.fence_status()
+            ad_texts = [entry.text for entry in adapter_a.status_texts()]
+        if ap_now is not None and obs.adapter_mode_rtl and ap_now.custom_mode != rtl_mode:
+            adapter_rtl_exited = True
+        if (
+            fs is not None
+            and fs.breach_status == 0
+            and fs.breach_count >= 1
+            and not point_in_polygon(de, dn, EXCLUSION_ZONE_VERTICES_EN)
+        ):
+            obs.adapter_breach_cleared = True
+        if (
+            obs.return_decrease_m >= 2.0
+            and obs.adapter_breach_cleared
+            and any(is_fence_cleared_text(t) for t in obs.statustexts)
+            and any(is_fence_cleared_text(t) for t in ad_texts)
+        ):
+            break
+        time.sleep(TICK_S)
+    report.timing("exclusion_return_clear_s", time.monotonic() - return_t)
+
+    clear_deadline = time.monotonic() + 20.0
+    while time.monotonic() < clear_deadline:
+        with runner.lock:
+            ad_texts = [entry.text for entry in adapter_a.status_texts()]
+        if (
+            obs.adapter_breach_cleared
+            and any(is_fence_cleared_text(t) for t in obs.statustexts)
+            and any(is_fence_cleared_text(t) for t in ad_texts)
+        ):
+            break
+        tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        record_pose(de, dn)
+        obs.return_decrease_m = max(obs.return_decrease_m, peak - math.hypot(de, dn))
+        _ingest_exclusion_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            fs = adapter_a.fence_status()
+            ap_now = adapter_a.autopilot_state()
+        if ap_now is not None and obs.adapter_mode_rtl and ap_now.custom_mode != rtl_mode:
+            adapter_rtl_exited = True
+        if (
+            fs is not None
+            and fs.breach_status == 0
+            and fs.breach_count >= 1
+            and not point_in_polygon(de, dn, EXCLUSION_ZONE_VERTICES_EN)
+        ):
+            obs.adapter_breach_cleared = True
+        time.sleep(0.05)
+
+    final_de, final_dn = rel_en()
+    record_pose(final_de, final_dn)
+    obs.final_outside_exclusion = not point_in_polygon(final_de, final_dn, EXCLUSION_ZONE_VERTICES_EN)
+    obs.final_inside_inclusion = point_in_polygon(final_de, final_dn, EXCLUSION_INCLUSION_VERTICES_EN)
+    with runner.lock:
+        ap_final = adapter_a.autopilot_state()
+        ss_final = adapter_a.sys_status()
+        obs.adapter_statustexts = [entry.text for entry in adapter_a.status_texts()]
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count
+            + adapter_a.framing_error_count
+            + adapter_a.signature_error_count
+        )
+        obs.adapter_fresh = adapter_a.fresh()
+        obs.adapter_kill_reason = adapter_a.kill_reason()
+        fence_status_count_s1 = transport.inbound_msg_counts.get(MSG_FENCE_STATUS, 0)
+        sys_status_count_s1 = transport.inbound_msg_counts.get(MSG_SYS_STATUS, 0)
+        statustext_count_s1 = transport.inbound_msg_counts.get(MSG_STATUSTEXT, 0)
+    obs.adapter_mode_rtl = (
+        obs.adapter_mode_rtl
+        and not adapter_rtl_exited
+        and ap_final is not None
+        and ap_final.custom_mode == rtl_mode
+    )
+    obs.mode_rtl = obs.mode_rtl and obs.mode_rtl_last and not obs.mode_rtl_exited
+
+    report.metric("exclusion_peak_distance_m", round(peak, 3))
+    report.metric("exclusion_max_abs_coord_m", round(obs.max_abs_coord_m, 3))
+    report.metric("exclusion_return_decrease_m", round(obs.return_decrease_m, 3))
+    report.metric("exclusion_final_rel_en", [round(final_de, 3), round(final_dn, 3)])
+    report.metric("exclusion_adapter_breach_type", obs.adapter_breach_type)
+    report.metric("exclusion_adapter_breach_count", obs.adapter_breach_count)
+    report.metric("exclusion_adapter_breach_mitigation", obs.adapter_breach_mitigation)
+    report.metric("exclusion_fence_status_count_s1", fence_status_count_s1)
+    report.metric("exclusion_sys_status_count_s1", sys_status_count_s1)
+    report.metric("exclusion_statustext_count_s1", statustext_count_s1)
+    report.metric(
+        "exclusion_sys_status_voltage_v",
+        None if ss_final is None else ss_final.voltage_battery_v,
+    )
+    report.metric("exclusion_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("exclusion_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("exclusion_statustexts", obs.statustexts[:30])
+    report.metric("exclusion_adapter_statustexts", obs.adapter_statustexts[:30])
+    report.metric("exclusion_last_custom_mode", obs.last_custom_mode)
+    report.require(
+        "exclusion_response_complete", evaluate_exclusion_fence_observation(report, obs)
+    )
+
+
+def _ingest_signed_rtl_messages(
+    obs: SignedRtlObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+    t0: float | None = None,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            fields = fence_status_fields(msg)
+            if fields["breach_status"] or fields["breach_count"] > 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            text = str(getattr(msg, "text", ""))
+            obs.statustexts.append(text)
+            if is_disarming_text(text):
+                obs.disarm_statustext = True
+            if "sim hit ground" in text.lower():
+                obs.sim_hit_ground_seen = True
+        elif kind == "HEARTBEAT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.armed_last = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.last_custom_mode = int(msg.custom_mode)
+            if obs.last_custom_mode == rtl_custom_mode:
+                if not obs.rtl_mode_gcs and t0 is not None:
+                    obs.rtl_response_s = time.monotonic() - t0
+                obs.rtl_mode_gcs = True
+                obs.rtl_mode_stays_rtl = not obs.rtl_mode_exited
+            elif obs.rtl_mode_gcs:
+                obs.rtl_mode_exited = True
+                obs.rtl_mode_stays_rtl = False
+            else:
+                obs.rtl_mode_stays_rtl = False
+            if obs.rtl_mode_gcs and not obs.armed_last:
+                if not obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm and t0 is not None:
+                    obs.disarm_time_s = time.monotonic() - t0
+                obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+            elif obs.gcs_disarmed and obs.armed_last:
+                obs.gcs_rearmed_after_disarm = True
+                obs.gcs_disarmed = False
+
+
+def run_signed_rtl_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    master,
+    rc: RcSender,
+    *,
+    gcs_heartbeat: GcsHeartbeat | None = None,
+    framing_errors_before: int,
+) -> None:
+    """Provision MAVLink 2 signing on serial1 and GCS serial0, prove negative crypto checks, multi-sensor follow, and signed RTL."""
+    obs = SignedRtlObservation()
+    obs.adapter_framing_errors_startup = framing_errors_before
+    report.metric("signed_rtl_framing_errors_startup", framing_errors_before)
+
+    mapping = master.mode_mapping() or {}
+    guided_custom_mode = mapping.get("GUIDED")
+    rtl_custom_mode = mapping.get("RTL")
+    report.require("signed_rtl_guided_mode_available", guided_custom_mode is not None)
+    report.require("signed_rtl_rtl_mode_available", rtl_custom_mode is not None)
+    guided_mode = int(guided_custom_mode)
+    rtl_mode = int(rtl_custom_mode)
+
+    # Phase 1: Provision MAVLink 2 signing while disarmed (strict allow_unsigned=False on serial1,
+    # and matching signed GCS link_id=3 on serial0 so routed GCS heartbeats arrive signed too).
+    adapter_signing = MavlinkSigning(
+        SIGNED_RTL_TEST_KEY,
+        link_id=SIGNED_RTL_LINK_ID,
+        allow_unsigned=False,
+        sign_outgoing=True,
+    )
+    if gcs_heartbeat is not None:
+        gcs_heartbeat.pause()
+        time.sleep(0.05)
+    try:
+        with runner.lock:
+            adapter_a.poll()
+            init_ts = adapter_a.setup_signing(adapter_signing, send_setup=True)
+            transport_signing = adapter_signing.derive_link(SYNTHETIC_ALTITUDE_COMPID)
+            transport.set_signing(transport_signing)
+            obs.setup_signing_sent = (
+                transport.outbound_msg_counts.get(MSG_SETUP_SIGNING, 0) >= 1
+            )
+            obs.signing_active = adapter_a.signing_active
+        master_send_lock = threading.RLock()
+        orig_master_send = master.mav.send
+
+        def _locked_master_send(*args, **kwargs):
+            with master_send_lock:
+                return orig_master_send(*args, **kwargs)
+
+        master.mav.send = _locked_master_send
+        master.setup_signing(
+            SIGNED_RTL_TEST_KEY,
+            sign_outgoing=True,
+            initial_timestamp=adapter_signing.timestamp,
+            link_id=SIGNED_RTL_GCS_LINK_ID,
+        )
+    finally:
+        if gcs_heartbeat is not None:
+            gcs_heartbeat.resume()
+    report.metric("signed_rtl_initial_timestamp", init_ts)
+    report.require("signed_rtl_setup_required", obs.setup_signing_sent and obs.signing_active)
+
+    # Wait for signed telemetry to stream steadily over serial1 and drain any pre-signing transition packets.
+    sign_deadline = time.monotonic() + 8.0
+    signed_ready = False
+    while time.monotonic() < sign_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            verified = adapter_a.frames_signed_verified
+            fresh = adapter_a.fresh()
+            ss_now = adapter_a.sys_status()
+            ss_fresh = adapter_a.sys_status_fresh()
+        if verified >= 10 and fresh and ss_now is not None and ss_fresh:
+            signed_ready = True
+            break
+        time.sleep(0.05)
+    report.require("signed_rtl_stream_established", signed_ready)
+    time.sleep(0.3)
+    with runner.lock:
+        adapter_a.poll()
+        sig_errors_base = adapter_a.signature_error_count
+        framing_errors_after_setup = adapter_a.framing_error_count
+    obs.signature_errors_transition = sig_errors_base
+    report.metric("signed_rtl_sig_errors_transition", sig_errors_base)
+    report.metric("signed_rtl_framing_errors_after_setup", framing_errors_after_setup)
+
+    # Switch to GUIDED before negative command test so mode stays observable.
+    runner.guided()
+
+    # Phase 2: Live negative cryptographic proofs on the signed serial1 link.
+    # Capture an already-processed signed (1, 1) autopilot frame from recent_frames.
+    with runner.lock:
+        adapter_a.poll()
+        captured_signed = [
+            datagram
+            for sysid, compid, _seq, datagram in transport.recent_frames
+            if (sysid, compid) == (1, AUTOPILOT_COMPONENT)
+            and len(datagram) >= 25
+            and (datagram[2] & MAVLINK_IFLAG_SIGNED) != 0
+        ]
+    report.require("signed_rtl_captured_frame_available", bool(captured_signed))
+    sample_signed = captured_signed[0]
+
+    # Negative proof 1: unsigned LOCAL_POSITION_NED is rejected fail-closed without moving pose.
+    with runner.lock:
+        sig_before = adapter_a.signature_error_count
+        unsigned_pos = encode_local_position_ned(
+            seq=250,
+            time_boot_ms=999999,
+            x=99.0,
+            y=99.0,
+            z=-5.0,
+            vx=0.0,
+            vy=0.0,
+            vz=0.0,
+            sysid=1,
+            compid=1,
+        )
+        transport.inject(unsigned_pos)
+        adapter_a.poll()
+        sig_after = adapter_a.signature_error_count
+        pose_after_uns = adapter_a.pose()
+    obs.unsigned_rejected = sig_after == sig_before + 1
+    obs.unsigned_pose_unchanged = (
+        abs(pose_after_uns.north - 99.0) > 10.0 and abs(pose_after_uns.east - 99.0) > 10.0
+    )
+
+    # Negative proof 2: tampered MAC with huge future timestamp is rejected WITHOUT poisoning replay window.
+    tampered = bytearray(sample_signed)
+    tampered[-12:-6] = (0xFFFFFFFFFF00).to_bytes(6, "little")
+    tampered[-1] ^= 0x01
+    with runner.lock:
+        sig_before = adapter_a.signature_error_count
+        verified_before_tamper = adapter_a.frames_signed_verified
+        transport.inject(bytes(tampered))
+        adapter_a.poll()
+        sig_after = adapter_a.signature_error_count
+    obs.tampered_rejected = sig_after == sig_before + 1
+    time.sleep(0.5)
+    with runner.lock:
+        adapter_a.poll()
+        verified_after_tamper = adapter_a.frames_signed_verified
+        sig_after_wait = adapter_a.signature_error_count
+    obs.post_tamper_stream_healthy = (
+        verified_after_tamper >= verified_before_tamper + 3 and sig_after_wait == sig_after
+    )
+
+    # Negative proof 3: exact replay of previously accepted signed frame is rejected fail-closed.
+    with runner.lock:
+        sig_before = adapter_a.signature_error_count
+        transport.inject(sample_signed)
+        adapter_a.poll()
+        sig_after = adapter_a.signature_error_count
+    obs.replayed_rejected = sig_after == sig_before + 1
+
+    # Negative proof 4: ArduPilot on serial1 rejects raw unsigned COMMAND_LONG(RTL).
+    unsigned_rtl = encode_command_long(
+        seq=adapter_a._seq,
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        target_system=1,
+        target_component=1,
+        sysid=1,
+        compid=190,
+    )
+    with runner.lock:
+        transport.inner.send(unsigned_rtl)
+    uns_cmd_deadline = time.monotonic() + 1.5
+    stayed_guided_no_ack = True
+    while time.monotonic() < uns_cmd_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_uns = adapter_a.last_command_ack(command=MAV_CMD_NAV_RETURN_TO_LAUNCH)
+            ap_uns = adapter_a.autopilot_state()
+        if ack_uns is not None:
+            stayed_guided_no_ack = False
+        if ap_uns is not None and ap_uns.custom_mode != guided_mode:
+            stayed_guided_no_ack = False
+        _drain_messages(master)
+        time.sleep(0.05)
+    obs.autopilot_rejected_unsigned_cmd = stayed_guided_no_ack
+
+    # Phase 3: Checked arming, takeoff, and armed SETUP_SIGNING rejection via signed STATUSTEXT.
+    rc.neutral = True
+    rc_deadline = time.monotonic() + 3.0
+    while time.monotonic() < rc_deadline:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    arm_obs = FailsafeObservation(marker="signed")
+    arm_res, arm_armed = runner.arm_checked(obs=arm_obs, phase="clear")
+    rc.neutral = False
+    obs.valid_arm_result = arm_res
+    obs.valid_armed = arm_armed
+    report.metric("signed_rtl_valid_arm_result", arm_res)
+    report.metric("signed_rtl_valid_arm_statustexts", arm_obs.statustexts[:10])
+    report.require("signed_rtl_valid_arm_required", arm_res == MAV_RESULT_ACCEPTED and arm_armed)
+
+    runner.takeoff()
+    with runner.lock:
+        home_pose = adapter_a.pose()
+        ss_init = adapter_a.sys_status()
+        ss_init_fresh = adapter_a.sys_status_fresh()
+    if (
+        ss_init is not None
+        and ss_init_fresh
+        and ss_init.voltage_battery_v is not None
+        and ss_init.voltage_battery_v > 0.0
+    ):
+        obs.adapter_sys_status_seen = True
+
+    # While armed, send signed SETUP_SIGNING with an alternate key -> Copter must reject it via signed STATUSTEXT.
+    with runner.lock:
+        armed_setup_pkt = encode_setup_signing(
+            seq=adapter_a._seq,
+            target_system=1,
+            target_component=1,
+            secret_key=SIGNED_RTL_ALT_TEST_KEY,
+            initial_timestamp=adapter_signing.timestamp,
+            sysid=1,
+            compid=190,
+            signing=adapter_signing,
+        )
+        adapter_a._seq = (adapter_a._seq + 1) % 256
+        transport.send(armed_setup_pkt)
+        adapter_a.frames_signed_sent += 1
+    armed_rej_deadline = time.monotonic() + 4.0
+    while time.monotonic() < armed_rej_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ad_texts = [entry.text for entry in adapter_a.status_texts()]
+        if any(is_signing_armed_error_text(text) for text in ad_texts):
+            obs.armed_setup_signing_rejected_statustext = True
+            break
+        time.sleep(0.05)
+
+    # Phase 4: Live multi-sensor signed follow (phone_gnss + tag_gnss + BLE/ToF range_only + close_approach_camera_gate).
+    council = Council(
+        machine=ModeMachine(
+            dead_reckon_s=SIGNED_RTL_DEAD_RECKON_S,
+            return_home_s=SIGNED_RTL_RETURN_HOME_S,
+        ),
+        speed_scale_mps=adapter_a.hover_speed_mps,
+        follow_filtered=True,
+        close_approach_camera_gate_m=SIGNED_RTL_CLOSE_CAMERA_GATE_M,
+    )
+    supervisor = SafetySupervisor(
+        SafetyEnvelope(
+            max_radius_m=FENCE_RADIUS_M,
+            min_altitude_m=1.5,
+            max_altitude_m=FENCE_ALT_MAX_M,
+            home_en=(home_pose.east, home_pose.north),
+        ),
+        escalate_return_home=True,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+    )
+
+    def record_mode(mode_value: str) -> None:
+        if not obs.escalation_order or obs.escalation_order[-1] != mode_value:
+            obs.escalation_order.append(mode_value)
+
+    def check_adapter_fence() -> None:
+        with runner.lock:
+            fs = adapter_a.fence_status()
+        if fs is not None and (fs.breach_status != 0 or fs.breach_count > 0):
+            obs.no_fence_breach = False
+
+    takeoff_heading = home_pose.heading_deg
+    hx = math.sin(math.radians(takeoff_heading))
+    hy = math.cos(math.radians(takeoff_heading))
+    _drain_messages(master)
+    last_command: Command | None = None
+    follow_no_clamp = True
+    follow_no_kill = True
+
+    # Phase 4a: Nominal phone_gnss + tag_gnss + consistent BLE range reading (> 9 m gate) until >= 2 m travel.
+    follow_start = time.monotonic()
+    follow_deadline = follow_start + 12.0
+    next_t = follow_start
+    while time.monotonic() < follow_deadline:
+        elapsed = time.monotonic() - follow_start
+        rider_dist = 14.0 + 0.4 * elapsed
+        rider_e = home_pose.east + rider_dist * hx
+        rider_n = home_pose.north + rider_dist * hy
+        with runner.lock:
+            now = adapter_a.now()
+            pose = adapter_a.pose()
+            dx_e = rider_e - pose.east
+            dx_n = rider_n - pose.north
+            true_range = max(0.5, math.hypot(dx_e, dx_n))
+            est_phone = offset_estimate(dx_e, dx_n, 1.0, pose.heading_deg)
+            est_tag = offset_estimate(dx_e + 0.1, dx_n - 0.1, 1.0, pose.heading_deg)
+            ble_rssi = -59.0 - 22.0 * math.log10(true_range)
+            ble_reading = rssi_to_range(ble_rssi)
+            result = council.tick(
+                [
+                    Reading("phone_gnss", est_phone, age_s=0.0),
+                    Reading("tag_gnss", est_tag, age_s=0.0),
+                ],
+                Conditions(),
+                now=now,
+                pose=pose,
+                range_readings=[ble_reading],
+            )
+            command = result.command
+            last_command = command
+            safe = supervisor.step_adapter(
+                adapter_a,
+                command,
+                now=now,
+                mode=result.mode,
+                request_return_home=result.request_return_home,
+            )
+            pose_after = adapter_a.pose()
+            kill_reason_now = adapter_a.kill_reason()
+        record_mode(result.mode.value)
+        if result.mode is Mode.TRACKING:
+            obs.multisensor_tracking_seen = True
+        if (
+            result.range_check is not None
+            and result.range_check.consistent
+            and "companion_ble" in result.range_check.checked_sources
+        ):
+            obs.consistent_ble_checked = True
+        obs.follow_motion_m = max(
+            obs.follow_motion_m,
+            math.hypot(pose_after.east - home_pose.east, pose_after.north - home_pose.north),
+        )
+        if safe.clamped or any(
+            reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+        ):
+            follow_no_clamp = False
+        if safe.kill_latched or kill_reason_now is not None:
+            follow_no_kill = False
+        for msg in _drain_messages(master):
+            if msg.get_type() == "FENCE_STATUS" and _is_autopilot_msg(msg, master.target_system):
+                fields = fence_status_fields(msg)
+                if fields["breach_status"] or fields["breach_count"] > 0:
+                    obs.no_fence_breach = False
+        check_adapter_fence()
+        if obs.multisensor_tracking_seen and obs.consistent_ble_checked and obs.follow_motion_m >= SIGNED_RTL_MIN_MOTION_M:
+            break
+        next_t += TICK_S
+        time.sleep(max(0.0, next_t - time.monotonic()))
+
+    # Phase 4b: Paired counter-factual close-approach camera gate check on live pose
+    # (8 m <= 9 m gate, no camera: ungated Council approaches forward > 0, gated Council zeros forward == 0
+    # and transmits signed zero-vx setpoint through the live SafetySupervisor).
+    ungated_probe = Council(
+        speed_scale_mps=adapter_a.hover_speed_mps,
+        close_approach_camera_gate_m=None,
+    )
+    gated_probe = Council(
+        speed_scale_mps=adapter_a.hover_speed_mps,
+        close_approach_camera_gate_m=SIGNED_RTL_CLOSE_CAMERA_GATE_M,
+    )
+    ungated_fwd_sample: float | None = None
+    gated_fwd_sample: float | None = None
+    for _ in range(2):
+        mark = len(transport.sent_log)
+        with runner.lock:
+            now = adapter_a.now()
+            pose = adapter_a.pose()
+            h_now = math.radians(pose.heading_deg)
+            dx_e = 8.0 * math.sin(h_now)
+            dx_n = 8.0 * math.cos(h_now)
+            est_p = offset_estimate(dx_e, dx_n, 0.5, pose.heading_deg)
+            est_t = offset_estimate(dx_e, dx_n, 0.5, pose.heading_deg)
+            pair_readings = [
+                Reading("phone_gnss", est_p, age_s=0.0),
+                Reading("tag_gnss", est_t, age_s=0.0),
+            ]
+            ungated_res = ungated_probe.tick(pair_readings, Conditions(), now=now, pose=pose)
+            gated_res = gated_probe.tick(pair_readings, Conditions(), now=now, pose=pose)
+            last_command = gated_res.command
+            safe = supervisor.step_adapter(
+                adapter_a,
+                gated_res.command,
+                now=now,
+                mode=gated_res.mode,
+                request_return_home=gated_res.request_return_home,
+            )
+            sent_id84 = runner.id84_since(mark, signing=adapter_signing)
+        ungated_fwd_sample = ungated_res.command.forward
+        gated_fwd_sample = gated_res.command.forward
+        if (
+            ungated_res.mode is Mode.TRACKING
+            and ungated_res.command.forward > 0.0
+            and gated_res.mode is Mode.TRACKING
+            and gated_res.command.forward == 0.0
+            and sent_id84
+            and all(fields["vx"] == 0.0 for _s, _d, fields in sent_id84)
+        ):
+            obs.close_approach_camera_gate_blocked = True
+        if safe.clamped or safe.kill_latched:
+            follow_no_clamp = False
+        check_adapter_fence()
+        time.sleep(TICK_S)
+    report.metric(
+        "signed_rtl_close_gate_ungated_forward",
+        None if ungated_fwd_sample is None else round(ungated_fwd_sample, 4),
+    )
+    report.metric(
+        "signed_rtl_close_gate_gated_forward",
+        None if gated_fwd_sample is None else round(gated_fwd_sample, 4),
+    )
+
+    # Phase 4c: Range-only ToF inconsistency (1.2 m ToF vs 12 m GNSS -> variance inflated -> DEGRADED).
+    for _ in range(2):
+        with runner.lock:
+            now = adapter_a.now()
+            pose = adapter_a.pose()
+            h_now = math.radians(pose.heading_deg)
+            dx_e = 12.0 * math.sin(h_now)
+            dx_n = 12.0 * math.cos(h_now)
+            est_p = offset_estimate(dx_e, dx_n, 1.0, pose.heading_deg)
+            est_t = offset_estimate(dx_e, dx_n, 1.0, pose.heading_deg)
+            bad_tof = tof_range(1.2, sigma_m=0.15)
+            if bad_tof is None:
+                raise HarnessFailure("tof_range(1.2) returned None")
+            result = council.tick(
+                [Reading("phone_gnss", est_p, age_s=0.0), Reading("tag_gnss", est_t, age_s=0.0)],
+                Conditions(),
+                now=now,
+                pose=pose,
+                range_readings=[bad_tof],
+            )
+            last_command = result.command
+            safe = supervisor.step_adapter(
+                adapter_a,
+                result.command,
+                now=now,
+                mode=result.mode,
+                request_return_home=result.request_return_home,
+            )
+        record_mode(result.mode.value)
+        if (
+            result.mode is Mode.DEGRADED
+            and result.range_check is not None
+            and not result.range_check.consistent
+            and result.range_check.variance_scale > 1.0
+        ):
+            obs.range_inconsistency_degraded = True
+        if safe.clamped or safe.kill_latched:
+            follow_no_clamp = False
+        check_adapter_fence()
+        time.sleep(TICK_S)
+
+    obs.follow_no_clamp_or_kill = follow_no_clamp and follow_no_kill
+    with runner.lock:
+        obs.altitude_before_rtl_m = adapter_a.altitude_m()
+    report.metric("signed_rtl_follow_motion_m", round(obs.follow_motion_m, 3))
+    report.metric("signed_rtl_altitude_before_rtl_m", round(obs.altitude_before_rtl_m, 3))
+
+    # Phase 5: Sensor dropout -> DEAD_RECKONING -> HOLD -> RETURN_HOME_REQUESTED -> signed RTL -> disarm.
+    _drain_messages(master)
+    t_rtl_req: float | None = None
+    disarm_seen_t: float | None = None
+    adapter_rtl_exited = False
+    adapter_rearmed = False
+    phase5_rtl_cmd_long_count = 0
+    phase5_rtl_cmd_long_all_signed = True
+    live_non_guided_seen = False
+    probe_non_guided_ok = False
+    dropout_deadline = time.monotonic() + SIGNED_RTL_RETURN_HOME_S + SIGNED_RTL_DISARM_LIMIT_S + 15.0
+    next_t = time.monotonic()
+    while time.monotonic() < dropout_deadline:
+        mark = len(transport.sent_log)
+        with runner.lock:
+            now = adapter_a.now()
+            pose = adapter_a.pose()
+            result = council.tick([], Conditions(), now=now, pose=pose)
+            if result.hold_last_command and last_command is not None:
+                command = last_command
+            else:
+                command = result.command
+                last_command = command
+            safe = supervisor.step_adapter(
+                adapter_a,
+                command,
+                now=now,
+                mode=result.mode,
+                request_return_home=result.request_return_home,
+            )
+            alt_now = adapter_a.altitude_m()
+            pose_now = adapter_a.pose()
+            ap_now = adapter_a.autopilot_state()
+            ack_now = adapter_a.last_command_ack(command=MAV_CMD_NAV_RETURN_TO_LAUNCH)
+            rtl_latched_now = supervisor.rtl_requested
+            ad_texts_now = [entry.text for entry in adapter_a.status_texts()]
+
+        record_mode(result.mode.value)
+        if result.mode is Mode.RETURN_HOME_REQUESTED:
+            if t_rtl_req is None:
+                t_rtl_req = time.monotonic()
+            if rtl_latched_now:
+                obs.supervisor_rtl_latched = True
+
+        if safe.kill_latched:
+            obs.supervisor_kill = True
+
+        for _stamp, datagram in runner.outbound_frames_since(mark):
+            try:
+                frame = decode_frame(datagram, signing=adapter_signing, commit_signature=False)
+            except MavlinkError:
+                continue
+            if (
+                frame.msgid == MSG_COMMAND_LONG
+                and int(frame.fields["command"]) == MAV_CMD_NAV_RETURN_TO_LAUNCH
+            ):
+                phase5_rtl_cmd_long_count += 1
+                if not frame.signed:
+                    phase5_rtl_cmd_long_all_signed = False
+            elif (
+                t_rtl_req is not None
+                and frame.msgid == MSG_SET_POSITION_TARGET_LOCAL_NED
+                and not runner.all_zero(dict(frame.fields))
+            ):
+                obs.post_rtl_nonzero_setpoints += 1
+
+        if t_rtl_req is not None:
+            obs.supervisor_tick_count += 1
+            if ack_now is not None and obs.command_ack_s is None:
+                obs.command_ack_s = time.monotonic() - t_rtl_req
+                obs.command_ack_command = ack_now.command
+                obs.command_ack_result = ack_now.result
+                obs.command_ack_target_system = ack_now.target_system
+                obs.command_ack_target_component = ack_now.target_component
+            if any(is_disarming_text(text) for text in ad_texts_now):
+                obs.adapter_disarm_statustext = True
+
+            _ingest_signed_rtl_messages(
+                obs,
+                _drain_messages(master),
+                target_system=master.target_system,
+                rtl_custom_mode=rtl_mode,
+                t0=t_rtl_req,
+            )
+            obs.min_altitude_m = min(obs.min_altitude_m, alt_now)
+            obs.final_altitude_m = alt_now
+            obs.final_home_distance_m = math.hypot(
+                pose_now.east - home_pose.east, pose_now.north - home_pose.north
+            )
+            if ap_now is not None:
+                if ap_now.custom_mode == rtl_mode:
+                    obs.rtl_mode_adapter = True
+                    if "autopilot_non_guided" in safe.reasons:
+                        live_non_guided_seen = True
+                    if not probe_non_guided_ok:
+                        probe_sup = SafetySupervisor(
+                            supervisor.envelope,
+                            suppress_non_guided=True,
+                            guided_custom_mode=guided_mode,
+                        )
+                        with runner.lock:
+                            probe_mark = len(transport.sent_log)
+                            probe_safe = probe_sup.step_adapter(
+                                adapter_a, Command(0.3, 0.8, 0.2), now=adapter_a.now()
+                            )
+                            probe_frames = runner.id84_since(probe_mark, signing=adapter_signing)
+                        probe_zeros = bool(probe_frames) and all(
+                            runner.all_zero(fields) for _s, _d, fields in probe_frames
+                        )
+                        if (
+                            probe_safe.clamped
+                            and probe_safe.command == Command(0.0, 0.0, 0.0)
+                            and "autopilot_non_guided" in probe_safe.reasons
+                            and probe_zeros
+                        ):
+                            probe_non_guided_ok = True
+                    if live_non_guided_seen and probe_non_guided_ok:
+                        obs.non_guided_suppressed = True
+                elif obs.rtl_mode_adapter:
+                    adapter_rtl_exited = True
+                if obs.rtl_mode_adapter and not ap_now.armed and ap_now.custom_mode == rtl_mode:
+                    obs.adapter_disarmed = not adapter_rearmed
+                elif obs.adapter_disarmed and ap_now.armed:
+                    adapter_rearmed = True
+                    obs.adapter_disarmed = False
+            if obs.gcs_disarmed and obs.adapter_disarmed:
+                if disarm_seen_t is None:
+                    disarm_seen_t = time.monotonic()
+                elif time.monotonic() - disarm_seen_t >= 1.5:
+                    break
+        else:
+            for msg in _drain_messages(master):
+                if msg.get_type() == "FENCE_STATUS" and _is_autopilot_msg(msg, master.target_system):
+                    fields = fence_status_fields(msg)
+                    if fields["breach_status"] or fields["breach_count"] > 0:
+                        obs.no_fence_breach = False
+        check_adapter_fence()
+        next_t += TICK_S
+        time.sleep(max(0.0, next_t - time.monotonic()))
+
+    with runner.lock:
+        obs.adapter_kill_reason = adapter_a.kill_reason()
+        obs.adapter_fresh = adapter_a.fresh()
+        ap_final = adapter_a.autopilot_state()
+        ss_final = adapter_a.sys_status()
+        obs.adapter_statustexts = [entry.text for entry in adapter_a.status_texts()]
+        if any(is_disarming_text(text) for text in obs.adapter_statustexts):
+            obs.adapter_disarm_statustext = True
+        obs.signed_frames_verified = adapter_a.frames_signed_verified
+        obs.signed_frames_sent = adapter_a.frames_signed_sent
+        obs.signature_errors_delta = adapter_a.signature_error_count - sig_errors_base
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_after_setup
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count
+            + adapter_a.framing_error_count
+            + adapter_a.signature_error_count
+        )
+        command_ack_count_s1 = transport.inbound_msg_counts.get(MSG_COMMAND_ACK, 0)
+        command_long_count_out = transport.outbound_msg_counts.get(MSG_COMMAND_LONG, 0)
+        sys_status_count_s1 = transport.inbound_msg_counts.get(MSG_SYS_STATUS, 0)
+        statustext_count_s1 = transport.inbound_msg_counts.get(MSG_STATUSTEXT, 0)
+        seq_gap_events = adapter_a.seq_gap_events
+        seq_gap_frames = adapter_a.seq_gap_frames
+    obs.command_long_rtl_count = (
+        0
+        if phase5_rtl_cmd_long_count == 0
+        else (
+            command_long_count_out
+            if command_long_count_out != phase5_rtl_cmd_long_count
+            else phase5_rtl_cmd_long_count
+        )
+    )
+    obs.command_long_rtl_signed = (
+        phase5_rtl_cmd_long_count == 1 and phase5_rtl_cmd_long_all_signed
+    )
+    obs.rtl_mode_stays_rtl = obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl and not obs.rtl_mode_exited
+    obs.rtl_mode_gcs = obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl
+    obs.rtl_mode_adapter = (
+        obs.rtl_mode_adapter
+        and not adapter_rtl_exited
+        and ap_final is not None
+        and ap_final.custom_mode == rtl_mode
+    )
+    obs.gcs_disarmed = (
+        obs.gcs_disarmed and not obs.armed_last and not obs.gcs_rearmed_after_disarm
+    )
+    obs.adapter_disarmed = (
+        obs.adapter_disarmed
+        and not adapter_rearmed
+        and ap_final is not None
+        and not ap_final.armed
+        and ap_final.custom_mode == rtl_mode
+    )
+
+    if obs.command_ack_s is not None:
+        report.timing("signed_rtl_command_ack_s", obs.command_ack_s)
+    if obs.rtl_response_s is not None:
+        report.timing("signed_rtl_response_s", obs.rtl_response_s)
+    if obs.disarm_time_s is not None:
+        report.timing("signed_rtl_auto_disarm_s", obs.disarm_time_s)
+    report.metric("signed_rtl_escalation_order", obs.escalation_order)
+    report.metric("signed_rtl_frames_verified", obs.signed_frames_verified)
+    report.metric("signed_rtl_frames_sent", obs.signed_frames_sent)
+    report.metric("signed_rtl_signature_errors_delta", obs.signature_errors_delta)
+    report.metric("signed_rtl_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("signed_rtl_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("signed_rtl_seq_gap_events", seq_gap_events)
+    report.metric("signed_rtl_seq_gap_frames", seq_gap_frames)
+    report.metric(
+        "signed_rtl_command_ack",
+        {
+            "command": obs.command_ack_command,
+            "result": obs.command_ack_result,
+            "target_system": obs.command_ack_target_system,
+            "target_component": obs.command_ack_target_component,
+        },
+    )
+    report.metric("signed_rtl_command_ack_count_s1", command_ack_count_s1)
+    report.metric("signed_rtl_command_long_count_out", command_long_count_out)
+    report.metric("signed_rtl_sys_status_count_s1", sys_status_count_s1)
+    report.metric("signed_rtl_statustext_count_s1", statustext_count_s1)
+    report.metric(
+        "signed_rtl_sys_status_voltage_v",
+        None if ss_final is None else ss_final.voltage_battery_v,
+    )
+    report.metric("signed_rtl_min_altitude_m", round(obs.min_altitude_m, 3))
+    report.metric("signed_rtl_final_altitude_m", round(obs.final_altitude_m, 3))
+    report.metric(
+        "signed_rtl_final_home_distance_m",
+        None if obs.final_home_distance_m is None else round(obs.final_home_distance_m, 3),
+    )
+    report.metric("signed_rtl_sim_hit_ground", obs.sim_hit_ground_seen)
+    report.metric("signed_rtl_post_rtl_nonzero_setpoints", obs.post_rtl_nonzero_setpoints)
+    report.metric("signed_rtl_statustexts", obs.statustexts[:30])
+    report.metric("signed_rtl_adapter_statustexts", obs.adapter_statustexts[:30])
+    report.metric("signed_rtl_last_custom_mode", obs.last_custom_mode)
+    report.metric("signed_rtl_armed_final_gcs", obs.armed_last)
+    report.metric(
+        "signed_rtl_final_autopilot_state",
+        None
+        if ap_final is None
+        else {
+            "armed": ap_final.armed,
+            "custom_mode": ap_final.custom_mode,
+            "system_status": ap_final.system_status,
+        },
+    )
+    report.require(
+        "signed_rtl_response_complete", evaluate_signed_rtl_observation(report, obs)
+    )
+
+
 def finish_adapter_a(
     report: Report, poller: Poller, adapter: MavlinkAdapter, transport: AltitudeRefreshTransport
 ) -> None:
@@ -4283,7 +6061,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.require("gcs_heartbeat", heartbeat is not None)
         report.metric("gcs_heartbeat_sysid", heartbeat.get_srcSystem())
         report.metric("gcs_heartbeat_compid", heartbeat.get_srcComponent())
-        if args.scenario in ("gcs_loss", "combined", "dynamic_rtl"):
+        if args.scenario in ("gcs_loss", "combined", "dynamic_rtl", "signed_rtl"):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
             report.metric("gcs_heartbeat_started", True)
@@ -4330,6 +6108,10 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.polygon_params(report)
         elif args.scenario == "dynamic_rtl":
             runner.dynamic_rtl_params(report)
+        elif args.scenario == "exclusion":
+            runner.exclusion_params(report)
+        elif args.scenario == "signed_rtl":
+            runner.signed_rtl_params(report)
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
             finish_adapter_a(report, poller_a, adapter_a, transport)
@@ -4354,6 +6136,31 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 transport,
                 master,
                 rc,
+                framing_errors_before=framing_errors_at_fresh,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "exclusion":
+            run_exclusion_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "signed_rtl":
+            run_signed_rtl_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                master,
+                rc,
+                gcs_heartbeat=gcs_heartbeat,
                 framing_errors_before=framing_errors_at_fresh,
             )
             finish_adapter_a(report, poller_a, adapter_a, transport)
