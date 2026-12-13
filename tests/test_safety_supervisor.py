@@ -6,6 +6,7 @@ import pytest
 
 from follow_me.controller import Command
 from follow_me.council import Council
+from follow_me.mode import Mode
 from follow_me.motion import Pose
 from follow_me.safety_supervisor import (
     FLIGHT_READY,
@@ -317,3 +318,161 @@ def test_3d_wind_harness_respects_concave_polygon_geofence_without_crossing_cuto
     assert all(point_in_polygon(s.drone.east, s.drone.north, c_poly) for s in ticks)
     assert max(s.drone.east for s in ticks) <= 10.0 + 1e-6
     assert any("geofence_polygon" in s.safe.reasons for s in ticks)
+
+
+class FakeMissionAutopilot(FakeAutopilot):
+    """Fake adapter supporting opt-in RTL escalation and autopilot_state inspection."""
+
+    def __init__(
+        self,
+        pose: Pose,
+        altitude_m: float,
+        *,
+        manual_kill: bool = False,
+        custom_mode: int = 4,
+        state_fresh: bool = True,
+    ) -> None:
+        super().__init__(pose, altitude_m, manual_kill=manual_kill)
+        self.custom_mode = custom_mode
+        self.state_fresh = state_fresh
+        self.rtl_calls: list[int] = []
+
+    def autopilot_state(self):
+        return type(
+            "State",
+            (),
+            {"armed": True, "custom_mode": self.custom_mode, "system_status": 4, "base_mode": 0x81, "updated_s": 0.0},
+        )()
+
+    def autopilot_state_fresh(self, now: float | None = None) -> bool:
+        return self.state_fresh
+
+    def request_return_to_launch(self, confirmation: int = 0) -> None:
+        self.rtl_calls.append(confirmation)
+
+
+def test_supervisor_opt_in_flags_default_off_preserve_legacy_behavior():
+    adapter = FakeMissionAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0, custom_mode=6)
+    sup = SafetySupervisor(SafetyEnvelope(max_radius_m=50.0))
+    assert sup.escalate_return_home is False
+    assert sup.suppress_non_guided is False
+    assert sup.rtl_requested is False
+
+    safe = sup.step_adapter(
+        adapter,
+        Command(0.2, 0.5, 0.1),
+        mode=Mode.RETURN_HOME_REQUESTED,
+        request_return_home=True,
+    )
+    assert safe.clamped is False
+    assert safe.command == Command(0.2, 0.5, 0.1)
+    assert adapter.rtl_calls == []
+    assert sup.rtl_requested is False
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        (dict(escalate_return_home=1), "escalate_return_home"),
+        (dict(suppress_non_guided=1), "suppress_non_guided"),
+        (dict(suppress_non_guided=True), "guided_custom_mode"),
+        (dict(guided_custom_mode=-1), "guided_custom_mode"),
+        (dict(guided_custom_mode=True), "guided_custom_mode"),
+    ],
+)
+def test_supervisor_opt_in_flag_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        SafetySupervisor(**kwargs)
+
+
+def test_supervisor_opt_in_mission_rtl_escalation_sends_once_and_kill_outranks():
+    adapter = FakeMissionAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0, custom_mode=4)
+    sup = SafetySupervisor(SafetyEnvelope(max_radius_m=50.0), escalate_return_home=True)
+
+    # Normal tracking passes through unchanged without triggering RTL.
+    ok = sup.step_adapter(adapter, Command(0.1, 0.4, 0.0), mode=Mode.TRACKING)
+    assert ok.clamped is False
+    assert ok.command == Command(0.1, 0.4, 0.0)
+    assert adapter.rtl_calls == []
+
+    # RETURN_HOME_REQUESTED triggers request_return_to_launch() once and latches zero commands.
+    rtl1 = sup.step_adapter(adapter, Command(0.2, 0.6, 0.1), mode=Mode.RETURN_HOME_REQUESTED)
+    assert rtl1.clamped is True
+    assert rtl1.kill_latched is False
+    assert rtl1.command == Command(0.0, 0.0, 0.0)
+    assert rtl1.reasons == ("mission_rtl_requested",)
+    assert sup.rtl_requested is True
+    assert adapter.rtl_calls == [0]
+    assert adapter.sent[-1] == Command(0.0, 0.0, 0.0)
+
+    # Subsequent ticks stay zeroed without spamming duplicate RTL commands.
+    rtl2 = sup.step_adapter(adapter, Command(0.2, 0.6, 0.1), mode=Mode.TRACKING)
+    assert rtl2.command == Command(0.0, 0.0, 0.0)
+    assert rtl2.reasons == ("mission_rtl_requested",)
+    assert adapter.rtl_calls == [0]
+
+    # Reset requires explicit disarm confirmation.
+    with pytest.raises(ValueError, match="confirmed_disarmed"):
+        sup.reset_rtl(confirmed_disarmed=False)
+    sup.reset_rtl(confirmed_disarmed=True)
+    assert sup.rtl_requested is False
+
+    # Manual kill ALWAYS outranks mission RTL escalation (never sends RTL when killed).
+    killed_adapter = FakeMissionAutopilot(
+        Pose(0.0, 0.0, 0.0), altitude_m=5.0, manual_kill=True, custom_mode=4
+    )
+    sup_kill = SafetySupervisor(SafetyEnvelope(max_radius_m=50.0), escalate_return_home=True)
+    killed = sup_kill.step_adapter(
+        killed_adapter,
+        Command(0.2, 0.5, 0.0),
+        mode=Mode.RETURN_HOME_REQUESTED,
+        request_return_home=True,
+    )
+    assert killed.kill_latched is True
+    assert killed.reasons == ("manual_kill_latched",)
+    assert killed_adapter.rtl_calls == []
+    assert sup_kill.rtl_requested is False
+
+    # Legacy fake adapter without request_return_to_launch still latches safely.
+    legacy = FakeAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0)
+    sup_legacy = SafetySupervisor(SafetyEnvelope(max_radius_m=50.0), escalate_return_home=True)
+    safe_legacy = sup_legacy.step_adapter(legacy, Command(0.1, 0.4, 0.0), request_return_home=True)
+    assert safe_legacy.command == Command(0.0, 0.0, 0.0)
+    assert safe_legacy.reasons == ("mission_rtl_requested",)
+
+
+def test_supervisor_opt_in_suppress_non_guided_zeroes_only_when_fresh_non_guided():
+    adapter = FakeMissionAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0, custom_mode=4)
+    sup = SafetySupervisor(
+        SafetyEnvelope(max_radius_m=50.0),
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    # In GUIDED (4), non-zero commands pass through.
+    guided = sup.step_adapter(adapter, Command(0.1, 0.5, 0.2))
+    assert guided.clamped is False
+    assert guided.command == Command(0.1, 0.5, 0.2)
+
+    # In RTL (6), non-zero commands are suppressed to zero with autopilot_non_guided.
+    adapter.custom_mode = 6
+    rtl_nonzero = sup.step_adapter(adapter, Command(0.1, 0.5, 0.2))
+    assert rtl_nonzero.clamped is True
+    assert rtl_nonzero.kill_latched is False
+    assert rtl_nonzero.command == Command(0.0, 0.0, 0.0)
+    assert rtl_nonzero.reasons == ("autopilot_non_guided",)
+    assert adapter.sent[-1] == Command(0.0, 0.0, 0.0)
+
+    # Already-zero command in RTL passes without spurious clamp.
+    rtl_zero = sup.step_adapter(adapter, Command(0.0, 0.0, 0.0))
+    assert rtl_zero.clamped is False
+    assert rtl_zero.command == Command(0.0, 0.0, 0.0)
+
+    # Stale autopilot_state does not falsely suppress (freshness is still gated separately).
+    adapter.state_fresh = False
+    stale_ap = sup.step_adapter(adapter, Command(0.1, 0.5, 0.0))
+    assert stale_ap.clamped is False
+    assert stale_ap.command == Command(0.1, 0.5, 0.0)
+
+    # Invalid mode type raises ValueError.
+    with pytest.raises(ValueError, match="mode"):
+        sup.filter(Command(0.0, 0.0, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, mode="rtl")  # type: ignore[arg-type]

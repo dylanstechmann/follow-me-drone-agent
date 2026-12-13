@@ -9,6 +9,13 @@ failure. Separate opt-in tests cover:
 - autopilot RC-loss (`--scenario rc_loss`) and GCS-loss (`--scenario gcs_loss`) failsafes
 - unified combined-safety gate with live follow, ATTITUDE yaw, read-only HEARTBEAT
   state, low-battery RTL, descent, touchdown and auto-disarm (`--scenario combined`)
+- autopilot polygon inclusion fence uploaded via MAV_MISSION_TYPE_FENCE before checked
+  arming, breached with direct MavlinkAdapter FENCE_STATUS and SYS_STATUS telemetry
+  (`--scenario polygon`)
+- dynamic wind/turbulence turning-and-stopping live Council(follow_filtered=True) follow
+  with sensor-dropout escalation through DEAD_RECKONING -> HOLD -> RETURN_HOME_REQUESTED
+  -> bridge COMMAND_LONG(RTL) -> serial1 COMMAND_ACK -> non-GUIDED setpoint suppression ->
+  autonomous RTL descent, SIM Hit ground, and persistent auto-disarm (`--scenario dynamic_rtl`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -475,3 +482,105 @@ COMBINED_REQUIRED_CHECKS = (
 
 def test_live_sitl_combined_gate() -> None:
     _run_failsafe_gate("combined", COMBINED_REQUIRED_CHECKS)
+
+
+POLYGON_REQUIRED_CHECKS = (
+    "polygon_params_applied",
+    "polygon_param_arming_check",
+    "polygon_param_fence_enable",
+    "polygon_param_fence_type",
+    "polygon_param_fence_action",
+    "polygon_param_sr1_ext_stat",
+    "polygon_upload_required",
+    "polygon_valid_arm_required",
+    "polygon_supervisor_envelope_500",
+    "polygon_initial_clear_required",
+    "polygon_upload_accepted",
+    "polygon_upload_vertices_4",
+    "polygon_checked_arm_accepted",
+    "polygon_adapter_fence_status_initial_clear",
+    "polygon_adapter_sys_status_received",
+    "polygon_adapter_breach_status",
+    "polygon_adapter_breach_type_boundary",
+    "polygon_adapter_breach_count",
+    "polygon_pose_crossed_boundary",
+    "polygon_statustext_breach",
+    "polygon_mode_rtl",
+    "polygon_mode_stays_rtl",
+    "polygon_adapter_mode_rtl",
+    "polygon_still_armed",
+    "polygon_supervisor_no_clamp",
+    "polygon_supervisor_no_kill",
+    "polygon_supervisor_forward_at_breach",
+    "polygon_forward_frame_at_breach",
+    "polygon_return_motion_2m",
+    "polygon_adapter_breach_cleared",
+    "polygon_statustext_cleared",
+    "polygon_final_inside_polygon",
+    "polygon_adapter_framing_errors_zero",
+    "polygon_adapter_unknown_msgid_split",
+    "polygon_adapter_fresh",
+    "polygon_adapter_not_killed",
+    "polygon_response_complete",
+)
+
+
+def test_live_sitl_polygon_fence_gate() -> None:
+    _run_failsafe_gate("polygon", POLYGON_REQUIRED_CHECKS)
+
+
+DYNAMIC_RTL_REQUIRED_CHECKS = (
+    "dynamic_rtl_params_applied",
+    "dynamic_rtl_param_arming_check",
+    "dynamic_rtl_param_fence_enable",
+    "dynamic_rtl_param_fence_type",
+    "dynamic_rtl_param_fs_thr_enable",
+    "dynamic_rtl_param_fs_gcs_enable",
+    "dynamic_rtl_param_sr1_ext_stat",
+    "dynamic_rtl_param_sim_wind_spd",
+    "dynamic_rtl_param_sim_wind_turb",
+    "dynamic_rtl_valid_arm_required",
+    "dynamic_rtl_checked_arm_accepted",
+    "dynamic_rtl_follow_filtered_enabled",
+    "dynamic_rtl_adapter_sys_status_received",
+    "dynamic_rtl_tracking_mode_seen",
+    "dynamic_rtl_nonzero_yaw_rate_sent",
+    "dynamic_rtl_attitude_yaw_rotated",
+    "dynamic_rtl_follow_motion_2m",
+    "dynamic_rtl_stop_phase_completed",
+    "dynamic_rtl_follow_no_clamp_or_kill",
+    "dynamic_rtl_mode_dead_reckoning_seen",
+    "dynamic_rtl_mode_hold_seen",
+    "dynamic_rtl_mode_return_home_seen",
+    "dynamic_rtl_escalation_order_valid",
+    "dynamic_rtl_command_long_sent",
+    "dynamic_rtl_supervisor_rtl_latched",
+    "dynamic_rtl_command_ack_accepted",
+    "dynamic_rtl_command_ack_time",
+    "dynamic_rtl_non_guided_suppressed",
+    "dynamic_rtl_post_rtl_setpoints_zero",
+    "dynamic_rtl_rtl_mode_gcs",
+    "dynamic_rtl_rtl_mode_stays_rtl",
+    "dynamic_rtl_rtl_mode_adapter",
+    "dynamic_rtl_rtl_response_time",
+    "dynamic_rtl_no_fence_breach",
+    "dynamic_rtl_altitude_before_rtl_4m",
+    "dynamic_rtl_descended_to_touchdown",
+    "dynamic_rtl_returned_home",
+    "dynamic_rtl_sim_hit_ground",
+    "dynamic_rtl_disarm_statustext",
+    "dynamic_rtl_gcs_auto_disarmed",
+    "dynamic_rtl_adapter_auto_disarmed",
+    "dynamic_rtl_auto_disarm_time",
+    "dynamic_rtl_supervisor_no_kill",
+    "dynamic_rtl_supervisor_ticking_during_rtl",
+    "dynamic_rtl_adapter_not_killed",
+    "dynamic_rtl_adapter_fresh",
+    "dynamic_rtl_adapter_framing_errors_zero",
+    "dynamic_rtl_adapter_unknown_msgid_split",
+    "dynamic_rtl_response_complete",
+)
+
+
+def test_live_sitl_dynamic_rtl_gate() -> None:
+    _run_failsafe_gate("dynamic_rtl", DYNAMIC_RTL_REQUIRED_CHECKS)

@@ -4,7 +4,7 @@ The camera is one of the council's sources. A person detector finds people in a 
 
 ## What exists (2026-10-27)
 
-- **A simulated camera.** `sim.Camera` sees the rider in view, misses 10% of the time, and passes its boxes through `camera_estimate`. It is idealised, with no other people and no wrong detections. See [simulation.md](simulation.md).
+- **A simulated camera.** `sim.Camera` sees the rider in view and within 60 m using the COCO `MEASURED_RECALL` curve (with opt-in `crop=True` using `MEASURED_RECALL_CROP`), and passes its boxes through `camera_estimate`. By default it is idealised with no other people and no wrong detections; an opt-in synthetic bystander false-positive injection (`false_positive_rate > 0`) exists solely for offline outlier-gate tests. See [simulation.md](simulation.md).
 - **A person detector that runs in the browser and in Node.js.** YOLOX-Nano runs in onnxruntime-web, and `site/assets/detector.js` prepares the frame and decodes the model's output. Its decoding is tested with Node's test runner (`tests/js/detector.test.mjs`), also in CI.
 - **A timing tool.** `node tools/detect_bench.mjs [VENDOR_DIR]` times the detector on whatever machine runs it, for example a Raspberry Pi.
 - **The website's camera page** (`site/camera.html`), described below.
