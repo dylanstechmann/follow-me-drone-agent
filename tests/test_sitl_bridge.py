@@ -1,6 +1,7 @@
 """Offline MAVLink 2 bridge tests: synthetic fixtures only; the live SITL gate is separate and opt-in."""
 
 import copy
+import functools
 import importlib.util
 import json
 import math
@@ -97,54 +98,66 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     assert bridge.CRC_EXTRA == {
         0: 50,
         1: 124,
+        24: 24,
         30: 39,
         32: 185,
+        33: 104,
         65: 118,
         76: 152,
         77: 143,
         84: 143,
         141: 47,
         162: 189,
+        245: 130,
         253: 83,
         256: 71,
     }
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
         1: "SYS_STATUS",
+        24: "GPS_RAW_INT",
         30: "ATTITUDE",
         32: "LOCAL_POSITION_NED",
+        33: "GLOBAL_POSITION_INT",
         65: "RC_CHANNELS",
         76: "COMMAND_LONG",
         77: "COMMAND_ACK",
         84: "SET_POSITION_TARGET_LOCAL_NED",
         141: "ALTITUDE",
         162: "FENCE_STATUS",
+        245: "EXTENDED_SYS_STATE",
         253: "STATUSTEXT",
         256: "SETUP_SIGNING",
     }
     assert bridge.MESSAGE_LENGTHS == {
         0: 9,
         1: 43,
+        24: 52,
         30: 28,
         32: 28,
+        33: 28,
         65: 42,
         76: 33,
         77: 10,
         84: 53,
         141: 32,
         162: 9,
+        245: 2,
         253: 54,
         256: 42,
     }
     for body, extra in (
         (b"", 50),
         (b"sys_status", 124),
+        (b"gps_raw_int", 24),
         (b"attitude", 39),
         (bytes(range(64)), 185),
+        (b"global_position_int", 104),
         (b"command_long", 152),
         (b"command_ack", 143),
         (b"heartbeat", 47),
         (b"fence_status", 189),
+        (b"extended_sys_state", 130),
         (b"statustext", 83),
         (b"setup_signing", 71),
     ):
@@ -1821,6 +1834,7 @@ def test_altitude_refresh_records_recent_frames_for_all_known_messages() -> None
     assert transport.inbound_msg_counts[bridge.MSG_ATTITUDE] == 1
 
 
+@functools.lru_cache(maxsize=1)
 def load_harness():
     try:
         import pymavlink  # noqa: F401
@@ -4397,4 +4411,923 @@ def test_wave3_harness_signed_rtl_evaluation_fails_closed(field: str, value: obj
     setattr(obs, field, value)
     report = harness.Report()
     harness.evaluate_signed_rtl_observation(report, obs)
+    assert report.checks[check] is False
+
+
+# ---- Wave 4: 15-message bridge, LinkImpairmentTransport, gnss_land & link_recovery ----
+
+
+def test_wave4_gps_raw_global_pos_and_ext_sys_state_roundtrip_and_zero_truncation() -> None:
+    # Full 52-byte GPS_RAW_INT with extension fields.
+    gps_full = bridge.encode_gps_raw_int(
+        seq=7,
+        time_usec=123456789,
+        fix_type=6,
+        lat=-353632621,
+        lon=1491652374,
+        alt=584100,
+        eph=121,
+        epv=205,
+        vel=345,
+        cog=12345,
+        satellites_visible=10,
+        alt_ellipsoid=603000,
+        h_acc=320,
+        v_acc=410,
+        vel_acc=90,
+        hdg_acc=50000,
+        yaw=9000,
+    )
+    frame_gps = bridge.decode_frame(gps_full)
+    assert frame_gps.msgid == bridge.MSG_GPS_RAW_INT
+    assert bridge.MESSAGE_NAMES[frame_gps.msgid] == "GPS_RAW_INT"
+    assert frame_gps.fields["fix_type"] == 6
+    assert frame_gps.fields["satellites_visible"] == 10
+    assert frame_gps.fields["lat"] == -353632621
+    assert frame_gps.fields["lon"] == 1491652374
+    assert frame_gps.fields["yaw"] == 9000
+
+    # Zero-trimmed 24B/30B Copter-4.6.3 style GPS_RAW_INT (extension fields all zero -> trimmed).
+    gps_short = bridge.encode_gps_raw_int(
+        seq=8,
+        time_usec=999000,
+        fix_type=1,
+        lat=-353632621,
+        lon=1491652374,
+        alt=584000,
+        eph=121,
+        epv=200,
+        vel=0,
+        cog=0,
+        satellites_visible=0,
+    )
+    assert gps_short[1] < 52  # MAVLink 2 trailing-zero trimmed
+    dec_short = bridge.decode_frame(gps_short)
+    assert dec_short.fields["fix_type"] == 1
+    assert dec_short.fields["satellites_visible"] == 0
+    assert dec_short.fields["yaw"] == 0
+
+    # GLOBAL_POSITION_INT (28B full + zero-trimmed).
+    gp_full = bridge.encode_global_position_int(
+        seq=9,
+        time_boot_ms=42000,
+        lat=-353632621,
+        lon=1491652374,
+        alt=589000,
+        relative_alt=5120,
+        vx=150,
+        vy=-40,
+        vz=-25,
+        hdg=35300,
+    )
+    frame_gp = bridge.decode_frame(gp_full)
+    assert frame_gp.msgid == bridge.MSG_GLOBAL_POSITION_INT
+    assert frame_gp.fields["relative_alt"] == 5120
+    assert frame_gp.fields["hdg"] == 35300
+
+    gp_zero = bridge.encode_global_position_int(seq=10, time_boot_ms=10, hdg=0)
+    assert gp_zero[1] == 1  # only time_boot_ms LSB survives trimming
+    assert bridge.decode_frame(gp_zero).fields["relative_alt"] == 0
+
+    # EXTENDED_SYS_STATE (2B + all-zero trimmed).
+    ext_air = bridge.encode_extended_sys_state(
+        seq=11, vtol_state=0, landed_state=bridge.MAV_LANDED_STATE_IN_AIR
+    )
+    frame_ext = bridge.decode_frame(ext_air)
+    assert frame_ext.msgid == bridge.MSG_EXTENDED_SYS_STATE
+    assert frame_ext.fields["vtol_state"] == 0
+    assert frame_ext.fields["landed_state"] == bridge.MAV_LANDED_STATE_IN_AIR
+
+    ext_zero = bridge.encode_extended_sys_state(seq=12, vtol_state=0, landed_state=0)
+    assert ext_zero[1] == 1  # MAVLink 2 keeps at least 1 byte when all zero
+    assert bridge.decode_frame(ext_zero).fields["landed_state"] == 0
+
+
+def test_wave4_encoders_reject_invalid_bounds_and_oversized_payloads() -> None:
+    with pytest.raises(bridge.MavlinkError):
+        bridge.encode_gps_raw_int(seq=0, fix_type=256)
+    with pytest.raises(bridge.MavlinkError):
+        bridge.encode_gps_raw_int(seq=0, time_usec=-1)
+    with pytest.raises(bridge.MavlinkError):
+        bridge.encode_global_position_int(seq=0, hdg=70000)
+    with pytest.raises(bridge.MavlinkError):
+        bridge.encode_global_position_int(seq=0, vx=40000)
+    with pytest.raises(bridge.MavlinkError):
+        bridge.encode_extended_sys_state(seq=0, landed_state=-1)
+    with pytest.raises(bridge.MavlinkError):
+        bridge.encode_extended_sys_state(seq=0, vtol_state=True)  # type: ignore[arg-type]
+
+    # Oversized payload frames are rejected as framing errors.
+    for msgid, max_len, extra in (
+        (bridge.MSG_GPS_RAW_INT, 52, 24),
+        (bridge.MSG_GLOBAL_POSITION_INT, 28, 104),
+        (bridge.MSG_EXTENDED_SYS_STATE, 2, 130),
+    ):
+        oversized = frame_with(msgid, b"\x01" * (max_len + 1), crc_extra=extra)
+        with pytest.raises(bridge.MavlinkError):
+            bridge.decode_frame(oversized)
+
+
+def test_wave4_adapter_gps_global_ext_state_source_gating_and_freshness() -> None:
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, stale_after_s=2.0)
+
+    assert adapter.gps_raw() is None and adapter.gps_raw_fresh() is False
+    assert adapter.global_position() is None and adapter.global_position_fresh() is False
+    assert adapter.extended_sys_state() is None and adapter.extended_sys_state_fresh() is False
+    assert adapter.drone_pose() is None
+
+    # Wrong sysid/compid frames must be ignored by autopilot source-gating and never populate state.
+    transport.inbox.extend(
+        [
+            bridge.encode_gps_raw_int(seq=0, fix_type=6, satellites_visible=12, sysid=2, compid=1),
+            bridge.encode_global_position_int(seq=1, lat=-353632621, lon=1491652374, sysid=1, compid=190),
+            bridge.encode_extended_sys_state(seq=2, landed_state=2, sysid=2, compid=1),
+        ]
+    )
+    adapter.poll()
+    assert adapter.gps_raw() is None
+    assert adapter.global_position() is None
+    assert adapter.extended_sys_state() is None
+
+    # With accept_system_id/accept_component_id configured, wrong-source frames also increment frames_filtered.
+    strict_transport = FakeTransport()
+    strict_adapter = bridge.MavlinkAdapter(
+        strict_transport, clock=clock, accept_system_id=1, accept_component_id=1
+    )
+    strict_transport.inbox.extend(
+        [
+            bridge.encode_gps_raw_int(seq=0, fix_type=6, sysid=2, compid=1),
+            bridge.encode_global_position_int(seq=1, lat=0, lon=0, sysid=1, compid=190),
+            bridge.encode_extended_sys_state(seq=2, landed_state=2, sysid=2, compid=1),
+        ]
+    )
+    strict_adapter.poll()
+    assert strict_adapter.frames_filtered == 3
+    assert strict_adapter.gps_raw() is None
+
+    # Valid autopilot (sysid=1, compid=1) frames populate read-only snapshots.
+    transport.inbox.extend(
+        [
+            bridge.encode_gps_raw_int(
+                seq=3,
+                time_usec=500000,
+                fix_type=3,
+                lat=-353632621,
+                lon=1491652374,
+                alt=584000,
+                eph=125,
+                epv=250,
+                vel=150,
+                cog=4500,
+                satellites_visible=10,
+            ),
+            bridge.encode_global_position_int(
+                seq=4,
+                time_boot_ms=1000,
+                lat=-353632621,
+                lon=1491652374,
+                alt=589000,
+                relative_alt=5000,
+                vx=120,
+                vy=-30,
+                vz=-10,
+                hdg=27050,
+            ),
+            bridge.encode_extended_sys_state(
+                seq=5, vtol_state=0, landed_state=bridge.MAV_LANDED_STATE_LANDING
+            ),
+        ]
+    )
+    adapter.poll()
+
+    gps = adapter.gps_raw()
+    assert gps is not None
+    assert gps.has_3d_fix is True
+    assert gps.fix_type == 3
+    assert gps.satellites_visible == 10
+    assert gps.eph_m == pytest.approx(1.25)
+    assert gps.epv_m == pytest.approx(2.50)
+    assert gps.vel_mps == pytest.approx(1.50)
+    assert gps.cog_deg == pytest.approx(45.0)
+    assert adapter.gps_raw_fresh() is True
+
+    # Unknown uint16 sentinels decode to None on GpsRaw and GlobalPosition.
+    transport.inbox.append(
+        bridge.encode_gps_raw_int(
+            seq=6,
+            fix_type=1,
+            eph=bridge.UINT16_UNKNOWN,
+            epv=bridge.UINT16_UNKNOWN,
+            vel=bridge.UINT16_UNKNOWN,
+            cog=bridge.UINT16_UNKNOWN,
+            satellites_visible=0,
+        )
+    )
+    adapter.poll()
+    gps2 = adapter.gps_raw()
+    assert gps2 is not None and gps2.has_3d_fix is False
+    assert gps2.eph_m is None and gps2.epv_m is None and gps2.vel_mps is None and gps2.cog_deg is None
+
+    # Out-of-range centidegrees (> 36000) fail closed to None rather than wrapping modulo 360.
+    transport.inbox.extend(
+        [
+            bridge.encode_gps_raw_int(seq=7, fix_type=3, cog=40000),
+            bridge.encode_global_position_int(seq=8, lat=-353632621, lon=1491652374, hdg=50000),
+        ]
+    )
+    adapter.poll()
+    gps_oob = adapter.gps_raw()
+    gp_oob = adapter.global_position()
+    assert gps_oob is not None and gps_oob.cog_deg is None
+    assert gp_oob is not None and gp_oob.hdg_deg is None
+
+    # Restore valid GLOBAL_POSITION_INT for remaining assertions.
+    transport.inbox.append(
+        bridge.encode_global_position_int(
+            seq=9,
+            time_boot_ms=1000,
+            lat=-353632621,
+            lon=1491652374,
+            alt=589000,
+            relative_alt=5000,
+            vx=120,
+            vy=-30,
+            vz=-10,
+            hdg=27050,
+        )
+    )
+    adapter.poll()
+
+    gp = adapter.global_position()
+    assert gp is not None
+    assert gp.lat_deg == pytest.approx(-35.3632621, abs=1e-7)
+    assert gp.lon_deg == pytest.approx(149.1652374, abs=1e-7)
+    assert gp.relative_alt_m == pytest.approx(5.0)
+    assert gp.hdg_deg == pytest.approx(270.5)
+    assert adapter.global_position_fresh() is True
+
+    ext = adapter.extended_sys_state()
+    assert ext is not None
+    assert ext.is_landing is True
+    assert ext.is_on_ground is False
+    assert ext.is_in_air is False
+    assert ext.is_takeoff is False
+    assert adapter.extended_sys_state_fresh() is True
+
+    # Freshness expires after stale_after_s (2.0 s).
+    clock.t = 102.5
+    assert adapter.gps_raw_fresh() is False
+    assert adapter.global_position_fresh() is False
+    assert adapter.extended_sys_state_fresh() is False
+    assert adapter.drone_pose() is None
+    assert adapter.gps_raw_fresh(now=101.0) is True
+    assert adapter.global_position_fresh(now=101.0) is True
+    assert adapter.extended_sys_state_fresh(now=101.0) is True
+
+
+def test_wave4_adapter_drone_pose_heading_precedence_and_bounds() -> None:
+    clock = Clock(200.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, stale_after_s=2.0)
+
+    # Validates `now` even before global_position exists.
+    with pytest.raises(bridge.MavlinkError):
+        adapter.drone_pose(now=float("nan"))
+
+    # Out-of-range lat/lon fails closed to None.
+    transport.inbox.append(
+        bridge.encode_global_position_int(seq=0, lat=950_000_000, lon=0, hdg=1000)
+    )
+    adapter.poll()
+    assert adapter.drone_pose() is None
+
+    # Valid GLOBAL_POSITION_INT with hdg=90.0 deg -> uses hdg_deg when ATTITUDE absent.
+    transport.inbox.append(
+        bridge.encode_global_position_int(seq=1, lat=-353632621, lon=1491652374, hdg=9000)
+    )
+    adapter.poll()
+    dp1 = adapter.drone_pose()
+    assert dp1 is not None
+    assert dp1.lat == pytest.approx(-35.3632621, abs=1e-7)
+    assert dp1.lon == pytest.approx(149.1652374, abs=1e-7)
+    assert dp1.heading_deg == pytest.approx(90.0)
+
+    # Fresh ATTITUDE yaw overrides hdg_deg.
+    transport.inbox.append(
+        bridge.encode_attitude(seq=2, time_boot_ms=1000, yaw=math.radians(135.0))
+    )
+    adapter.poll()
+    dp2 = adapter.drone_pose()
+    assert dp2 is not None and dp2.heading_deg == pytest.approx(135.0, abs=1e-3)
+
+    # When ATTITUDE goes stale and hdg is UINT16_UNKNOWN, falls back to adapter.pose().heading_deg.
+    clock.t = 203.0
+    transport.inbox.extend(
+        [
+            bridge.encode_local_position_ned(
+                seq=3, time_boot_ms=2000, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=2.0, vz=0.0
+            ),
+            bridge.encode_global_position_int(
+                seq=4, lat=-353632621, lon=1491652374, hdg=bridge.UINT16_UNKNOWN
+            ),
+        ]
+    )
+    adapter.poll()
+    dp3 = adapter.drone_pose()
+    assert dp3 is not None and dp3.heading_deg == pytest.approx(90.0, abs=1e-3)
+
+    # Historical `now` when ATTITUDE was still fresh preserves ATTITUDE yaw (not later COG).
+    # (Re-send global position at t=200.5 on a fresh adapter to isolate historical query.)
+    hist_clock = Clock(100.0)
+    hist_transport = FakeTransport()
+    hist_adapter = bridge.MavlinkAdapter(hist_transport, clock=hist_clock, stale_after_s=2.0)
+    hist_transport.inbox.extend(
+        [
+            bridge.encode_attitude(seq=0, time_boot_ms=100, yaw=math.radians(135.0)),
+            bridge.encode_global_position_int(seq=1, lat=-353632621, lon=1491652374, hdg=2000),
+        ]
+    )
+    hist_adapter.poll()
+    hist_clock.t = 105.0
+    hist_transport.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=2, time_boot_ms=5000, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=2.0, vz=0.0
+        )
+    )
+    hist_adapter.poll()
+    assert hist_adapter.pose().heading_deg == pytest.approx(90.0, abs=1e-3)
+    dp_hist = hist_adapter.drone_pose(now=100.5)
+    assert dp_hist is not None and dp_hist.heading_deg == pytest.approx(135.0, abs=1e-3)
+
+    # Opt-in require_gps_3d_fix fails closed on Null-Island / absent / no-3D-fix / stale GPS.
+    with pytest.raises(ValueError, match="require_gps_3d_fix"):
+        hist_adapter.drone_pose(require_gps_3d_fix=1)  # type: ignore[arg-type]
+    gps_clock = Clock(300.0)
+    gps_transport = FakeTransport()
+    gps_adapter = bridge.MavlinkAdapter(gps_transport, clock=gps_clock, stale_after_s=2.0)
+    gps_transport.inbox.append(bridge.encode_global_position_int(seq=0, lat=0, lon=0, hdg=0))
+    gps_adapter.poll()
+    assert gps_adapter.drone_pose(require_gps_3d_fix=True) is None  # GPS_RAW_INT missing
+    gps_transport.inbox.append(bridge.encode_gps_raw_int(seq=1, fix_type=1, lat=0, lon=0))
+    gps_adapter.poll()
+    assert gps_adapter.drone_pose(require_gps_3d_fix=True) is None  # fix_type < 3 (Null Island blocked)
+    gps_transport.inbox.append(
+        bridge.encode_gps_raw_int(seq=2, fix_type=3, lat=-353632621, lon=1491652374)
+    )
+    gps_adapter.poll()
+    assert gps_adapter.drone_pose(require_gps_3d_fix=True) is not None
+    gps_clock.t = 303.0
+    gps_transport.inbox.append(
+        bridge.encode_global_position_int(seq=3, lat=-353632621, lon=1491652374, hdg=9000)
+    )
+    gps_adapter.poll()
+    assert gps_adapter.drone_pose(require_gps_3d_fix=False) is not None
+    assert gps_adapter.drone_pose(require_gps_3d_fix=True) is None  # GPS_RAW_INT stale
+
+
+def test_wave4_adapter_command_long_land_mode_interval_and_seq_preservation() -> None:
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, target_system=1, target_component=1)
+
+    adapter.request_land(confirmation=1)
+    adapter.request_mode(4, base_mode=bridge.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, confirmation=2)
+    adapter.request_message_interval(bridge.MSG_EXTENDED_SYS_STATE, 500_000, confirmation=0)
+    assert len(transport.sent) == 3
+
+    f_land = bridge.decode_frame(transport.sent[0])
+    assert f_land.msgid == bridge.MSG_COMMAND_LONG
+    assert f_land.fields["command"] == bridge.MAV_CMD_NAV_LAND
+    assert f_land.fields["confirmation"] == 1
+    assert f_land.seq == 0
+
+    f_mode = bridge.decode_frame(transport.sent[1])
+    assert f_mode.fields["command"] == bridge.MAV_CMD_DO_SET_MODE
+    assert f_mode.fields["param1"] == 1.0
+    assert f_mode.fields["param2"] == 4.0
+    assert f_mode.fields["confirmation"] == 2
+    assert f_mode.seq == 1
+
+    f_int = bridge.decode_frame(transport.sent[2])
+    assert f_int.fields["command"] == bridge.MAV_CMD_SET_MESSAGE_INTERVAL
+    assert f_int.fields["param1"] == float(bridge.MSG_EXTENDED_SYS_STATE)
+    assert f_int.fields["param2"] == 500_000.0
+    assert f_int.seq == 2
+
+    # Signed transmit increments frames_signed_sent and produces valid MAVLink 2 signatures.
+    signing = bridge.MavlinkSigning(b"\x33" * 32, link_id=11, initial_timestamp=1000)
+    adapter.setup_signing(signing, send_setup=False)
+    adapter.request_mode(4)
+    adapter.request_land()
+    assert adapter.frames_signed_sent == 2
+    verifier = bridge.MavlinkSigning(
+        b"\x33" * 32, link_id=11, initial_timestamp=1000, allow_unsigned=False
+    )
+    for raw in transport.sent[3:]:
+        dec = bridge.decode_frame(raw, signing=verifier)
+        assert dec.signed is True and dec.msgid == bridge.MSG_COMMAND_LONG
+
+    # Bounds validation rejects non-exact float32 integers and bad types.
+    with pytest.raises(bridge.MavlinkError):
+        adapter.request_mode(bridge.COMMAND_LONG_EXACT_INT_MAX + 1)
+    with pytest.raises(bridge.MavlinkError):
+        adapter.request_mode(-1)
+    with pytest.raises(bridge.MavlinkError):
+        adapter.request_mode(4, base_mode=256)
+    with pytest.raises(bridge.MavlinkError):
+        adapter.request_message_interval(bridge.MSG_EXTENDED_SYS_STATE, -2)
+    with pytest.raises(bridge.MavlinkError):
+        adapter.request_message_interval(0x1000000, 1000)
+
+    # `_seq` must NOT increment when transport raises MavlinkError ("no peer yet").
+    class NoPeerTransport(FakeTransport):
+        def send(self, datagram: bytes) -> None:
+            raise bridge.MavlinkError("no peer yet")
+
+    no_peer_adapter = bridge.MavlinkAdapter(NoPeerTransport())
+    for call in (
+        lambda: no_peer_adapter.send(Command(0.0, 0.0, 0.0)),
+        lambda: no_peer_adapter.send_heartbeat(),
+        lambda: no_peer_adapter.request_land(),
+        lambda: no_peer_adapter.request_mode(4),
+        lambda: no_peer_adapter.request_message_interval(245, 500_000),
+    ):
+        with pytest.raises(bridge.MavlinkError, match="no peer yet"):
+            call()
+        assert no_peer_adapter._seq == 0
+
+    adapter.close()
+    for call in (
+        lambda: adapter.request_land(),
+        lambda: adapter.request_mode(4),
+        lambda: adapter.request_message_interval(245, 500_000),
+    ):
+        with pytest.raises(bridge.MavlinkError, match="closed"):
+            call()
+
+
+def test_wave4_link_impairment_transport_drop_reorder_blackout_and_caps() -> None:
+    # Deterministic drop + reorder behavior by seed.
+    def run_seeded(seed: int) -> tuple[list[bytes], int, int, int]:
+        inner = FakeTransport()
+        wrapper = bridge.LinkImpairmentTransport(
+            inner,
+            inbound_drop_rate=0.25,
+            outbound_drop_rate=0.25,
+            inbound_reorder_rate=0.25,
+            seed=seed,
+        )
+        frames = [bridge.encode_heartbeat(seq=i) for i in range(40)]
+        delivered: list[bytes] = []
+        for idx in range(0, 40, 4):
+            inner.inbox.extend(frames[idx : idx + 4])
+            delivered.extend(wrapper.poll())
+        delivered.extend(wrapper.poll())
+        for i in range(20):
+            wrapper.send(bridge.encode_heartbeat(seq=i))
+        return delivered, wrapper.inbound_dropped, wrapper.inbound_reordered, wrapper.outbound_dropped
+
+    run1 = run_seeded(404)
+    run2 = run_seeded(404)
+    assert run1 == run2
+    assert run1[1] > 0 and run1[2] > 0 and run1[3] > 0
+
+    # Pure reordering delivers older frame AFTER newer frame, tripping signed replay rejection & unsigned stale drop.
+    key = b"\x5a" * 32
+    tx_sign = bridge.MavlinkSigning(key, link_id=7, initial_timestamp=5000)
+    rx_sign = bridge.MavlinkSigning(key, link_id=7, initial_timestamp=5000, allow_unsigned=False)
+    inner_sig = FakeTransport()
+    impaired_sig = bridge.LinkImpairmentTransport(
+        inner_sig, inbound_reorder_rate=1.0, seed=1, max_delayed=4
+    )
+    adapter_sig = bridge.MavlinkAdapter(impaired_sig, signing=rx_sign)
+    # Poll 1 holds f0 in delayed queue; Poll 2 releases f0 AFTER f1 (with reorder disabled).
+    f0 = bridge.encode_heartbeat(seq=0, signing=tx_sign)
+    f1 = bridge.encode_heartbeat(seq=1, signing=tx_sign)
+    inner_sig.inbox.append(f0)
+    adapter_sig.poll()
+    assert adapter_sig.frames_signed_verified == 0
+    impaired_sig.set_impairment(inbound_reorder_rate=0.0)
+    inner_sig.inbox.append(f1)
+    adapter_sig.poll()
+    assert adapter_sig.frames_signed_verified == 1
+    assert adapter_sig.signature_error_count == 1
+
+    # max_datagrams cap is strictly honored even with delayed frames queued.
+    inner_cap = FakeTransport()
+    impaired_cap = bridge.LinkImpairmentTransport(inner_cap, inbound_reorder_rate=1.0, seed=1)
+    inner_cap.inbox.extend([b"a", b"b", b"c"])
+    assert impaired_cap.poll(max_datagrams=3) == []
+    impaired_cap.set_impairment(inbound_reorder_rate=0.0)
+    inner_cap.inbox.extend([b"d", b"e"])
+    out_cap = impaired_cap.poll(max_datagrams=3)
+    assert len(out_cap) == 3 and out_cap == [b"d", b"e", b"a"]
+    assert impaired_cap.poll(max_datagrams=3) == [b"b", b"c"]
+
+    # Blackout drains inner inbox so stale frames do not burst after recovery; drop_outbound=False allows sends.
+    clock = Clock(50.0)
+    inner_bo = FakeTransport()
+    impaired_bo = bridge.LinkImpairmentTransport(inner_bo, clock=clock, seed=1)
+    until = impaired_bo.start_blackout(2.0, drop_outbound=False)
+    assert until == pytest.approx(52.0)
+    assert impaired_bo.blackout_active() is True
+    # Pure query with explicit future `now` MUST NOT cancel an active blackout!
+    assert impaired_bo.blackout_active(now=999.0) is False
+    assert impaired_bo.blackout_active() is True
+    inner_bo.inbox.extend([b"stale1", b"stale2"])
+    assert impaired_bo.poll() == []
+    assert inner_bo.inbox == []
+    assert impaired_bo.inbound_blackout_dropped == 2
+    impaired_bo.send(b"out_ok")
+    assert inner_bo.sent == [b"out_ok"] and impaired_bo.outbound_blackout_dropped == 0
+    clock.t = 52.0
+    assert impaired_bo.blackout_active() is False
+    inner_bo.inbox.append(b"fresh")
+    assert impaired_bo.poll() == [b"fresh"]
+
+    # Blackout with drop_outbound=True suppresses outbound silently without fabricating OSError.
+    impaired_bo.start_blackout(1.0, drop_outbound=True)
+    impaired_bo.send(b"dropped_out")
+    assert len(inner_bo.sent) == 1 and impaired_bo.outbound_blackout_dropped == 1
+    impaired_bo.clear_blackout()
+    assert impaired_bo.blackout_active() is False
+
+    # Partial set_impairment updates preserve untouched rates and reject invalid values without partial mutation.
+    impaired_bo.set_impairment(inbound_drop_rate=0.2, outbound_drop_rate=0.3, inbound_reorder_rate=0.4)
+    impaired_bo.set_impairment(outbound_drop_rate=0.5)
+    assert impaired_bo._inbound_drop_rate == pytest.approx(0.2)
+    assert impaired_bo._outbound_drop_rate == pytest.approx(0.5)
+    assert impaired_bo._inbound_reorder_rate == pytest.approx(0.4)
+    with pytest.raises(ValueError):
+        impaired_bo.set_impairment(inbound_drop_rate=0.1, outbound_drop_rate=2.0)
+    assert impaired_bo._inbound_drop_rate == pytest.approx(0.2)
+
+    # Overflowing blackout end timestamp raises ValueError instead of latching infinity.
+    overflow_imp = bridge.LinkImpairmentTransport(FakeTransport(), clock=Clock(1e308))
+    with pytest.raises(ValueError, match="overflows"):
+        overflow_imp.start_blackout(1e308)
+
+    # no_peer and closed inner states delegate directly so MavlinkError is never silently dropped.
+    class UnpeeredTransport(FakeTransport):
+        link_state = "no_peer"
+
+        def send(self, datagram: bytes) -> None:
+            raise bridge.MavlinkError("no peer yet")
+
+    unpeered_wrap = bridge.LinkImpairmentTransport(UnpeeredTransport(), outbound_drop_rate=1.0)
+    with pytest.raises(bridge.MavlinkError, match="no peer yet"):
+        unpeered_wrap.send(b"x")
+
+    class ClosedInnerTransport(FakeTransport):
+        link_state = "closed"
+
+        def send(self, datagram: bytes) -> None:
+            raise bridge.MavlinkError("transport is closed")
+
+    closed_inner_wrap = bridge.LinkImpairmentTransport(
+        ClosedInnerTransport(), outbound_drop_rate=1.0
+    )
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        closed_inner_wrap.send(b"x")
+
+    # Validation errors & close idempotency.
+    with pytest.raises(ValueError):
+        bridge.LinkImpairmentTransport(FakeTransport(), inbound_drop_rate=1.5)
+    with pytest.raises(ValueError):
+        bridge.LinkImpairmentTransport(FakeTransport(), seed=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.MavlinkError):
+        impaired_bo.blackout_active(now=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        impaired_bo.start_blackout(0.0)
+    impaired_bo.close()
+    impaired_bo.close()
+    assert impaired_bo.link_state == "closed"
+    assert impaired_bo.poll() == []
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        impaired_bo.send(b"x")
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        impaired_bo.start_blackout(1.0)
+
+
+def test_wave4_harness_params_and_text_classifiers() -> None:
+    harness = load_harness()
+    assert "gnss_land" in harness.SCENARIOS
+    assert "link_recovery" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 12
+
+    gnss_lines = harness.param_lines("gnss_land")
+    assert "FS_EKF_ACTION 1" in gnss_lines
+    assert "SR1_EXT_STAT 2" in gnss_lines
+    assert "ARMING_CHECK 1" in gnss_lines
+    assert harness.gnss_land_param_mismatches(harness.gnss_land_expected()) == []
+    bad_gnss = dict(harness.gnss_land_expected())
+    bad_gnss["FS_EKF_ACTION"] = 0.0
+    assert harness.gnss_land_param_mismatches(bad_gnss)
+
+    link_lines = harness.param_lines("link_recovery")
+    assert "FENCE_ACTION 4" in link_lines
+    assert "FENCE_RADIUS 15" in link_lines
+    assert "BATT_FS_LOW_ACT 2" in link_lines
+    assert "BATT_FS_CRT_ACT 1" in link_lines
+    assert harness.link_recovery_param_mismatches(harness.link_recovery_expected()) == []
+    bad_link = dict(harness.link_recovery_expected())
+    bad_link["FENCE_ACTION"] = 1.0
+    assert harness.link_recovery_param_mismatches(bad_link)
+
+    assert harness.is_ekf_failsafe_text("EKF Failsafe: changed to LAND Mode") is True
+    assert harness.is_ekf_failsafe_text("EKF variance") is False
+    assert harness.is_ekf_failsafe_text("EKF3 IMU0 is using GPS") is False
+    assert harness.is_battery_critical_text("Battery 1 is critical 9.60V used 2 mAh") is True
+    assert harness.is_battery_critical_text("Battery 1 is low 10.40V used 1 mAh") is False
+    assert harness.is_battery_low_text("Battery 1 is low 10.40V used 1 mAh") is True
+
+
+def passing_gnss_land_observation(harness):
+    return harness.GnssLandObservation(
+        interval_ack_command=bridge.MAV_CMD_SET_MESSAGE_INTERVAL,
+        interval_ack_result=bridge.MAV_RESULT_ACCEPTED,
+        interval_ack_target_system=1,
+        interval_ack_target_component=190,
+        ground_landed_state_ok=True,
+        ground_gps_3d_fix_ok=True,
+        ground_global_pose_aligned=True,
+        valid_arm_result=0,
+        valid_armed=True,
+        in_air_landed_state_ok=True,
+        adapter_sys_status_seen=True,
+        companion_tracking_seen=True,
+        place_override_selective=True,
+        place_camera_weight=0.14,
+        follow_motion_m=3.4,
+        follow_no_clamp_or_kill=True,
+        sim_gps_disable_set=True,
+        gps_loss_detected_s=0.5,
+        gps_loss_fix_type=1,
+        drone_pose_gated_on_loss=True,
+        gps_supervisor_clamped_before_ekf=True,
+        ekf_failsafe_statustext_gcs=True,
+        ekf_failsafe_statustext_adapter=True,
+        land_mode_gcs=True,
+        land_mode_stays_land=True,
+        land_mode_exited=False,
+        land_mode_adapter=True,
+        ekf_response_s=8.1,
+        post_loss_nonzero_setpoints=0,
+        non_guided_suppressed=True,
+        local_pos_stale_failclosed=True,
+        no_fence_breach=True,
+        altitude_before_loss_m=4.95,
+        min_global_rel_alt_m=0.0,
+        final_global_rel_alt_m=0.0,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground_seen=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        gcs_disarmed=True,
+        gcs_rearmed_after_disarm=False,
+        adapter_disarmed=True,
+        disarm_time_s=25.0,
+        supervisor_tick_count=120,
+        global_position_fresh_final=True,
+        autopilot_state_fresh_final=True,
+        ext_state_fresh_final=True,
+        adapter_framing_errors_startup=2,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=180,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave4_harness_gnss_land_evaluation_passes(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "gnss_land"
+    report.report_path = tmp_path / "gnss-land-report.json"
+    assert harness.evaluate_gnss_land_observation(report, passing_gnss_land_observation(harness)) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "gnss_land"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("interval_ack_result", 4, "gnss_land_interval_ack_accepted"),
+        ("ground_landed_state_ok", False, "gnss_land_ground_landed_state"),
+        ("ground_gps_3d_fix_ok", False, "gnss_land_ground_gps_3d_fix"),
+        ("ground_global_pose_aligned", False, "gnss_land_ground_global_pose_aligned"),
+        ("valid_arm_result", 4, "gnss_land_checked_arm_accepted"),
+        ("in_air_landed_state_ok", False, "gnss_land_in_air_landed_state"),
+        ("adapter_sys_status_seen", False, "gnss_land_adapter_sys_status_received"),
+        ("companion_tracking_seen", False, "gnss_land_companion_tracking_seen"),
+        ("place_override_selective", False, "gnss_land_place_override_applied"),
+        ("place_camera_weight", 0.5, "gnss_land_place_override_applied"),
+        ("follow_motion_m", 1.5, "gnss_land_follow_motion_2m"),
+        ("follow_no_clamp_or_kill", False, "gnss_land_follow_no_clamp_or_kill"),
+        ("sim_gps_disable_set", False, "gnss_land_sim_gps_disable_set"),
+        ("gps_loss_fix_type", 3, "gnss_land_adapter_gps_loss_detected"),
+        ("gps_loss_detected_s", 5.0, "gnss_land_adapter_gps_loss_detected"),
+        ("drone_pose_gated_on_loss", False, "gnss_land_drone_pose_gated_on_loss"),
+        ("gps_supervisor_clamped_before_ekf", False, "gnss_land_supervisor_clamped_before_ekf"),
+        ("ekf_failsafe_statustext_gcs", False, "gnss_land_ekf_statustext_gcs"),
+        ("ekf_failsafe_statustext_adapter", False, "gnss_land_ekf_statustext_adapter"),
+        ("land_mode_gcs", False, "gnss_land_mode_gcs"),
+        ("land_mode_exited", True, "gnss_land_mode_stays_land"),
+        ("land_mode_adapter", False, "gnss_land_mode_adapter"),
+        ("ekf_response_s", 20.0, "gnss_land_ekf_response_time"),
+        ("post_loss_nonzero_setpoints", 1, "gnss_land_post_loss_setpoints_zero"),
+        ("non_guided_suppressed", False, "gnss_land_non_guided_suppressed"),
+        ("local_pos_stale_failclosed", False, "gnss_land_local_pos_stale_failclosed"),
+        ("no_fence_breach", False, "gnss_land_no_fence_breach"),
+        ("altitude_before_loss_m", 3.5, "gnss_land_altitude_before_loss_4m"),
+        ("final_global_rel_alt_m", 0.6, "gnss_land_descended_to_touchdown"),
+        ("ext_state_landing_seen", False, "gnss_land_ext_state_landing_seen"),
+        ("ext_state_on_ground_final", False, "gnss_land_ext_state_on_ground_final"),
+        ("sim_hit_ground_seen", False, "gnss_land_sim_hit_ground"),
+        ("disarm_statustext_gcs", False, "gnss_land_disarm_statustext_gcs"),
+        ("disarm_statustext_adapter", False, "gnss_land_disarm_statustext_adapter"),
+        ("gcs_disarmed", False, "gnss_land_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "gnss_land_adapter_auto_disarmed"),
+        ("disarm_time_s", 55.0, "gnss_land_auto_disarm_time"),
+        ("supervisor_tick_count", 2, "gnss_land_supervisor_ticking_during_land"),
+        ("global_position_fresh_final", False, "gnss_land_global_and_state_fresh_final"),
+        ("ext_state_fresh_final", False, "gnss_land_global_and_state_fresh_final"),
+        ("adapter_framing_errors_delta", 1, "gnss_land_adapter_framing_errors_zero"),
+        ("adapter_decode_counter_consistent", False, "gnss_land_adapter_unknown_msgid_split"),
+    ],
+)
+def test_wave4_harness_gnss_land_evaluation_fails_closed(field: str, value: object, check: str) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_gnss_land_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_gnss_land_observation(report, obs)
+    assert report.checks[check] is False
+
+
+def passing_link_recovery_observation(harness):
+    return harness.LinkRecoveryObservation(
+        setup_signing_sent=True,
+        signing_active=True,
+        interval_ack_accepted=True,
+        ground_landed_state_ok=True,
+        valid_arm_result=0,
+        valid_armed=True,
+        in_air_landed_state_ok=True,
+        adapter_sys_status_seen=True,
+        impaired_follow_motion_m=3.2,
+        impaired_inbound_dropped=25,
+        impaired_outbound_dropped=6,
+        impaired_inbound_reordered=12,
+        impaired_seq_gap_events=18,
+        impaired_seq_gap_frames=30,
+        impaired_reordered_sig_errors=8,
+        impaired_follow_no_kill=True,
+        impaired_follow_fresh=True,
+        short_blackout_dropped=14,
+        short_blackout_no_false_stale=True,
+        brake_breach_status_seen=True,
+        brake_breach_type=harness.FENCE_BREACH_BOUNDARY,
+        brake_statustext_gcs=True,
+        brake_statustext_adapter=True,
+        brake_mode_gcs=True,
+        brake_mode_adapter=True,
+        brake_non_guided_suppressed=True,
+        recovery_mode_ack_accepted=True,
+        recovery_mode_ack_s=0.15,
+        recovery_guided_gcs=True,
+        recovery_guided_adapter=True,
+        recovery_breach_cleared=True,
+        recovery_statustext_cleared=True,
+        recovery_final_inside_radius=True,
+        signed_land_ack_accepted=True,
+        signed_land_ack_s=0.2,
+        signed_land_mode_gcs=True,
+        signed_land_mode_adapter=True,
+        sim_batt_low_set=True,
+        adapter_low_voltage_seen=True,
+        software_battery_gate_clamped=True,
+        batt_low_statustext_seen=True,
+        batt_low_rtl_gcs=True,
+        batt_low_rtl_adapter=True,
+        batt_low_response_s=1.2,
+        sim_batt_crt_set=True,
+        batt_crt_statustext_seen=True,
+        batt_crt_land_gcs=True,
+        batt_crt_land_stays_land=True,
+        batt_crt_land_exited=False,
+        batt_crt_land_adapter=True,
+        batt_crt_response_s=2.3,
+        altitude_before_batt_m=4.9,
+        min_altitude_m=0.0,
+        final_altitude_m=0.0,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground_seen=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        gcs_disarmed=True,
+        gcs_rearmed_after_disarm=False,
+        adapter_disarmed=True,
+        disarm_time_s=19.5,
+        long_blackout_stale_s=2.1,
+        long_blackout_fresh_false=True,
+        long_blackout_kill_reason="stale",
+        long_blackout_supervisor_reason="telemetry_stale",
+        long_blackout_zero_setpoints=True,
+        long_blackout_recovered_fresh=True,
+        long_blackout_supervisor_stays_latched=True,
+        signed_frames_verified=400,
+        signed_frames_sent=120,
+        adapter_framing_errors_startup=2,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=200,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave4_harness_link_recovery_evaluation_passes(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "link_recovery"
+    report.report_path = tmp_path / "link-recovery-report.json"
+    assert (
+        harness.evaluate_link_recovery_observation(report, passing_link_recovery_observation(harness))
+        is True
+    )
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "link_recovery"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("setup_signing_sent", False, "link_recovery_setup_signing_sent"),
+        ("interval_ack_accepted", False, "link_recovery_interval_ack_accepted"),
+        ("ground_landed_state_ok", False, "link_recovery_ground_landed_state"),
+        ("valid_arm_result", 4, "link_recovery_checked_arm_accepted"),
+        ("in_air_landed_state_ok", False, "link_recovery_in_air_landed_state"),
+        ("adapter_sys_status_seen", False, "link_recovery_adapter_sys_status_received"),
+        ("impaired_follow_motion_m", 1.1, "link_recovery_impaired_follow_motion_2m"),
+        ("impaired_inbound_dropped", 2, "link_recovery_impaired_drops_observed"),
+        ("impaired_outbound_dropped", 0, "link_recovery_impaired_drops_observed"),
+        ("impaired_inbound_reordered", 0, "link_recovery_impaired_drops_observed"),
+        ("impaired_seq_gap_events", 0, "link_recovery_impaired_seq_gaps_observed"),
+        ("impaired_reordered_sig_errors", 0, "link_recovery_impaired_reordered_signed_rejected"),
+        ("impaired_follow_no_kill", False, "link_recovery_impaired_follow_healthy"),
+        ("short_blackout_dropped", 0, "link_recovery_short_blackout_no_false_stale"),
+        ("short_blackout_no_false_stale", False, "link_recovery_short_blackout_no_false_stale"),
+        ("brake_breach_status_seen", False, "link_recovery_brake_fence_breach_observed"),
+        ("brake_statustext_adapter", False, "link_recovery_brake_statustext"),
+        ("brake_mode_adapter", False, "link_recovery_brake_mode_active"),
+        ("brake_non_guided_suppressed", False, "link_recovery_brake_non_guided_suppressed"),
+        ("recovery_mode_ack_accepted", False, "link_recovery_mode_ack_accepted"),
+        ("recovery_mode_ack_s", 5.0, "link_recovery_mode_ack_accepted"),
+        ("recovery_guided_adapter", False, "link_recovery_guided_restored"),
+        ("recovery_breach_cleared", False, "link_recovery_fence_breach_cleared"),
+        ("signed_land_ack_accepted", False, "link_recovery_signed_land_ack_accepted"),
+        ("signed_land_ack_s", 5.0, "link_recovery_signed_land_ack_accepted"),
+        ("signed_land_mode_gcs", False, "link_recovery_signed_land_mode_entered"),
+        ("signed_land_mode_adapter", False, "link_recovery_signed_land_mode_entered"),
+        ("sim_batt_low_set", False, "link_recovery_sim_batt_low_set"),
+        ("adapter_low_voltage_seen", False, "link_recovery_adapter_low_voltage_seen"),
+        ("software_battery_gate_clamped", False, "link_recovery_software_battery_gate_clamped"),
+        ("batt_low_statustext_seen", False, "link_recovery_batt_low_statustext"),
+        ("batt_low_rtl_adapter", False, "link_recovery_batt_low_rtl"),
+        ("batt_low_response_s", 12.0, "link_recovery_batt_low_rtl"),
+        ("sim_batt_crt_set", False, "link_recovery_sim_batt_crt_set"),
+        ("batt_crt_statustext_seen", False, "link_recovery_batt_crt_statustext"),
+        ("batt_crt_land_exited", True, "link_recovery_batt_crt_land"),
+        ("batt_crt_response_s", 12.0, "link_recovery_batt_crt_land"),
+        ("altitude_before_batt_m", 3.5, "link_recovery_altitude_before_batt_4m"),
+        ("final_altitude_m", 0.7, "link_recovery_descended_to_touchdown"),
+        ("ext_state_landing_seen", False, "link_recovery_ext_state_landing_seen"),
+        ("ext_state_on_ground_final", False, "link_recovery_ext_state_on_ground_final"),
+        ("sim_hit_ground_seen", False, "link_recovery_sim_hit_ground"),
+        ("disarm_statustext_gcs", False, "link_recovery_disarm_statustext_gcs"),
+        ("disarm_statustext_adapter", False, "link_recovery_disarm_statustext_adapter"),
+        ("gcs_disarmed", False, "link_recovery_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "link_recovery_adapter_auto_disarmed"),
+        ("disarm_time_s", 50.0, "link_recovery_auto_disarm_time"),
+        ("long_blackout_stale_s", 1.5, "link_recovery_long_blackout_stale_failclosed"),
+        ("long_blackout_kill_reason", "rc", "link_recovery_long_blackout_stale_failclosed"),
+        ("long_blackout_supervisor_stays_latched", False, "link_recovery_long_blackout_recovered"),
+        ("signed_frames_verified", 10, "link_recovery_signed_traffic_active"),
+        ("adapter_framing_errors_delta", 1, "link_recovery_adapter_framing_errors_zero"),
+        ("adapter_decode_counter_consistent", False, "link_recovery_adapter_unknown_msgid_split"),
+    ],
+)
+def test_wave4_harness_link_recovery_evaluation_fails_closed(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_link_recovery_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_link_recovery_observation(report, obs)
     assert report.checks[check] is False

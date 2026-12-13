@@ -203,6 +203,8 @@ def test_pages_carry_the_honest_framing(site):
         "combined",
         "dynamic_rtl",
         "signed_rtl",
+        "gnss_land",
+        "link_recovery",
     ):
         assert f"<code>{scenario}</code>" in index_text, scenario
     assert "Open gaps" in index_text

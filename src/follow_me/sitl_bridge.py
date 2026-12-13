@@ -4,9 +4,11 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against one pinned ArduPilot Copter SITL build through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twelve
-messages, opt-in MAVLink 2 SHA-256-48 packet signing, a loopback-only UDP transport, and
-a `MavlinkAdapter` implementing `safety_supervisor.AutopilotAdapter`.
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for fifteen
+messages, opt-in MAVLink 2 SHA-256-48 packet signing, a loopback-only UDP transport,
+deterministic test/SITL transport wrappers (`AltitudeRefreshTransport`,
+`LinkImpairmentTransport`), and a `MavlinkAdapter` implementing
+`safety_supervisor.AutopilotAdapter`.
 
 The wire definitions were transcribed from the MAVLink common message set; the
 CRC_EXTRA seeds come from the generated common dialect and are covered by
@@ -28,6 +30,7 @@ import hashlib
 import hmac
 import inspect
 import math
+import random
 import socket
 import struct
 import threading
@@ -37,6 +40,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
+from follow_me.companion import DronePose
 from follow_me.controller import Command
 from follow_me.motion import Pose
 
@@ -52,14 +56,17 @@ MAX_PAYLOAD_LEN: Final[int] = 255
 
 MSG_HEARTBEAT: Final[int] = 0
 MSG_SYS_STATUS: Final[int] = 1
+MSG_GPS_RAW_INT: Final[int] = 24
 MSG_ATTITUDE: Final[int] = 30
 MSG_LOCAL_POSITION_NED: Final[int] = 32
+MSG_GLOBAL_POSITION_INT: Final[int] = 33
 MSG_RC_CHANNELS: Final[int] = 65
 MSG_COMMAND_LONG: Final[int] = 76
 MSG_COMMAND_ACK: Final[int] = 77
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
 MSG_ALTITUDE: Final[int] = 141
 MSG_FENCE_STATUS: Final[int] = 162
+MSG_EXTENDED_SYS_STATE: Final[int] = 245
 MSG_STATUSTEXT: Final[int] = 253
 MSG_SETUP_SIGNING: Final[int] = 256
 
@@ -76,11 +83,27 @@ MAV_TYPE_QUADROTOR: Final[int] = 2
 MAV_TYPE_GCS: Final[int] = 6
 MAV_AUTOPILOT_GENERIC: Final[int] = 0
 MAV_AUTOPILOT_INVALID: Final[int] = 8
+MAV_MODE_FLAG_CUSTOM_MODE_ENABLED: Final[int] = 0x01
 MAV_MODE_FLAG_SAFETY_ARMED: Final[int] = 0x80
 MAV_STATE_ACTIVE: Final[int] = 4
 MAV_CMD_NAV_RETURN_TO_LAUNCH: Final[int] = 20
+MAV_CMD_NAV_LAND: Final[int] = 21
+MAV_CMD_DO_SET_MODE: Final[int] = 176
+MAV_CMD_SET_MESSAGE_INTERVAL: Final[int] = 511
 MAV_RESULT_ACCEPTED: Final[int] = 0
+MAV_LANDED_STATE_UNDEFINED: Final[int] = 0
+MAV_LANDED_STATE_ON_GROUND: Final[int] = 1
+MAV_LANDED_STATE_IN_AIR: Final[int] = 2
+MAV_LANDED_STATE_TAKEOFF: Final[int] = 3
+MAV_LANDED_STATE_LANDING: Final[int] = 4
+GPS_FIX_TYPE_NO_GPS: Final[int] = 0
+GPS_FIX_TYPE_NO_FIX: Final[int] = 1
+GPS_FIX_TYPE_2D: Final[int] = 2
+GPS_FIX_TYPE_3D: Final[int] = 3
+UINT16_UNKNOWN: Final[int] = 0xFFFF
 SYS_STATUS_VOLTAGE_INVALID_MV: Final[int] = 0xFFFF
+# Exact float32 integer ceiling for COMMAND_LONG float parameters (2^24).
+COMMAND_LONG_EXACT_INT_MAX: Final[int] = 1 << 24
 # Position, acceleration and yaw are ignored; velocity and yaw rate are used.
 TYPE_MASK_VELOCITY_YAW_RATE: Final[int] = 0x05C7
 
@@ -165,6 +188,34 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         43,
         124,
     ),
+    # Full MAVLink 2 common dialect layout (52B, including alt_ellipsoid/accuracy/yaw
+    # extension fields): Copter-4.6.3's 24B/40B zero-trimmed frames and full 52B
+    # pymavlink 2.4.50 frames both decode cleanly via MAVLink 2 zero-extension.
+    MSG_GPS_RAW_INT: _MessageDef(
+        MSG_GPS_RAW_INT,
+        "GPS_RAW_INT",
+        "<QiiiHHHHBBiIIIIH",
+        (
+            "time_usec",
+            "lat",
+            "lon",
+            "alt",
+            "eph",
+            "epv",
+            "vel",
+            "cog",
+            "fix_type",
+            "satellites_visible",
+            "alt_ellipsoid",
+            "h_acc",
+            "v_acc",
+            "vel_acc",
+            "hdg_acc",
+            "yaw",
+        ),
+        52,
+        24,
+    ),
     MSG_ATTITUDE: _MessageDef(
         MSG_ATTITUDE,
         "ATTITUDE",
@@ -180,6 +231,14 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ("time_boot_ms", "x", "y", "z", "vx", "vy", "vz"),
         28,
         185,
+    ),
+    MSG_GLOBAL_POSITION_INT: _MessageDef(
+        MSG_GLOBAL_POSITION_INT,
+        "GLOBAL_POSITION_INT",
+        "<IiiiihhhH",
+        ("time_boot_ms", "lat", "lon", "alt", "relative_alt", "vx", "vy", "vz", "hdg"),
+        28,
+        104,
     ),
     MSG_RC_CHANNELS: _MessageDef(
         MSG_RC_CHANNELS,
@@ -278,6 +337,14 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         9,
         189,
+    ),
+    MSG_EXTENDED_SYS_STATE: _MessageDef(
+        MSG_EXTENDED_SYS_STATE,
+        "EXTENDED_SYS_STATE",
+        "<BB",
+        ("vtol_state", "landed_state"),
+        2,
+        130,
     ),
     MSG_STATUSTEXT: _MessageDef(
         MSG_STATUSTEXT,
@@ -729,6 +796,96 @@ class SysStatus:
         if self.voltage_battery_mv == SYS_STATUS_VOLTAGE_INVALID_MV:
             return None
         return self.voltage_battery_mv / 1000.0
+
+
+@dataclass(frozen=True)
+class GpsRaw:
+    """Read-only GPS_RAW_INT snapshot decoded from accepted autopilot frames."""
+
+    time_usec: int
+    lat_deg: float
+    lon_deg: float
+    alt_m: float
+    eph_raw: int
+    epv_raw: int
+    vel_raw: int
+    cog_raw: int
+    fix_type: int
+    satellites_visible: int
+    h_acc_m: float
+    v_acc_m: float
+    updated_s: float
+
+    @property
+    def has_3d_fix(self) -> bool:
+        """True when fix_type reports at least a 3D GNSS fix (`fix_type >= 3`)."""
+        return self.fix_type >= GPS_FIX_TYPE_3D
+
+    @property
+    def eph_m(self) -> float | None:
+        """Horizontal DOP / accuracy proxy scaled by 1/100, or None when UINT16_MAX."""
+        return None if self.eph_raw == UINT16_UNKNOWN else self.eph_raw / 100.0
+
+    @property
+    def epv_m(self) -> float | None:
+        """Vertical DOP / accuracy proxy scaled by 1/100, or None when UINT16_MAX."""
+        return None if self.epv_raw == UINT16_UNKNOWN else self.epv_raw / 100.0
+
+    @property
+    def vel_mps(self) -> float | None:
+        """Ground speed in m/s, or None when UINT16_MAX."""
+        return None if self.vel_raw == UINT16_UNKNOWN else self.vel_raw / 100.0
+
+    @property
+    def cog_deg(self) -> float | None:
+        """Course over ground in degrees [0, 360), or None when unknown/out-of-range."""
+        return None if self.cog_raw > 36000 else (self.cog_raw / 100.0) % 360.0
+
+
+@dataclass(frozen=True)
+class GlobalPosition:
+    """Read-only GLOBAL_POSITION_INT snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    lat_deg: float
+    lon_deg: float
+    alt_m: float
+    relative_alt_m: float
+    vx_mps: float
+    vy_mps: float
+    vz_mps: float
+    hdg_raw: int
+    updated_s: float
+
+    @property
+    def hdg_deg(self) -> float | None:
+        """Vehicle heading in degrees [0, 360), or None when unknown/out-of-range."""
+        return None if self.hdg_raw > 36000 else (self.hdg_raw / 100.0) % 360.0
+
+
+@dataclass(frozen=True)
+class ExtendedSysState:
+    """Read-only EXTENDED_SYS_STATE snapshot decoded from accepted autopilot frames."""
+
+    vtol_state: int
+    landed_state: int
+    updated_s: float
+
+    @property
+    def is_on_ground(self) -> bool:
+        return self.landed_state == MAV_LANDED_STATE_ON_GROUND
+
+    @property
+    def is_in_air(self) -> bool:
+        return self.landed_state == MAV_LANDED_STATE_IN_AIR
+
+    @property
+    def is_takeoff(self) -> bool:
+        return self.landed_state == MAV_LANDED_STATE_TAKEOFF
+
+    @property
+    def is_landing(self) -> bool:
+        return self.landed_state == MAV_LANDED_STATE_LANDING
 
 
 def _normalize_heading_deg(rad: float) -> float:
@@ -1224,6 +1381,263 @@ def _finite_positive(value: float, name: str) -> float:
     return out
 
 
+def _check_probability(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite and in [0.0, 1.0]")
+    out = float(value)
+    if not 0.0 <= out <= 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0]")
+    return out
+
+
+class LinkImpairmentTransport:
+    """Deterministic test/SITL transport wrapper injecting RF drop, reorder, and blackout.
+
+    Purely a synthetic test/SITL aid: always drains the underlying transport during
+    blackouts so loopback UDP buffers do not queue stale frames, enforces
+    `max_datagrams` on every `poll()`, silently drops impaired outbound packets to
+    model RF loss without fabricating local socket `OSError`s, and delegates
+    transport properties and `close()`.
+    """
+
+    def __init__(
+        self,
+        transport: MavlinkTransport,
+        *,
+        inbound_drop_rate: float = 0.0,
+        outbound_drop_rate: float = 0.0,
+        inbound_reorder_rate: float = 0.0,
+        seed: int = 0,
+        max_delayed: int = 32,
+        clock: Callable[[], float] = time.monotonic,
+        lock: "threading.RLock | None" = None,
+    ) -> None:
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("seed must be an integer")
+        self._transport = transport
+        self._inbound_drop_rate = _check_probability(inbound_drop_rate, "inbound_drop_rate")
+        self._outbound_drop_rate = _check_probability(outbound_drop_rate, "outbound_drop_rate")
+        self._inbound_reorder_rate = _check_probability(
+            inbound_reorder_rate, "inbound_reorder_rate"
+        )
+        self._max_delayed = _check_int(max_delayed, "max_delayed", 1, 1024)
+        self._rng = random.Random(seed)
+        self._clock = clock
+        self._lock = lock if lock is not None else threading.RLock()
+        self._delayed: deque[bytes] = deque()
+        self._blackout_until_s: float | None = None
+        self._blackout_drop_outbound = True
+        self._closed = False
+        self._cached_poll_target: object = None
+        self._cached_poll_self: object = None
+        self._cached_poll_mode: str | None = None
+        self.inbound_seen = 0
+        self.inbound_dropped = 0
+        self.inbound_reordered = 0
+        self.inbound_blackout_dropped = 0
+        self.outbound_seen = 0
+        self.outbound_dropped = 0
+        self.outbound_blackout_dropped = 0
+
+    @property
+    def inner(self) -> MavlinkTransport:
+        return self._transport
+
+    @property
+    def local_address(self) -> tuple[str, int]:
+        return getattr(self._transport, "local_address")
+
+    @property
+    def peer(self) -> tuple[str, int] | None:
+        return getattr(self._transport, "peer", None)
+
+    @property
+    def link_state(self) -> str:
+        if self._closed:
+            return "closed"
+        state = getattr(self._transport, "link_state", None)
+        return state if isinstance(state, str) else "unknown"
+
+    @property
+    def source_rejected(self) -> int:
+        value = getattr(self._transport, "source_rejected", 0)
+        return value if isinstance(value, int) else 0
+
+    @property
+    def transport_errors(self) -> int:
+        value = getattr(self._transport, "transport_errors", 0)
+        return value if isinstance(value, int) else 0
+
+    @property
+    def last_error(self) -> str | None:
+        value = getattr(self._transport, "last_error", None)
+        return value if isinstance(value, str) else None
+
+    def set_impairment(
+        self,
+        *,
+        inbound_drop_rate: float | None = None,
+        outbound_drop_rate: float | None = None,
+        inbound_reorder_rate: float | None = None,
+    ) -> None:
+        """Atomically update drop/reorder probabilities (all validated before mutation)."""
+        in_drop = (
+            None
+            if inbound_drop_rate is None
+            else _check_probability(inbound_drop_rate, "inbound_drop_rate")
+        )
+        out_drop = (
+            None
+            if outbound_drop_rate is None
+            else _check_probability(outbound_drop_rate, "outbound_drop_rate")
+        )
+        reorder = (
+            None
+            if inbound_reorder_rate is None
+            else _check_probability(inbound_reorder_rate, "inbound_reorder_rate")
+        )
+        with self._lock:
+            if in_drop is not None:
+                self._inbound_drop_rate = in_drop
+            if out_drop is not None:
+                self._outbound_drop_rate = out_drop
+            if reorder is not None:
+                self._inbound_reorder_rate = reorder
+
+    def start_blackout(self, duration_s: float, *, drop_outbound: bool = True) -> float:
+        """Drop all inbound (and optionally outbound) traffic for `duration_s` seconds."""
+        dur = _finite_positive(duration_s, "duration_s")
+        if not isinstance(drop_outbound, bool):
+            raise ValueError("drop_outbound must be a bool")
+        with self._lock:
+            if self._closed:
+                raise MavlinkError("transport is closed")
+            raw_now = self._clock()
+            if (
+                isinstance(raw_now, bool)
+                or not isinstance(raw_now, (int, float))
+                or not math.isfinite(raw_now)
+            ):
+                raise MavlinkError("now must be finite")
+            now = float(raw_now)
+            until = now + dur
+            if not math.isfinite(until):
+                raise ValueError("duration_s overflows clock timestamp")
+            self._blackout_until_s = until
+            self._blackout_drop_outbound = drop_outbound
+            if self._delayed:
+                self.inbound_blackout_dropped += len(self._delayed)
+                self._delayed.clear()
+            return until
+
+    def clear_blackout(self) -> None:
+        with self._lock:
+            self._blackout_until_s = None
+
+    def blackout_active(self, now: float | None = None) -> bool:
+        raw = self._clock() if now is None else now
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            raise MavlinkError("now must be finite")
+        current = float(raw)
+        with self._lock:
+            return self._blackout_until_s is not None and current < self._blackout_until_s
+
+    def _poll_inner(self, max_datagrams: int) -> list[bytes]:
+        poll_fn = self._transport.poll
+        target = getattr(poll_fn, "__func__", poll_fn)
+        bound_self = getattr(poll_fn, "__self__", None)
+        if (
+            self._cached_poll_mode is None
+            or target is not self._cached_poll_target
+            or bound_self is not self._cached_poll_self
+        ):
+            self._cached_poll_mode = _resolve_poll_mode(poll_fn)
+            self._cached_poll_target = target
+            self._cached_poll_self = bound_self
+        if self._cached_poll_mode == "kw":
+            return list(poll_fn(max_datagrams=max_datagrams))[:max_datagrams]
+        if self._cached_poll_mode == "pos":
+            return list(poll_fn(max_datagrams))[:max_datagrams]
+        return list(poll_fn())[:max_datagrams]
+
+    def send(self, datagram: bytes) -> None:
+        with self._lock:
+            if self._closed:
+                raise MavlinkError("transport is closed")
+            if getattr(self._transport, "link_state", None) in ("no_peer", "closed"):
+                self._transport.send(datagram)
+                return
+            self.outbound_seen += 1
+            if self.blackout_active() and self._blackout_drop_outbound:
+                self.outbound_blackout_dropped += 1
+                return
+            if self._outbound_drop_rate > 0.0 and self._rng.random() < self._outbound_drop_rate:
+                self.outbound_dropped += 1
+                return
+            self._transport.send(datagram)
+
+    def poll(self, max_datagrams: int = 64) -> list[bytes]:
+        _check_int(max_datagrams, "max_datagrams", 1, 4096)
+        with self._lock:
+            if self._closed:
+                return []
+            datagrams = self._poll_inner(max_datagrams)
+            self.inbound_seen += len(datagrams)
+            if self.blackout_active():
+                self.inbound_blackout_dropped += len(datagrams)
+                if self._delayed:
+                    self.inbound_blackout_dropped += len(self._delayed)
+                    self._delayed.clear()
+                return []
+            previously_delayed = list(self._delayed)
+            self._delayed.clear()
+            out: list[bytes] = []
+            for datagram in datagrams:
+                if self._inbound_drop_rate > 0.0 and self._rng.random() < self._inbound_drop_rate:
+                    self.inbound_dropped += 1
+                    continue
+                if (
+                    self._inbound_reorder_rate > 0.0
+                    and len(self._delayed) < self._max_delayed
+                    and self._rng.random() < self._inbound_reorder_rate
+                ):
+                    self._delayed.append(datagram)
+                    self.inbound_reordered += 1
+                    continue
+                out.append(datagram)
+            # Deliver previously delayed frames AFTER newer frames so they genuinely
+            # arrive out of order, without ever exceeding `max_datagrams`.
+            room = max_datagrams - len(out)
+            if room > 0 and previously_delayed:
+                out.extend(previously_delayed[:room])
+                overflow = previously_delayed[room:]
+            else:
+                overflow = previously_delayed
+            if overflow:
+                for item in reversed(overflow):
+                    if len(self._delayed) < self._max_delayed:
+                        self._delayed.appendleft(item)
+                    else:
+                        self.inbound_dropped += 1
+            return out
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._delayed.clear()
+            closer = getattr(self._transport, "close", None)
+            if callable(closer):
+                closer()
+
+    def __enter__(self) -> "LinkImpairmentTransport":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+
 class MavlinkAdapter:
     """SITL-exercised `AutopilotAdapter` over a MAVLink transport (pre-flight, never flight-ready).
 
@@ -1246,10 +1660,12 @@ class MavlinkAdapter:
     `attitude_fresh()` tracks true nose yaw from `ATTITUDE`, and read-only
     `autopilot_state()`/`autopilot_state_fresh()`, `last_command_ack()`,
     `fence_status()`/`fence_status_fresh()`, `sys_status()`/`sys_status_fresh()`,
+    `gps_raw()`/`gps_raw_fresh()`, `global_position()`/`global_position_fresh()`,
+    `drone_pose()`, `extended_sys_state()`/`extended_sys_state_fresh()`,
     and `last_status_text()`/`status_texts()` expose autopilot telemetry without
-    changing kill semantics. Opt-in `request_return_to_launch()` sends a
-    `COMMAND_LONG` `MAV_CMD_NAV_RETURN_TO_LAUNCH`, and opt-in `setup_signing()`
-    provisions and activates MAVLink 2 SHA-256-48 signing.
+    changing kill semantics. Opt-in `request_return_to_launch()`, `request_land()`,
+    `request_mode()`, and `request_message_interval()` send `COMMAND_LONG` frames,
+    and opt-in `setup_signing()` provisions and activates MAVLink 2 SHA-256-48 signing.
     """
 
     def __init__(
@@ -1315,11 +1731,15 @@ class MavlinkAdapter:
         self._last_position_s: float | None = None
         self._last_altitude_s: float | None = None
         self._last_attitude_s: float | None = None
+        self._attitude_yaw_deg: float | None = None
         self._autopilot_state: AutopilotState | None = None
         self._last_command_ack: CommandAck | None = None
         self._command_acks: dict[int, CommandAck] = {}
         self._fence_status: FenceStatus | None = None
         self._sys_status: SysStatus | None = None
+        self._gps_raw: GpsRaw | None = None
+        self._global_position: GlobalPosition | None = None
+        self._extended_sys_state: ExtendedSysState | None = None
         self._last_status_text: StatusText | None = None
         self._status_texts: deque[StatusText] = deque(maxlen=64)
         self._manual_kill = False
@@ -1573,11 +1993,13 @@ class MavlinkAdapter:
             yaw = frame.fields["yaw"]
             if not math.isfinite(yaw):
                 return
+            yaw_deg = _normalize_heading_deg(yaw)
             self._last_pose = Pose(
                 east=self._last_pose.east,
                 north=self._last_pose.north,
-                heading_deg=_normalize_heading_deg(yaw),
+                heading_deg=yaw_deg,
             )
+            self._attitude_yaw_deg = yaw_deg
             self._last_attitude_s = now
         elif frame.msgid == MSG_LOCAL_POSITION_NED:
             x = frame.fields["x"]
@@ -1702,6 +2124,47 @@ class MavlinkAdapter:
             )
             self._last_status_text = entry
             self._status_texts.append(entry)
+        elif frame.msgid == MSG_GPS_RAW_INT:
+            if not self._is_autopilot_source(frame):
+                return
+            self._gps_raw = GpsRaw(
+                time_usec=int(frame.fields["time_usec"]),
+                lat_deg=int(frame.fields["lat"]) / 1e7,
+                lon_deg=int(frame.fields["lon"]) / 1e7,
+                alt_m=int(frame.fields["alt"]) / 1000.0,
+                eph_raw=int(frame.fields["eph"]),
+                epv_raw=int(frame.fields["epv"]),
+                vel_raw=int(frame.fields["vel"]),
+                cog_raw=int(frame.fields["cog"]),
+                fix_type=int(frame.fields["fix_type"]),
+                satellites_visible=int(frame.fields["satellites_visible"]),
+                h_acc_m=int(frame.fields["h_acc"]) / 1000.0,
+                v_acc_m=int(frame.fields["v_acc"]) / 1000.0,
+                updated_s=now,
+            )
+        elif frame.msgid == MSG_GLOBAL_POSITION_INT:
+            if not self._is_autopilot_source(frame):
+                return
+            self._global_position = GlobalPosition(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                lat_deg=int(frame.fields["lat"]) / 1e7,
+                lon_deg=int(frame.fields["lon"]) / 1e7,
+                alt_m=int(frame.fields["alt"]) / 1000.0,
+                relative_alt_m=int(frame.fields["relative_alt"]) / 1000.0,
+                vx_mps=int(frame.fields["vx"]) / 100.0,
+                vy_mps=int(frame.fields["vy"]) / 100.0,
+                vz_mps=int(frame.fields["vz"]) / 100.0,
+                hdg_raw=int(frame.fields["hdg"]),
+                updated_s=now,
+            )
+        elif frame.msgid == MSG_EXTENDED_SYS_STATE:
+            if not self._is_autopilot_source(frame):
+                return
+            self._extended_sys_state = ExtendedSysState(
+                vtol_state=int(frame.fields["vtol_state"]),
+                landed_state=int(frame.fields["landed_state"]),
+                updated_s=now,
+            )
 
     def fresh(self, now: float | None = None) -> bool:
         """True only when heartbeat, position and altitude are all recent enough."""
@@ -1778,6 +2241,75 @@ class MavlinkAdapter:
         """Read-only bounded history (latest 64) of accepted autopilot STATUSTEXT frames."""
         return tuple(self._status_texts)
 
+    def gps_raw(self) -> GpsRaw | None:
+        """Read-only GPS_RAW_INT snapshot from the accepted autopilot, or None."""
+        return self._gps_raw
+
+    def gps_raw_fresh(self, now: float | None = None) -> bool:
+        """True when the read-only GPS_RAW_INT snapshot is within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._gps_raw is not None
+            and current - self._gps_raw.updated_s <= self.stale_after_s
+        )
+
+    def global_position(self) -> GlobalPosition | None:
+        """Read-only GLOBAL_POSITION_INT snapshot from the accepted autopilot, or None."""
+        return self._global_position
+
+    def global_position_fresh(self, now: float | None = None) -> bool:
+        """True when the read-only GLOBAL_POSITION_INT snapshot is within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._global_position is not None
+            and current - self._global_position.updated_s <= self.stale_after_s
+        )
+
+    def drone_pose(
+        self, now: float | None = None, *, require_gps_3d_fix: bool = False
+    ) -> DronePose | None:
+        """Build a `companion.DronePose` from fresh GLOBAL_POSITION_INT + nose heading, or None.
+
+        Prefers fresh `ATTITUDE` nose yaw when available, falls back to
+        `GLOBAL_POSITION_INT.hdg_deg` when valid, and finally `pose().heading_deg`.
+        Fails closed to None when `GLOBAL_POSITION_INT` is absent, stale, or out of range,
+        or (when opt-in `require_gps_3d_fix=True`) when fresh `GPS_RAW_INT` does not report
+        a 3D fix (`fix_type >= 3`).
+        """
+        if not isinstance(require_gps_3d_fix, bool):
+            raise ValueError("require_gps_3d_fix must be a bool")
+        current = self._now(now)
+        gp = self._global_position
+        if gp is None or not self.global_position_fresh(current):
+            return None
+        if require_gps_3d_fix and (
+            not self.gps_raw_fresh(current)
+            or self._gps_raw is None
+            or not self._gps_raw.has_3d_fix
+        ):
+            return None
+        if not (-90.0 <= gp.lat_deg <= 90.0 and -180.0 <= gp.lon_deg <= 180.0):
+            return None
+        if self.attitude_fresh(current) and self._attitude_yaw_deg is not None:
+            heading_deg = self._attitude_yaw_deg
+        elif gp.hdg_deg is not None:
+            heading_deg = gp.hdg_deg
+        else:
+            heading_deg = self._last_pose.heading_deg
+        return DronePose(lat=gp.lat_deg, lon=gp.lon_deg, heading_deg=heading_deg)
+
+    def extended_sys_state(self) -> ExtendedSysState | None:
+        """Read-only EXTENDED_SYS_STATE snapshot from the accepted autopilot, or None."""
+        return self._extended_sys_state
+
+    def extended_sys_state_fresh(self, now: float | None = None) -> bool:
+        """True when the read-only EXTENDED_SYS_STATE snapshot is within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._extended_sys_state is not None
+            and current - self._extended_sys_state.updated_s <= self.stale_after_s
+        )
+
     def manual_kill_latched(self) -> bool:
         """True once an RC kill (over threshold or 0xFFFF) has latched."""
         return self._manual_kill
@@ -1818,8 +2350,9 @@ class MavlinkAdapter:
             compid=self._component_id,
             signing=signing,
         )
+        sent = self._transmit(datagram)
         self._seq = (self._seq + 1) % 256
-        if self._transmit(datagram) and signing is not None and signing.sign_outgoing:
+        if sent and signing is not None and signing.sign_outgoing:
             self.frames_signed_sent += 1
         self._last_heartbeat_sent_s = current
 
@@ -1866,25 +2399,87 @@ class MavlinkAdapter:
         self._signing = signing
         return init_ts
 
-    def request_return_to_launch(self, confirmation: int = 0) -> None:
-        """Opt-in: send COMMAND_LONG MAV_CMD_NAV_RETURN_TO_LAUNCH to the target autopilot."""
+    def _send_command_long(
+        self,
+        command: int,
+        *,
+        confirmation: int = 0,
+        param1: float = 0.0,
+        param2: float = 0.0,
+        param3: float = 0.0,
+        param4: float = 0.0,
+        param5: float = 0.0,
+        param6: float = 0.0,
+        param7: float = 0.0,
+    ) -> None:
         if self._closed:
             raise MavlinkError("adapter is closed")
+        _check_int(command, "command", 0, 0xFFFF)
         _check_int(confirmation, "confirmation", 0, 255)
         signing = self._signing
         datagram = encode_command_long(
             seq=self._seq,
-            command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            command=command,
             target_system=self._target_system,
             target_component=self._target_component,
             confirmation=confirmation,
+            param1=param1,
+            param2=param2,
+            param3=param3,
+            param4=param4,
+            param5=param5,
+            param6=param6,
+            param7=param7,
             sysid=self._system_id,
             compid=self._component_id,
             signing=signing,
         )
+        sent = self._transmit(datagram)
         self._seq = (self._seq + 1) % 256
-        if self._transmit(datagram) and signing is not None and signing.sign_outgoing:
+        if sent and signing is not None and signing.sign_outgoing:
             self.frames_signed_sent += 1
+
+    def request_return_to_launch(self, confirmation: int = 0) -> None:
+        """Opt-in: send COMMAND_LONG MAV_CMD_NAV_RETURN_TO_LAUNCH to the target autopilot."""
+        self._send_command_long(MAV_CMD_NAV_RETURN_TO_LAUNCH, confirmation=confirmation)
+
+    def request_land(self, confirmation: int = 0) -> None:
+        """Opt-in: send COMMAND_LONG MAV_CMD_NAV_LAND (21) to the target autopilot."""
+        self._send_command_long(MAV_CMD_NAV_LAND, confirmation=confirmation)
+
+    def request_mode(
+        self,
+        custom_mode: int,
+        *,
+        base_mode: int = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+        confirmation: int = 0,
+    ) -> None:
+        """Opt-in: send COMMAND_LONG MAV_CMD_DO_SET_MODE (176) to the target autopilot."""
+        _check_int(custom_mode, "custom_mode", 0, COMMAND_LONG_EXACT_INT_MAX)
+        _check_int(base_mode, "base_mode", 0, 255)
+        self._send_command_long(
+            MAV_CMD_DO_SET_MODE,
+            confirmation=confirmation,
+            param1=float(base_mode),
+            param2=float(custom_mode),
+        )
+
+    def request_message_interval(
+        self,
+        msgid: int,
+        interval_us: int,
+        *,
+        confirmation: int = 0,
+    ) -> None:
+        """Opt-in: send COMMAND_LONG MAV_CMD_SET_MESSAGE_INTERVAL (511) to the target autopilot."""
+        _check_int(msgid, "msgid", 0, 0xFFFFFF)
+        _check_int(interval_us, "interval_us", -1, COMMAND_LONG_EXACT_INT_MAX)
+        self._send_command_long(
+            MAV_CMD_SET_MESSAGE_INTERVAL,
+            confirmation=confirmation,
+            param1=float(msgid),
+            param2=float(interval_us),
+        )
 
     def send(self, cmd: Command) -> None:
         """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""
@@ -1924,8 +2519,9 @@ class MavlinkAdapter:
             compid=self._component_id,
             signing=signing,
         )
+        sent = self._transmit(datagram)
         self._seq = (self._seq + 1) % 256
-        if self._transmit(datagram) and signing is not None and signing.sign_outgoing:
+        if sent and signing is not None and signing.sign_outgoing:
             self.frames_signed_sent += 1
 
     def close(self) -> None:
@@ -2316,6 +2912,131 @@ def encode_setup_signing(
     return encode_message(
         MSG_SETUP_SIGNING,
         (initial_timestamp, target_system, target_component, bytes(secret_key)),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_gps_raw_int(
+    *,
+    seq: int,
+    time_usec: int = 0,
+    fix_type: int = 0,
+    lat: int = 0,
+    lon: int = 0,
+    alt: int = 0,
+    eph: int = UINT16_UNKNOWN,
+    epv: int = UINT16_UNKNOWN,
+    vel: int = UINT16_UNKNOWN,
+    cog: int = UINT16_UNKNOWN,
+    satellites_visible: int = 255,
+    alt_ellipsoid: int = 0,
+    h_acc: int = 0,
+    v_acc: int = 0,
+    vel_acc: int = 0,
+    hdg_acc: int = 0,
+    yaw: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode GPS_RAW_INT (ID 24, 52-byte full MAVLink 2 common dialect layout)."""
+    _check_int(time_usec, "time_usec", 0, 0xFFFFFFFFFFFFFFFF)
+    _check_int(lat, "lat", -0x80000000, 0x7FFFFFFF)
+    _check_int(lon, "lon", -0x80000000, 0x7FFFFFFF)
+    _check_int(alt, "alt", -0x80000000, 0x7FFFFFFF)
+    _check_int(eph, "eph", 0, 0xFFFF)
+    _check_int(epv, "epv", 0, 0xFFFF)
+    _check_int(vel, "vel", 0, 0xFFFF)
+    _check_int(cog, "cog", 0, 0xFFFF)
+    _check_int(fix_type, "fix_type", 0, 255)
+    _check_int(satellites_visible, "satellites_visible", 0, 255)
+    _check_int(alt_ellipsoid, "alt_ellipsoid", -0x80000000, 0x7FFFFFFF)
+    _check_int(h_acc, "h_acc", 0, 0xFFFFFFFF)
+    _check_int(v_acc, "v_acc", 0, 0xFFFFFFFF)
+    _check_int(vel_acc, "vel_acc", 0, 0xFFFFFFFF)
+    _check_int(hdg_acc, "hdg_acc", 0, 0xFFFFFFFF)
+    _check_int(yaw, "yaw", 0, 0xFFFF)
+    return encode_message(
+        MSG_GPS_RAW_INT,
+        (
+            time_usec,
+            lat,
+            lon,
+            alt,
+            eph,
+            epv,
+            vel,
+            cog,
+            fix_type,
+            satellites_visible,
+            alt_ellipsoid,
+            h_acc,
+            v_acc,
+            vel_acc,
+            hdg_acc,
+            yaw,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_global_position_int(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    lat: int = 0,
+    lon: int = 0,
+    alt: int = 0,
+    relative_alt: int = 0,
+    vx: int = 0,
+    vy: int = 0,
+    vz: int = 0,
+    hdg: int = UINT16_UNKNOWN,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode GLOBAL_POSITION_INT (ID 33, 28-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    _check_int(lat, "lat", -0x80000000, 0x7FFFFFFF)
+    _check_int(lon, "lon", -0x80000000, 0x7FFFFFFF)
+    _check_int(alt, "alt", -0x80000000, 0x7FFFFFFF)
+    _check_int(relative_alt, "relative_alt", -0x80000000, 0x7FFFFFFF)
+    _check_int(vx, "vx", -0x8000, 0x7FFF)
+    _check_int(vy, "vy", -0x8000, 0x7FFF)
+    _check_int(vz, "vz", -0x8000, 0x7FFF)
+    _check_int(hdg, "hdg", 0, 0xFFFF)
+    return encode_message(
+        MSG_GLOBAL_POSITION_INT,
+        (time_boot_ms, lat, lon, alt, relative_alt, vx, vy, vz, hdg),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_extended_sys_state(
+    *,
+    seq: int,
+    vtol_state: int = 0,
+    landed_state: int = MAV_LANDED_STATE_UNDEFINED,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode EXTENDED_SYS_STATE (ID 245, 2-byte MAVLink 2 common dialect layout)."""
+    _check_int(vtol_state, "vtol_state", 0, 255)
+    _check_int(landed_state, "landed_state", 0, 255)
+    return encode_message(
+        MSG_EXTENDED_SYS_STATE,
+        (vtol_state, landed_state),
         seq=seq,
         sysid=sysid,
         compid=compid,

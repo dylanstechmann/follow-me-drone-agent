@@ -25,6 +25,18 @@ failure. Separate opt-in tests cover:
   (phone_gnss + tag_gnss + BLE/ToF range_only + close_approach_camera_gate_m), signed
   COMMAND_LONG(RTL) / COMMAND_ACK / STATUSTEXT, non-GUIDED suppression, touchdown, and
   persistent auto-disarm (`--scenario signed_rtl`)
+- 15-message bridge GNSS/global/landed telemetry (`GPS_RAW_INT`, `GLOBAL_POSITION_INT`,
+  `EXTENDED_SYS_STATE`), live `drone_pose()` + `companion_estimate()` + `places.active_places()`
+  follow, `SIM_GPS_DISABLE=1` early software `gps_no_3d_fix` clamp ahead of EKF variance,
+  autopilot EKF failsafe `LAND`, `LOCAL_POSITION_NED` stale fail-closed layer while
+  `GLOBAL_POSITION_INT` + `EXTENDED_SYS_STATE` stay fresh through touchdown/auto-disarm
+  (`--scenario gnss_land`)
+- signed link under deterministic RF drop/reorder/blackout (`LinkImpairmentTransport`),
+  short non-stale burst fade, `FENCE_ACTION=4` (`BRAKE`) non-GUIDED suppression and
+  signed `COMMAND_LONG(DO_SET_MODE -> GUIDED)` breach-clear recovery, two-tier battery
+  failsafe (`LOW -> RTL` + software `min_battery_voltage_v` gate, `CRT -> LAND` ->
+  `EXTENDED_SYS_STATE` touchdown/auto-disarm), and transport-layer 2.6 s RF blackout
+  stale fail-closed + latched recovery (`--scenario link_recovery`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -707,3 +719,131 @@ SIGNED_RTL_REQUIRED_CHECKS = (
 
 def test_live_sitl_signed_rtl_gate() -> None:
     _run_failsafe_gate("signed_rtl", SIGNED_RTL_REQUIRED_CHECKS)
+
+
+GNSS_LAND_REQUIRED_CHECKS = (
+    "gnss_land_params_applied",
+    "gnss_land_param_arming_check",
+    "gnss_land_param_fence_enable",
+    "gnss_land_param_fs_ekf_action",
+    "gnss_land_param_fs_ekf_thresh",
+    "gnss_land_param_sr1_ext_stat",
+    "gnss_land_guided_mode_available",
+    "gnss_land_land_mode_available",
+    "gnss_land_valid_arm_required",
+    "gnss_land_drone_pose_available",
+    "gnss_land_sim_gps_disable_required",
+    "gnss_land_interval_ack_accepted",
+    "gnss_land_ground_landed_state",
+    "gnss_land_ground_gps_3d_fix",
+    "gnss_land_ground_global_pose_aligned",
+    "gnss_land_checked_arm_accepted",
+    "gnss_land_in_air_landed_state",
+    "gnss_land_adapter_sys_status_received",
+    "gnss_land_companion_tracking_seen",
+    "gnss_land_place_override_applied",
+    "gnss_land_follow_motion_2m",
+    "gnss_land_follow_no_clamp_or_kill",
+    "gnss_land_sim_gps_disable_set",
+    "gnss_land_adapter_gps_loss_detected",
+    "gnss_land_drone_pose_gated_on_loss",
+    "gnss_land_supervisor_clamped_before_ekf",
+    "gnss_land_ekf_statustext_gcs",
+    "gnss_land_ekf_statustext_adapter",
+    "gnss_land_mode_gcs",
+    "gnss_land_mode_stays_land",
+    "gnss_land_mode_adapter",
+    "gnss_land_ekf_response_time",
+    "gnss_land_post_loss_setpoints_zero",
+    "gnss_land_non_guided_suppressed",
+    "gnss_land_local_pos_stale_failclosed",
+    "gnss_land_no_fence_breach",
+    "gnss_land_altitude_before_loss_4m",
+    "gnss_land_descended_to_touchdown",
+    "gnss_land_ext_state_landing_seen",
+    "gnss_land_ext_state_on_ground_final",
+    "gnss_land_sim_hit_ground",
+    "gnss_land_disarm_statustext_gcs",
+    "gnss_land_disarm_statustext_adapter",
+    "gnss_land_gcs_auto_disarmed",
+    "gnss_land_adapter_auto_disarmed",
+    "gnss_land_auto_disarm_time",
+    "gnss_land_supervisor_ticking_during_land",
+    "gnss_land_global_and_state_fresh_final",
+    "gnss_land_adapter_framing_errors_zero",
+    "gnss_land_adapter_unknown_msgid_split",
+    "gnss_land_response_complete",
+)
+
+
+def test_live_sitl_gnss_land_gate() -> None:
+    _run_failsafe_gate("gnss_land", GNSS_LAND_REQUIRED_CHECKS)
+
+
+LINK_RECOVERY_REQUIRED_CHECKS = (
+    "link_recovery_params_applied",
+    "link_recovery_param_arming_check",
+    "link_recovery_param_fence_enable",
+    "link_recovery_param_fence_action",
+    "link_recovery_param_fence_radius",
+    "link_recovery_param_batt_fs_low_act",
+    "link_recovery_param_batt_low_volt",
+    "link_recovery_param_batt_fs_crt_act",
+    "link_recovery_param_batt_crt_volt",
+    "link_recovery_param_sr1_ext_stat",
+    "link_recovery_modes_available",
+    "link_recovery_setup_required",
+    "link_recovery_signed_stream_ready",
+    "link_recovery_valid_arm_required",
+    "link_recovery_sim_batt_low_required",
+    "link_recovery_sim_batt_crt_required",
+    "link_recovery_setup_signing_sent",
+    "link_recovery_interval_ack_accepted",
+    "link_recovery_ground_landed_state",
+    "link_recovery_checked_arm_accepted",
+    "link_recovery_in_air_landed_state",
+    "link_recovery_adapter_sys_status_received",
+    "link_recovery_impaired_follow_motion_2m",
+    "link_recovery_impaired_drops_observed",
+    "link_recovery_impaired_seq_gaps_observed",
+    "link_recovery_impaired_reordered_signed_rejected",
+    "link_recovery_impaired_follow_healthy",
+    "link_recovery_short_blackout_no_false_stale",
+    "link_recovery_brake_fence_breach_observed",
+    "link_recovery_brake_statustext",
+    "link_recovery_brake_mode_active",
+    "link_recovery_brake_non_guided_suppressed",
+    "link_recovery_mode_ack_accepted",
+    "link_recovery_guided_restored",
+    "link_recovery_fence_breach_cleared",
+    "link_recovery_signed_land_ack_accepted",
+    "link_recovery_signed_land_mode_entered",
+    "link_recovery_sim_batt_low_set",
+    "link_recovery_adapter_low_voltage_seen",
+    "link_recovery_software_battery_gate_clamped",
+    "link_recovery_batt_low_statustext",
+    "link_recovery_batt_low_rtl",
+    "link_recovery_sim_batt_crt_set",
+    "link_recovery_batt_crt_statustext",
+    "link_recovery_batt_crt_land",
+    "link_recovery_altitude_before_batt_4m",
+    "link_recovery_descended_to_touchdown",
+    "link_recovery_ext_state_landing_seen",
+    "link_recovery_ext_state_on_ground_final",
+    "link_recovery_sim_hit_ground",
+    "link_recovery_disarm_statustext_gcs",
+    "link_recovery_disarm_statustext_adapter",
+    "link_recovery_gcs_auto_disarmed",
+    "link_recovery_adapter_auto_disarmed",
+    "link_recovery_auto_disarm_time",
+    "link_recovery_long_blackout_stale_failclosed",
+    "link_recovery_long_blackout_recovered",
+    "link_recovery_signed_traffic_active",
+    "link_recovery_adapter_framing_errors_zero",
+    "link_recovery_adapter_unknown_msgid_split",
+    "link_recovery_response_complete",
+)
+
+
+def test_live_sitl_link_recovery_gate() -> None:
+    _run_failsafe_gate("link_recovery", LINK_RECOVERY_REQUIRED_CHECKS)

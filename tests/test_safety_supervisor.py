@@ -734,3 +734,283 @@ def test_exclusion_polygon_tuple_error_and_concave_vertex_and_adjacent_seam():
         Command(0.0, 1.0, 0.0), Pose(0.0, 15.0, 0.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
     )
     assert on_seam.clamped is True and on_seam.command.forward == 0.0
+
+
+# ---- Wave 4: Opt-in GPS 3D-fix gate, LAND escalation, and battery voltage gate ----
+
+
+class TelemetryFakeAutopilot(FakeAutopilot):
+    """Fake autopilot supporting Wave 4 telemetry getters and LAND/RTL commands."""
+
+    def __init__(self) -> None:
+        super().__init__(Pose(0.0, 0.0, 0.0), altitude_m=5.0, manual_kill=False)
+        self.t = 100.0
+        self.gps: object | None = None
+        self.gps_fresh = True
+        self.ss: object | None = None
+        self.ss_fresh = True
+        self.ap: object | None = None
+        self.ap_fresh = True
+        self.rtl_calls = 0
+        self.land_calls = 0
+        self.transport_error_count = 0
+        self.fail_next_land = False
+        self.fail_next_rtl = False
+        self._kill_reason: str | None = None
+
+    def poll(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def now(self) -> float:
+        return self.t
+
+    def kill_reason(self) -> str | None:
+        return self._kill_reason
+
+    def gps_raw(self):
+        return self.gps
+
+    def gps_raw_fresh(self, now: float | None = None) -> bool:
+        return self.gps_fresh
+
+    def sys_status(self):
+        return self.ss
+
+    def sys_status_fresh(self, now: float | None = None) -> bool:
+        return self.ss_fresh
+
+    def autopilot_state(self):
+        return self.ap
+
+    def autopilot_state_fresh(self, now: float | None = None) -> bool:
+        return self.ap_fresh
+
+    def request_return_to_launch(self) -> None:
+        self.rtl_calls += 1
+        if self.fail_next_rtl:
+            self.fail_next_rtl = False
+            self.transport_error_count += 1
+
+    def request_land(self) -> None:
+        self.land_calls += 1
+        if self.fail_next_land:
+            self.fail_next_land = False
+            self.transport_error_count += 1
+
+
+class _FakeGps:
+    def __init__(self, has_3d_fix: bool) -> None:
+        self.has_3d_fix = has_3d_fix
+
+
+class _FakeSysStatus:
+    def __init__(self, voltage_battery_v: float | None) -> None:
+        self.voltage_battery_v = voltage_battery_v
+
+
+class _FakeApState:
+    def __init__(self, custom_mode: int) -> None:
+        self.custom_mode = custom_mode
+
+
+def test_wave4_supervisor_validation_errors():
+    with pytest.raises(ValueError, match="escalate_action"):
+        SafetySupervisor(escalate_action="hover")
+    with pytest.raises(ValueError, match="require_gps_3d_fix"):
+        SafetySupervisor(require_gps_3d_fix=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="escalate_on_gps_loss"):
+        SafetySupervisor(escalate_on_gps_loss=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="require_gps_3d_fix=True"):
+        SafetySupervisor(require_gps_3d_fix=False, escalate_on_gps_loss=True)
+    with pytest.raises(ValueError, match="min_battery_voltage_v"):
+        SafetySupervisor(min_battery_voltage_v=0.0)
+    with pytest.raises(ValueError, match="min_battery_voltage_v"):
+        SafetySupervisor(min_battery_voltage_v=float("nan"))
+    with pytest.raises(ValueError, match="min_battery_voltage_v"):
+        SafetySupervisor(min_battery_voltage_v=True)  # type: ignore[arg-type]
+
+    sup = SafetySupervisor()
+    for kw in (
+        {"gps_unhealthy": 1},
+        {"battery_low": 1},
+        {"battery_telemetry_stale": 1},
+    ):
+        with pytest.raises(ValueError):
+            sup.filter(Command(0.0, 0.0, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, **kw)  # type: ignore[arg-type]
+
+
+def test_wave4_supervisor_escalate_action_land_and_retry():
+    ap = TelemetryFakeAutopilot()
+    sup = SafetySupervisor(escalate_return_home=True, escalate_action="land")
+
+    # Healthy tick does not escalate.
+    s0 = sup.step_adapter(ap, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert s0.clamped is False and ap.land_calls == 0 and ap.rtl_calls == 0
+
+    # First escalation hits transport error -> retries on next tick, then stays single-shot.
+    ap.fail_next_land = True
+    s1 = sup.step_adapter(ap, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s1.command == Command(0.0, 0.0, 0.0)
+    assert "mission_land_requested" in s1.reasons
+    assert sup.rtl_requested is True
+    assert sup.land_requested is True
+    assert ap.land_calls == 1 and ap.rtl_calls == 0
+
+    s2 = sup.step_adapter(ap, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert s2.command == Command(0.0, 0.0, 0.0)
+    assert ap.land_calls == 2 and ap.rtl_calls == 0
+
+    # Subsequent ticks do not re-send LAND.
+    s3 = sup.step_adapter(ap, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert s3.command == Command(0.0, 0.0, 0.0)
+    assert ap.land_calls == 2 and ap.rtl_calls == 0
+
+    # Reset requires confirmed_disarmed=True.
+    with pytest.raises(ValueError):
+        sup.reset_escalation(confirmed_disarmed=False)
+    sup.reset_escalation(confirmed_disarmed=True)
+    assert sup.rtl_requested is False and sup.land_requested is False
+    s4 = sup.step_adapter(ap, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert s4.clamped is False and s4.command == Command(0.0, 0.5, 0.0)
+
+
+def test_wave4_supervisor_require_gps_3d_fix_and_escalate_on_gps_loss():
+    ap = TelemetryFakeAutopilot()
+    # Non-escalating GPS gate: clamps while unhealthy, recovers cleanly when 3D fix returns.
+    sup_gate = SafetySupervisor(require_gps_3d_fix=True)
+    s_none = sup_gate.step_adapter(ap, Command(0.0, 0.6, 0.0))
+    assert s_none.clamped is True and s_none.command == Command(0.0, 0.0, 0.0)
+    assert s_none.reasons == ("gps_no_3d_fix",)
+    assert ap.land_calls == 0
+
+    ap.gps = _FakeGps(has_3d_fix=False)
+    s_2d = sup_gate.step_adapter(ap, Command(0.0, 0.6, 0.0))
+    assert s_2d.reasons == ("gps_no_3d_fix",)
+
+    ap.gps = _FakeGps(has_3d_fix=True)
+    ap.gps_fresh = False
+    s_stale = sup_gate.step_adapter(ap, Command(0.0, 0.6, 0.0))
+    assert s_stale.reasons == ("gps_no_3d_fix",)
+
+    ap.gps_fresh = True
+    s_ok = sup_gate.step_adapter(ap, Command(0.0, 0.6, 0.0))
+    assert s_ok.clamped is False and s_ok.command == Command(0.0, 0.6, 0.0)
+
+    # Escalating GPS loss: latches LAND and overrides earlier RTL escalation, and later RTL never overrides LAND.
+    ap2 = TelemetryFakeAutopilot()
+    ap2.gps = _FakeGps(has_3d_fix=True)
+    sup_esc = SafetySupervisor(
+        escalate_return_home=True,
+        escalate_action="rtl",
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    ap2.ap = _FakeApState(custom_mode=4)
+    # Step 1: Mission RTL fires first while GPS is healthy.
+    sup_esc.step_adapter(ap2, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert ap2.rtl_calls == 1 and ap2.land_calls == 0
+    # Step 2: GPS is lost -> LAND escalation overrides RTL with single-shot request_land().
+    ap2.gps = _FakeGps(has_3d_fix=False)
+    ap2.ap = _FakeApState(custom_mode=9)
+    s_loss = sup_esc.step_adapter(ap2, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert sup_esc.land_requested is True
+    assert "gps_loss_land_requested" in s_loss.reasons
+    assert "autopilot_non_guided" in s_loss.reasons
+    assert ap2.land_calls == 1 and ap2.rtl_calls == 1
+    # Step 3: Even if GPS recovers, latch remains until reset_escalation(confirmed_disarmed=True).
+    ap2.gps = _FakeGps(has_3d_fix=True)
+    sup_esc.step_adapter(ap2, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert ap2.land_calls == 1 and ap2.rtl_calls == 1
+
+    # Reverse order: GPS-loss LAND fires FIRST -> subsequent RETURN_HOME_REQUESTED must NEVER send RTL!
+    ap3 = TelemetryFakeAutopilot()
+    ap3.gps = _FakeGps(has_3d_fix=False)
+    sup_rev = SafetySupervisor(
+        escalate_return_home=True,
+        escalate_action="rtl",
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+    )
+    sup_rev.step_adapter(ap3, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert sup_rev.land_requested is True and ap3.land_calls == 1 and ap3.rtl_calls == 0
+    sup_rev.step_adapter(ap3, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert ap3.land_calls == 1 and ap3.rtl_calls == 0
+
+    # If escalate_action="land" already sent LAND, later GPS loss must not double-send request_land().
+    ap4 = TelemetryFakeAutopilot()
+    ap4.gps = _FakeGps(has_3d_fix=True)
+    sup_nodup = SafetySupervisor(
+        escalate_return_home=True,
+        escalate_action="land",
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+    )
+    sup_nodup.step_adapter(ap4, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert ap4.land_calls == 1
+    ap4.gps = _FakeGps(has_3d_fix=False)
+    sup_nodup.step_adapter(ap4, Command(0.0, 0.5, 0.0), mode=Mode.TRACKING)
+    assert ap4.land_calls == 1
+
+
+def test_wave4_supervisor_battery_gate_and_manual_kill_priority():
+    ap = TelemetryFakeAutopilot()
+    sup = SafetySupervisor(
+        min_battery_voltage_v=10.8,
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    ap.gps = _FakeGps(has_3d_fix=True)
+    ap.ap = _FakeApState(custom_mode=4)
+
+    # Missing sys_status fails closed with battery_telemetry_stale.
+    s_miss = sup.step_adapter(ap, Command(0.0, 0.5, 0.0))
+    assert s_miss.clamped is True and s_miss.command == Command(0.0, 0.0, 0.0)
+    assert s_miss.reasons == ("battery_telemetry_stale",)
+
+    # Invalid voltage (None / NaN / bool / non-numeric string) or stale sys_status fails closed.
+    ap.ss = _FakeSysStatus(None)
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+    ap.ss = _FakeSysStatus(float("nan"))
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+    ap.ss = _FakeSysStatus(True)  # type: ignore[arg-type]
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+    ap.ss = _FakeSysStatus("11.5")  # type: ignore[arg-type]
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+    ap.ss = _FakeSysStatus(12.2)
+    ap.ss_fresh = False
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("battery_telemetry_stale",)
+
+    # Non-bool truthy has_3d_fix (e.g. "false") must fail closed on require_gps_3d_fix.
+    sup_gps_strict = SafetySupervisor(require_gps_3d_fix=True)
+    ap_bad_gps = TelemetryFakeAutopilot()
+    ap_bad_gps.gps = _FakeGps("false")  # type: ignore[arg-type]
+    assert sup_gps_strict.step_adapter(ap_bad_gps, Command(0.0, 0.5, 0.0)).reasons == ("gps_no_3d_fix",)
+
+    # Below threshold fails closed with battery_low.
+    ap.ss_fresh = True
+    ap.ss = _FakeSysStatus(10.4)
+    s_low = sup.step_adapter(ap, Command(0.0, 0.5, 0.0))
+    assert s_low.clamped is True and s_low.command == Command(0.0, 0.0, 0.0)
+    assert s_low.reasons == ("battery_low",)
+
+    # Nominal voltage passes cleanly.
+    ap.ss = _FakeSysStatus(11.8)
+    s_nom = sup.step_adapter(ap, Command(0.0, 0.5, 0.0))
+    assert s_nom.clamped is False and s_nom.command == Command(0.0, 0.5, 0.0)
+
+    # Manual kill ALWAYS outranks GPS loss and battery low and blocks request_land().
+    ap._manual_kill = True
+    ap._kill_reason = "rc"
+    ap.gps = _FakeGps(has_3d_fix=False)
+    ap.ss = _FakeSysStatus(9.5)
+    s_kill = sup.step_adapter(ap, Command(0.0, 0.5, 0.0))
+    assert s_kill.kill_latched is True
+    assert s_kill.reasons == ("manual_kill_latched",)
+    assert ap.land_calls == 0 and ap.rtl_calls == 0
