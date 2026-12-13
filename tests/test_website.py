@@ -192,7 +192,18 @@ def test_pages_carry_the_honest_framing(site):
     assert "Pinned ArduPilot SITL only" in index_text
     assert "flight-ready" in index_text
     assert 'id="sitl-safety-matrix"' in index_text
-    for scenario in ("default", "fence", "altitude", "polygon", "rc_loss", "gcs_loss", "combined", "dynamic_rtl"):
+    for scenario in (
+        "default",
+        "fence",
+        "altitude",
+        "polygon",
+        "exclusion",
+        "rc_loss",
+        "gcs_loss",
+        "combined",
+        "dynamic_rtl",
+        "signed_rtl",
+    ):
         assert f"<code>{scenario}</code>" in index_text, scenario
     assert "Open gaps" in index_text
     assert "human flight review" in index_text

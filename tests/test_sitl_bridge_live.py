@@ -16,6 +16,15 @@ failure. Separate opt-in tests cover:
   with sensor-dropout escalation through DEAD_RECKONING -> HOLD -> RETURN_HOME_REQUESTED
   -> bridge COMMAND_LONG(RTL) -> serial1 COMMAND_ACK -> non-GUIDED setpoint suppression ->
   autonomous RTL descent, SIM Hit ground, and persistent auto-disarm (`--scenario dynamic_rtl`)
+- multi-polygon inclusion + interior exclusion fence uploaded via MAV_MISSION_TYPE_FENCE
+  before checked arming, software exclusion-clamp probe, autopilot interior exclusion breach
+  while inside outer inclusion square, direct MavlinkAdapter FENCE_STATUS/STATUSTEXT/SYS_STATUS,
+  RTL return and breach clear (`--scenario exclusion`)
+- cryptographically signed MAVLink 2 link provisioned via SETUP_SIGNING on serial1 with
+  negative unsigned/tampered/replayed/armed-rotation proofs, multi-sensor signed follow
+  (phone_gnss + tag_gnss + BLE/ToF range_only + close_approach_camera_gate_m), signed
+  COMMAND_LONG(RTL) / COMMAND_ACK / STATUSTEXT, non-GUIDED suppression, touchdown, and
+  persistent auto-disarm (`--scenario signed_rtl`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -585,3 +594,116 @@ DYNAMIC_RTL_REQUIRED_CHECKS = (
 
 def test_live_sitl_dynamic_rtl_gate() -> None:
     _run_failsafe_gate("dynamic_rtl", DYNAMIC_RTL_REQUIRED_CHECKS)
+
+
+EXCLUSION_REQUIRED_CHECKS = (
+    "exclusion_params_applied",
+    "exclusion_param_arming_check",
+    "exclusion_param_fence_enable",
+    "exclusion_param_fence_type",
+    "exclusion_param_fence_action",
+    "exclusion_param_sr1_ext_stat",
+    "exclusion_upload_required",
+    "exclusion_valid_arm_required",
+    "exclusion_supervisor_envelope_500",
+    "exclusion_initial_clear_required",
+    "exclusion_upload_accepted",
+    "exclusion_upload_items_8",
+    "exclusion_checked_arm_accepted",
+    "exclusion_software_clamp_probe",
+    "exclusion_adapter_fence_status_initial_clear",
+    "exclusion_adapter_sys_status_received",
+    "exclusion_adapter_breach_status",
+    "exclusion_adapter_breach_type_boundary",
+    "exclusion_adapter_breach_mitigation_rtl",
+    "exclusion_adapter_breach_count",
+    "exclusion_pose_entered_exclusion_zone",
+    "exclusion_all_poses_inside_inclusion",
+    "exclusion_statustext_breach",
+    "exclusion_adapter_statustext_breach",
+    "exclusion_mode_rtl",
+    "exclusion_mode_stays_rtl",
+    "exclusion_adapter_mode_rtl",
+    "exclusion_still_armed",
+    "exclusion_supervisor_no_clamp",
+    "exclusion_supervisor_no_kill",
+    "exclusion_supervisor_forward_at_breach",
+    "exclusion_forward_frame_at_breach",
+    "exclusion_return_motion_2m",
+    "exclusion_adapter_breach_cleared",
+    "exclusion_statustext_cleared",
+    "exclusion_adapter_statustext_cleared",
+    "exclusion_final_outside_exclusion_inside_inclusion",
+    "exclusion_adapter_framing_errors_zero",
+    "exclusion_adapter_unknown_msgid_split",
+    "exclusion_adapter_fresh",
+    "exclusion_adapter_not_killed",
+    "exclusion_response_complete",
+)
+
+
+def test_live_sitl_exclusion_fence_gate() -> None:
+    _run_failsafe_gate("exclusion", EXCLUSION_REQUIRED_CHECKS)
+
+
+SIGNED_RTL_REQUIRED_CHECKS = (
+    "signed_rtl_params_applied",
+    "signed_rtl_param_arming_check",
+    "signed_rtl_param_fence_enable",
+    "signed_rtl_param_fence_type",
+    "signed_rtl_param_fs_thr_enable",
+    "signed_rtl_param_fs_gcs_enable",
+    "signed_rtl_param_sr1_ext_stat",
+    "signed_rtl_setup_required",
+    "signed_rtl_stream_established",
+    "signed_rtl_captured_frame_available",
+    "signed_rtl_valid_arm_required",
+    "signed_rtl_setup_signing_sent",
+    "signed_rtl_inbound_signed_verified",
+    "signed_rtl_outbound_signed_sent",
+    "signed_rtl_unsigned_frame_rejected",
+    "signed_rtl_tampered_frame_rejected_no_dos",
+    "signed_rtl_replayed_frame_rejected",
+    "signed_rtl_autopilot_rejected_unsigned_cmd",
+    "signed_rtl_checked_arm_accepted",
+    "signed_rtl_armed_setup_signing_rejected_statustext",
+    "signed_rtl_adapter_sys_status_received",
+    "signed_rtl_multisensor_tracking_seen",
+    "signed_rtl_follow_motion_2m",
+    "signed_rtl_close_approach_camera_gate_blocked",
+    "signed_rtl_range_inconsistency_degraded",
+    "signed_rtl_follow_no_clamp_or_kill",
+    "signed_rtl_escalation_order_valid",
+    "signed_rtl_command_long_signed_once",
+    "signed_rtl_supervisor_rtl_latched",
+    "signed_rtl_command_ack_accepted",
+    "signed_rtl_command_ack_time",
+    "signed_rtl_non_guided_suppressed",
+    "signed_rtl_post_rtl_setpoints_zero",
+    "signed_rtl_rtl_mode_gcs",
+    "signed_rtl_rtl_mode_stays_rtl",
+    "signed_rtl_rtl_mode_adapter",
+    "signed_rtl_rtl_response_time",
+    "signed_rtl_no_fence_breach",
+    "signed_rtl_altitude_before_rtl_4m",
+    "signed_rtl_descended_to_touchdown",
+    "signed_rtl_returned_home",
+    "signed_rtl_sim_hit_ground",
+    "signed_rtl_disarm_statustext",
+    "signed_rtl_adapter_disarm_statustext",
+    "signed_rtl_gcs_auto_disarmed",
+    "signed_rtl_adapter_auto_disarmed",
+    "signed_rtl_auto_disarm_time",
+    "signed_rtl_supervisor_no_kill",
+    "signed_rtl_supervisor_ticking_during_rtl",
+    "signed_rtl_adapter_not_killed",
+    "signed_rtl_adapter_fresh",
+    "signed_rtl_signature_errors_exact",
+    "signed_rtl_adapter_framing_errors_zero",
+    "signed_rtl_adapter_unknown_msgid_split",
+    "signed_rtl_response_complete",
+)
+
+
+def test_live_sitl_signed_rtl_gate() -> None:
+    _run_failsafe_gate("signed_rtl", SIGNED_RTL_REQUIRED_CHECKS)

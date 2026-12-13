@@ -4,15 +4,18 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against one pinned ArduPilot Copter SITL build through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for ten
-messages, a loopback-only UDP transport, and a `MavlinkAdapter` implementing
-`safety_supervisor.AutopilotAdapter`.
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twelve
+messages, opt-in MAVLink 2 SHA-256-48 packet signing, a loopback-only UDP transport, and
+a `MavlinkAdapter` implementing `safety_supervisor.AutopilotAdapter`.
 
 The wire definitions were transcribed from the MAVLink common message set; the
 CRC_EXTRA seeds come from the generated common dialect and are covered by
-reference tests. MAVLink signing is not supported, so frames with a set
-incompatibility flag are rejected. Sending while telemetry is stale is allowed;
-`SafetySupervisor` decides what to do with the state.
+reference tests. MAVLink 2 signing is opt-in via `MavlinkSigning` (off by default,
+in which case frames with any set incompatibility flag are rejected). When signing
+is enabled, SHA-256-48 authentication is verified before timestamp replay state is
+updated, and unsigned frames are rejected fail-closed unless explicitly allowed.
+Sending while telemetry is stale is allowed; `SafetySupervisor` decides what to do
+with the state.
 
 Sequence contract for a telemetry sender: `seq` increments by one for every
 MAVLink message sent and wraps 255 -> 0. A sender restart at any sequence value
@@ -21,6 +24,8 @@ accepted, because some harnesses never increment it; duplicates are applied and
 counted. Only genuinely older frames (modular delta above 128) are dropped.
 """
 
+import hashlib
+import hmac
 import inspect
 import math
 import socket
@@ -28,7 +33,7 @@ import struct
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
@@ -55,6 +60,16 @@ MSG_COMMAND_ACK: Final[int] = 77
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
 MSG_ALTITUDE: Final[int] = 141
 MSG_FENCE_STATUS: Final[int] = 162
+MSG_STATUSTEXT: Final[int] = 253
+MSG_SETUP_SIGNING: Final[int] = 256
+
+MAVLINK_IFLAG_SIGNED: Final[int] = 0x01
+SIGNATURE_LEN: Final[int] = 13
+SIGNATURE_SECRET_KEY_LEN: Final[int] = 32
+SIGNATURE_TIMESTAMP_MAX: Final[int] = (1 << 48) - 1
+SIGNATURE_EPOCH_OFFSET_S: Final[int] = 1420070400  # 2015-01-01T00:00:00Z
+SIGNATURE_NEW_STREAM_WINDOW_10US: Final[int] = 6_000_000  # 60 seconds in 10 us ticks
+STATUSTEXT_MAX_LEN: Final[int] = 50
 
 MAV_FRAME_BODY_NED: Final[int] = 8
 MAV_TYPE_QUADROTOR: Final[int] = 2
@@ -86,6 +101,10 @@ class FrameError(MavlinkError):
     """A datagram is not a strictly valid MAVLink 2 frame."""
 
 
+class SignatureError(FrameError):
+    """A MAVLink 2 signing check failed (unsigned, bad MAC, replay, or invalid timestamp)."""
+
+
 class UnknownMessageError(MavlinkError):
     """A structurally valid MAVLink 2 frame carrying an unsupported message ID."""
 
@@ -102,6 +121,7 @@ class _MessageDef:
     field_names: tuple[str, ...]
     payload_len: int
     crc_extra: int
+    bytes_fields: tuple[tuple[str, int], ...] = ()
 
 
 # Wire order is the MAVLink over-the-air order (fields sorted by size, then
@@ -259,6 +279,24 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         9,
         189,
     ),
+    MSG_STATUSTEXT: _MessageDef(
+        MSG_STATUSTEXT,
+        "STATUSTEXT",
+        "<B50sHB",
+        ("severity", "text", "id", "chunk_seq"),
+        54,
+        83,
+        bytes_fields=(("text", STATUSTEXT_MAX_LEN),),
+    ),
+    MSG_SETUP_SIGNING: _MessageDef(
+        MSG_SETUP_SIGNING,
+        "SETUP_SIGNING",
+        "<QBB32s",
+        ("initial_timestamp", "target_system", "target_component", "secret_key"),
+        42,
+        71,
+        bytes_fields=(("secret_key", SIGNATURE_SECRET_KEY_LEN),),
+    ),
 }
 
 MESSAGE_NAMES: Final[dict[int, str]] = {msgid: msg.name for msgid, msg in _MESSAGES.items()}
@@ -290,7 +328,249 @@ def _check_int(value: object, name: str, minimum: int, maximum: int) -> int:
     return value
 
 
-def _coerce_fields(definition: _MessageDef, fields: Sequence[float] | Mapping[str, float]) -> list[float]:
+def signing_timestamp_now(wall_clock_s: float | None = None) -> int:
+    """Current MAVLink 2 signing timestamp in 10 us ticks since 2015-01-01T00:00:00Z."""
+    now_s = time.time() if wall_clock_s is None else wall_clock_s
+    if isinstance(now_s, bool) or not isinstance(now_s, (int, float)) or not math.isfinite(now_s):
+        raise ValueError("wall_clock_s must be finite")
+    ticks = int(max(0.0, float(now_s) - SIGNATURE_EPOCH_OFFSET_S) * 100_000)
+    return min(SIGNATURE_TIMESTAMP_MAX, ticks)
+
+
+class MavlinkSigning:
+    """Opt-in pure-stdlib MAVLink 2 SHA-256-48 packet signing and replay protection.
+
+    Follows the MAVLink 2 signing specification (13-byte tail: 1-byte link_id,
+    6-byte little-endian 48-bit timestamp in 10 us units since 2015-01-01 UTC,
+    and 6-byte truncated SHA-256 over secret_key + wire frame before signature).
+    Cryptographic verification always runs before mutating per-stream timestamp
+    state so unauthenticated forged packets cannot poison replay windows.
+    """
+
+    def __init__(
+        self,
+        secret_key: bytes | bytearray,
+        *,
+        link_id: int = 1,
+        initial_timestamp: int | None = None,
+        allow_unsigned: bool = False,
+        sign_outgoing: bool = True,
+        accept_unsigned_msgids: Iterable[int] = (),
+    ) -> None:
+        if not isinstance(secret_key, (bytes, bytearray)):
+            raise ValueError("secret_key must be 32 bytes")
+        key_bytes = bytes(secret_key)
+        if len(key_bytes) != SIGNATURE_SECRET_KEY_LEN:
+            raise ValueError(f"secret_key must be exactly {SIGNATURE_SECRET_KEY_LEN} bytes")
+        if not any(key_bytes):
+            raise ValueError("secret_key must not be all zeros")
+        _check_int(link_id, "link_id", 0, 255)
+        if not isinstance(allow_unsigned, bool):
+            raise ValueError("allow_unsigned must be a bool")
+        if not isinstance(sign_outgoing, bool):
+            raise ValueError("sign_outgoing must be a bool")
+        ts = signing_timestamp_now() if initial_timestamp is None else initial_timestamp
+        _check_int(ts, "initial_timestamp", 0, SIGNATURE_TIMESTAMP_MAX)
+        allowed_ids: set[int] = set()
+        for msgid in accept_unsigned_msgids:
+            allowed_ids.add(_check_int(msgid, "accept_unsigned_msgids", 0, 0xFFFFFF))
+        self._secret_key = key_bytes
+        self._link_id = link_id
+        self._timestamp = ts
+        self._allow_unsigned = allow_unsigned
+        self._sign_outgoing = sign_outgoing
+        self._accept_unsigned_msgids = frozenset(allowed_ids)
+        self._stream_timestamps: dict[tuple[int, int, int], int] = {}
+        self._lock = threading.RLock()
+
+    def __repr__(self) -> str:
+        return (
+            f"MavlinkSigning(link_id={self._link_id}, "
+            f"allow_unsigned={self._allow_unsigned}, sign_outgoing={self._sign_outgoing})"
+        )
+
+    @property
+    def link_id(self) -> int:
+        return self._link_id
+
+    @property
+    def allow_unsigned(self) -> bool:
+        return self._allow_unsigned
+
+    @property
+    def sign_outgoing(self) -> bool:
+        return self._sign_outgoing
+
+    @property
+    def timestamp(self) -> int:
+        with self._lock:
+            return self._timestamp
+
+    def sync_timestamp(self, timestamp: int) -> int:
+        """Monotonically advance outgoing signing timestamp to at least `timestamp`."""
+        _check_int(timestamp, "timestamp", 0, SIGNATURE_TIMESTAMP_MAX)
+        with self._lock:
+            if timestamp > self._timestamp:
+                self._timestamp = timestamp
+            return self._timestamp
+
+    def stream_timestamp(self, link_id: int, sysid: int, compid: int) -> int | None:
+        """Last accepted timestamp for `(link_id, sysid, compid)`, or None."""
+        with self._lock:
+            return self._stream_timestamps.get((link_id, sysid, compid))
+
+    def derive_link(
+        self,
+        link_id: int,
+        *,
+        initial_timestamp: int | None = None,
+        allow_unsigned: bool | None = None,
+        sign_outgoing: bool | None = None,
+        accept_unsigned_msgids: Iterable[int] | None = None,
+    ) -> "MavlinkSigning":
+        """Create an independent signing state sharing the same secret key on another link_id."""
+        with self._lock:
+            if initial_timestamp is None:
+                if self._timestamp > SIGNATURE_TIMESTAMP_MAX:
+                    raise SignatureError("signing timestamp exhausted 48-bit range")
+                ts = self._timestamp
+            else:
+                ts = initial_timestamp
+            key_bytes = self._secret_key
+            allow_u = self._allow_unsigned if allow_unsigned is None else allow_unsigned
+            sign_o = self._sign_outgoing if sign_outgoing is None else sign_outgoing
+            accept_u = (
+                self._accept_unsigned_msgids
+                if accept_unsigned_msgids is None
+                else accept_unsigned_msgids
+            )
+        return MavlinkSigning(
+            key_bytes,
+            link_id=link_id,
+            initial_timestamp=ts,
+            allow_unsigned=allow_u,
+            sign_outgoing=sign_o,
+            accept_unsigned_msgids=accept_u,
+        )
+
+    def setup_signing_payload(
+        self,
+        *,
+        seq: int,
+        target_system: int = 1,
+        target_component: int = 1,
+        initial_timestamp: int | None = None,
+        sysid: int = 1,
+        compid: int = 1,
+        signing: "MavlinkSigning | None" = None,
+    ) -> tuple[int, bytes]:
+        """Encode a SETUP_SIGNING frame for this key without exposing the raw key attribute."""
+        with self._lock:
+            if initial_timestamp is None:
+                if self._timestamp > SIGNATURE_TIMESTAMP_MAX:
+                    raise SignatureError("signing timestamp exhausted 48-bit range")
+                ts = self._timestamp
+            else:
+                ts = initial_timestamp
+            key_bytes = self._secret_key
+        _check_int(ts, "initial_timestamp", 0, SIGNATURE_TIMESTAMP_MAX)
+        frame = encode_setup_signing(
+            seq=seq,
+            target_system=target_system,
+            target_component=target_component,
+            secret_key=key_bytes,
+            initial_timestamp=ts,
+            sysid=sysid,
+            compid=compid,
+            signing=signing,
+        )
+        return ts, frame
+
+    def sign_frame(self, frame_without_sig: bytes) -> bytes:
+        """Append MAVLink 2 link_id, 48-bit timestamp, and 6-byte SHA-256 signature."""
+        with self._lock:
+            if self._timestamp > SIGNATURE_TIMESTAMP_MAX:
+                raise SignatureError("signing timestamp exhausted 48-bit range")
+            ts = self._timestamp
+            tail_prefix = bytes((self._link_id,)) + ts.to_bytes(6, "little")
+            digest = hashlib.sha256(self._secret_key + frame_without_sig + tail_prefix).digest()[:6]
+            self._timestamp = ts + 1
+            return frame_without_sig + tail_prefix + digest
+
+    def verify_frame(
+        self,
+        datagram: bytes,
+        *,
+        sysid: int,
+        compid: int,
+        msgid: int,
+        commit: bool = True,
+    ) -> tuple[int, int] | None:
+        """Verify MAVLink 2 signature and replay window on a structurally valid datagram.
+
+        Returns `(link_id, timestamp)` for a signed frame, or `None` for an allowed
+        unsigned frame. Raises `SignatureError` on unsigned rejection, MAC mismatch,
+        replay, or out-of-window timestamps without mutating state.
+        """
+        _check_int(sysid, "sysid", 0, 255)
+        _check_int(compid, "compid", 0, 255)
+        _check_int(msgid, "msgid", 0, 0xFFFFFF)
+        if len(datagram) < HEADER_LEN + CHECKSUM_LEN:
+            raise FrameError(f"frame too short: {len(datagram)} bytes")
+        incompat_flags = datagram[2]
+        if not (incompat_flags & MAVLINK_IFLAG_SIGNED):
+            if self._allow_unsigned or msgid in self._accept_unsigned_msgids:
+                return None
+            raise SignatureError("unsigned frame rejected while signing is active")
+        if len(datagram) < HEADER_LEN + 1 + CHECKSUM_LEN + SIGNATURE_LEN:
+            raise SignatureError("signed frame missing 13-byte signature block")
+        sig_block = datagram[-SIGNATURE_LEN:]
+        link_id = sig_block[0]
+        timestamp = int.from_bytes(sig_block[1:7], "little")
+        received_sig = sig_block[7:13]
+        expected_sig = hashlib.sha256(self._secret_key + datagram[:-6]).digest()[:6]
+        if not hmac.compare_digest(expected_sig, received_sig):
+            raise SignatureError("invalid MAVLink 2 signature")
+        stream_key = (link_id, sysid, compid)
+        with self._lock:
+            last_ts = self._stream_timestamps.get(stream_key)
+            if last_ts is not None:
+                if timestamp <= last_ts:
+                    raise SignatureError(
+                        f"replayed or out-of-order signature timestamp {timestamp} <= {last_ts}"
+                    )
+            elif timestamp + SIGNATURE_NEW_STREAM_WINDOW_10US < self._timestamp:
+                raise SignatureError("new signing stream timestamp more than 60 s behind")
+            if commit:
+                self._stream_timestamps[stream_key] = timestamp
+                if timestamp > self._timestamp:
+                    self._timestamp = timestamp
+        return (link_id, timestamp)
+
+    def commit_frame(self, link_id: int, sysid: int, compid: int, timestamp: int) -> None:
+        """Atomically commit a previously verified signature timestamp after CRC checks pass."""
+        _check_int(link_id, "link_id", 0, 255)
+        _check_int(sysid, "sysid", 0, 255)
+        _check_int(compid, "compid", 0, 255)
+        _check_int(timestamp, "timestamp", 0, SIGNATURE_TIMESTAMP_MAX)
+        stream_key = (link_id, sysid, compid)
+        with self._lock:
+            last_ts = self._stream_timestamps.get(stream_key)
+            if last_ts is not None:
+                if timestamp <= last_ts:
+                    raise SignatureError(
+                        f"replayed or out-of-order signature timestamp {timestamp} <= {last_ts}"
+                    )
+            elif timestamp + SIGNATURE_NEW_STREAM_WINDOW_10US < self._timestamp:
+                raise SignatureError("new signing stream timestamp more than 60 s behind")
+            self._stream_timestamps[stream_key] = timestamp
+            if timestamp > self._timestamp:
+                self._timestamp = timestamp
+
+
+def _coerce_fields(
+    definition: _MessageDef, fields: Sequence[float | bytes] | Mapping[str, float | bytes]
+) -> list[float | bytes]:
     if isinstance(fields, Mapping):
         missing = [name for name in definition.field_names if name not in fields]
         extra = [name for name in fields if name not in definition.field_names]
@@ -298,33 +578,50 @@ def _coerce_fields(definition: _MessageDef, fields: Sequence[float] | Mapping[st
             raise MavlinkError(f"{definition.name}: missing fields {missing}")
         if extra:
             raise MavlinkError(f"{definition.name}: unknown fields {extra}")
-        values = [fields[name] for name in definition.field_names]
+        values: list[float | bytes] = [fields[name] for name in definition.field_names]
     else:
         values = list(fields)
         if len(values) != len(definition.field_names):
             raise MavlinkError(
                 f"{definition.name}: expected {len(definition.field_names)} fields, got {len(values)}"
             )
+    bytes_limits = dict(definition.bytes_fields)
+    out: list[float | bytes] = []
     for name, value in zip(definition.field_names, values):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise MavlinkError(f"{definition.name}.{name} must be a number")
-        if not math.isfinite(value):
-            raise MavlinkError(f"{definition.name}.{name} must be finite")
-    return values
+        max_bytes = bytes_limits.get(name)
+        if max_bytes is not None:
+            if not isinstance(value, (bytes, bytearray)):
+                raise MavlinkError(f"{definition.name}.{name} must be bytes")
+            raw = bytes(value)
+            if len(raw) > max_bytes:
+                raise MavlinkError(
+                    f"{definition.name}.{name} length {len(raw)} exceeds {max_bytes}"
+                )
+            out.append(raw)
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise MavlinkError(f"{definition.name}.{name} must be a number")
+            if not math.isfinite(value):
+                raise MavlinkError(f"{definition.name}.{name} must be finite")
+            out.append(value)
+    return out
 
 
 def encode_message(
     msgid: int,
-    fields: Sequence[float] | Mapping[str, float],
+    fields: Sequence[float | bytes] | Mapping[str, float | bytes],
     *,
     seq: int,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode one MAVLink 2 datagram, truncating trailing zero payload bytes."""
     definition = _MESSAGES.get(msgid)
     if definition is None:
         raise UnknownMessageError(f"unknown message id {msgid}")
+    if signing is not None and not isinstance(signing, MavlinkSigning):
+        raise MavlinkError("signing must be a MavlinkSigning instance or None")
     _check_int(seq, "seq", 0, 255)
     _check_int(sysid, "sysid", 1, 255)
     _check_int(compid, "compid", 1, 255)
@@ -336,11 +633,15 @@ def encode_message(
     payload = payload.rstrip(b"\x00")
     if not payload:
         payload = b"\x00"
-    header = bytes((MAVLINK_V2_STX, len(payload), 0, 0, seq, sysid, compid))
+    incompat = MAVLINK_IFLAG_SIGNED if (signing is not None and signing.sign_outgoing) else 0
+    header = bytes((MAVLINK_V2_STX, len(payload), incompat, 0, seq, sysid, compid))
     header += msgid.to_bytes(3, "little")
     body = header[1:] + payload
     crc = mavlink_crc(body, definition.crc_extra)
-    return header + payload + bytes((crc & 0xFF, crc >> 8))
+    frame = header + payload + bytes((crc & 0xFF, crc >> 8))
+    if incompat and signing is not None:
+        return signing.sign_frame(frame)
+    return frame
 
 
 @dataclass(frozen=True)
@@ -352,9 +653,23 @@ class MavlinkFrame:
     compid: int
     msgid: int
     payload: bytes
-    fields: Mapping[str, float]
+    fields: Mapping[str, float | bytes]
     incompat_flags: int
     compat_flags: int
+    signed: bool = False
+    signature_link_id: int | None = None
+    signature_timestamp: int | None = None
+
+
+@dataclass(frozen=True)
+class StatusText:
+    """Read-only STATUSTEXT snapshot decoded from accepted autopilot frames."""
+
+    severity: int
+    text: str
+    chunk_id: int
+    chunk_seq: int
+    updated_s: float
 
 
 @dataclass(frozen=True)
@@ -448,8 +763,15 @@ def _resolve_poll_mode(poll_fn: object) -> str:
     return "none"
 
 
-def decode_frame(datagram: bytes) -> MavlinkFrame:
-    """Decode exactly one strict MAVLink 2 datagram (no signing, no trailing bytes)."""
+def decode_frame(
+    datagram: bytes,
+    *,
+    signing: MavlinkSigning | None = None,
+    commit_signature: bool = True,
+) -> MavlinkFrame:
+    """Decode exactly one strict MAVLink 2 datagram (optional signing, no trailing bytes)."""
+    if signing is not None and not isinstance(signing, MavlinkSigning):
+        raise MavlinkError("signing must be a MavlinkSigning instance or None")
     data = bytes(datagram)
     if len(data) < HEADER_LEN + CHECKSUM_LEN:
         raise FrameError(f"frame too short: {len(data)} bytes")
@@ -460,38 +782,63 @@ def decode_frame(datagram: bytes) -> MavlinkFrame:
         raise FrameError("zero-length payload (MAVLink 2 minimum is 1 byte)")
     if payload_len > MAX_PAYLOAD_LEN:
         raise FrameError(f"payload length {payload_len} exceeds {MAX_PAYLOAD_LEN}")
-    expected_total = HEADER_LEN + payload_len + CHECKSUM_LEN
-    if len(data) != expected_total:
-        raise FrameError(f"frame length {len(data)} != expected {expected_total}")
     incompat_flags = data[2]
-    if incompat_flags:
-        raise FrameError(
-            f"unsupported incompat_flags 0x{incompat_flags:02X} (MAVLink signing is not supported)"
-        )
+    is_signed = False
+    if signing is None:
+        if incompat_flags:
+            raise FrameError(
+                f"unsupported incompat_flags 0x{incompat_flags:02X} (MAVLink signing is not enabled)"
+            )
+        expected_total = HEADER_LEN + payload_len + CHECKSUM_LEN
+        if len(data) != expected_total:
+            raise FrameError(f"frame length {len(data)} != expected {expected_total}")
+    else:
+        if incompat_flags & ~MAVLINK_IFLAG_SIGNED:
+            raise FrameError(f"unsupported incompat_flags 0x{incompat_flags:02X}")
+        is_signed = bool(incompat_flags & MAVLINK_IFLAG_SIGNED)
+        expected_total = HEADER_LEN + payload_len + CHECKSUM_LEN + (SIGNATURE_LEN if is_signed else 0)
+        if len(data) != expected_total:
+            raise FrameError(f"frame length {len(data)} != expected {expected_total}")
     compat_flags = data[3]
+    seq = data[4]
+    sysid = data[5]
+    compid = data[6]
     msgid = int.from_bytes(data[7:10], "little")
+    sig_info: tuple[int, int] | None = None
+    if signing is not None:
+        sig_info = signing.verify_frame(
+            data, sysid=sysid, compid=compid, msgid=msgid, commit=False
+        )
     definition = _MESSAGES.get(msgid)
     if definition is None:
+        if signing is not None and sig_info is not None and commit_signature:
+            signing.commit_frame(sig_info[0], sysid, compid, sig_info[1])
         raise UnknownMessageError(f"unknown message id {msgid}")
     if payload_len > definition.payload_len:
         raise FrameError(
             f"{definition.name} payload length {payload_len} exceeds expected {definition.payload_len}"
         )
-    received_crc = data[-2] | (data[-1] << 8)
-    computed_crc = mavlink_crc(data[1:-2], definition.crc_extra)
+    crc_offset = HEADER_LEN + payload_len
+    received_crc = data[crc_offset] | (data[crc_offset + 1] << 8)
+    computed_crc = mavlink_crc(data[1:crc_offset], definition.crc_extra)
     if received_crc != computed_crc:
         raise FrameError(f"bad checksum 0x{received_crc:04X}, computed 0x{computed_crc:04X}")
-    payload = data[HEADER_LEN : HEADER_LEN + payload_len].ljust(definition.payload_len, b"\x00")
+    payload = data[HEADER_LEN:crc_offset].ljust(definition.payload_len, b"\x00")
     unpacked = struct.unpack(definition.struct_format, payload)
+    if signing is not None and sig_info is not None and commit_signature:
+        signing.commit_frame(sig_info[0], sysid, compid, sig_info[1])
     return MavlinkFrame(
-        seq=data[4],
-        sysid=data[5],
-        compid=data[6],
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
         msgid=msgid,
         payload=payload,
         fields=dict(zip(definition.field_names, unpacked)),
         incompat_flags=incompat_flags,
         compat_flags=compat_flags,
+        signed=is_signed,
+        signature_link_id=None if sig_info is None else sig_info[0],
+        signature_timestamp=None if sig_info is None else sig_info[1],
     )
 
 
@@ -619,12 +966,17 @@ class AltitudeRefreshTransport:
         synthetic_compid: int = SYNTHETIC_ALTITUDE_COMPID,
         clock: Callable[[], float] = time.monotonic,
         lock: "threading.RLock | None" = None,
+        signing: MavlinkSigning | None = None,
     ) -> None:
+        if signing is not None and not isinstance(signing, MavlinkSigning):
+            raise MavlinkError("signing must be a MavlinkSigning instance or None")
         self._transport = transport
         self._min_interval_s = _finite_positive(min_interval_s, "min_interval_s")
         self._synthetic_compid = _check_int(synthetic_compid, "synthetic_compid", 1, 255)
         self._clock = clock
         self._lock = lock if lock is not None else threading.RLock()
+        self._signing = signing
+        self._inbound_stream_timestamps: dict[tuple[int, int, int], int] = {}
         self._last_z: float | None = None
         self._sysid: int | None = None
         self._peer_seen = False
@@ -634,10 +986,15 @@ class AltitudeRefreshTransport:
         self.recent_frames: deque[tuple[int, int, int, bytes]] = deque(maxlen=2048)
         self.recent_positions: deque[tuple[int, int, int, bytes]] = deque(maxlen=2048)
         self._closed = False
+        self._cached_poll_target: object = None
+        self._cached_poll_self: object = None
+        self._cached_poll_mode: str | None = None
         self.synthetic_altitudes = 0
         self.known_decode_failures = 0
         self.known_decode_error_samples: list[tuple[float, str, str]] = []
         self.unknown_frames = 0
+        self.signature_failures = 0
+        self.last_signature_error: str | None = None
         self.outbound_decode_failures = 0
         self.last_known_decode_error: str | None = None
         self.last_outbound_decode_error: str | None = None
@@ -649,6 +1006,14 @@ class AltitudeRefreshTransport:
         self.inbound_msg_counts: dict[int, int] = {}
         self.outbound_msg_counts: dict[int, int] = {}
         self.sent_log: deque[tuple[float, bytes]] = deque(maxlen=20000)
+
+    def set_signing(self, signing: MavlinkSigning | None) -> None:
+        """Configure or clear optional MAVLink 2 signing for diagnostics and synthetic ALTITUDE."""
+        if signing is not None and not isinstance(signing, MavlinkSigning):
+            raise MavlinkError("signing must be a MavlinkSigning instance or None")
+        with self._lock:
+            self._signing = signing
+            self._inbound_stream_timestamps.clear()
 
     @property
     def inner(self) -> MavlinkTransport:
@@ -708,14 +1073,17 @@ class AltitudeRefreshTransport:
         with self._lock:
             if self._closed:
                 raise MavlinkError("transport is closed")
+            decoded_msgid: int | None = None
             try:
-                frame = decode_frame(datagram)
+                frame = decode_frame(datagram, signing=self._signing, commit_signature=False)
             except MavlinkError as exc:
                 self.outbound_decode_failures += 1
                 self.last_outbound_decode_error = _error_text(exc)
             else:
-                self._count(self.outbound_msg_counts, frame.msgid)
+                decoded_msgid = frame.msgid
             self._transport.send(datagram)
+            if decoded_msgid is not None:
+                self._count(self.outbound_msg_counts, decoded_msgid)
             self.sent_log.append((self._clock(), bytes(datagram)))
 
     def inject(self, datagram: bytes) -> None:
@@ -723,11 +1091,29 @@ class AltitudeRefreshTransport:
         with self._lock:
             self._injected.append(bytes(datagram))
 
+    def _poll_inner(self, max_datagrams: int) -> list[bytes]:
+        poll_fn = self._transport.poll
+        target = getattr(poll_fn, "__func__", poll_fn)
+        bound_self = getattr(poll_fn, "__self__", None)
+        if (
+            self._cached_poll_mode is None
+            or target is not self._cached_poll_target
+            or bound_self is not self._cached_poll_self
+        ):
+            self._cached_poll_mode = _resolve_poll_mode(poll_fn)
+            self._cached_poll_target = target
+            self._cached_poll_self = bound_self
+        if self._cached_poll_mode == "kw":
+            return list(poll_fn(max_datagrams=max_datagrams))[:max_datagrams]
+        if self._cached_poll_mode == "pos":
+            return list(poll_fn(max_datagrams))[:max_datagrams]
+        return list(poll_fn())[:max_datagrams]
+
     def poll(self, max_datagrams: int = 64) -> list[bytes]:
         with self._lock:
             if self._closed:
                 return []
-            datagrams = self._transport.poll(max_datagrams)
+            datagrams = self._poll_inner(max_datagrams)
             while self._injected and len(datagrams) < max_datagrams:
                 datagrams.append(self._injected.popleft())
             if datagrams:
@@ -735,18 +1121,46 @@ class AltitudeRefreshTransport:
             out: list[bytes] = []
             for datagram in datagrams:
                 try:
-                    frame = decode_frame(datagram)
+                    frame = decode_frame(datagram, signing=self._signing, commit_signature=False)
+                except SignatureError as exc:
+                    self.signature_failures += 1
+                    self.last_signature_error = _error_text(exc)
                 except MavlinkError as exc:
                     self._classify_failure(datagram, exc)
                 else:
+                    if (
+                        self._signing is not None
+                        and frame.signed
+                        and frame.signature_link_id is not None
+                        and frame.signature_timestamp is not None
+                    ):
+                        stream_key = (frame.signature_link_id, frame.sysid, frame.compid)
+                        last_ts = self._inbound_stream_timestamps.get(stream_key)
+                        if last_ts is not None and frame.signature_timestamp <= last_ts:
+                            self.signature_failures += 1
+                            self.last_signature_error = _error_text(
+                                SignatureError(
+                                    f"replayed or out-of-order signature timestamp "
+                                    f"{frame.signature_timestamp} <= {last_ts}"
+                                )
+                            )
+                            out.append(datagram)
+                            continue
+                        self._inbound_stream_timestamps[stream_key] = frame.signature_timestamp
+                        self._signing.sync_timestamp(frame.signature_timestamp)
                     self._count(self.inbound_msg_counts, frame.msgid)
                     self.recent_frames.append(
                         (frame.sysid, frame.compid, frame.seq, bytes(datagram))
                     )
                     if frame.msgid == MSG_LOCAL_POSITION_NED:
-                        self._last_z = frame.fields["z"]
-                        self._sysid = frame.sysid
-                        self.last_velocity_ne = (frame.fields["vx"], frame.fields["vy"])
+                        z = frame.fields["z"]
+                        vx = frame.fields["vx"]
+                        vy = frame.fields["vy"]
+                        if math.isfinite(z):
+                            self._last_z = z
+                            self._sysid = frame.sysid
+                        if math.isfinite(vx) and math.isfinite(vy):
+                            self.last_velocity_ne = (vx, vy)
                         self.recent_positions.append(
                             (frame.sysid, frame.compid, frame.seq, bytes(datagram))
                         )
@@ -779,6 +1193,7 @@ class AltitudeRefreshTransport:
             altitude_relative=max(0.0, -self._last_z),
             sysid=self._sysid,
             compid=self._synthetic_compid,
+            signing=self._signing,
         )
         self._synthetic_seq = (self._synthetic_seq + 1) % 256
         self._count(self.outbound_msg_counts, MSG_ALTITUDE)
@@ -818,19 +1233,23 @@ class MavlinkAdapter:
     raise `MavlinkError`.
 
     Diagnostic state: `decode_error_count` (`unknown_msgid_count +
-    framing_error_count`)/`last_decode_error` for unsupported or malformed
-    datagrams, `transport_error_count`/`last_transport_error` for transport
-    failures, `frames_decoded` for accepted frames, `frames_duplicate` for
-    accepted repeats, `frames_dropped_stale` for genuinely older sequences,
+    framing_error_count + signature_error_count`)/`last_decode_error` for
+    unsupported, malformed, or signing-rejected datagrams,
+    `signature_error_count`/`last_signature_error`, `frames_signed_verified`,
+    `frames_signed_sent`, `transport_error_count`/`last_transport_error` for
+    transport failures, `frames_decoded` for accepted frames, `frames_duplicate`
+    for accepted repeats, `frames_dropped_stale` for genuinely older sequences,
+    `frames_seq_restarts`, `seq_gap_events`, `seq_gap_frames`,
     `frames_filtered` for accepted-ID mismatches, `frames_source_rejected` for
     datagrams from a spoofed source, and `link_state` (`no_peer`, `peer_seen`,
     `closed`). `kill_reason()` separates `rc`, `rc_invalid` and `stale`.
     `attitude_fresh()` tracks true nose yaw from `ATTITUDE`, and read-only
     `autopilot_state()`/`autopilot_state_fresh()`, `last_command_ack()`,
-    `fence_status()`/`fence_status_fresh()`, and
-    `sys_status()`/`sys_status_fresh()` expose autopilot telemetry without
+    `fence_status()`/`fence_status_fresh()`, `sys_status()`/`sys_status_fresh()`,
+    and `last_status_text()`/`status_texts()` expose autopilot telemetry without
     changing kill semantics. Opt-in `request_return_to_launch()` sends a
-    `COMMAND_LONG` `MAV_CMD_NAV_RETURN_TO_LAUNCH`.
+    `COMMAND_LONG` `MAV_CMD_NAV_RETURN_TO_LAUNCH`, and opt-in `setup_signing()`
+    provisions and activates MAVLink 2 SHA-256-48 signing.
     """
 
     def __init__(
@@ -851,8 +1270,12 @@ class MavlinkAdapter:
         kill_channel: int | None = None,
         kill_threshold_us: int = KILL_THRESHOLD_US,
         clock: Callable[[], float] = time.monotonic,
+        signing: MavlinkSigning | None = None,
     ) -> None:
+        if signing is not None and not isinstance(signing, MavlinkSigning):
+            raise MavlinkError("signing must be a MavlinkSigning instance or None")
         self._transport = transport
+        self._signing: MavlinkSigning | None = signing
         self._system_id = _check_int(system_id, "system_id", 1, 255)
         self._component_id = _check_int(component_id, "component_id", 1, 255)
         self._target_system = _check_int(target_system, "target_system", 0, 255)
@@ -897,6 +1320,8 @@ class MavlinkAdapter:
         self._command_acks: dict[int, CommandAck] = {}
         self._fence_status: FenceStatus | None = None
         self._sys_status: SysStatus | None = None
+        self._last_status_text: StatusText | None = None
+        self._status_texts: deque[StatusText] = deque(maxlen=64)
         self._manual_kill = False
         self._kill_cause: str | None = None
         self._seq = 0
@@ -911,18 +1336,30 @@ class MavlinkAdapter:
         self._cached_poll_mode: str | None = None
         self.unknown_msgid_count = 0
         self.framing_error_count = 0
+        self.signature_error_count = 0
+        self.last_signature_error: str | None = None
         self.last_decode_error: str | None = None
         self.transport_error_count = 0
         self.last_transport_error: str | None = None
         self.frames_decoded = 0
+        self.frames_signed_verified = 0
+        self.frames_signed_sent = 0
         self.frames_duplicate = 0
         self.frames_dropped_stale = 0
+        self.frames_seq_restarts = 0
+        self.seq_gap_events = 0
+        self.seq_gap_frames = 0
         self.frames_filtered = 0
 
     @property
+    def signing_active(self) -> bool:
+        """True when opt-in MAVLink 2 signing is configured on this adapter."""
+        return self._signing is not None
+
+    @property
     def decode_error_count(self) -> int:
-        """Total decode errors (`unknown_msgid_count + framing_error_count`)."""
-        return self.unknown_msgid_count + self.framing_error_count
+        """Total decode errors (`unknown_msgid_count + framing_error_count + signature_error_count`)."""
+        return self.unknown_msgid_count + self.framing_error_count + self.signature_error_count
 
     @property
     def link_state(self) -> str:
@@ -967,11 +1404,13 @@ class MavlinkAdapter:
         if isinstance(text, str):
             self.last_transport_error = text
 
-    def _transmit(self, datagram: bytes) -> None:
+    def _transmit(self, datagram: bytes) -> bool:
         try:
             self._transport.send(datagram)
         except OSError as exc:
             self._record_transport_error(exc)
+            return False
+        return True
 
     def _now(self, now: float | None) -> float:
         value = self._clock() if now is None else float(now)
@@ -1060,10 +1499,15 @@ class MavlinkAdapter:
             self._peer_seen = True
         for datagram in datagrams[:max_datagrams]:
             try:
-                frame = decode_frame(datagram)
+                frame = decode_frame(datagram, signing=self._signing)
             except UnknownMessageError as exc:
                 self.unknown_msgid_count += 1
                 self.last_decode_error = _error_text(exc)
+                continue
+            except SignatureError as exc:
+                self.signature_error_count += 1
+                self.last_signature_error = _error_text(exc)
+                self.last_decode_error = self.last_signature_error
                 continue
             except MavlinkError as exc:
                 self.framing_error_count += 1
@@ -1095,12 +1539,19 @@ class MavlinkAdapter:
                     if streak < 2:
                         self.frames_dropped_stale += 1
                         continue
+                    self.frames_seq_restarts += 1
+                    streak = 0
                 else:
+                    if delta > 1:
+                        self.seq_gap_events += 1
+                        self.seq_gap_frames += delta - 1
                     streak = 0
             self._stale_streak[key] = streak
             self._last_seqs[key] = frame.seq
             decoded += 1
             self.frames_decoded += 1
+            if frame.signed:
+                self.frames_signed_verified += 1
             self._apply(frame, current)
         return decoded
 
@@ -1235,6 +1686,22 @@ class MavlinkAdapter:
                 errors_comm=int(frame.fields["errors_comm"]),
                 updated_s=now,
             )
+        elif frame.msgid == MSG_STATUSTEXT:
+            if not self._is_autopilot_source(frame):
+                return
+            raw_text = frame.fields["text"]
+            if not isinstance(raw_text, bytes):
+                return
+            text = raw_text.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            entry = StatusText(
+                severity=int(frame.fields["severity"]),
+                text=text,
+                chunk_id=int(frame.fields["id"]),
+                chunk_seq=int(frame.fields["chunk_seq"]),
+                updated_s=now,
+            )
+            self._last_status_text = entry
+            self._status_texts.append(entry)
 
     def fresh(self, now: float | None = None) -> bool:
         """True only when heartbeat, position and altitude are all recent enough."""
@@ -1303,6 +1770,14 @@ class MavlinkAdapter:
             and current - self._sys_status.updated_s <= self.stale_after_s
         )
 
+    def last_status_text(self) -> StatusText | None:
+        """Read-only latest STATUSTEXT snapshot from the accepted autopilot, or None."""
+        return self._last_status_text
+
+    def status_texts(self) -> tuple[StatusText, ...]:
+        """Read-only bounded history (latest 64) of accepted autopilot STATUSTEXT frames."""
+        return tuple(self._status_texts)
+
     def manual_kill_latched(self) -> bool:
         """True once an RC kill (over threshold or 0xFFFF) has latched."""
         return self._manual_kill
@@ -1330,6 +1805,7 @@ class MavlinkAdapter:
     def send_heartbeat(self, *, now: float | None = None) -> None:
         """Send one adapter HEARTBEAT (quadrotor, generic autopilot, active)."""
         current = self._now(now)
+        signing = self._signing
         datagram = encode_heartbeat(
             seq=self._seq,
             custom_mode=0,
@@ -1340,16 +1816,62 @@ class MavlinkAdapter:
             mavlink_version=3,
             sysid=self._system_id,
             compid=self._component_id,
+            signing=signing,
         )
         self._seq = (self._seq + 1) % 256
-        self._transmit(datagram)
+        if self._transmit(datagram) and signing is not None and signing.sign_outgoing:
+            self.frames_signed_sent += 1
         self._last_heartbeat_sent_s = current
+
+    def setup_signing(
+        self,
+        signing: MavlinkSigning,
+        *,
+        send_setup: bool = True,
+        initial_timestamp: int | None = None,
+    ) -> int:
+        """Opt-in: send SETUP_SIGNING (when requested) and activate MAVLink 2 signing."""
+        if self._closed:
+            raise MavlinkError("adapter is closed")
+        if not isinstance(signing, MavlinkSigning):
+            raise MavlinkError("signing must be a MavlinkSigning instance")
+        if not isinstance(send_setup, bool):
+            raise MavlinkError("send_setup must be a bool")
+        ts = signing.timestamp if initial_timestamp is None else initial_timestamp
+        if initial_timestamp is None and ts > SIGNATURE_TIMESTAMP_MAX:
+            raise SignatureError("signing timestamp exhausted 48-bit range")
+        _check_int(ts, "initial_timestamp", 0, SIGNATURE_TIMESTAMP_MAX)
+        if send_setup:
+            prior = self._signing
+            init_ts, datagram = signing.setup_signing_payload(
+                seq=self._seq,
+                target_system=self._target_system,
+                target_component=self._target_component,
+                initial_timestamp=ts,
+                sysid=self._system_id,
+                compid=self._component_id,
+                signing=prior,
+            )
+            sent = self._transmit(datagram)
+            self._seq = (self._seq + 1) % 256
+            if not sent:
+                return init_ts
+            if prior is not None and prior.sign_outgoing:
+                self.frames_signed_sent += 1
+            aligned = min(SIGNATURE_TIMESTAMP_MAX, init_ts + SIGNATURE_NEW_STREAM_WINDOW_10US)
+            signing.sync_timestamp(aligned)
+        else:
+            init_ts = ts
+            signing.sync_timestamp(init_ts)
+        self._signing = signing
+        return init_ts
 
     def request_return_to_launch(self, confirmation: int = 0) -> None:
         """Opt-in: send COMMAND_LONG MAV_CMD_NAV_RETURN_TO_LAUNCH to the target autopilot."""
         if self._closed:
             raise MavlinkError("adapter is closed")
         _check_int(confirmation, "confirmation", 0, 255)
+        signing = self._signing
         datagram = encode_command_long(
             seq=self._seq,
             command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
@@ -1358,9 +1880,11 @@ class MavlinkAdapter:
             confirmation=confirmation,
             sysid=self._system_id,
             compid=self._component_id,
+            signing=signing,
         )
         self._seq = (self._seq + 1) % 256
-        self._transmit(datagram)
+        if self._transmit(datagram) and signing is not None and signing.sign_outgoing:
+            self.frames_signed_sent += 1
 
     def send(self, cmd: Command) -> None:
         """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""
@@ -1391,15 +1915,18 @@ class MavlinkAdapter:
             self._target_component,
             MAV_FRAME_BODY_NED,
         )
+        signing = self._signing
         datagram = encode_message(
             MSG_SET_POSITION_TARGET_LOCAL_NED,
             fields,
             seq=self._seq,
             sysid=self._system_id,
             compid=self._component_id,
+            signing=signing,
         )
         self._seq = (self._seq + 1) % 256
-        self._transmit(datagram)
+        if self._transmit(datagram) and signing is not None and signing.sign_outgoing:
+            self.frames_signed_sent += 1
 
     def close(self) -> None:
         """Close the transport; idempotent, and never raises."""
@@ -1425,6 +1952,7 @@ def encode_heartbeat(
     mavlink_version: int = 3,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode a HEARTBEAT (defaults: quadrotor, PX4 autopilot type, active)."""
     return encode_message(
@@ -1433,6 +1961,7 @@ def encode_heartbeat(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1448,6 +1977,7 @@ def encode_attitude(
     yawspeed: float = 0.0,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode ATTITUDE (radians and rad/s; yaw is NED clockwise from north)."""
     return encode_message(
@@ -1456,6 +1986,7 @@ def encode_attitude(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1471,6 +2002,7 @@ def encode_local_position_ned(
     vz: float,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode LOCAL_POSITION_NED (metres, NED; z down)."""
     return encode_message(
@@ -1479,6 +2011,7 @@ def encode_local_position_ned(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1494,6 +2027,7 @@ def encode_altitude(
     bottom_clearance: float = 0.0,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode ALTITUDE; the adapter prefers altitude_relative and falls back to altitude_local."""
     return encode_message(
@@ -1510,6 +2044,7 @@ def encode_altitude(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1522,6 +2057,7 @@ def encode_rc_channels(
     rssi: int = 255,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode RC_CHANNELS from up to 18 raw channel values (padded with zeros)."""
     values = list(channels)
@@ -1538,6 +2074,7 @@ def encode_rc_channels(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1562,6 +2099,7 @@ def encode_sys_status(
     onboard_control_sensors_health_extended: int = 0,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode SYS_STATUS (MAVLink 2 common dialect; trailing zero extension bytes strip cleanly)."""
     _check_int(onboard_control_sensors_present, "onboard_control_sensors_present", 0, 0xFFFFFFFF)
@@ -1618,6 +2156,7 @@ def encode_sys_status(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1637,6 +2176,7 @@ def encode_command_long(
     param7: float = 0.0,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode COMMAND_LONG (ID 76, 33-byte wire layout)."""
     _check_int(command, "command", 0, 0xFFFF)
@@ -1661,6 +2201,7 @@ def encode_command_long(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1675,6 +2216,7 @@ def encode_command_ack(
     target_component: int = 0,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode COMMAND_ACK (ID 77, 10-byte MAVLink 2 layout including target extensions)."""
     _check_int(command, "command", 0, 0xFFFF)
@@ -1689,6 +2231,7 @@ def encode_command_ack(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
     )
 
 
@@ -1702,6 +2245,7 @@ def encode_fence_status(
     breach_mitigation: int = 0,
     sysid: int = 1,
     compid: int = 1,
+    signing: MavlinkSigning | None = None,
 ) -> bytes:
     """Encode FENCE_STATUS (ID 162, 9-byte MAVLink 2 layout including breach_mitigation)."""
     _check_int(breach_status, "breach_status", 0, 255)
@@ -1715,4 +2259,65 @@ def encode_fence_status(
         seq=seq,
         sysid=sysid,
         compid=compid,
+        signing=signing,
+    )
+
+
+def encode_statustext(
+    *,
+    seq: int,
+    severity: int,
+    text: str | bytes | bytearray,
+    id: int = 0,
+    chunk_seq: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode STATUSTEXT (ID 253, 54-byte MAVLink 2 layout with chunking extensions)."""
+    _check_int(severity, "severity", 0, 255)
+    _check_int(id, "id", 0, 0xFFFF)
+    _check_int(chunk_seq, "chunk_seq", 0, 255)
+    if isinstance(text, str):
+        raw = text.encode("utf-8")
+    elif isinstance(text, (bytes, bytearray)):
+        raw = bytes(text)
+    else:
+        raise FrameError("text must be str or bytes")
+    if len(raw) > STATUSTEXT_MAX_LEN:
+        raise FrameError(f"text length {len(raw)} exceeds {STATUSTEXT_MAX_LEN}")
+    return encode_message(
+        MSG_STATUSTEXT,
+        (severity, raw, id, chunk_seq),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_setup_signing(
+    *,
+    seq: int,
+    target_system: int = 1,
+    target_component: int = 1,
+    secret_key: bytes | bytearray,
+    initial_timestamp: int,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode SETUP_SIGNING (ID 256, 42-byte wire layout)."""
+    _check_int(target_system, "target_system", 0, 255)
+    _check_int(target_component, "target_component", 0, 255)
+    _check_int(initial_timestamp, "initial_timestamp", 0, 0xFFFFFFFFFFFFFFFF)
+    if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) != SIGNATURE_SECRET_KEY_LEN:
+        raise FrameError(f"secret_key must be exactly {SIGNATURE_SECRET_KEY_LEN} bytes")
+    return encode_message(
+        MSG_SETUP_SIGNING,
+        (initial_timestamp, target_system, target_component, bytes(secret_key)),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
     )

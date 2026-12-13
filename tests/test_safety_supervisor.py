@@ -19,6 +19,7 @@ from follow_me.safety_supervisor import (
     WindProfile,
     point_in_polygon,
     segment_in_polygon,
+    segment_outside_polygon,
     simulate_3d_wind,
 )
 from follow_me.sim import RiderFix
@@ -583,3 +584,153 @@ def test_supervisor_mission_rtl_retries_after_local_send_failure_and_filter_prec
     assert killed_after_rtl.kill_latched is True
     assert killed_after_rtl.reasons == ("manual_kill_latched",)
     assert adapter3.rtl_calls == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "exclusion_polygons_en, match",
+    [
+        ("not-a-tuple", "tuple of polygons"),
+        ((((-5.0, 5.0), (5.0, 5.0)),), "at least 3"),
+        ((((-5.0, 5.0), (0.0, 5.0), (5.0, 5.0)),), "positive area"),
+        ((((-5.0, 5.0), (5.0, 5.0), (float("nan"), 10.0)),), "finite"),
+        ((((-5.0, 5.0), (5.0, 15.0), (5.0, 5.0), (-5.0, 10.0)),), "simple"),
+        ((((-5.0, 5.0), (5.0, 5.0), (0.0, 5.0), (0.0, 10.0), (-5.0, 10.0)),), "simple"),
+    ],
+)
+def test_safety_envelope_rejects_invalid_exclusion_polygons(exclusion_polygons_en, match):
+    with pytest.raises(ValueError, match=match):
+        SafetyEnvelope(exclusion_polygons_en=exclusion_polygons_en)
+
+
+def test_exclusion_polygon_blocks_entry_tunneling_and_edge_graze_but_allows_departure():
+    incl = ((-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0))
+    excl = ((-10.0, 12.0), (10.0, 12.0), (10.0, 24.0), (-10.0, 24.0))
+    env = SafetyEnvelope(max_radius_m=100.0, polygon_en=incl, exclusion_polygons_en=(excl,))
+    sup = SafetySupervisor(env, lookahead_m=0.5)
+
+    assert env.inside_geofence(0.0, 0.0) is True
+    assert env.inside_geofence(0.0, 12.0) is True  # boundary touching permitted for clamping
+    assert env.inside_geofence(0.0, 15.0) is False  # strictly inside exclusion
+
+    # Segment helpers catch entry, tunneling completely across, and edge grazing.
+    assert segment_outside_polygon(0.0, 0.0, 0.0, 11.5, excl) is True
+    assert segment_outside_polygon(0.0, 11.0, 0.0, 12.0, excl) is True
+    assert segment_outside_polygon(0.0, 11.0, 0.0, 13.0, excl) is False
+    assert segment_outside_polygon(0.0, 11.0, 0.0, 30.0, excl) is False  # full tunnel across
+    assert segment_outside_polygon(-15.0, 12.0, 15.0, 12.0, excl) is False  # collinear edge graze
+    assert segment_outside_polygon(0.0, 12.0, 0.0, 10.0, excl) is True  # moving south away from edge
+
+    # Step-aware filter clamps a huge northbound tunneling step right to y=12.0 (2 m away).
+    tunnel = sup.filter(
+        Command(0.0, 1.0, 0.0),
+        Pose(0.0, 10.0, 0.0),
+        altitude_m=5.0,
+        manual_kill=False,
+        dt=2.0,
+        max_speed_mps=10.0,
+    )
+    assert tunnel.clamped is True
+    assert "geofence_exclusion" in tunnel.reasons
+    assert tunnel.command.forward == pytest.approx(2.0 / 20.0, abs=1e-6)
+
+    # Standing on the south boundary (0, 12): moving north blocked, grazing east blocked, backing south allowed.
+    into = sup.filter(
+        Command(0.0, 0.5, 0.0), Pose(0.0, 12.0, 0.0), altitude_m=5.0, manual_kill=False, dt=0.5, max_speed_mps=4.0
+    )
+    assert into.clamped is True and into.command.forward == 0.0 and "geofence_exclusion" in into.reasons
+    graze = sup.filter(
+        Command(0.0, 0.5, 0.0), Pose(0.0, 12.0, 90.0), altitude_m=5.0, manual_kill=False, dt=0.5, max_speed_mps=4.0
+    )
+    assert graze.clamped is True and graze.command.forward == 0.0 and "geofence_exclusion" in graze.reasons
+    depart = sup.filter(
+        Command(0.0, -0.5, 0.0), Pose(0.0, 12.0, 0.0), altitude_m=5.0, manual_kill=False, dt=0.5, max_speed_mps=4.0
+    )
+    assert depart.clamped is False and depart.command.forward == -0.5
+
+    # Strictly inside exclusion zone: holds zero even when commanding hover or south.
+    inside = sup.filter(
+        Command(0.0, 0.0, 0.0), Pose(0.0, 18.0, 0.0), altitude_m=5.0, manual_kill=False, dt=0.5, max_speed_mps=4.0
+    )
+    assert inside.clamped is True and inside.command.forward == 0.0 and "geofence_exclusion" in inside.reasons
+
+    # Lookahead mode (dt=None) also catches exclusion entry and inside-zone breach.
+    la_entry = sup.filter(Command(0.0, 1.0, 0.0), Pose(0.0, 11.8, 0.0), altitude_m=5.0, manual_kill=False)
+    assert la_entry.clamped is True and la_entry.command.forward == 0.0 and "geofence_exclusion" in la_entry.reasons
+    la_ok = sup.filter(Command(0.0, 1.0, 0.0), Pose(0.0, 10.0, 0.0), altitude_m=5.0, manual_kill=False)
+    assert la_ok.clamped is False and la_ok.command.forward == 1.0
+
+
+def test_concave_and_multiple_exclusion_polygons_with_3d_wind_rollout():
+    # Concave U-shaped no-fly zone + second box closer along north ray.
+    u_excl = (
+        (-10.0, 15.0), (10.0, 15.0), (10.0, 25.0), (6.0, 25.0),
+        (6.0, 18.0), (-6.0, 18.0), (-6.0, 25.0), (-10.0, 25.0),
+    )
+    near_excl = ((-4.0, 8.0), (4.0, 8.0), (4.0, 11.0), (-4.0, 11.0))
+    env = SafetyEnvelope(
+        max_radius_m=80.0,
+        min_altitude_m=1.5,
+        max_altitude_m=20.0,
+        exclusion_polygons_en=(u_excl, near_excl),
+    )
+    sup = SafetySupervisor(env)
+
+    # Inside the open bay of the U-shape (0, 20) is safe; flying south into the base bar (y=18) clamps at 2 m.
+    bay = sup.filter(
+        Command(0.0, 1.0, 0.0), Pose(0.0, 20.0, 180.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
+    )
+    assert bay.clamped is True
+    assert bay.reasons == ("geofence_exclusion",)
+    assert bay.command.forward == pytest.approx(2.0 / 10.0, abs=1e-6)
+
+    # Multiple exclusions: nearest obstacle (y=8, 3 m ahead of y=5) wins and emits one reason.
+    multi = sup.filter(
+        Command(0.0, 1.0, 0.0), Pose(0.0, 5.0, 0.0), altitude_m=5.0, manual_kill=False, dt=2.0, max_speed_mps=10.0
+    )
+    assert multi.clamped is True
+    assert multi.reasons == ("geofence_exclusion",)
+    assert multi.command.forward == pytest.approx(3.0 / 20.0, abs=1e-6)
+
+    # Full 3D rollout where rider crosses straight through near_excl: drone never penetrates.
+    fixes = [RiderFix(float(t), 0.0, 5.0 + 1.5 * t, 1.0) for t in range(16)]
+    ticks = simulate_3d_wind(
+        fixes,
+        supervisor=SafetySupervisor(env),
+        start=DroneState3D(east=0.0, north=0.0, altitude_m=4.0, heading_deg=0.0),
+        target_altitude_offset_m=4.0,
+    )
+    assert all(env.inside_geofence(s.drone.east, s.drone.north) for s in ticks)
+    assert max(s.drone.north for s in ticks) <= 8.0 + 1e-6
+    assert any("geofence_exclusion" in s.safe.reasons for s in ticks)
+
+
+def test_exclusion_polygon_tuple_error_and_concave_vertex_and_adjacent_seam():
+    # Passing a list instead of tuple gives an accurate tuple error message.
+    with pytest.raises(ValueError, match="tuple"):
+        SafetyEnvelope(polygon_en=[(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)])  # type: ignore[arg-type]
+
+    # Concave L-shape exclusion: ray into reflex vertex (4, 14) clamps right at vertex;
+    # ray starting on boundary moving into open quadrant clamps at the opposite wall.
+    l_excl = ((0.0, 10.0), (10.0, 10.0), (10.0, 14.0), (4.0, 14.0), (4.0, 20.0), (0.0, 20.0))
+    sup_l = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0, exclusion_polygons_en=(l_excl,)))
+    into_reflex = sup_l.filter(
+        Command(0.0, 1.0, 0.0), Pose(6.0, 16.0, 225.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
+    )
+    assert into_reflex.clamped is True
+    assert into_reflex.reasons == ("geofence_exclusion",)
+    assert into_reflex.command.forward == pytest.approx(math.hypot(2.0, 2.0) / 10.0, abs=1e-6)
+
+    # Adjacent exclusion polygons sharing a seam at x=0: flying straight into the seam clamps at y=10.
+    excl_left = ((-10.0, 10.0), (0.0, 10.0), (0.0, 20.0), (-10.0, 20.0))
+    excl_right = ((0.0, 10.0), (10.0, 10.0), (10.0, 20.0), (0.0, 20.0))
+    sup_seam = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0, exclusion_polygons_en=(excl_left, excl_right)))
+    into_seam = sup_seam.filter(
+        Command(0.0, 1.0, 0.0), Pose(0.0, 8.0, 0.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
+    )
+    assert into_seam.clamped is True
+    assert into_seam.reasons == ("geofence_exclusion",)
+    assert into_seam.command.forward == pytest.approx(0.2, abs=1e-6)
+    on_seam = sup_seam.filter(
+        Command(0.0, 1.0, 0.0), Pose(0.0, 15.0, 0.0), altitude_m=5.0, manual_kill=False, dt=1.0, max_speed_mps=10.0
+    )
+    assert on_seam.clamped is True and on_seam.command.forward == 0.0

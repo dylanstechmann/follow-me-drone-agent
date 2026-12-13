@@ -84,7 +84,7 @@
           </li>
           <li>
             <span class="gate-num">3</span>
-            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across eight scenarios (bridge, circle/altitude/polygon fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, and RTL landing/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
+            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across ten scenarios (bridge, circle/altitude/inclusion-polygon/exclusion-polygon fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, MAVLink 2 SHA-256-48 signing with multi-sensor BLE/ToF/camera-gate follow, and RTL landing/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
             <span class="chip"><span class="dot" style="background: var(--warning)"></span>◐ Pinned ArduPilot SITL only</span>
           </li>
           <li>
@@ -146,6 +146,12 @@
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>
+                <td><code>exclusion</code></td>
+                <td>Autopilot inclusion + exclusion polygon fences (<code>FENCE_TYPE 4</code>) &amp; software exclusion clamp</td>
+                <td>8-item <code>MAV_MISSION_TYPE_FENCE</code> (4 inclusion <code>5001</code> + 4 exclusion <code>5002</code>) before checked arming, software exclusion clamp probe, interior exclusion breach inside outer square, direct bridge <code>FENCE_STATUS</code>/<code>STATUSTEXT</code>/<code>SYS_STATUS</code>, RTL return &amp; clear</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
                 <td><code>rc_loss</code></td>
                 <td>Autopilot radio/throttle failsafe (<code>FS_THR_ENABLE 1</code>)</td>
                 <td><code>ARMING_CHECK 1</code> negative arm rejection under <code>SIM_RC_FAIL</code>, recovery arm, in-air component-1 RTL</td>
@@ -170,9 +176,15 @@
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>
+                <td><code>signed_rtl</code></td>
+                <td>MAVLink 2 SHA-256-48 signing (<code>SETUP_SIGNING</code>) &amp; multi-sensor signed RTL</td>
+                <td>Pure-stdlib signing on serial1 (+ signed GCS serial0), fail-closed unsigned/tampered-anti-DoS/replayed rejection, armed re-key rejected via signed <code>STATUSTEXT</code>, BLE/ToF consistency &amp; close-approach camera gate, signed <code>COMMAND_LONG</code> RTL / <code>COMMAND_ACK</code>, auto-disarm</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
                 <td><strong>Open gaps</strong></td>
-                <td>PX4, other ArduPilot versions, MAVLink signing, hardware &amp; flight</td>
-                <td>Real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>
+                <td>PX4, other ArduPilot versions, hardware &amp; flight</td>
+                <td>Hardware key provisioning, real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>
                 <td><span class="chip">○ Open / not started</span></td>
               </tr>
             </tbody>

@@ -105,6 +105,8 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         84: 143,
         141: 47,
         162: 189,
+        253: 83,
+        256: 71,
     }
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
@@ -117,6 +119,8 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         84: "SET_POSITION_TARGET_LOCAL_NED",
         141: "ALTITUDE",
         162: "FENCE_STATUS",
+        253: "STATUSTEXT",
+        256: "SETUP_SIGNING",
     }
     assert bridge.MESSAGE_LENGTHS == {
         0: 9,
@@ -129,6 +133,8 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         84: 53,
         141: 32,
         162: 9,
+        253: 54,
+        256: 42,
     }
     for body, extra in (
         (b"", 50),
@@ -139,6 +145,8 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         (b"command_ack", 143),
         (b"heartbeat", 47),
         (b"fence_status", 189),
+        (b"statustext", 83),
+        (b"setup_signing", 71),
     ):
         assert bridge.mavlink_crc(body, extra) == reference_crc(body, extra)
 
@@ -3673,3 +3681,720 @@ def test_wave2_adapter_supervisor_integration_oserror_rtl_retry_and_stale_ap_sup
     assert stale_ap.clamped is True
     assert stale_ap.command == Command(0.0, 0.0, 0.0)
     assert stale_ap.reasons == ("autopilot_non_guided",)
+
+
+def test_wave3_statustext_setup_signing_and_signed_golden_vectors_match_pymavlink():
+    # Golden vectors generated directly by pymavlink==2.4.50.
+    st_base = bridge.encode_statustext(
+        seq=7, severity=4, text="Polygon fence breached", sysid=1, compid=1
+    )
+    assert st_base.hex() == "fd170000070101fd000004506f6c79676f6e2066656e6365206272656163686564f2bb"
+    st_base_dec = bridge.decode_frame(st_base)
+    assert st_base_dec.msgid == bridge.MSG_STATUSTEXT
+    assert st_base_dec.fields["severity"] == 4
+    assert st_base_dec.fields["text"].split(b"\x00", 1)[0] == b"Polygon fence breached"
+    assert st_base_dec.fields["id"] == 0 and st_base_dec.fields["chunk_seq"] == 0
+
+    st_ext = bridge.encode_statustext(
+        seq=7, severity=3, text="chunk", id=42, chunk_seq=2, sysid=1, compid=1
+    )
+    assert st_ext.hex() == (
+        "fd360000070101fd0000036368756e6b000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000002a00021afe"
+    )
+    st_ext_dec = bridge.decode_frame(st_ext)
+    assert st_ext_dec.fields["id"] == 42 and st_ext_dec.fields["chunk_seq"] == 2
+
+    key = bytes(range(1, 33))
+    ss = bridge.encode_setup_signing(
+        seq=3,
+        target_system=1,
+        target_component=1,
+        secret_key=key,
+        initial_timestamp=123456789,
+        sysid=1,
+        compid=190,
+    )
+    assert ss.hex() == (
+        "fd2a00000301be00010015cd5b070000000001010102030405060708090a0b0c0d0e0f1011121314"
+        "15161718191a1b1c1d1e1f20caf6"
+    )
+    ss_dec = bridge.decode_frame(ss)
+    assert ss_dec.msgid == bridge.MSG_SETUP_SIGNING
+    assert ss_dec.fields["initial_timestamp"] == 123456789
+    assert ss_dec.fields["secret_key"] == key
+
+    signer = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=987654321)
+    hb_signed = bridge.encode_heartbeat(
+        seq=5, custom_mode=0, type=2, autopilot=0, base_mode=0, system_status=4, sysid=1, compid=190, signing=signer
+    )
+    assert hb_signed.hex() == "fd0901000501be00000000000000020000040341fe02b168de3a00006486f9c5e6db"
+    assert signer.timestamp == 987654322
+
+    cmd_signed = bridge.encode_command_long(
+        seq=5, command=20, target_system=1, target_component=1, sysid=1, compid=190, signing=signer
+    )
+    assert cmd_signed.hex() == (
+        "fd2001000501be4c0000000000000000000000000000000000000000000000000000000000001400"
+        "0101a2ff02b268de3a00006d6802b94213"
+    )
+    assert signer.timestamp == 987654323
+
+    # Verify receiver decodes both signed frames byte-for-byte.
+    rx_signing = bridge.MavlinkSigning(key, link_id=1, initial_timestamp=987654000)
+    f_hb = bridge.decode_frame(hb_signed, signing=rx_signing)
+    f_cmd = bridge.decode_frame(cmd_signed, signing=rx_signing)
+    assert f_hb.signed is True and f_hb.signature_link_id == 2 and f_hb.signature_timestamp == 987654321
+    assert f_cmd.signed is True and f_cmd.signature_timestamp == 987654322
+
+    # Validation edge cases on encoders.
+    with pytest.raises(bridge.FrameError, match="exceeds 50"):
+        bridge.encode_statustext(seq=0, severity=4, text="x" * 51)
+    with pytest.raises(bridge.FrameError, match="str or bytes"):
+        bridge.encode_statustext(seq=0, severity=4, text=123)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="32 bytes"):
+        bridge.encode_setup_signing(seq=0, secret_key=b"\x01" * 16, initial_timestamp=1)
+    with pytest.raises(bridge.FrameError, match="exceeds expected"):
+        bridge.decode_frame(frame_with(bridge.MSG_STATUSTEXT, b"\x00" * 55, crc_extra=83))
+    with pytest.raises(bridge.FrameError, match="exceeds expected"):
+        bridge.decode_frame(frame_with(bridge.MSG_SETUP_SIGNING, b"\x00" * 43, crc_extra=71))
+
+
+def test_wave3_mavlink_signing_security_anti_dos_replay_and_unknown_msgid():
+    key_buf = bytearray(range(1, 33))
+    signing = bridge.MavlinkSigning(key_buf, link_id=1, initial_timestamp=10_000_000)
+    # Mutating caller bytearray must not affect stored secret key; repr must redact key.
+    key_buf[:] = b"\xff" * 32
+    assert "010203" not in repr(signing) and "\\x01" not in repr(signing)
+
+    # Invalid construction fails closed.
+    with pytest.raises(ValueError, match="32 bytes"):
+        bridge.MavlinkSigning(b"short")
+    with pytest.raises(ValueError, match="all zeros"):
+        bridge.MavlinkSigning(b"\x00" * 32)
+    with pytest.raises(ValueError, match="allow_unsigned"):
+        bridge.MavlinkSigning(bytes(range(1, 33)), allow_unsigned=1)  # type: ignore[arg-type]
+
+    # Default unsigned decode_frame (signing=None) still rejects signed frames as FrameError, not SignatureError.
+    sender = bridge.MavlinkSigning(bytes(range(1, 33)), link_id=2, initial_timestamp=10_000_000)
+    pkt1 = bridge.encode_heartbeat(seq=0, signing=sender)
+    pkt2 = bridge.encode_heartbeat(seq=1, signing=sender)
+    with pytest.raises(bridge.FrameError, match="incompat_flags") as exc_info:
+        bridge.decode_frame(pkt1)
+    assert not isinstance(exc_info.value, bridge.SignatureError)
+
+    # Unsigned frame rejected fail-closed when signing is active (allow_unsigned=False).
+    uns = bridge.encode_heartbeat(seq=0)
+    with pytest.raises(bridge.SignatureError, match="unsigned"):
+        bridge.decode_frame(uns, signing=signing)
+
+    # Explicit accept_unsigned_msgids allowlist allows only the listed msgid.
+    allow_hb = bridge.MavlinkSigning(
+        bytes(range(1, 33)), link_id=1, initial_timestamp=10_000_000, accept_unsigned_msgids=(0,)
+    )
+    assert bridge.decode_frame(uns, signing=allow_hb).signed is False
+    with pytest.raises(bridge.SignatureError, match="unsigned"):
+        bridge.decode_frame(
+            bridge.encode_fence_status(seq=1), signing=allow_hb
+        )
+
+    # Accept pkt1 cleanly; replaying pkt1 is rejected.
+    assert bridge.decode_frame(pkt1, signing=signing).signature_timestamp == 10_000_000
+    with pytest.raises(bridge.SignatureError, match="replayed"):
+        bridge.decode_frame(pkt1, signing=signing)
+
+    # Anti-DoS proof: forged huge-timestamp packet fails MAC BEFORE mutating stream_timestamp!
+    forged_dos = bytearray(pkt2)
+    forged_dos[-12:-6] = (0xFFFFFFFFFF00).to_bytes(6, "little")
+    forged_dos[-1] ^= 0x80
+    with pytest.raises(bridge.SignatureError, match="invalid MAVLink 2 signature"):
+        bridge.decode_frame(bytes(forged_dos), signing=signing)
+    assert signing.stream_timestamp(2, 1, 1) == 10_000_000
+    assert signing.timestamp == 10_000_000
+    # Legitimate pkt2 STILL verifies cleanly after forged DoS attempt!
+    assert bridge.decode_frame(pkt2, signing=signing).signature_timestamp == 10_000_001
+
+    # Valid MAC over a corrupted CRC must raise FrameError WITHOUT committing timestamp!
+    bad_crc_body = bytearray(bridge.encode_heartbeat(seq=2))
+    bad_crc_body[2] = bridge.MAVLINK_IFLAG_SIGNED
+    bad_crc_body[-1] ^= 0xFF
+    signed_bad_crc = sender.sign_frame(bytes(bad_crc_body))
+    with pytest.raises(bridge.FrameError, match="bad checksum"):
+        bridge.decode_frame(signed_bad_crc, signing=signing)
+    assert signing.stream_timestamp(2, 1, 1) == 10_000_001
+
+    # New stream older than 60 s window is rejected.
+    old_sender = bridge.MavlinkSigning(bytes(range(1, 33)), link_id=9, initial_timestamp=100)
+    with pytest.raises(bridge.SignatureError, match="60 s"):
+        bridge.decode_frame(bridge.encode_heartbeat(seq=0, signing=old_sender), signing=signing)
+
+    # Signed unknown message ID: valid MAC commits timestamp and raises UnknownMessageError; forged raises SignatureError.
+    unk_raw = bytearray(frame_with(250, b"\x01\x02", seq=3, flags=bridge.MAVLINK_IFLAG_SIGNED))
+    unk_signed = sender.sign_frame(bytes(unk_raw))
+    with pytest.raises(bridge.UnknownMessageError, match="250"):
+        bridge.decode_frame(unk_signed, signing=signing)
+    assert signing.stream_timestamp(2, 1, 1) == sender.timestamp - 1
+    unk_forged = bytearray(unk_signed)
+    unk_forged[-1] ^= 0x01
+    with pytest.raises(bridge.SignatureError, match="invalid MAVLink 2 signature"):
+        bridge.decode_frame(bytes(unk_forged), signing=signing)
+
+    # Timestamp overflow at 48-bit limit fails closed.
+    edge_signer = bridge.MavlinkSigning(
+        bytes(range(1, 33)), link_id=3, initial_timestamp=bridge.SIGNATURE_TIMESTAMP_MAX
+    )
+    _ = bridge.encode_heartbeat(seq=0, signing=edge_signer)
+    with pytest.raises(bridge.SignatureError, match="exhausted 48-bit"):
+        bridge.encode_heartbeat(seq=1, signing=edge_signer)
+
+
+def test_wave3_adapter_signing_statustext_seq_stats_and_altitude_transport():
+    key = bytes(range(1, 33))
+    clock = Clock(100.0)
+    raw_transport = FakeTransport()
+    alt_transport = bridge.AltitudeRefreshTransport(raw_transport, clock=clock)
+    adapter = bridge.MavlinkAdapter(
+        alt_transport,
+        clock=clock,
+        system_id=1,
+        component_id=190,
+        target_system=1,
+        target_component=1,
+        accept_system_id=1,
+        heartbeat_interval_s=None,
+    )
+    assert adapter.signing_active is False
+    assert adapter.last_status_text() is None
+    assert adapter.status_texts() == ()
+
+    # setup_signing transmits SETUP_SIGNING, aligns +60 s, and activates signing.
+    ad_signing = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=20_000_000)
+    init_ts = adapter.setup_signing(ad_signing, send_setup=True)
+    assert init_ts == 20_000_000
+    assert adapter.signing_active is True
+    assert ad_signing.timestamp == 20_000_000 + bridge.SIGNATURE_NEW_STREAM_WINDOW_10US
+    setup_frame = bridge.decode_frame(raw_transport.sent[0])
+    assert setup_frame.msgid == bridge.MSG_SETUP_SIGNING
+    assert setup_frame.fields["secret_key"] == key
+
+    # Attach derived transport signing (link_id=190) for signed synthetic ALTITUDE + diagnostics.
+    alt_transport.set_signing(ad_signing.derive_link(bridge.SYNTHETIC_ALTITUDE_COMPID))
+    ap_signer = bridge.MavlinkSigning(
+        key, link_id=1, initial_timestamp=20_000_000 + bridge.SIGNATURE_NEW_STREAM_WINDOW_10US
+    )
+    # Feed signed autopilot frames (including STATUSTEXT, non-autopilot STATUSTEXT ignored, and a seq gap).
+    raw_transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0, custom_mode=4, type=2, autopilot=3, base_mode=0x81, signing=ap_signer),
+            bridge.encode_local_position_ned(
+                seq=3, time_boot_ms=100, x=2.0, y=1.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0, signing=ap_signer
+            ),  # gap of 2 (skipped seq 1, 2)
+            bridge.encode_statustext(
+                seq=4, severity=4, text="Polygon fence breached", sysid=1, compid=1, signing=ap_signer
+            ),
+            bridge.encode_statustext(
+                seq=0, severity=4, text="ignored compid", sysid=1, compid=154, signing=ap_signer.derive_link(5)
+            ),
+            bridge.encode_heartbeat(seq=5),  # unsigned -> rejected by SignatureError
+        ]
+    )
+    assert adapter.poll(now=100.0) == 5  # 4 signed inbound + 1 signed synthetic ALTITUDE
+    assert adapter.fresh(now=100.0) is True
+    assert adapter.frames_signed_verified == 5
+    assert adapter.signature_error_count == 1
+    assert adapter.last_signature_error is not None and "unsigned" in adapter.last_signature_error
+    assert adapter.framing_error_count == 0
+    assert adapter.decode_error_count == 1
+    assert alt_transport.known_decode_failures == 0
+    assert alt_transport.signature_failures == 1
+    assert alt_transport.synthetic_altitudes == 1
+    assert adapter.seq_gap_events == 1 and adapter.seq_gap_frames == 2
+    assert adapter.last_status_text() is not None
+    assert adapter.last_status_text().text == "Polygon fence breached"
+    assert [s.text for s in adapter.status_texts()] == ["Polygon fence breached"]
+
+    # Outbound signed commands verify with zero outbound_decode_failures.
+    adapter.send(Command(0.0, 0.4, 0.0))
+    adapter.request_return_to_launch()
+    assert adapter.frames_signed_sent == 2
+    assert alt_transport.outbound_decode_failures == 0
+
+    # Restart counter & streak reset after restart: isolated old frame after restart is dropped again.
+    raw_transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=250, signing=ap_signer),  # older -> dropped (streak 1)
+            bridge.encode_heartbeat(seq=251, signing=ap_signer),  # 2nd older -> restart resync (streak resets to 0)
+            bridge.encode_heartbeat(seq=240, signing=ap_signer),  # isolated older after restart -> dropped!
+        ]
+    )
+    clock.t = 100.5
+    assert adapter.poll(now=100.5) == 2  # seq 251 + synthetic altitude
+    assert adapter.frames_seq_restarts == 1
+    assert adapter.frames_dropped_stale == 2
+
+    # setup_signing does NOT activate signing if local transmit fails with OSError.
+    class FailOnceTransport(FakeTransport):
+        def send(self, datagram: bytes) -> None:
+            raise OSError("network down")
+
+    fail_ad = bridge.MavlinkAdapter(FailOnceTransport(), clock=Clock(), heartbeat_interval_s=None)
+    s_test = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=500)
+    fail_ad.setup_signing(s_test, send_setup=True)
+    assert fail_ad.signing_active is False
+    assert fail_ad.transport_error_count == 1
+    assert s_test.timestamp == 500
+
+
+def test_wave3_review_replay_laundering_nonfinite_z_validation_and_gcs_pause() -> None:
+    key = bytes(range(1, 33))
+
+    # 1. Replay-to-synthetic-ALTITUDE laundering regression (both derived and shared signing).
+    for share_signing in (False, True):
+        clock = Clock(100.0)
+        raw = FakeTransport()
+        alt_t = bridge.AltitudeRefreshTransport(raw, clock=clock)
+        ad_sig = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=20_000_000)
+        alt_t.set_signing(ad_sig if share_signing else ad_sig.derive_link(bridge.SYNTHETIC_ALTITUDE_COMPID))
+        adapter = bridge.MavlinkAdapter(
+            alt_t, clock=clock, system_id=1, component_id=190, heartbeat_interval_s=None, signing=ad_sig
+        )
+        ap_sig = bridge.MavlinkSigning(key, link_id=1, initial_timestamp=20_000_000)
+
+        hb = bridge.encode_heartbeat(seq=0, signing=ap_sig)
+        pos_old_99 = bridge.encode_local_position_ned(
+            seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-99.0, vx=1.0, vy=0.0, vz=0.0, signing=ap_sig
+        )
+        pos_now_5 = bridge.encode_local_position_ned(
+            seq=2, time_boot_ms=200, x=0.0, y=0.0, z=-5.0, vx=0.5, vy=0.0, vz=0.0, signing=ap_sig
+        )
+        raw.inbox.extend([hb, pos_old_99, pos_now_5])
+        adapter.poll(now=100.0)
+        assert adapter.altitude_m() == pytest.approx(5.0)
+        assert alt_t.signature_failures == 0
+
+        # Replay earlier validly-signed 99 m position frame after synthetic-altitude interval elapses.
+        clock.t = 100.2
+        raw.inbox.append(pos_old_99)
+        adapter.poll(now=100.2)
+        assert adapter.altitude_m() == pytest.approx(5.0)
+        assert alt_t.last_synthetic_altitude_m == pytest.approx(5.0)
+        assert alt_t.last_velocity_ne == (0.5, 0.0)
+        assert alt_t.signature_failures == 1
+        assert adapter.signature_error_count == 1
+
+    # 2. Non-finite z (-inf, NaN) in LOCAL_POSITION_NED must not crash or zero synthetic altitude.
+    clock_nf = Clock(100.0)
+    raw_nf = FakeTransport()
+    alt_nf = bridge.AltitudeRefreshTransport(raw_nf, clock=clock_nf)
+    raw_nf.inbox.append(
+        bridge.encode_local_position_ned(seq=0, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=1.0, vy=2.0, vz=0.0)
+    )
+    alt_nf.poll()
+    assert alt_nf.last_synthetic_altitude_m == pytest.approx(5.0)
+    assert alt_nf.last_velocity_ne == (1.0, 2.0)
+
+    for bad_seq, bad_z in ((1, float("-inf")), (2, float("nan"))):
+        clock_nf.t += 0.2
+        payload = struct.pack("<I6f", 200 + bad_seq, 0.0, 0.0, bad_z, float("nan"), 0.0, 0.0)
+        hdr = bytes((0xFD, len(payload), 0, 0, bad_seq, 1, 1)) + (32).to_bytes(3, "little")
+        crc = bridge.mavlink_crc(hdr[1:] + payload, bridge.CRC_EXTRA[32])
+        raw_nf.inbox.append(hdr + payload + bytes((crc & 0xFF, crc >> 8)))
+        alt_nf.poll()
+        assert alt_nf.last_synthetic_altitude_m == pytest.approx(5.0)
+        assert alt_nf.last_velocity_ne == (1.0, 2.0)
+
+    # 3. AltitudeRefreshTransport.send() must not overcount outbound_msg_counts on transport error.
+    class FailSendTransport(FakeTransport):
+        def send(self, datagram: bytes) -> None:
+            raise OSError("send failed")
+
+    alt_fail = bridge.AltitudeRefreshTransport(FailSendTransport(), clock=Clock())
+    with pytest.raises(OSError, match="send failed"):
+        alt_fail.send(bridge.encode_heartbeat(seq=0))
+    assert alt_fail.outbound_msg_counts.get(bridge.MSG_HEARTBEAT, 0) == 0
+    assert len(alt_fail.sent_log) == 0
+
+    # 4. setup_signing(send_setup=False, initial_timestamp=...) syncs timestamp; no-peer error preserves seq.
+    s_nosend = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1000)
+    ad_nosend = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), heartbeat_interval_s=None)
+    assert ad_nosend.setup_signing(s_nosend, send_setup=False, initial_timestamp=50_000_000) == 50_000_000
+    assert s_nosend.timestamp == 50_000_000
+    with pytest.raises(bridge.MavlinkError, match="send_setup"):
+        ad_nosend.setup_signing(s_nosend, send_setup=1)  # type: ignore[arg-type]
+
+    class NoPeerTransport(FakeTransport):
+        def send(self, datagram: bytes) -> None:
+            raise bridge.MavlinkError("no peer yet")
+
+    ad_nopeer = bridge.MavlinkAdapter(NoPeerTransport(), clock=Clock(), heartbeat_interval_s=None)
+    s_nopeer = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1000)
+    with pytest.raises(bridge.MavlinkError, match="no peer yet"):
+        ad_nopeer.setup_signing(s_nopeer, send_setup=True)
+    assert ad_nopeer._seq == 0
+    assert ad_nopeer.signing_active is False
+
+    # 5. verify_frame short-frame guard, commit_frame bounds validation, and 48-bit exhaustion SignatureError.
+    s_val = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1000)
+    with pytest.raises(bridge.FrameError, match="too short"):
+        s_val.verify_frame(b"\xfd\x01", sysid=1, compid=1, msgid=0)
+    with pytest.raises(bridge.FrameError, match="link_id"):
+        s_val.commit_frame(-1, 1, 1, 2000)
+    with pytest.raises(bridge.FrameError, match="timestamp"):
+        s_val.commit_frame(1, 1, 1, bridge.SIGNATURE_TIMESTAMP_MAX + 1)
+    assert s_val.timestamp == 1000
+
+    s_max = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=bridge.SIGNATURE_TIMESTAMP_MAX)
+    _ = bridge.encode_heartbeat(seq=0, signing=s_max)
+    with pytest.raises(bridge.SignatureError, match="exhausted 48-bit"):
+        s_max.derive_link(190)
+    with pytest.raises(bridge.SignatureError, match="exhausted 48-bit"):
+        s_max.setup_signing_payload(seq=1)
+    ad_max = bridge.MavlinkAdapter(FakeTransport(), clock=Clock(), heartbeat_interval_s=None)
+    with pytest.raises(bridge.SignatureError, match="exhausted 48-bit"):
+        ad_max.setup_signing(s_max, send_setup=False)
+
+    # 6. GcsHeartbeat.pause() waits for an in-flight heartbeat_send() before returning.
+    harness = load_harness()
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_hb(*_args) -> None:
+        entered.set()
+        release.wait(timeout=2.0)
+        finished.set()
+
+    fake_master = types.SimpleNamespace(mav=types.SimpleNamespace(heartbeat_send=slow_hb))
+    gcs_hb = harness.GcsHeartbeat(fake_master)
+    gcs_hb.start()
+    assert entered.wait(timeout=2.0)
+    pause_done = threading.Event()
+
+    def do_pause() -> None:
+        gcs_hb.pause()
+        pause_done.set()
+
+    pauser = threading.Thread(target=do_pause)
+    pauser.start()
+    time.sleep(0.05)
+    assert not pause_done.is_set()
+    release.set()
+    pauser.join(timeout=2.0)
+    assert pause_done.is_set() and finished.is_set()
+    gcs_hb.stop()
+    assert gcs_hb.error is None
+
+
+def test_wave3_harness_exclusion_and_signed_rtl_params_and_multipolygon_upload() -> None:
+    harness = load_harness()
+    for scenario in ("exclusion", "signed_rtl"):
+        args = harness.parse_args(["--scenario", scenario, "--report", f"/tmp/{scenario}.json"])
+        assert args.scenario == scenario
+        report = harness.new_report(args)
+        assert report.scenario == scenario
+
+    excl_lines = harness.param_lines("exclusion")
+    assert len([line.split()[0] for line in excl_lines]) == len(set(line.split()[0] for line in excl_lines))
+    assert "FENCE_TYPE 4" in excl_lines and "ARMING_CHECK 1" in excl_lines and "SR1_EXT_STAT 2" in excl_lines
+    assert harness.exclusion_param_mismatches(dict(harness.exclusion_expected())) == []
+    bad_ex = dict(harness.exclusion_expected())
+    bad_ex["FENCE_TYPE"] = 2.0
+    assert any(m.startswith("FENCE_TYPE=") for m in harness.exclusion_param_mismatches(bad_ex))
+
+    sr_lines = harness.param_lines("signed_rtl")
+    assert len([line.split()[0] for line in sr_lines]) == len(set(line.split()[0] for line in sr_lines))
+    for removed in ("ARMING_CHECK 0", "FENCE_ENABLE 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0"):
+        assert removed not in sr_lines
+    for req in ("ARMING_CHECK 1", "FENCE_ENABLE 1", "FENCE_TYPE 3", "FS_THR_ENABLE 1", "FS_GCS_ENABLE 1", "SR1_EXT_STAT 2"):
+        assert req in sr_lines
+    assert harness.signed_rtl_param_mismatches(dict(harness.signed_rtl_expected())) == []
+    bad_sr = dict(harness.signed_rtl_expected())
+    bad_sr["SR1_EXT_STAT"] = 0.0
+    assert any(m.startswith("SR1_EXT_STAT=") for m in harness.signed_rtl_param_mismatches(bad_sr))
+    assert harness.is_signing_armed_error_text("ERROR: Won't setup signing when armed")
+    assert not harness.is_signing_armed_error_text("Fence Indexed OK")
+
+    # upload_fence_polygons handles 8 items (4 inclusion 5001 + 4 exclusion 5002).
+    class FakeUploadMaster(FakeMaster):
+        def __init__(self, msgs):
+            super().__init__()
+            self.inbox = list(msgs)
+            self.counts_sent = []
+            self.items_sent = []
+            self.mav = types.SimpleNamespace(
+                mission_count_send=lambda *a: self.counts_sent.append(a),
+                mission_item_int_send=lambda *a: self.items_sent.append(a),
+            )
+
+    def req_msg(kind, seq, mtype=1):
+        return types.SimpleNamespace(
+            get_type=lambda: kind,
+            get_srcSystem=lambda: 1,
+            get_srcComponent=lambda: 1,
+            seq=seq,
+            mission_type=mtype,
+        )
+
+    incl = [harness.en_to_latlon(harness.HOME_LAT, harness.HOME_LON, e, n) for e, n in harness.EXCLUSION_INCLUSION_VERTICES_EN]
+    excl = [harness.en_to_latlon(harness.HOME_LAT, harness.HOME_LON, e, n) for e, n in harness.EXCLUSION_ZONE_VERTICES_EN]
+    msgs = [req_msg("MISSION_REQUEST" if i % 2 == 0 else "MISSION_REQUEST_INT", i) for i in range(8)]
+    msgs.append(
+        types.SimpleNamespace(
+            get_type=lambda: "MISSION_ACK", get_srcSystem=lambda: 1, get_srcComponent=lambda: 1, type=0, mission_type=1
+        )
+    )
+    m = FakeUploadMaster(msgs)
+    ok, seqs, ack_t, _ = harness.upload_fence_polygons(
+        m,
+        [
+            (harness.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, incl),
+            (harness.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION, excl),
+        ],
+        timeout=2.0,
+    )
+    assert ok is True and seqs == list(range(8)) and ack_t == 0
+    assert [item[4] for item in m.items_sent[:4]] == [5001] * 4
+    assert [item[4] for item in m.items_sent[4:]] == [5002] * 4
+    with pytest.raises(ValueError, match="at least one"):
+        harness.upload_fence_polygons(m, [])
+    with pytest.raises(ValueError, match="unsupported fence polygon"):
+        harness.upload_fence_polygons(m, [(9999, incl)])
+
+
+def passing_exclusion_observation(harness):
+    return harness.ExclusionFenceObservation(
+        upload_accepted=True,
+        upload_item_count=8,
+        upload_ack_type=0,
+        valid_arm_result=0,
+        valid_armed=True,
+        software_exclusion_clamp_ok=True,
+        adapter_initial_clear_seen=True,
+        adapter_sys_status_seen=True,
+        adapter_breach_status_seen=True,
+        adapter_breach_type=harness.FENCE_BREACH_BOUNDARY,
+        adapter_breach_count=1,
+        adapter_breach_mitigation=1,
+        pose_entered_exclusion_seen=True,
+        all_poses_inside_inclusion=True,
+        max_abs_coord_m=14.2,
+        statustexts=["Fence Indexed OK", "Polygon fence breached", "Fence breach cleared"],
+        adapter_statustexts=["Polygon fence breached", "Fence breach cleared"],
+        mode_rtl=True,
+        mode_rtl_last=True,
+        mode_rtl_exited=False,
+        adapter_mode_rtl=True,
+        armed=True,
+        supervisor_clamped=False,
+        supervisor_kill=False,
+        supervisor_forward_at_breach=1.0,
+        forward_frame_at_breach=True,
+        return_decrease_m=3.1,
+        adapter_breach_cleared=True,
+        final_outside_exclusion=True,
+        final_inside_inclusion=True,
+        adapter_framing_errors_startup=3,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=100,
+        adapter_decode_counter_consistent=True,
+        adapter_fresh=True,
+        adapter_kill_reason=None,
+    )
+
+
+def test_wave3_harness_exclusion_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "exclusion"
+    report.report_path = tmp_path / "exclusion-report.json"
+    assert harness.evaluate_exclusion_fence_observation(report, passing_exclusion_observation(harness)) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "exclusion"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("upload_accepted", False, "exclusion_upload_accepted"),
+        ("upload_item_count", 4, "exclusion_upload_items_8"),
+        ("valid_arm_result", 4, "exclusion_checked_arm_accepted"),
+        ("software_exclusion_clamp_ok", False, "exclusion_software_clamp_probe"),
+        ("adapter_initial_clear_seen", False, "exclusion_adapter_fence_status_initial_clear"),
+        ("adapter_sys_status_seen", False, "exclusion_adapter_sys_status_received"),
+        ("adapter_breach_status_seen", False, "exclusion_adapter_breach_status"),
+        ("adapter_breach_type", 2, "exclusion_adapter_breach_type_boundary"),
+        ("adapter_breach_mitigation", 0, "exclusion_adapter_breach_mitigation_rtl"),
+        ("adapter_breach_count", 0, "exclusion_adapter_breach_count"),
+        ("pose_entered_exclusion_seen", False, "exclusion_pose_entered_exclusion_zone"),
+        ("all_poses_inside_inclusion", False, "exclusion_all_poses_inside_inclusion"),
+        ("max_abs_coord_m", 38.0, "exclusion_all_poses_inside_inclusion"),
+        ("statustexts", ["Circle fence breached", "Fence breach cleared"], "exclusion_statustext_breach"),
+        ("adapter_statustexts", ["Fence breach cleared"], "exclusion_adapter_statustext_breach"),
+        ("mode_rtl", False, "exclusion_mode_rtl"),
+        ("mode_rtl_exited", True, "exclusion_mode_stays_rtl"),
+        ("adapter_mode_rtl", False, "exclusion_adapter_mode_rtl"),
+        ("armed", False, "exclusion_still_armed"),
+        ("supervisor_clamped", True, "exclusion_supervisor_no_clamp"),
+        ("supervisor_kill", True, "exclusion_supervisor_no_kill"),
+        ("supervisor_forward_at_breach", 0.0, "exclusion_supervisor_forward_at_breach"),
+        ("forward_frame_at_breach", False, "exclusion_forward_frame_at_breach"),
+        ("return_decrease_m", 1.5, "exclusion_return_motion_2m"),
+        ("adapter_breach_cleared", False, "exclusion_adapter_breach_cleared"),
+        ("statustexts", ["Polygon fence breached"], "exclusion_statustext_cleared"),
+        ("adapter_statustexts", ["Polygon fence breached"], "exclusion_adapter_statustext_cleared"),
+        ("final_outside_exclusion", False, "exclusion_final_outside_exclusion_inside_inclusion"),
+        ("final_inside_inclusion", False, "exclusion_final_outside_exclusion_inside_inclusion"),
+        ("adapter_framing_errors_delta", 1, "exclusion_adapter_framing_errors_zero"),
+        ("adapter_decode_counter_consistent", False, "exclusion_adapter_unknown_msgid_split"),
+        ("adapter_fresh", False, "exclusion_adapter_fresh"),
+        ("adapter_kill_reason", "stale", "exclusion_adapter_not_killed"),
+    ],
+)
+def test_wave3_harness_exclusion_evaluation_fails_closed(field: str, value: object, check: str) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_exclusion_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_exclusion_fence_observation(report, obs)
+    assert report.checks[check] is False
+
+
+def passing_signed_rtl_observation(harness):
+    return harness.SignedRtlObservation(
+        setup_signing_sent=True,
+        signing_active=True,
+        signed_frames_verified=150,
+        signed_frames_sent=40,
+        unsigned_rejected=True,
+        unsigned_pose_unchanged=True,
+        tampered_rejected=True,
+        post_tamper_stream_healthy=True,
+        replayed_rejected=True,
+        autopilot_rejected_unsigned_cmd=True,
+        valid_arm_result=0,
+        valid_armed=True,
+        armed_setup_signing_rejected_statustext=True,
+        adapter_sys_status_seen=True,
+        multisensor_tracking_seen=True,
+        consistent_ble_checked=True,
+        follow_motion_m=3.1,
+        close_approach_camera_gate_blocked=True,
+        range_inconsistency_degraded=True,
+        follow_no_clamp_or_kill=True,
+        escalation_order=["tracking", "degraded", "dead_reckoning", "hold", "return_home_requested"],
+        command_long_rtl_count=1,
+        command_long_rtl_signed=True,
+        supervisor_rtl_latched=True,
+        command_ack_command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        command_ack_result=bridge.MAV_RESULT_ACCEPTED,
+        command_ack_target_system=1,
+        command_ack_target_component=190,
+        command_ack_s=0.25,
+        non_guided_suppressed=True,
+        post_rtl_nonzero_setpoints=0,
+        rtl_mode_gcs=True,
+        rtl_mode_stays_rtl=True,
+        rtl_mode_exited=False,
+        rtl_mode_adapter=True,
+        rtl_response_s=0.3,
+        no_fence_breach=True,
+        altitude_before_rtl_m=4.95,
+        min_altitude_m=0.0,
+        final_altitude_m=0.0,
+        final_home_distance_m=0.08,
+        sim_hit_ground_seen=True,
+        disarm_statustext=True,
+        adapter_disarm_statustext=True,
+        gcs_disarmed=True,
+        gcs_rearmed_after_disarm=False,
+        adapter_disarmed=True,
+        disarm_time_s=19.8,
+        supervisor_kill=False,
+        supervisor_tick_count=50,
+        adapter_kill_reason=None,
+        adapter_fresh=True,
+        signature_errors_transition=1,
+        signature_errors_delta=3,
+        adapter_framing_errors_startup=3,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=200,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave3_harness_signed_rtl_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "signed_rtl"
+    report.report_path = tmp_path / "signed-rtl-report.json"
+    assert harness.evaluate_signed_rtl_observation(report, passing_signed_rtl_observation(harness)) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "signed_rtl"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("setup_signing_sent", False, "signed_rtl_setup_signing_sent"),
+        ("signing_active", False, "signed_rtl_setup_signing_sent"),
+        ("signed_frames_verified", 10, "signed_rtl_inbound_signed_verified"),
+        ("signed_frames_sent", 5, "signed_rtl_outbound_signed_sent"),
+        ("unsigned_rejected", False, "signed_rtl_unsigned_frame_rejected"),
+        ("unsigned_pose_unchanged", False, "signed_rtl_unsigned_frame_rejected"),
+        ("tampered_rejected", False, "signed_rtl_tampered_frame_rejected_no_dos"),
+        ("post_tamper_stream_healthy", False, "signed_rtl_tampered_frame_rejected_no_dos"),
+        ("replayed_rejected", False, "signed_rtl_replayed_frame_rejected"),
+        ("autopilot_rejected_unsigned_cmd", False, "signed_rtl_autopilot_rejected_unsigned_cmd"),
+        ("valid_arm_result", 4, "signed_rtl_checked_arm_accepted"),
+        ("armed_setup_signing_rejected_statustext", False, "signed_rtl_armed_setup_signing_rejected_statustext"),
+        ("adapter_sys_status_seen", False, "signed_rtl_adapter_sys_status_received"),
+        ("multisensor_tracking_seen", False, "signed_rtl_multisensor_tracking_seen"),
+        ("consistent_ble_checked", False, "signed_rtl_multisensor_tracking_seen"),
+        ("follow_motion_m", 1.2, "signed_rtl_follow_motion_2m"),
+        ("close_approach_camera_gate_blocked", False, "signed_rtl_close_approach_camera_gate_blocked"),
+        ("range_inconsistency_degraded", False, "signed_rtl_range_inconsistency_degraded"),
+        ("follow_no_clamp_or_kill", False, "signed_rtl_follow_no_clamp_or_kill"),
+        ("escalation_order", ["tracking", "hold", "return_home_requested"], "signed_rtl_escalation_order_valid"),
+        ("command_long_rtl_count", 2, "signed_rtl_command_long_signed_once"),
+        ("command_long_rtl_signed", False, "signed_rtl_command_long_signed_once"),
+        ("supervisor_rtl_latched", False, "signed_rtl_supervisor_rtl_latched"),
+        ("command_ack_result", 4, "signed_rtl_command_ack_accepted"),
+        ("command_ack_s", 4.0, "signed_rtl_command_ack_time"),
+        ("non_guided_suppressed", False, "signed_rtl_non_guided_suppressed"),
+        ("post_rtl_nonzero_setpoints", 1, "signed_rtl_post_rtl_setpoints_zero"),
+        ("rtl_mode_gcs", False, "signed_rtl_rtl_mode_gcs"),
+        ("rtl_mode_exited", True, "signed_rtl_rtl_mode_stays_rtl"),
+        ("rtl_mode_adapter", False, "signed_rtl_rtl_mode_adapter"),
+        ("rtl_response_s", 7.0, "signed_rtl_rtl_response_time"),
+        ("no_fence_breach", False, "signed_rtl_no_fence_breach"),
+        ("altitude_before_rtl_m", 3.5, "signed_rtl_altitude_before_rtl_4m"),
+        ("final_altitude_m", 0.5, "signed_rtl_descended_to_touchdown"),
+        ("final_home_distance_m", 2.5, "signed_rtl_returned_home"),
+        ("sim_hit_ground_seen", False, "signed_rtl_sim_hit_ground"),
+        ("disarm_statustext", False, "signed_rtl_disarm_statustext"),
+        ("adapter_disarm_statustext", False, "signed_rtl_adapter_disarm_statustext"),
+        ("gcs_disarmed", False, "signed_rtl_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "signed_rtl_adapter_auto_disarmed"),
+        ("disarm_time_s", 46.0, "signed_rtl_auto_disarm_time"),
+        ("supervisor_kill", True, "signed_rtl_supervisor_no_kill"),
+        ("supervisor_tick_count", 2, "signed_rtl_supervisor_ticking_during_rtl"),
+        ("adapter_kill_reason", "stale", "signed_rtl_adapter_not_killed"),
+        ("adapter_fresh", False, "signed_rtl_adapter_fresh"),
+        ("signature_errors_delta", 2, "signed_rtl_signature_errors_exact"),
+        ("signature_errors_delta", 4, "signed_rtl_signature_errors_exact"),
+        ("signature_errors_transition", 41, "signed_rtl_signature_errors_exact"),
+        ("adapter_framing_errors_delta", 1, "signed_rtl_adapter_framing_errors_zero"),
+        ("adapter_decode_counter_consistent", False, "signed_rtl_adapter_unknown_msgid_split"),
+    ],
+)
+def test_wave3_harness_signed_rtl_evaluation_fails_closed(field: str, value: object, check: str) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_signed_rtl_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_signed_rtl_observation(report, obs)
+    assert report.checks[check] is False
