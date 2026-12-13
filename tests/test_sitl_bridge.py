@@ -94,17 +94,52 @@ def test_module_is_marked_synthetic_pre_sitl_and_not_flight_ready():
 
 
 def test_reference_crc_extra_table_and_independent_crc_agree():
-    assert bridge.CRC_EXTRA == {0: 50, 30: 39, 32: 185, 65: 118, 84: 143, 141: 47}
+    assert bridge.CRC_EXTRA == {
+        0: 50,
+        1: 124,
+        30: 39,
+        32: 185,
+        65: 118,
+        76: 152,
+        77: 143,
+        84: 143,
+        141: 47,
+        162: 189,
+    }
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
+        1: "SYS_STATUS",
         30: "ATTITUDE",
         32: "LOCAL_POSITION_NED",
         65: "RC_CHANNELS",
+        76: "COMMAND_LONG",
+        77: "COMMAND_ACK",
         84: "SET_POSITION_TARGET_LOCAL_NED",
         141: "ALTITUDE",
+        162: "FENCE_STATUS",
     }
-    assert bridge.MESSAGE_LENGTHS == {0: 9, 30: 28, 32: 28, 65: 42, 84: 53, 141: 32}
-    for body, extra in ((b"", 50), (b"attitude", 39), (bytes(range(64)), 185), (b"heartbeat", 47)):
+    assert bridge.MESSAGE_LENGTHS == {
+        0: 9,
+        1: 43,
+        30: 28,
+        32: 28,
+        65: 42,
+        76: 33,
+        77: 10,
+        84: 53,
+        141: 32,
+        162: 9,
+    }
+    for body, extra in (
+        (b"", 50),
+        (b"sys_status", 124),
+        (b"attitude", 39),
+        (bytes(range(64)), 185),
+        (b"command_long", 152),
+        (b"command_ack", 143),
+        (b"heartbeat", 47),
+        (b"fence_status", 189),
+    ):
         assert bridge.mavlink_crc(body, extra) == reference_crc(body, extra)
 
 
@@ -2764,3 +2799,877 @@ def test_harness_combined_evaluation_fails_closed_for_each_missing_reaction(
     report = harness.Report()
     harness.evaluate_combined_observation(report, obs)
     assert report.checks[check] is False
+
+
+# ---- Wave 2 (D32): COMMAND_LONG, COMMAND_ACK, FENCE_STATUS, SYS_STATUS & counter split ----
+
+
+def test_wave2_pymavlink_golden_frames_truncated_full_extension_and_oversized():
+    # Golden vectors verified byte-for-byte against pymavlink==2.4.50.
+    cl_rtl = bridge.encode_command_long(
+        seq=7,
+        command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        target_system=1,
+        target_component=1,
+        confirmation=0,
+        sysid=1,
+        compid=190,
+    )
+    assert cl_rtl.hex() == (
+        "fd2000000701be4c00000000000000000000000000000000000000000000000000000000000014000101a9f4"
+    )
+    cl_decoded = bridge.decode_frame(cl_rtl)
+    assert cl_decoded.msgid == bridge.MSG_COMMAND_LONG
+    assert cl_decoded.fields["command"] == 20
+    assert cl_decoded.fields["target_system"] == 1
+    assert cl_decoded.fields["target_component"] == 1
+    assert cl_decoded.fields["confirmation"] == 0
+
+    cl_full = bridge.encode_command_long(
+        seq=8,
+        command=400,
+        target_system=1,
+        target_component=1,
+        confirmation=1,
+        param1=1.0,
+        param2=21196.0,
+        param7=5.5,
+        sysid=1,
+        compid=190,
+    )
+    assert cl_full.hex() == (
+        "fd2100000801be4c00000000803f0098a546000000000000000000000000000000000000b04090010101019b27"
+    )
+
+    ack_full = bridge.encode_command_ack(
+        seq=9,
+        command=20,
+        result=0,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        sysid=1,
+        compid=1,
+    )
+    assert ack_full.hex() == "fd0a00000901014d0000140000000000000001be5bbf"
+    ack_decoded = bridge.decode_frame(ack_full)
+    assert ack_decoded.msgid == bridge.MSG_COMMAND_ACK
+    assert ack_decoded.fields["command"] == 20
+    assert ack_decoded.fields["result"] == 0
+    assert ack_decoded.fields["target_system"] == 1
+    assert ack_decoded.fields["target_component"] == 190
+
+    ack_trunc = bridge.encode_command_ack(seq=10, command=20, result=0, sysid=1, compid=1)
+    assert ack_trunc.hex() == "fd0100000a01014d000014cf2b"
+    assert bridge.decode_frame(ack_trunc).fields["target_component"] == 0
+
+    fs_full = bridge.encode_fence_status(
+        seq=11,
+        breach_status=1,
+        breach_count=2,
+        breach_type=3,
+        breach_time=123456,
+        breach_mitigation=1,
+        sysid=1,
+        compid=1,
+    )
+    assert fs_full.hex() == "fd0900000b0101a2000040e2010002000103017939"
+    fs_decoded = bridge.decode_frame(fs_full)
+    assert fs_decoded.msgid == bridge.MSG_FENCE_STATUS
+    assert fs_decoded.fields == {
+        "breach_time": 123456,
+        "breach_count": 2,
+        "breach_status": 1,
+        "breach_type": 3,
+        "breach_mitigation": 1,
+    }
+
+    fs_zero = bridge.encode_fence_status(seq=12, sysid=1, compid=1)
+    assert fs_zero.hex() == "fd0100000c0101a20000000497"
+    assert all(v == 0 for v in bridge.decode_frame(fs_zero).fields.values())
+
+    ss_31 = bridge.encode_sys_status(
+        seq=13,
+        onboard_control_sensors_present=0x1234,
+        onboard_control_sensors_enabled=0x1200,
+        onboard_control_sensors_health=0x1200,
+        load=250,
+        voltage_battery=12600,
+        current_battery=1500,
+        battery_remaining=97,
+        sysid=1,
+        compid=1,
+    )
+    assert ss_31.hex() == (
+        "fd1f00000d0101010000341200000012000000120000fa003831dc05000000000000000000000000614ef8"
+    )
+    assert ss_31[1] == 31
+    ss_31_dec = bridge.decode_frame(ss_31)
+    assert ss_31_dec.fields["voltage_battery"] == 12600
+    assert ss_31_dec.fields["battery_remaining"] == 97
+    assert ss_31_dec.fields["onboard_control_sensors_health_extended"] == 0
+
+    ss_43 = bridge.encode_sys_status(
+        seq=14,
+        onboard_control_sensors_present=0x1234,
+        onboard_control_sensors_enabled=0x1200,
+        onboard_control_sensors_health=0x1200,
+        load=250,
+        voltage_battery=12600,
+        current_battery=-1,
+        battery_remaining=-1,
+        onboard_control_sensors_present_extended=1,
+        onboard_control_sensors_enabled_extended=2,
+        onboard_control_sensors_health_extended=3,
+        sysid=1,
+        compid=1,
+    )
+    assert ss_43.hex() == (
+        "fd2800000e0101010000341200000012000000120000fa003831ffff000000000000000000000000ff01000000020000000318a3"
+    )
+    ss_43_dec = bridge.decode_frame(ss_43)
+    assert ss_43_dec.fields["onboard_control_sensors_present_extended"] == 1
+    assert ss_43_dec.fields["onboard_control_sensors_enabled_extended"] == 2
+    assert ss_43_dec.fields["onboard_control_sensors_health_extended"] == 3
+
+    # Oversized payloads reject with FrameError.
+    for msgid, max_len, crc_extra in (
+        (bridge.MSG_SYS_STATUS, 43, 124),
+        (bridge.MSG_COMMAND_LONG, 33, 152),
+        (bridge.MSG_COMMAND_ACK, 10, 143),
+        (bridge.MSG_FENCE_STATUS, 9, 189),
+    ):
+        oversized = frame_with(msgid, b"\x00" * (max_len + 1), crc_extra=crc_extra)
+        with pytest.raises(bridge.FrameError, match="exceeds expected"):
+            bridge.decode_frame(oversized)
+
+
+def test_unknown_message_error_splits_unknown_msgid_from_framing_errors():
+    unknown = frame_with(250, b"\x00", seq=0)
+    with pytest.raises(bridge.UnknownMessageError, match="unknown message id 250"):
+        bridge.decode_frame(unknown)
+    assert issubclass(bridge.UnknownMessageError, bridge.MavlinkError)
+    assert not issubclass(bridge.UnknownMessageError, bridge.FrameError)
+    with pytest.raises(bridge.UnknownMessageError, match="unknown message id 999"):
+        bridge.encode_message(999, (), seq=0)
+
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(), heartbeat_interval_s=None)
+    transport.inbox.extend(
+        [
+            unknown,
+            frame_with(251, b"\x01\x02", seq=1),
+            b"\x30\x20",  # 2-byte short startup fragment -> FrameError
+            b"\xfe" + bridge.encode_heartbeat(seq=0)[1:],  # bad magic -> FrameError
+            bridge.encode_heartbeat(seq=2),
+        ]
+    )
+    assert adapter.poll(now=100.0) == 1
+    assert adapter.unknown_msgid_count == 2
+    assert adapter.framing_error_count == 2
+    assert adapter.decode_error_count == 4
+    assert adapter.decode_error_count == adapter.unknown_msgid_count + adapter.framing_error_count
+    assert adapter.frames_decoded == 1
+
+
+def test_adapter_request_rtl_and_readonly_command_ack_fence_and_sys_status():
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=clock,
+        system_id=1,
+        component_id=190,
+        target_system=1,
+        target_component=1,
+        accept_system_id=1,
+        heartbeat_interval_s=None,
+    )
+    assert adapter.last_command_ack() is None
+    assert adapter.fence_status() is None
+    assert adapter.fence_status_fresh(now=100.0) is False
+    assert adapter.sys_status() is None
+    assert adapter.sys_status_fresh(now=100.0) is False
+
+    # Opt-in request_return_to_launch encodes COMMAND_LONG RTL.
+    adapter.request_return_to_launch()
+    adapter.request_return_to_launch(confirmation=2)
+    f0 = bridge.decode_frame(transport.sent[0])
+    f1 = bridge.decode_frame(transport.sent[1])
+    assert f0.msgid == bridge.MSG_COMMAND_LONG
+    assert f0.sysid == 1 and f0.compid == 190 and f0.seq == 0
+    assert f0.fields["command"] == bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH
+    assert f0.fields["target_system"] == 1 and f0.fields["target_component"] == 1
+    assert f0.fields["confirmation"] == 0
+    assert f1.seq == 1 and f1.fields["confirmation"] == 2
+    with pytest.raises(bridge.FrameError, match="confirmation"):
+        adapter.request_return_to_launch(confirmation=256)
+
+    # Non-autopilot component (1, 154) and GCS-targeted ACK (255, 190) are ignored.
+    transport.inbox.extend(
+        [
+            bridge.encode_command_ack(
+                seq=0, command=20, result=4, target_system=1, target_component=190, sysid=1, compid=154
+            ),
+            bridge.encode_command_ack(
+                seq=0, command=400, result=0, target_system=255, target_component=190, sysid=1, compid=1
+            ),
+            bridge.encode_fence_status(
+                seq=1, breach_status=1, breach_count=9, breach_type=3, sysid=1, compid=154
+            ),
+            bridge.encode_sys_status(
+                seq=2, voltage_battery=9999, battery_remaining=10, sysid=1, compid=154
+            ),
+        ]
+    )
+    assert adapter.poll(now=100.0) == 4
+    assert adapter.last_command_ack() is None
+    assert adapter.fence_status() is None
+    assert adapter.sys_status() is None
+
+    # Accepted autopilot frames populate frozen read-only snapshots without changing kill/fresh.
+    transport.inbox.extend(
+        [
+            bridge.encode_command_ack(
+                seq=1,
+                command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+                result=bridge.MAV_RESULT_ACCEPTED,
+                target_system=1,
+                target_component=190,
+                sysid=1,
+                compid=1,
+            ),
+            bridge.encode_fence_status(
+                seq=2,
+                breach_status=1,
+                breach_count=1,
+                breach_type=3,
+                breach_time=5000,
+                breach_mitigation=1,
+                sysid=1,
+                compid=1,
+            ),
+            bridge.encode_sys_status(
+                seq=3,
+                onboard_control_sensors_present=7,
+                onboard_control_sensors_enabled=7,
+                onboard_control_sensors_health=7,
+                load=210,
+                voltage_battery=12600,
+                current_battery=1800,
+                battery_remaining=96,
+                sysid=1,
+                compid=1,
+            ),
+        ]
+    )
+    assert adapter.poll(now=100.5) == 3
+    ack = adapter.last_command_ack()
+    assert ack == bridge.CommandAck(
+        command=20,
+        result=0,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=100.5,
+    )
+    assert adapter.last_command_ack(command=20) == ack
+    assert adapter.last_command_ack(command=400) is None
+    with pytest.raises(bridge.FrameError, match="command"):
+        adapter.last_command_ack(command=-1)
+    with pytest.raises(bridge.FrameError, match="command"):
+        adapter.last_command_ack(command=70000)
+    fs = adapter.fence_status()
+    assert fs == bridge.FenceStatus(
+        breach_status=1,
+        breach_count=1,
+        breach_type=3,
+        breach_time_ms=5000,
+        breach_mitigation=1,
+        updated_s=100.5,
+    )
+    assert adapter.fence_status_fresh(now=102.5) is True
+    assert adapter.fence_status_fresh(now=102.501) is False
+    ss = adapter.sys_status()
+    assert ss is not None
+    assert ss.voltage_battery_mv == 12600
+    assert ss.voltage_battery_v == pytest.approx(12.6)
+    assert ss.battery_remaining_pct == 96
+    assert adapter.sys_status_fresh(now=102.5) is True
+    assert adapter.sys_status_fresh(now=102.501) is False
+    # Read-only telemetry alone does NOT make fresh() true (still needs HB + pos + alt).
+    assert adapter.fresh(now=100.5) is False
+
+    # Broadcast ACK (target 0/0) is accepted, and UINT16_MAX battery voltage reports None.
+    transport.inbox.extend(
+        [
+            bridge.encode_command_ack(seq=4, command=400, result=0, target_system=0, target_component=0),
+            bridge.encode_sys_status(seq=5, voltage_battery=0xFFFF, battery_remaining=-1),
+        ]
+    )
+    assert adapter.poll(now=101.0) == 2
+    assert adapter.last_command_ack().command == 400
+    assert adapter.last_command_ack(command=20) == ack
+    assert adapter.sys_status().voltage_battery_v is None
+
+    # Closed adapter refuses request_return_to_launch.
+    adapter.close()
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        adapter.request_return_to_launch()
+
+
+def test_harness_polygon_and_dynamic_rtl_parser_params_and_readback() -> None:
+    harness = load_harness()
+    for scenario in ("polygon", "dynamic_rtl"):
+        args = harness.parse_args(["--scenario", scenario, "--report", f"/tmp/{scenario}.json"])
+        assert args.scenario == scenario
+        report = harness.new_report(args)
+        assert report.scenario == scenario
+
+    poly_lines = harness.param_lines("polygon")
+    assert len([line.split()[0] for line in poly_lines]) == len(set(line.split()[0] for line in poly_lines))
+    assert "ARMING_CHECK 0" not in poly_lines and "FENCE_ENABLE 0" not in poly_lines
+    for req in ("ARMING_CHECK 1", "FENCE_ENABLE 1", "FENCE_TYPE 4", "FENCE_ACTION 1", "AVOID_ENABLE 0", "SR1_EXT_STAT 2"):
+        assert req in poly_lines
+    assert harness.polygon_param_mismatches(dict(harness.polygon_expected())) == []
+    bad_poly = dict(harness.polygon_expected())
+    bad_poly["FENCE_TYPE"] = 2.0
+    assert any(m.startswith("FENCE_TYPE=") for m in harness.polygon_param_mismatches(bad_poly))
+
+    dyn_lines = harness.param_lines("dynamic_rtl")
+    assert len([line.split()[0] for line in dyn_lines]) == len(set(line.split()[0] for line in dyn_lines))
+    for removed in ("ARMING_CHECK 0", "FENCE_ENABLE 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0"):
+        assert removed not in dyn_lines
+    for req in (
+        "ARMING_CHECK 1",
+        "FENCE_ENABLE 1",
+        "FENCE_TYPE 3",
+        "FS_THR_ENABLE 1",
+        "FS_GCS_ENABLE 1",
+        "SR1_EXT_STAT 2",
+        "SIM_WIND_SPD 3",
+        "SIM_WIND_TURB 1",
+    ):
+        assert req in dyn_lines
+    assert harness.dynamic_rtl_param_mismatches(dict(harness.dynamic_rtl_expected())) == []
+    bad_dyn = dict(harness.dynamic_rtl_expected())
+    bad_dyn["SIM_WIND_SPD"] = None
+    assert any(m.startswith("SIM_WIND_SPD=") for m in harness.dynamic_rtl_param_mismatches(bad_dyn))
+
+
+def test_harness_polygon_upload_and_helpers() -> None:
+    harness = load_harness()
+    lat, lon = harness.en_to_latlon(-35.363261, 149.165230, 25.0, 25.0)
+    assert lat > -35.363261 and lon > 149.165230
+    assert harness.is_polygon_breach_text("Polygon fence breached")
+    assert not harness.is_polygon_breach_text("Circle fence breached")
+    assert harness.is_fence_cleared_text("Fence breach cleared")
+    assert not harness.is_fence_cleared_text("Polygon fence breached")
+
+    # Turning then stopping rider stays at configured radius inside fence.
+    e0, n0, s0 = harness.dynamic_rider_position(0.0, 0.0, 0.0, 0.0)
+    e4, n4, s4 = harness.dynamic_rider_position(4.0, 0.0, 0.0, 0.0)
+    e9, n9, s9 = harness.dynamic_rider_position(9.0, 0.0, 0.0, 0.0)
+    e12, n12, s12 = harness.dynamic_rider_position(12.0, 0.0, 0.0, 0.0)
+    assert s0 is False and s4 is False and s9 is True and s12 is True
+    assert math.hypot(e0, n0) == pytest.approx(harness.DYNAMIC_RTL_RIDER_RADIUS_M)
+    assert math.hypot(e4, n4) == pytest.approx(harness.DYNAMIC_RTL_RIDER_RADIUS_M)
+    assert (e9, n9) == pytest.approx((e12, n12))
+    assert e4 > e0
+
+    # upload_inclusion_polygon supports both MISSION_REQUEST and MISSION_REQUEST_INT.
+    class FakeUploadMaster(FakeMaster):
+        def __init__(self, msgs):
+            super().__init__()
+            self.inbox = list(msgs)
+            self.counts_sent = []
+            self.items_sent = []
+            self.mav = types.SimpleNamespace(
+                mission_count_send=lambda *a: self.counts_sent.append(a),
+                mission_item_int_send=lambda *a: self.items_sent.append(a),
+            )
+
+    def req_msg(kind, seq, mtype=1, compid=1):
+        return types.SimpleNamespace(
+            get_type=lambda: kind,
+            get_srcSystem=lambda: 1,
+            get_srcComponent=lambda: compid,
+            seq=seq,
+            mission_type=mtype,
+        )
+
+    def ack_msg(ack_type=0, mtype=1, compid=1):
+        return types.SimpleNamespace(
+            get_type=lambda: "MISSION_ACK",
+            get_srcSystem=lambda: 1,
+            get_srcComponent=lambda: compid,
+            type=ack_type,
+            mission_type=mtype,
+        )
+
+    verts = [harness.en_to_latlon(harness.HOME_LAT, harness.HOME_LON, e, n) for e, n in harness.POLYGON_VERTICES_EN]
+    good_master = FakeUploadMaster(
+        [
+            req_msg("MISSION_REQUEST", 0, mtype=0),  # wrong mission_type ignored
+            req_msg("MISSION_REQUEST", 0, compid=190),  # non-autopilot ignored
+            req_msg("MISSION_REQUEST", 0),
+            req_msg("MISSION_REQUEST_INT", 1),
+            req_msg("MISSION_REQUEST", 2),
+            req_msg("MISSION_REQUEST_INT", 3),
+            statustext_message("Fence Indexed OK"),
+            ack_msg(0),
+        ]
+    )
+    ok, seqs, ack_t, texts = harness.upload_inclusion_polygon(good_master, verts, timeout=2.0)
+    assert ok is True
+    assert seqs == [0, 1, 2, 3]
+    assert ack_t == 0
+    assert texts == ["Fence Indexed OK"]
+    assert len(good_master.items_sent) == 4
+    assert all(item[4] == harness.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION for item in good_master.items_sent)
+
+    # Rejected MISSION_ACK fails closed; messages lacking mission_type are ignored.
+    no_mtype_ack = types.SimpleNamespace(
+        get_type=lambda: "MISSION_ACK",
+        get_srcSystem=lambda: 1,
+        get_srcComponent=lambda: 1,
+        type=0,
+    )
+    bad_master = FakeUploadMaster([req_msg("MISSION_REQUEST", 0), no_mtype_ack, ack_msg(1)])
+    ok2, _, ack_t2, _ = harness.upload_inclusion_polygon(bad_master, verts, timeout=2.0)
+    assert ok2 is False and ack_t2 == 1
+
+    with pytest.raises(ValueError, match="at least 3"):
+        harness.upload_inclusion_polygon(good_master, verts[:2])
+
+
+def test_harness_polygon_and_dynamic_rtl_message_ingestors_filter_and_latch() -> None:
+    harness = load_harness()
+    poly_obs = harness.PolygonFenceObservation()
+    # Non-autopilot component 190 messages are ignored.
+    harness._ingest_polygon_gcs_messages(
+        poly_obs,
+        [
+            statustext_message("Polygon fence breached", compid=190),
+            heartbeat_message(harness, compid=190, armed=False, status=5, mode=6),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+    )
+    assert poly_obs.statustexts == []
+    assert poly_obs.mode_rtl is False
+
+    # Component-1 RTL then transient exit latches mode_rtl_exited.
+    harness._ingest_polygon_gcs_messages(
+        poly_obs,
+        [
+            statustext_message("Polygon fence breached", compid=1),
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=6),
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=4),
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=6),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+    )
+    assert poly_obs.mode_rtl is True
+    assert poly_obs.mode_rtl_exited is True
+    assert poly_obs.mode_rtl_last is False
+
+    # Dynamic RTL ingestor latches RTL exit, post-disarm re-arm, and transient fence breach.
+    dyn_obs = harness.DynamicRtlObservation()
+    harness._ingest_dynamic_rtl_messages(
+        dyn_obs,
+        [
+            statustext_message("SIM Hit ground at 0.50 m/s", compid=190),
+            heartbeat_message(harness, compid=190, armed=False, status=3, mode=6),
+            types.SimpleNamespace(
+                get_type=lambda: "FENCE_STATUS",
+                get_srcSystem=lambda: 1,
+                get_srcComponent=lambda: 190,
+                breach_status=1,
+                breach_count=1,
+                breach_type=3,
+                breach_time=100,
+            ),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+        t0=time.monotonic() - 1.0,
+    )
+    assert dyn_obs.sim_hit_ground_seen is False
+    assert dyn_obs.gcs_disarmed is False
+    assert dyn_obs.no_fence_breach is True
+
+    harness._ingest_dynamic_rtl_messages(
+        dyn_obs,
+        [
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=6),
+            statustext_message("SIM Hit ground at 0.49 m/s", compid=1),
+            statustext_message("Disarming motors", compid=1),
+            heartbeat_message(harness, compid=1, armed=False, status=3, mode=6),
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=6),
+            types.SimpleNamespace(
+                get_type=lambda: "FENCE_STATUS",
+                get_srcSystem=lambda: 1,
+                get_srcComponent=lambda: 1,
+                breach_status=0,
+                breach_count=1,
+                breach_type=3,
+                breach_time=200,
+            ),
+        ],
+        target_system=1,
+        rtl_custom_mode=6,
+        t0=time.monotonic() - 2.0,
+    )
+    assert dyn_obs.sim_hit_ground_seen is True
+    assert dyn_obs.disarm_statustext is True
+    assert dyn_obs.gcs_rearmed_after_disarm is True
+    assert dyn_obs.gcs_disarmed is False
+    assert dyn_obs.no_fence_breach is False
+
+
+def passing_polygon_observation(harness):
+    return harness.PolygonFenceObservation(
+        upload_accepted=True,
+        upload_vertex_count=4,
+        upload_ack_type=0,
+        valid_arm_result=0,
+        valid_armed=True,
+        adapter_initial_clear_seen=True,
+        adapter_sys_status_seen=True,
+        adapter_breach_status_seen=True,
+        adapter_breach_type=harness.FENCE_BREACH_BOUNDARY,
+        adapter_breach_count=1,
+        adapter_breach_mitigation=1,
+        pose_outside_polygon_seen=True,
+        statustexts=["Fence Indexed OK", "Polygon fence breached", "Fence breach cleared"],
+        mode_rtl=True,
+        mode_rtl_last=True,
+        mode_rtl_exited=False,
+        adapter_mode_rtl=True,
+        armed=True,
+        supervisor_clamped=False,
+        supervisor_kill=False,
+        supervisor_forward_at_breach=1.0,
+        forward_frame_at_breach=True,
+        return_decrease_m=3.5,
+        adapter_breach_cleared=True,
+        final_inside_polygon=True,
+        adapter_framing_errors_startup=3,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=100,
+        adapter_decode_counter_consistent=True,
+        adapter_fresh=True,
+        adapter_kill_reason=None,
+    )
+
+
+def test_harness_polygon_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "polygon"
+    report.report_path = tmp_path / "polygon-report.json"
+    assert harness.evaluate_polygon_fence_observation(report, passing_polygon_observation(harness)) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "polygon"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("upload_accepted", False, "polygon_upload_accepted"),
+        ("upload_vertex_count", 3, "polygon_upload_vertices_4"),
+        ("valid_arm_result", 4, "polygon_checked_arm_accepted"),
+        ("valid_armed", False, "polygon_checked_arm_accepted"),
+        ("adapter_initial_clear_seen", False, "polygon_adapter_fence_status_initial_clear"),
+        ("adapter_sys_status_seen", False, "polygon_adapter_sys_status_received"),
+        ("adapter_breach_status_seen", False, "polygon_adapter_breach_status"),
+        ("adapter_breach_type", 2, "polygon_adapter_breach_type_boundary"),
+        ("adapter_breach_mitigation", 0, "polygon_adapter_breach_mitigation_rtl"),
+        ("adapter_breach_mitigation", None, "polygon_adapter_breach_mitigation_rtl"),
+        ("adapter_breach_count", 0, "polygon_adapter_breach_count"),
+        ("pose_outside_polygon_seen", False, "polygon_pose_crossed_boundary"),
+        ("statustexts", ["Circle fence breached", "Fence breach cleared"], "polygon_statustext_breach"),
+        ("mode_rtl", False, "polygon_mode_rtl"),
+        ("mode_rtl_last", False, "polygon_mode_stays_rtl"),
+        ("mode_rtl_exited", True, "polygon_mode_stays_rtl"),
+        ("adapter_mode_rtl", False, "polygon_adapter_mode_rtl"),
+        ("armed", False, "polygon_still_armed"),
+        ("supervisor_clamped", True, "polygon_supervisor_no_clamp"),
+        ("supervisor_kill", True, "polygon_supervisor_no_kill"),
+        ("supervisor_forward_at_breach", 0.0, "polygon_supervisor_forward_at_breach"),
+        ("forward_frame_at_breach", False, "polygon_forward_frame_at_breach"),
+        ("return_decrease_m", 1.9, "polygon_return_motion_2m"),
+        ("adapter_breach_cleared", False, "polygon_adapter_breach_cleared"),
+        ("statustexts", ["Polygon fence breached"], "polygon_statustext_cleared"),
+        ("final_inside_polygon", False, "polygon_final_inside_polygon"),
+        ("adapter_framing_errors_startup", -1, "polygon_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_startup", 6, "polygon_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_delta", 1, "polygon_adapter_framing_errors_zero"),
+        ("adapter_unknown_msgid_count", 0, "polygon_adapter_unknown_msgid_split"),
+        ("adapter_decode_counter_consistent", False, "polygon_adapter_unknown_msgid_split"),
+        ("adapter_fresh", False, "polygon_adapter_fresh"),
+        ("adapter_kill_reason", "stale", "polygon_adapter_not_killed"),
+    ],
+)
+def test_harness_polygon_evaluation_fails_closed_for_each_missing_reaction(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_polygon_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_polygon_fence_observation(report, obs)
+    assert report.checks[check] is False
+
+
+def passing_dynamic_rtl_observation(harness):
+    return harness.DynamicRtlObservation(
+        valid_arm_result=0,
+        valid_armed=True,
+        follow_filtered_enabled=True,
+        adapter_sys_status_seen=True,
+        tracking_mode_seen=True,
+        max_abs_yaw_rate_rps=0.45,
+        max_yaw_change_deg=45.0,
+        follow_motion_m=4.2,
+        stop_phase_completed=True,
+        follow_no_clamp_or_kill=True,
+        dead_reckoning_seen=True,
+        hold_seen=True,
+        return_home_requested_seen=True,
+        escalation_order=["tracking", "dead_reckoning", "hold", "return_home_requested"],
+        command_long_rtl_count=1,
+        supervisor_rtl_latched=True,
+        command_ack_command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        command_ack_result=bridge.MAV_RESULT_ACCEPTED,
+        command_ack_target_system=1,
+        command_ack_target_component=190,
+        command_ack_s=0.15,
+        non_guided_suppressed=True,
+        post_rtl_nonzero_setpoints=0,
+        rtl_mode_gcs=True,
+        rtl_mode_stays_rtl=True,
+        rtl_mode_exited=False,
+        rtl_mode_adapter=True,
+        rtl_response_s=0.5,
+        no_fence_breach=True,
+        altitude_before_rtl_m=4.95,
+        min_altitude_m=0.0,
+        final_altitude_m=0.0,
+        final_home_distance_m=0.12,
+        sim_hit_ground_seen=True,
+        disarm_statustext=True,
+        gcs_disarmed=True,
+        gcs_rearmed_after_disarm=False,
+        adapter_disarmed=True,
+        disarm_time_s=19.2,
+        supervisor_kill=False,
+        supervisor_tick_count=50,
+        adapter_kill_reason=None,
+        adapter_fresh=True,
+        adapter_framing_errors_startup=3,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=200,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_harness_dynamic_rtl_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "dynamic_rtl"
+    report.report_path = tmp_path / "dynamic-rtl-report.json"
+    assert harness.evaluate_dynamic_rtl_observation(report, passing_dynamic_rtl_observation(harness)) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "dynamic_rtl"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("valid_arm_result", 4, "dynamic_rtl_checked_arm_accepted"),
+        ("valid_armed", False, "dynamic_rtl_checked_arm_accepted"),
+        ("follow_filtered_enabled", False, "dynamic_rtl_follow_filtered_enabled"),
+        ("adapter_sys_status_seen", False, "dynamic_rtl_adapter_sys_status_received"),
+        ("tracking_mode_seen", False, "dynamic_rtl_tracking_mode_seen"),
+        ("max_abs_yaw_rate_rps", 0.01, "dynamic_rtl_nonzero_yaw_rate_sent"),
+        ("max_yaw_change_deg", 10.0, "dynamic_rtl_attitude_yaw_rotated"),
+        ("follow_motion_m", 1.5, "dynamic_rtl_follow_motion_2m"),
+        ("stop_phase_completed", False, "dynamic_rtl_stop_phase_completed"),
+        ("follow_no_clamp_or_kill", False, "dynamic_rtl_follow_no_clamp_or_kill"),
+        ("dead_reckoning_seen", False, "dynamic_rtl_mode_dead_reckoning_seen"),
+        ("hold_seen", False, "dynamic_rtl_mode_hold_seen"),
+        ("return_home_requested_seen", False, "dynamic_rtl_mode_return_home_seen"),
+        ("escalation_order", ["tracking", "hold", "return_home_requested"], "dynamic_rtl_escalation_order_valid"),
+        ("command_long_rtl_count", 0, "dynamic_rtl_command_long_sent"),
+        ("command_long_rtl_count", 2, "dynamic_rtl_command_long_sent"),
+        ("supervisor_rtl_latched", False, "dynamic_rtl_supervisor_rtl_latched"),
+        ("command_ack_result", 4, "dynamic_rtl_command_ack_accepted"),
+        ("command_ack_target_component", 1, "dynamic_rtl_command_ack_accepted"),
+        ("command_ack_s", 3.5, "dynamic_rtl_command_ack_time"),
+        ("non_guided_suppressed", False, "dynamic_rtl_non_guided_suppressed"),
+        ("post_rtl_nonzero_setpoints", 1, "dynamic_rtl_post_rtl_setpoints_zero"),
+        ("rtl_mode_gcs", False, "dynamic_rtl_rtl_mode_gcs"),
+        ("rtl_mode_stays_rtl", False, "dynamic_rtl_rtl_mode_stays_rtl"),
+        ("rtl_mode_exited", True, "dynamic_rtl_rtl_mode_stays_rtl"),
+        ("rtl_mode_adapter", False, "dynamic_rtl_rtl_mode_adapter"),
+        ("rtl_response_s", 6.5, "dynamic_rtl_rtl_response_time"),
+        ("no_fence_breach", False, "dynamic_rtl_no_fence_breach"),
+        ("altitude_before_rtl_m", 3.5, "dynamic_rtl_altitude_before_rtl_4m"),
+        ("min_altitude_m", 0.5, "dynamic_rtl_descended_to_touchdown"),
+        ("final_altitude_m", 0.5, "dynamic_rtl_descended_to_touchdown"),
+        ("final_home_distance_m", 2.5, "dynamic_rtl_returned_home"),
+        ("sim_hit_ground_seen", False, "dynamic_rtl_sim_hit_ground"),
+        ("disarm_statustext", False, "dynamic_rtl_disarm_statustext"),
+        ("gcs_disarmed", False, "dynamic_rtl_gcs_auto_disarmed"),
+        ("gcs_rearmed_after_disarm", True, "dynamic_rtl_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "dynamic_rtl_adapter_auto_disarmed"),
+        ("disarm_time_s", 46.0, "dynamic_rtl_auto_disarm_time"),
+        ("supervisor_kill", True, "dynamic_rtl_supervisor_no_kill"),
+        ("supervisor_tick_count", 4, "dynamic_rtl_supervisor_ticking_during_rtl"),
+        ("adapter_kill_reason", "stale", "dynamic_rtl_adapter_not_killed"),
+        ("adapter_fresh", False, "dynamic_rtl_adapter_fresh"),
+        ("adapter_framing_errors_startup", -1, "dynamic_rtl_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_startup", 6, "dynamic_rtl_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_delta", 1, "dynamic_rtl_adapter_framing_errors_zero"),
+        ("adapter_unknown_msgid_count", 0, "dynamic_rtl_adapter_unknown_msgid_split"),
+        ("adapter_decode_counter_consistent", False, "dynamic_rtl_adapter_unknown_msgid_split"),
+    ],
+)
+def test_harness_dynamic_rtl_evaluation_fails_closed_for_each_missing_reaction(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_dynamic_rtl_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_dynamic_rtl_observation(report, obs)
+    assert report.checks[check] is False
+
+
+def test_wave2_sys_status_validation_partial_extensions_and_frame_vs_unknown_precedence():
+    # encode_sys_status rejects non-integer / out-of-range fields with FrameError.
+    with pytest.raises(bridge.FrameError, match="voltage_battery"):
+        bridge.encode_sys_status(seq=0, voltage_battery=12600.0)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="voltage_battery"):
+        bridge.encode_sys_status(seq=0, voltage_battery=-1)
+    with pytest.raises(bridge.FrameError, match="battery_remaining"):
+        bridge.encode_sys_status(seq=0, battery_remaining=128)
+    with pytest.raises(bridge.FrameError, match="onboard_control_sensors_health_extended"):
+        bridge.encode_sys_status(seq=0, onboard_control_sensors_health_extended=0x100000000)
+
+    # Partial MAVLink 2 extension lengths (32..42 bytes) decode cleanly via zero-extension.
+    for ext_len in (32, 35, 38, 42):
+        payload = bytes(range(1, ext_len + 1))
+        raw = frame_with(bridge.MSG_SYS_STATUS, payload, crc_extra=124)
+        dec = bridge.decode_frame(raw)
+        assert dec.msgid == bridge.MSG_SYS_STATUS
+        assert len(dec.payload) == 43
+        assert dec.payload[:ext_len] == payload
+        assert dec.payload[ext_len:] == b"\x00" * (43 - ext_len)
+
+    # Framing errors on unknown message IDs still raise FrameError, NOT UnknownMessageError.
+    unknown_incompat = bytearray(frame_with(250, b"\x01\x02", seq=0))
+    unknown_incompat[2] = 0x01
+    with pytest.raises(bridge.FrameError, match="incompat_flags"):
+        bridge.decode_frame(bytes(unknown_incompat))
+
+    unknown_truncated = frame_with(250, b"\x01\x02", seq=0)[:-1]
+    with pytest.raises(bridge.FrameError, match="frame length"):
+        bridge.decode_frame(unknown_truncated)
+
+    unknown_bad_magic = b"\xfe" + frame_with(250, b"\x01\x02", seq=0)[1:]
+    with pytest.raises(bridge.FrameError, match="bad magic"):
+        bridge.decode_frame(unknown_bad_magic)
+
+
+def test_wave2_adapter_supervisor_integration_oserror_rtl_retry_and_stale_ap_suppression():
+    from follow_me.mode import Mode
+
+    class FlakyCmdLongTransport(FakeTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_cmd_long_once = True
+
+        def send(self, datagram: bytes) -> None:
+            frame = bridge.decode_frame(datagram)
+            if frame.msgid == bridge.MSG_COMMAND_LONG and self.fail_cmd_long_once:
+                self.fail_cmd_long_once = False
+                raise OSError("transient ENOBUFS")
+            super().send(datagram)
+
+    clock = Clock(100.0)
+    transport = FlakyCmdLongTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=clock,
+        system_id=1,
+        component_id=190,
+        target_system=1,
+        target_component=1,
+        heartbeat_interval_s=None,
+    )
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0, custom_mode=4, type=2, autopilot=3, base_mode=0x81),
+            bridge.encode_local_position_ned(seq=1, time_boot_ms=1000, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0),
+            bridge.encode_altitude(seq=2, time_usec=1000000, altitude_relative=5.0),
+        ]
+    )
+    sup = SafetySupervisor(
+        SafetyEnvelope(max_radius_m=50.0),
+        escalate_return_home=True,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    # First RTL escalation fails locally with OSError; next tick retries and succeeds once.
+    s1 = sup.step_adapter(adapter, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s1.command == Command(0.0, 0.0, 0.0)
+    assert adapter.transport_error_count == 1
+    assert sum(1 for d in transport.sent if bridge.decode_frame(d).msgid == bridge.MSG_COMMAND_LONG) == 0
+
+    s2 = sup.step_adapter(adapter, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    s3 = sup.step_adapter(adapter, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s2.command == Command(0.0, 0.0, 0.0) and s3.command == Command(0.0, 0.0, 0.0)
+    assert sum(1 for d in transport.sent if bridge.decode_frame(d).msgid == bridge.MSG_COMMAND_LONG) == 1
+
+    # Fresh GCS heartbeat cannot bypass suppress_non_guided when autopilot heartbeat goes stale.
+    sup_ng = SafetySupervisor(
+        SafetyEnvelope(max_radius_m=50.0),
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    transport.inbox.append(
+        bridge.encode_heartbeat(seq=3, custom_mode=6, type=2, autopilot=3, base_mode=0x81)
+    )
+    in_rtl = sup_ng.step_adapter(adapter, Command(0.1, 0.6, 0.0))
+    assert in_rtl.clamped is True and in_rtl.reasons == ("autopilot_non_guided",)
+
+    clock.t = 103.0
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(
+                seq=0,
+                type=bridge.MAV_TYPE_GCS,
+                autopilot=bridge.MAV_AUTOPILOT_INVALID,
+                sysid=255,
+                compid=190,
+            ),
+            bridge.encode_local_position_ned(seq=4, time_boot_ms=4000, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0),
+            bridge.encode_altitude(seq=5, time_usec=4000000, altitude_relative=5.0),
+        ]
+    )
+    stale_ap = sup_ng.step_adapter(adapter, Command(0.1, 0.6, 0.0))
+    assert adapter.fresh() is True
+    assert adapter.autopilot_state_fresh() is False
+    assert stale_ap.clamped is True
+    assert stale_ap.command == Command(0.0, 0.0, 0.0)
+    assert stale_ap.reasons == ("autopilot_non_guided",)

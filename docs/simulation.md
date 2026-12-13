@@ -92,13 +92,13 @@ What this shows:
 - **It is only as good as the reported accuracy.** When a receiver reports 2 m for 3 m errors, the clearance falls to 3 to 5 m. Phones are often optimistic, so the reported accuracy needs checking against real data. Recording the same walk on two phones at once would show how far apart they really are.
 - **It costs distance.** Clean following moves about 2.7 m further back, and a phone alone (degraded) is followed 21 to 27 m back.
 
-**Still open:**
-- Check reported accuracy against real recordings.
-- Follow the filtered position instead of the raw estimate.
-- Require the camera to confirm before following close.
-- Review the degraded threshold with real phone and tag data.
+**Status of follow-up items:**
+- Check reported accuracy against real recordings: **still open** (no real two-phone recordings committed).
+- Follow the filtered position instead of the raw estimate: **implemented as opt-in** (`Council(follow_filtered=True)` using `RiderTracker.predicted_estimate`, Wave A 2026-12-08, and also exercised in the pinned SITL `--scenario dynamic_rtl` gate; default remains `False`).
+- Require the camera to confirm before following close: **implemented as opt-in** (`Council(close_approach_camera_gate_m=...)`, Wave A 2026-12-08; default remains `None`).
+- Review the degraded threshold with real phone and tag data: **still open**.
 
-Each is a change to the follow logic, so it needs simulation tests first.
+Each change to the follow logic keeps simulation tests first.
 
 ## A simulated camera (iterations 31 and 35)
 
@@ -106,7 +106,7 @@ Each is a change to the follow logic, so it needs simulation tests first.
 - **What it sees.** Only inside the field of view and within 60 m. Since iteration 35, it sees the rider only as often as the detector found people of the rider's height on screen in 500 COCO photos (`MEASURED_RECALL`; see [camera.md](camera.md)).
 - **Cropping.** With `crop=True` (iteration 38), the camera crops around where the council last placed the rider: three times the expected height, at least a third of the frame. When that crop really holds the rider, the recall measured on such crops applies (`MEASURED_RECALL_CROP`). Otherwise the whole frame's recall applies, as it does when there is no estimate or the rider is close.
 - **How its readings are made.** It makes the box a detector would, with the error `sources.camera_estimate` assumes, and passes the box through that function.
-- **What it leaves out.** There are no other people, no wrong detections and nothing in the way.
+- **What it leaves out.** By default there are no other people, no wrong detections and nothing in the way (an opt-in synthetic bystander false-positive mode `false_positive_rate > 0` exists in `sim.Camera` solely to test the council's outlier gate offline).
 
 Iteration 31 first gave it a placeholder that saw 90% of the time out to 30 m, which made the camera look far more useful than the measurement does.
 
@@ -219,4 +219,4 @@ The retrieval sequence is approach, align, descend, extend, grasp, lift, carry, 
 
 The website renders these traces as a procedural three.js world or a top-down SVG fallback. Default traces are generated at build time; customized settings run this same Python in a same-origin Pyodide worker. Controls, mission descriptions, and event tables remain available if 3D cannot start. See [scenarios.md](scenarios.md) for the API, controls, presets, and commands.
 
-This model is **not** more physically realistic than the old point simulation merely because it is drawn in 3D. It has no aerodynamics, wind, battery, collision or obstacle model, contact dynamics, flexible tentacle, fluid physics, PX4, or ArduPilot. Water is a translucent plane with fixed-depth illustrative buoyancy and zero drag. Objects attach and release scriptingly. Nothing has flown, no tentacle or waterproof hardware exists, and the simulator gate remains unpassed.
+This model is **not** more physically realistic than the old point simulation merely because it is drawn in 3D. It has no aerodynamics, wind, battery, collision or obstacle model, contact dynamics, flexible tentacle, fluid physics, PX4, or ArduPilot. Water is a translucent plane with fixed-depth illustrative buoyancy and zero drag. Objects attach and release scriptingly. Nothing has flown, no tentacle or waterproof hardware exists, and this sandbox does not satisfy the SITL gate (separate opt-in synthetic ArduPilot `Copter-4.6.3` SITL runs are recorded in [sitl-bridge.md](sitl-bridge.md); PX4, hardware, and real flight remain open).

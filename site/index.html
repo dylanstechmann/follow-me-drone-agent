@@ -84,7 +84,7 @@
           </li>
           <li>
             <span class="gate-num">3</span>
-            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary (bridge, circle/altitude fences, RC/GCS/battery failsafes, and RTL landing/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
+            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across eight scenarios (bridge, circle/altitude/polygon fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, and RTL landing/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
             <span class="chip"><span class="dot" style="background: var(--warning)"></span>◐ Pinned ArduPilot SITL only</span>
           </li>
           <li>
@@ -103,6 +103,81 @@
             <span class="chip">— Out of scope</span>
           </li>
         </ol>
+      </div>
+    </section>
+
+    <section id="sitl-safety-matrix">
+      <h2>SITL safety gate matrix</h2>
+      <div class="card">
+        <p class="muted small">Read-only summary of the opt-in synthetic scenarios run on one pinned ArduPilot <code>Copter-4.6.3</code> binary (<code>pymavlink==2.4.50</code>, loopback only) alongside open hardware, PX4, and human-review gaps. Full evidence and non-claims live in <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/sitl-bridge.md">docs/sitl-bridge.md</a> and <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/safety.md">docs/safety.md</a>. Nothing has flown and nothing here is flight-ready.</p>
+        <div class="table-wrap">
+          <table class="compact">
+            <thead>
+              <tr>
+                <th scope="col">Scenario</th>
+                <th scope="col">Safety layer exercised</th>
+                <th scope="col">Key autopilot / bridge proof</th>
+                <th scope="col">Scope status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>default</code></td>
+                <td>Bridge lifecycle, supervisor clamp, RC kill &amp; staleness</td>
+                <td>GUIDED follow, temp radius/altitude clamp, channel-6 latch (&lt;0.4 m drift), <code>SIGSTOP</code>/<code>SIGCONT</code> recovery, spoof/stale/dup guards</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>fence</code></td>
+                <td>Autopilot circle fence (<code>FENCE_TYPE 2</code>)</td>
+                <td>Supervisor out of range (500 m), 30 m circle breach, <code>FENCE_STATUS</code> boundary, component-1 RTL &amp; breach clear</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>altitude</code></td>
+                <td>Autopilot max-altitude fence (<code>FENCE_TYPE 1</code>)</td>
+                <td>Supervisor ceiling 50 m over 12 m cap, <code>MAXALT</code> breach, component-1 RTL descent &amp; breach clear</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>polygon</code></td>
+                <td>Autopilot inclusion polygon fence (<code>FENCE_TYPE 4</code>)</td>
+                <td>4-vertex <code>MAV_MISSION_TYPE_FENCE</code> upload before checked arming, direct bridge <code>FENCE_STATUS</code>/<code>SYS_STATUS</code>, RTL return &amp; clear</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>rc_loss</code></td>
+                <td>Autopilot radio/throttle failsafe (<code>FS_THR_ENABLE 1</code>)</td>
+                <td><code>ARMING_CHECK 1</code> negative arm rejection under <code>SIM_RC_FAIL</code>, recovery arm, in-air component-1 RTL</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>SITL software half</span></td>
+              </tr>
+              <tr>
+                <td><code>gcs_loss</code></td>
+                <td>Autopilot GCS heartbeat failsafe (<code>FS_GCS_ENABLE 1</code>)</td>
+                <td><code>ARMING_CHECK 1</code> negative arm rejection with paused system-255 heartbeat, recovery arm, in-air component-1 RTL</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>SITL software half</span></td>
+              </tr>
+              <tr>
+                <td><code>combined</code></td>
+                <td>Concurrent fences, RC/GCS &amp; low-battery RTL</td>
+                <td>26-param read-back, <code>BATT_ARM_VOLT</code> check, <code>ATTITUDE</code> nose yaw, <code>SIM_BATT_VOLTAGE</code> RTL, touchdown &amp; auto-disarm</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>dynamic_rtl</code></td>
+                <td>Wind/turning <code>follow_filtered</code> &amp; dropout mission-RTL</td>
+                <td><code>SIM_WIND_SPD</code>/<code>TURB</code> turning &amp; stop, dropout escalation, bridge <code>COMMAND_LONG</code> RTL &amp; serial1 <code>COMMAND_ACK</code>, non-GUIDED suppression, auto-disarm</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><strong>Open gaps</strong></td>
+                <td>PX4, other ArduPilot versions, MAVLink signing, hardware &amp; flight</td>
+                <td>Real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>
+                <td><span class="chip">○ Open / not started</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 

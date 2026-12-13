@@ -19,6 +19,7 @@ from follow_me.context import Conditions
 from follow_me.controller import Command, Detection
 from follow_me.council import Council
 from follow_me.fusion import Reading
+from follow_me.mode import Mode
 from follow_me.motion import Pose
 from follow_me.sim import RiderFix
 
@@ -303,16 +304,52 @@ class SafeCommand:
 class SafetySupervisor:
     """SITL-exercised command filter enforcing geofence, altitude bounds, and latching manual kill."""
 
-    def __init__(self, envelope: SafetyEnvelope | None = None, lookahead_m: float = 0.5) -> None:
+    def __init__(
+        self,
+        envelope: SafetyEnvelope | None = None,
+        lookahead_m: float = 0.5,
+        *,
+        escalate_return_home: bool = False,
+        suppress_non_guided: bool = False,
+        guided_custom_mode: int | None = None,
+    ) -> None:
         self.envelope = envelope or SafetyEnvelope()
         self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
+        if not isinstance(escalate_return_home, bool):
+            raise ValueError("escalate_return_home must be a bool")
+        if not isinstance(suppress_non_guided, bool):
+            raise ValueError("suppress_non_guided must be a bool")
+        if guided_custom_mode is not None and (
+            isinstance(guided_custom_mode, bool)
+            or not isinstance(guided_custom_mode, int)
+            or guided_custom_mode < 0
+        ):
+            raise ValueError("guided_custom_mode must be a non-negative integer")
+        if suppress_non_guided and guided_custom_mode is None:
+            raise ValueError("guided_custom_mode is required when suppress_non_guided=True")
+        self.escalate_return_home = escalate_return_home
+        self.suppress_non_guided = suppress_non_guided
+        self.guided_custom_mode = guided_custom_mode
         self._kill_latched = False
         self._kill_cause: str | None = None
+        self._rtl_requested = False
+        self._rtl_command_sent = False
         self._last_step_s: float | None = None
 
     @property
     def kill_latched(self) -> bool:
         return self._kill_latched
+
+    @property
+    def rtl_requested(self) -> bool:
+        return self._rtl_requested
+
+    def reset_rtl(self, *, confirmed_disarmed: bool = False) -> None:
+        """Clear the latched mission-RTL escalation only after explicit disarm confirmation."""
+        if confirmed_disarmed is not True:
+            raise ValueError("explicit confirmed_disarmed=True is required to reset mission RTL")
+        self._rtl_requested = False
+        self._rtl_command_sent = False
 
     def reset_kill(
         self, *, manual_kill_active: bool = False, confirmed_disarmed: bool = False
@@ -346,6 +383,9 @@ class SafetySupervisor:
         max_speed_mps: float | None = None,
         max_climb_mps: float | None = None,
         max_yaw_rate_dps: float | None = None,
+        request_return_home: bool = False,
+        mode: Mode | None = None,
+        autopilot_non_guided: bool = False,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
 
@@ -354,7 +394,17 @@ class SafetySupervisor:
         When optional step limits (`dt`, `max_speed_mps`, `max_climb_mps`, and optionally
         `max_yaw_rate_dps`) are supplied, `forward` and `climb` are clamped proportionally
         so the next kinematic step stays within the geofence and altitude bounds.
+        When opt-in `escalate_return_home=True` is configured, `request_return_home=True`
+        or `mode=Mode.RETURN_HOME_REQUESTED` latches mission RTL and zeroes commands.
+        When opt-in `suppress_non_guided=True` is configured, `autopilot_non_guided=True`
+        suppresses non-zero commands to zero. Manual kill always takes highest priority.
         """
+        if mode is not None and not isinstance(mode, Mode):
+            raise ValueError("mode must be a Mode or None")
+        if not isinstance(request_return_home, bool):
+            raise ValueError("request_return_home must be a bool")
+        if not isinstance(autopilot_non_guided, bool):
+            raise ValueError("autopilot_non_guided must be a bool")
         if manual_kill:
             self._latch_kill(kill_reason)
         if self._kill_latched:
@@ -363,6 +413,21 @@ class SafetySupervisor:
                 clamped=True,
                 kill_latched=True,
                 reasons=(self._kill_cause or "manual_kill_latched",),
+            )
+
+        if self.escalate_return_home and (
+            request_return_home or mode is Mode.RETURN_HOME_REQUESTED
+        ):
+            self._rtl_requested = True
+        if self._rtl_requested:
+            rtl_reasons = ["mission_rtl_requested"]
+            if self.suppress_non_guided and autopilot_non_guided:
+                rtl_reasons.append("autopilot_non_guided")
+            return SafeCommand(
+                command=Command(0.0, 0.0, 0.0),
+                clamped=True,
+                kill_latched=False,
+                reasons=tuple(rtl_reasons),
             )
 
         numeric_values = (
@@ -393,6 +458,21 @@ class SafetySupervisor:
         ):
             if val is not None and val <= 0.0:
                 raise ValueError(f"{name} must be finite and positive")
+
+        if self.suppress_non_guided and autopilot_non_guided:
+            if command.yaw != 0.0 or command.forward != 0.0 or command.climb != 0.0:
+                return SafeCommand(
+                    command=Command(0.0, 0.0, 0.0),
+                    clamped=True,
+                    kill_latched=False,
+                    reasons=("autopilot_non_guided",),
+                )
+            return SafeCommand(
+                command=Command(0.0, 0.0, 0.0),
+                clamped=False,
+                kill_latched=False,
+                reasons=(),
+            )
 
         reasons: list[str] = []
         yaw = max(-1.0, min(1.0, float(command.yaw)))
@@ -516,6 +596,8 @@ class SafetySupervisor:
         max_speed_mps: float | None = None,
         max_climb_mps: float | None = None,
         max_yaw_rate_dps: float | None = None,
+        request_return_home: bool = False,
+        mode: Mode | None = None,
     ) -> SafeCommand:
         """Drain, read state, filter `command`, and forward the safe command.
 
@@ -523,6 +605,13 @@ class SafetySupervisor:
         a real elapsed step (adapter `now()` or an explicit `dt`) so geofence and
         altitude clipping predict with the same m/s scale that `send()` transmits.
         Fakes without polling or limits keep the old lookahead behavior.
+        When opt-in `escalate_return_home=True` is enabled, triggers
+        `adapter.request_return_to_launch()` once on `Mode.RETURN_HOME_REQUESTED`
+        / `request_return_home=True` unless a kill is latched (retrying on a
+        subsequent tick only if the local transmit failed with a transport error
+        or raised before sending). When opt-in `suppress_non_guided=True` is
+        enabled, fails closed by suppressing non-zero commands whenever the
+        adapter does not report a fresh autopilot `custom_mode == guided_custom_mode`.
         """
         poll = getattr(adapter, "poll", None)
         if callable(poll):
@@ -559,6 +648,23 @@ class SafetySupervisor:
         if yaw_rate is None:
             yaw_rate = getattr(adapter, "yaw_rate_dps", None)
 
+        autopilot_non_guided = False
+        if self.suppress_non_guided:
+            ap_getter = getattr(adapter, "autopilot_state", None)
+            ap_state = ap_getter() if callable(ap_getter) else None
+            if ap_state is None:
+                autopilot_non_guided = True
+            else:
+                fresh_getter = getattr(adapter, "autopilot_state_fresh", None)
+                if callable(fresh_getter):
+                    ap_fresh = (
+                        fresh_getter(current) if current is not None else fresh_getter()
+                    )
+                else:
+                    ap_fresh = True
+                if not ap_fresh or ap_state.custom_mode != self.guided_custom_mode:
+                    autopilot_non_guided = True
+
         safe = self.filter(
             command=command,
             pose=adapter.pose(),
@@ -569,7 +675,27 @@ class SafetySupervisor:
             max_speed_mps=speed,
             max_climb_mps=climb,
             max_yaw_rate_dps=yaw_rate,
+            request_return_home=request_return_home,
+            mode=mode,
+            autopilot_non_guided=autopilot_non_guided,
         )
+        if (
+            self.escalate_return_home
+            and self._rtl_requested
+            and not self._rtl_command_sent
+            and not safe.kill_latched
+        ):
+            rtl_sender = getattr(adapter, "request_return_to_launch", None)
+            if callable(rtl_sender):
+                err_before = getattr(adapter, "transport_error_count", None)
+                rtl_sender()
+                err_after = getattr(adapter, "transport_error_count", None)
+                if not (
+                    isinstance(err_before, int)
+                    and isinstance(err_after, int)
+                    and err_after > err_before
+                ):
+                    self._rtl_command_sent = True
         adapter.send(safe.command)
         return safe
 

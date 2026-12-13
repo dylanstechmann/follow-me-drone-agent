@@ -4,7 +4,7 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against one pinned ArduPilot Copter SITL build through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for six
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for ten
 messages, a loopback-only UDP transport, and a `MavlinkAdapter` implementing
 `safety_supervisor.AutopilotAdapter`.
 
@@ -46,11 +46,15 @@ MAX_FRAME_LEN: Final[int] = 280
 MAX_PAYLOAD_LEN: Final[int] = 255
 
 MSG_HEARTBEAT: Final[int] = 0
+MSG_SYS_STATUS: Final[int] = 1
 MSG_ATTITUDE: Final[int] = 30
 MSG_LOCAL_POSITION_NED: Final[int] = 32
 MSG_RC_CHANNELS: Final[int] = 65
+MSG_COMMAND_LONG: Final[int] = 76
+MSG_COMMAND_ACK: Final[int] = 77
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
 MSG_ALTITUDE: Final[int] = 141
+MSG_FENCE_STATUS: Final[int] = 162
 
 MAV_FRAME_BODY_NED: Final[int] = 8
 MAV_TYPE_QUADROTOR: Final[int] = 2
@@ -59,6 +63,9 @@ MAV_AUTOPILOT_GENERIC: Final[int] = 0
 MAV_AUTOPILOT_INVALID: Final[int] = 8
 MAV_MODE_FLAG_SAFETY_ARMED: Final[int] = 0x80
 MAV_STATE_ACTIVE: Final[int] = 4
+MAV_CMD_NAV_RETURN_TO_LAUNCH: Final[int] = 20
+MAV_RESULT_ACCEPTED: Final[int] = 0
+SYS_STATUS_VOLTAGE_INVALID_MV: Final[int] = 0xFFFF
 # Position, acceleration and yaw are ignored; velocity and yaw rate are used.
 TYPE_MASK_VELOCITY_YAW_RATE: Final[int] = 0x05C7
 
@@ -77,6 +84,10 @@ class MavlinkError(ValueError):
 
 class FrameError(MavlinkError):
     """A datagram is not a strictly valid MAVLink 2 frame."""
+
+
+class UnknownMessageError(MavlinkError):
+    """A structurally valid MAVLink 2 frame carrying an unsupported message ID."""
 
 
 class StaleStateError(MavlinkError):
@@ -105,6 +116,35 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         9,
         50,
     ),
+    # Full MAVLink 2 common dialect layout (43B, including the three uint32 extended
+    # sensor-bitmap extension fields): Copter-4.6.3's 31B base frames decode cleanly via
+    # MAVLink 2 zero-extension, and full-extension frames (pymavlink 2.4.50 / newer
+    # autopilots) decode without payload-length errors. CRC_EXTRA 124 is identical.
+    MSG_SYS_STATUS: _MessageDef(
+        MSG_SYS_STATUS,
+        "SYS_STATUS",
+        "<3IHHhHHHHHHb3I",
+        (
+            "onboard_control_sensors_present",
+            "onboard_control_sensors_enabled",
+            "onboard_control_sensors_health",
+            "load",
+            "voltage_battery",
+            "current_battery",
+            "drop_rate_comm",
+            "errors_comm",
+            "errors_count1",
+            "errors_count2",
+            "errors_count3",
+            "errors_count4",
+            "battery_remaining",
+            "onboard_control_sensors_present_extended",
+            "onboard_control_sensors_enabled_extended",
+            "onboard_control_sensors_health_extended",
+        ),
+        43,
+        124,
+    ),
     MSG_ATTITUDE: _MessageDef(
         MSG_ATTITUDE,
         "ATTITUDE",
@@ -128,6 +168,41 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ("time_boot_ms",) + tuple(f"chan{i}_raw" for i in range(1, 19)) + ("chancount", "rssi"),
         42,
         118,
+    ),
+    MSG_COMMAND_LONG: _MessageDef(
+        MSG_COMMAND_LONG,
+        "COMMAND_LONG",
+        "<7fHBBB",
+        (
+            "param1",
+            "param2",
+            "param3",
+            "param4",
+            "param5",
+            "param6",
+            "param7",
+            "command",
+            "target_system",
+            "target_component",
+            "confirmation",
+        ),
+        33,
+        152,
+    ),
+    MSG_COMMAND_ACK: _MessageDef(
+        MSG_COMMAND_ACK,
+        "COMMAND_ACK",
+        "<HBBiBB",
+        (
+            "command",
+            "result",
+            "progress",
+            "result_param2",
+            "target_system",
+            "target_component",
+        ),
+        10,
+        143,
     ),
     MSG_SET_POSITION_TARGET_LOCAL_NED: _MessageDef(
         MSG_SET_POSITION_TARGET_LOCAL_NED,
@@ -169,6 +244,20 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         32,
         47,
+    ),
+    MSG_FENCE_STATUS: _MessageDef(
+        MSG_FENCE_STATUS,
+        "FENCE_STATUS",
+        "<IHBBB",
+        (
+            "breach_time",
+            "breach_count",
+            "breach_status",
+            "breach_type",
+            "breach_mitigation",
+        ),
+        9,
+        189,
     ),
 }
 
@@ -235,7 +324,7 @@ def encode_message(
     """Encode one MAVLink 2 datagram, truncating trailing zero payload bytes."""
     definition = _MESSAGES.get(msgid)
     if definition is None:
-        raise MavlinkError(f"unknown message id {msgid}")
+        raise UnknownMessageError(f"unknown message id {msgid}")
     _check_int(seq, "seq", 0, 255)
     _check_int(sysid, "sysid", 1, 255)
     _check_int(compid, "compid", 1, 255)
@@ -277,6 +366,54 @@ class AutopilotState:
     system_status: int
     base_mode: int
     updated_s: float
+
+
+@dataclass(frozen=True)
+class CommandAck:
+    """Read-only COMMAND_ACK snapshot decoded from accepted autopilot frames."""
+
+    command: int
+    result: int
+    progress: int
+    result_param2: int
+    target_system: int
+    target_component: int
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class FenceStatus:
+    """Read-only FENCE_STATUS snapshot decoded from accepted autopilot frames."""
+
+    breach_status: int
+    breach_count: int
+    breach_type: int
+    breach_time_ms: int
+    breach_mitigation: int
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class SysStatus:
+    """Read-only SYS_STATUS telemetry snapshot decoded from accepted autopilot frames."""
+
+    onboard_control_sensors_present: int
+    onboard_control_sensors_enabled: int
+    onboard_control_sensors_health: int
+    load: int
+    voltage_battery_mv: int
+    current_battery_ca: int
+    battery_remaining_pct: int
+    drop_rate_comm: int
+    errors_comm: int
+    updated_s: float
+
+    @property
+    def voltage_battery_v(self) -> float | None:
+        """Battery voltage in volts, or None when UINT16_MAX (not reported)."""
+        if self.voltage_battery_mv == SYS_STATUS_VOLTAGE_INVALID_MV:
+            return None
+        return self.voltage_battery_mv / 1000.0
 
 
 def _normalize_heading_deg(rad: float) -> float:
@@ -335,7 +472,7 @@ def decode_frame(datagram: bytes) -> MavlinkFrame:
     msgid = int.from_bytes(data[7:10], "little")
     definition = _MESSAGES.get(msgid)
     if definition is None:
-        raise MavlinkError(f"unknown message id {msgid}")
+        raise UnknownMessageError(f"unknown message id {msgid}")
     if payload_len > definition.payload_len:
         raise FrameError(
             f"{definition.name} payload length {payload_len} exceeds expected {definition.payload_len}"
@@ -680,16 +817,20 @@ class MavlinkAdapter:
     `OSError`s instead of raising them; only invalid arguments and a missing peer
     raise `MavlinkError`.
 
-    Diagnostic state: `decode_error_count`/`last_decode_error` for bad datagrams,
-    `transport_error_count`/`last_transport_error` for transport failures,
-    `frames_decoded` for accepted frames, `frames_duplicate` for accepted
-    repeats, `frames_dropped_stale` for genuinely older sequences,
+    Diagnostic state: `decode_error_count` (`unknown_msgid_count +
+    framing_error_count`)/`last_decode_error` for unsupported or malformed
+    datagrams, `transport_error_count`/`last_transport_error` for transport
+    failures, `frames_decoded` for accepted frames, `frames_duplicate` for
+    accepted repeats, `frames_dropped_stale` for genuinely older sequences,
     `frames_filtered` for accepted-ID mismatches, `frames_source_rejected` for
     datagrams from a spoofed source, and `link_state` (`no_peer`, `peer_seen`,
     `closed`). `kill_reason()` separates `rc`, `rc_invalid` and `stale`.
-    `attitude_fresh()` tracks true nose yaw from `ATTITUDE`, and
-    `autopilot_state()`/`autopilot_state_fresh()` expose read-only `HEARTBEAT`
-    state (`armed`, `custom_mode`, `system_status`) without changing kill semantics.
+    `attitude_fresh()` tracks true nose yaw from `ATTITUDE`, and read-only
+    `autopilot_state()`/`autopilot_state_fresh()`, `last_command_ack()`,
+    `fence_status()`/`fence_status_fresh()`, and
+    `sys_status()`/`sys_status_fresh()` expose autopilot telemetry without
+    changing kill semantics. Opt-in `request_return_to_launch()` sends a
+    `COMMAND_LONG` `MAV_CMD_NAV_RETURN_TO_LAUNCH`.
     """
 
     def __init__(
@@ -752,6 +893,10 @@ class MavlinkAdapter:
         self._last_altitude_s: float | None = None
         self._last_attitude_s: float | None = None
         self._autopilot_state: AutopilotState | None = None
+        self._last_command_ack: CommandAck | None = None
+        self._command_acks: dict[int, CommandAck] = {}
+        self._fence_status: FenceStatus | None = None
+        self._sys_status: SysStatus | None = None
         self._manual_kill = False
         self._kill_cause: str | None = None
         self._seq = 0
@@ -764,7 +909,8 @@ class MavlinkAdapter:
         self._cached_poll_target: object = None
         self._cached_poll_self: object = None
         self._cached_poll_mode: str | None = None
-        self.decode_error_count = 0
+        self.unknown_msgid_count = 0
+        self.framing_error_count = 0
         self.last_decode_error: str | None = None
         self.transport_error_count = 0
         self.last_transport_error: str | None = None
@@ -772,6 +918,11 @@ class MavlinkAdapter:
         self.frames_duplicate = 0
         self.frames_dropped_stale = 0
         self.frames_filtered = 0
+
+    @property
+    def decode_error_count(self) -> int:
+        """Total decode errors (`unknown_msgid_count + framing_error_count`)."""
+        return self.unknown_msgid_count + self.framing_error_count
 
     @property
     def link_state(self) -> str:
@@ -910,8 +1061,12 @@ class MavlinkAdapter:
         for datagram in datagrams[:max_datagrams]:
             try:
                 frame = decode_frame(datagram)
+            except UnknownMessageError as exc:
+                self.unknown_msgid_count += 1
+                self.last_decode_error = _error_text(exc)
+                continue
             except MavlinkError as exc:
-                self.decode_error_count += 1
+                self.framing_error_count += 1
                 self.last_decode_error = _error_text(exc)
                 continue
             if (
@@ -1028,6 +1183,58 @@ class MavlinkAdapter:
             elif raw > self.kill_threshold_us:
                 self._manual_kill = True
                 self._kill_cause = "rc"
+        elif frame.msgid == MSG_COMMAND_ACK:
+            if not self._is_autopilot_source(frame):
+                return
+            target_system = int(frame.fields["target_system"])
+            target_component = int(frame.fields["target_component"])
+            if target_system != 0 and target_system != self._system_id:
+                return
+            if target_component != 0 and target_component != self._component_id:
+                return
+            ack = CommandAck(
+                command=int(frame.fields["command"]),
+                result=int(frame.fields["result"]),
+                progress=int(frame.fields["progress"]),
+                result_param2=int(frame.fields["result_param2"]),
+                target_system=target_system,
+                target_component=target_component,
+                updated_s=now,
+            )
+            self._last_command_ack = ack
+            self._command_acks[ack.command] = ack
+        elif frame.msgid == MSG_FENCE_STATUS:
+            if not self._is_autopilot_source(frame):
+                return
+            self._fence_status = FenceStatus(
+                breach_status=int(frame.fields["breach_status"]),
+                breach_count=int(frame.fields["breach_count"]),
+                breach_type=int(frame.fields["breach_type"]),
+                breach_time_ms=int(frame.fields["breach_time"]),
+                breach_mitigation=int(frame.fields["breach_mitigation"]),
+                updated_s=now,
+            )
+        elif frame.msgid == MSG_SYS_STATUS:
+            if not self._is_autopilot_source(frame):
+                return
+            self._sys_status = SysStatus(
+                onboard_control_sensors_present=int(
+                    frame.fields["onboard_control_sensors_present"]
+                ),
+                onboard_control_sensors_enabled=int(
+                    frame.fields["onboard_control_sensors_enabled"]
+                ),
+                onboard_control_sensors_health=int(
+                    frame.fields["onboard_control_sensors_health"]
+                ),
+                load=int(frame.fields["load"]),
+                voltage_battery_mv=int(frame.fields["voltage_battery"]),
+                current_battery_ca=int(frame.fields["current_battery"]),
+                battery_remaining_pct=int(frame.fields["battery_remaining"]),
+                drop_rate_comm=int(frame.fields["drop_rate_comm"]),
+                errors_comm=int(frame.fields["errors_comm"]),
+                updated_s=now,
+            )
 
     def fresh(self, now: float | None = None) -> bool:
         """True only when heartbeat, position and altitude are all recent enough."""
@@ -1063,6 +1270,37 @@ class MavlinkAdapter:
         return (
             self._autopilot_state is not None
             and current - self._autopilot_state.updated_s <= self.stale_after_s
+        )
+
+    def last_command_ack(self, *, command: int | None = None) -> CommandAck | None:
+        """Read-only latest COMMAND_ACK snapshot, optionally filtered by command ID."""
+        if command is not None:
+            _check_int(command, "command", 0, 0xFFFF)
+            return self._command_acks.get(command)
+        return self._last_command_ack
+
+    def fence_status(self) -> FenceStatus | None:
+        """Read-only FENCE_STATUS snapshot from the accepted autopilot, or None."""
+        return self._fence_status
+
+    def fence_status_fresh(self, now: float | None = None) -> bool:
+        """True when the read-only FENCE_STATUS snapshot is within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._fence_status is not None
+            and current - self._fence_status.updated_s <= self.stale_after_s
+        )
+
+    def sys_status(self) -> SysStatus | None:
+        """Read-only SYS_STATUS snapshot from the accepted autopilot, or None."""
+        return self._sys_status
+
+    def sys_status_fresh(self, now: float | None = None) -> bool:
+        """True when the read-only SYS_STATUS snapshot is within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._sys_status is not None
+            and current - self._sys_status.updated_s <= self.stale_after_s
         )
 
     def manual_kill_latched(self) -> bool:
@@ -1106,6 +1344,23 @@ class MavlinkAdapter:
         self._seq = (self._seq + 1) % 256
         self._transmit(datagram)
         self._last_heartbeat_sent_s = current
+
+    def request_return_to_launch(self, confirmation: int = 0) -> None:
+        """Opt-in: send COMMAND_LONG MAV_CMD_NAV_RETURN_TO_LAUNCH to the target autopilot."""
+        if self._closed:
+            raise MavlinkError("adapter is closed")
+        _check_int(confirmation, "confirmation", 0, 255)
+        datagram = encode_command_long(
+            seq=self._seq,
+            command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            target_system=self._target_system,
+            target_component=self._target_component,
+            confirmation=confirmation,
+            sysid=self._system_id,
+            compid=self._component_id,
+        )
+        self._seq = (self._seq + 1) % 256
+        self._transmit(datagram)
 
     def send(self, cmd: Command) -> None:
         """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""
@@ -1280,6 +1535,183 @@ def encode_rc_channels(
     return encode_message(
         MSG_RC_CHANNELS,
         (time_boot_ms,) + tuple(values) + (chancount, rssi),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_sys_status(
+    *,
+    seq: int,
+    onboard_control_sensors_present: int = 0,
+    onboard_control_sensors_enabled: int = 0,
+    onboard_control_sensors_health: int = 0,
+    load: int = 0,
+    voltage_battery: int = SYS_STATUS_VOLTAGE_INVALID_MV,
+    current_battery: int = -1,
+    drop_rate_comm: int = 0,
+    errors_comm: int = 0,
+    errors_count1: int = 0,
+    errors_count2: int = 0,
+    errors_count3: int = 0,
+    errors_count4: int = 0,
+    battery_remaining: int = -1,
+    onboard_control_sensors_present_extended: int = 0,
+    onboard_control_sensors_enabled_extended: int = 0,
+    onboard_control_sensors_health_extended: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode SYS_STATUS (MAVLink 2 common dialect; trailing zero extension bytes strip cleanly)."""
+    _check_int(onboard_control_sensors_present, "onboard_control_sensors_present", 0, 0xFFFFFFFF)
+    _check_int(onboard_control_sensors_enabled, "onboard_control_sensors_enabled", 0, 0xFFFFFFFF)
+    _check_int(onboard_control_sensors_health, "onboard_control_sensors_health", 0, 0xFFFFFFFF)
+    _check_int(load, "load", 0, 0xFFFF)
+    _check_int(voltage_battery, "voltage_battery", 0, 0xFFFF)
+    _check_int(current_battery, "current_battery", -0x8000, 0x7FFF)
+    _check_int(drop_rate_comm, "drop_rate_comm", 0, 0xFFFF)
+    _check_int(errors_comm, "errors_comm", 0, 0xFFFF)
+    _check_int(errors_count1, "errors_count1", 0, 0xFFFF)
+    _check_int(errors_count2, "errors_count2", 0, 0xFFFF)
+    _check_int(errors_count3, "errors_count3", 0, 0xFFFF)
+    _check_int(errors_count4, "errors_count4", 0, 0xFFFF)
+    _check_int(battery_remaining, "battery_remaining", -128, 127)
+    _check_int(
+        onboard_control_sensors_present_extended,
+        "onboard_control_sensors_present_extended",
+        0,
+        0xFFFFFFFF,
+    )
+    _check_int(
+        onboard_control_sensors_enabled_extended,
+        "onboard_control_sensors_enabled_extended",
+        0,
+        0xFFFFFFFF,
+    )
+    _check_int(
+        onboard_control_sensors_health_extended,
+        "onboard_control_sensors_health_extended",
+        0,
+        0xFFFFFFFF,
+    )
+    return encode_message(
+        MSG_SYS_STATUS,
+        (
+            onboard_control_sensors_present,
+            onboard_control_sensors_enabled,
+            onboard_control_sensors_health,
+            load,
+            voltage_battery,
+            current_battery,
+            drop_rate_comm,
+            errors_comm,
+            errors_count1,
+            errors_count2,
+            errors_count3,
+            errors_count4,
+            battery_remaining,
+            onboard_control_sensors_present_extended,
+            onboard_control_sensors_enabled_extended,
+            onboard_control_sensors_health_extended,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_command_long(
+    *,
+    seq: int,
+    command: int,
+    target_system: int = 1,
+    target_component: int = 1,
+    confirmation: int = 0,
+    param1: float = 0.0,
+    param2: float = 0.0,
+    param3: float = 0.0,
+    param4: float = 0.0,
+    param5: float = 0.0,
+    param6: float = 0.0,
+    param7: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode COMMAND_LONG (ID 76, 33-byte wire layout)."""
+    _check_int(command, "command", 0, 0xFFFF)
+    _check_int(target_system, "target_system", 0, 255)
+    _check_int(target_component, "target_component", 0, 255)
+    _check_int(confirmation, "confirmation", 0, 255)
+    return encode_message(
+        MSG_COMMAND_LONG,
+        (
+            param1,
+            param2,
+            param3,
+            param4,
+            param5,
+            param6,
+            param7,
+            command,
+            target_system,
+            target_component,
+            confirmation,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_command_ack(
+    *,
+    seq: int,
+    command: int,
+    result: int,
+    progress: int = 0,
+    result_param2: int = 0,
+    target_system: int = 0,
+    target_component: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode COMMAND_ACK (ID 77, 10-byte MAVLink 2 layout including target extensions)."""
+    _check_int(command, "command", 0, 0xFFFF)
+    _check_int(result, "result", 0, 255)
+    _check_int(progress, "progress", 0, 255)
+    _check_int(result_param2, "result_param2", -0x80000000, 0x7FFFFFFF)
+    _check_int(target_system, "target_system", 0, 255)
+    _check_int(target_component, "target_component", 0, 255)
+    return encode_message(
+        MSG_COMMAND_ACK,
+        (command, result, progress, result_param2, target_system, target_component),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+    )
+
+
+def encode_fence_status(
+    *,
+    seq: int,
+    breach_status: int = 0,
+    breach_count: int = 0,
+    breach_type: int = 0,
+    breach_time: int = 0,
+    breach_mitigation: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+) -> bytes:
+    """Encode FENCE_STATUS (ID 162, 9-byte MAVLink 2 layout including breach_mitigation)."""
+    _check_int(breach_status, "breach_status", 0, 255)
+    _check_int(breach_count, "breach_count", 0, 0xFFFF)
+    _check_int(breach_type, "breach_type", 0, 255)
+    _check_int(breach_time, "breach_time", 0, 0xFFFFFFFF)
+    _check_int(breach_mitigation, "breach_mitigation", 0, 255)
+    return encode_message(
+        MSG_FENCE_STATUS,
+        (breach_time, breach_count, breach_status, breach_type, breach_mitigation),
         seq=seq,
         sysid=sysid,
         compid=compid,

@@ -39,6 +39,25 @@ autopilot state over the bridge during active follow, triggers low-battery RTL v
 auto-disarm with zero fence breaches, zero supervisor clamps/kills, and clean
 teardown.
 
+Two further additive scenarios cover polygon inclusion fences and dynamic wind/turning
+mission-RTL escalation:
+- `polygon`: enables `ARMING_CHECK 1`, `FENCE_ENABLE 1`, `FENCE_TYPE 4`,
+  `FENCE_ACTION 1`, `AVOID_ENABLE 0`, and `SR1_EXT_STAT 2`, uploads a 4-vertex
+  inclusion polygon enclosing home via `MAV_MISSION_TYPE_FENCE` before checked arming,
+  flies across an edge with the supervisor envelope out of range, and fail-closed
+  verifies direct `MavlinkAdapter` `FENCE_STATUS` (`breach_type=3`),
+  `"Polygon fence breached"`, component-1 RTL, return inside the polygon,
+  `"Fence breach cleared"`, live `SYS_STATUS`, zero flight framing/transport errors,
+  and clean `SIGTERM` teardown.
+- `dynamic_rtl`: enables `ARMING_CHECK 1`, `FENCE_ENABLE 1`, `FENCE_TYPE 3`,
+  `FS_THR_ENABLE 1`, `FS_GCS_ENABLE 1`, `SR1_EXT_STAT 2`, and `SIM_WIND_SPD`/
+  `SIM_WIND_TURB`, flies live `Council(follow_filtered=True)` tracking a turning and
+  stopping rider (verifying nonzero `yaw_rate` and live `ATTITUDE` nose yaw rotation),
+  then injects sensor dropout through `DEAD_RECKONING -> HOLD -> RETURN_HOME_REQUESTED`
+  -> opt-in `SafetySupervisor` / `MavlinkAdapter.request_return_to_launch()` ->
+  `COMMAND_ACK(MAV_RESULT_ACCEPTED)` on serial1 -> non-GUIDED setpoint suppression ->
+  autonomous RTL return, descent, `SIM Hit ground`, and persistent auto-disarm.
+
 Nothing here is flight evidence. The run is synthetic SITL only.
 """
 
@@ -81,6 +100,12 @@ PARAM_TYPE_REAL32 = getattr(_MAVLINK, "MAV_PARAM_TYPE_REAL32", 9)
 MAV_MODE_FLAG_SAFETY_ARMED = getattr(_MAVLINK, "MAV_MODE_FLAG_SAFETY_ARMED", 128)
 MAV_TYPE_GCS = getattr(_MAVLINK, "MAV_TYPE_GCS", 6)
 MAV_AUTOPILOT_INVALID = getattr(_MAVLINK, "MAV_AUTOPILOT_INVALID", 8)
+MAV_MISSION_TYPE_FENCE = getattr(_MAVLINK, "MAV_MISSION_TYPE_FENCE", 1)
+MAV_MISSION_ACCEPTED = getattr(_MAVLINK, "MAV_MISSION_ACCEPTED", 0)
+MAV_FRAME_GLOBAL_INT = getattr(_MAVLINK, "MAV_FRAME_GLOBAL_INT", 5)
+MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION = getattr(
+    _MAVLINK, "MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION", 5001
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -92,18 +117,24 @@ from follow_me.context import Conditions  # noqa: E402
 from follow_me.controller import Command  # noqa: E402
 from follow_me.council import Council  # noqa: E402
 from follow_me.fusion import Reading  # noqa: E402
-from follow_me.safety_supervisor import SafetyEnvelope, SafetySupervisor  # noqa: E402
+from follow_me.mode import Mode, ModeMachine  # noqa: E402
+from follow_me.safety_supervisor import SafetyEnvelope, SafetySupervisor, point_in_polygon  # noqa: E402
 from follow_me.sitl_bridge import (  # noqa: E402
     AltitudeRefreshTransport,
+    MAV_CMD_NAV_RETURN_TO_LAUNCH,
     MavlinkAdapter,
     MavlinkError,
+    MSG_ATTITUDE,
+    MSG_COMMAND_ACK,
+    MSG_COMMAND_LONG,
+    MSG_FENCE_STATUS,
+    MSG_SET_POSITION_TARGET_LOCAL_NED,
+    MSG_SYS_STATUS,
     SYNTHETIC_ALTITUDE_COMPID,
+    TYPE_MASK_VELOCITY_YAW_RATE,
     UdpTransport,
     decode_frame,
     encode_heartbeat,
-    MSG_ATTITUDE,
-    MSG_SET_POSITION_TARGET_LOCAL_NED,
-    TYPE_MASK_VELOCITY_YAW_RATE,
 )
 
 PINNED_TAG = "Copter-4.6.3"
@@ -113,12 +144,23 @@ PINNED_PYMAVLINK = "2.4.50"
 DEFAULT_ROOT = "/tmp/ardupilot-sitl"
 DEFAULT_VENV = "/tmp/sitl-venv"
 HOME = "-35.363261,149.165230,584,353"
+HOME_LAT = float(HOME.split(",")[0])
+HOME_LON = float(HOME.split(",")[1])
 INSTANCE = 55
 TICK_S = 0.25
 BOOT_TIMEOUT_S = 120.0
 RC_HZ = 20.0
 ALLOW_OTHER = os.environ.get("FOLLOW_ME_SITL_ALLOW_OTHER") == "1"
-SCENARIOS = ("default", "fence", "altitude", "rc_loss", "gcs_loss", "combined")
+SCENARIOS = (
+    "default",
+    "fence",
+    "altitude",
+    "rc_loss",
+    "gcs_loss",
+    "combined",
+    "polygon",
+    "dynamic_rtl",
+)
 
 FENCE_RADIUS_M = 30.0
 FENCE_MARGIN_M = 2.0
@@ -167,6 +209,37 @@ COMBINED_HEADING_TOL_DEG = 5.0
 COMBINED_TOUCHDOWN_MIN_ALT_M = -0.5
 COMBINED_TOUCHDOWN_ALT_M = 0.25
 COMBINED_HOME_RADIUS_M = 1.5
+
+FENCE_TYPE_POLYGON = 4
+FENCE_MITIGATE_RTL = 1
+MAX_STARTUP_FRAMING_ERRORS = 5
+SR1_EXT_STAT_HZ = 2
+POLYGON_HALF_EXTENT_M = 25.0
+POLYGON_VERTICES_EN: tuple[tuple[float, float], ...] = (
+    (-POLYGON_HALF_EXTENT_M, -POLYGON_HALF_EXTENT_M),
+    (POLYGON_HALF_EXTENT_M, -POLYGON_HALF_EXTENT_M),
+    (POLYGON_HALF_EXTENT_M, POLYGON_HALF_EXTENT_M),
+    (-POLYGON_HALF_EXTENT_M, POLYGON_HALF_EXTENT_M),
+)
+POLYGON_SUPERVISOR_RADIUS_M = 500.0
+POLYGON_SUPERVISOR_ALT_M = 50.0
+
+DYNAMIC_RTL_WIND_SPD_MPS = 3.0
+DYNAMIC_RTL_WIND_DIR_DEG = 90.0
+DYNAMIC_RTL_WIND_TURB = 1.0
+DYNAMIC_RTL_DEAD_RECKON_S = 2.0
+DYNAMIC_RTL_RETURN_HOME_S = 6.0
+DYNAMIC_RTL_TURN_DURATION_S = 8.0
+DYNAMIC_RTL_STOP_DURATION_S = 3.0
+DYNAMIC_RTL_RIDER_RADIUS_M = 12.0
+DYNAMIC_RTL_TURN_DEG = 80.0
+DYNAMIC_RTL_MIN_YAW_RATE_RPS = 0.05
+DYNAMIC_RTL_MIN_YAW_CHANGE_DEG = 20.0
+DYNAMIC_RTL_MIN_MOTION_M = 2.0
+DYNAMIC_RTL_ACK_LIMIT_S = 3.0
+DYNAMIC_RTL_RTL_RESPONSE_LIMIT_S = 6.0
+DYNAMIC_RTL_DISARM_LIMIT_S = 45.0
+DYNAMIC_RTL_HOME_RADIUS_M = 2.0
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -280,6 +353,66 @@ COMBINED_PARAM_LINES = (
     )
 )
 
+# Polygon inclusion fence scenario: enables ARMING_CHECK 1, polygon-only
+# FENCE_TYPE 4, FENCE_ACTION 1 (RTL_AND_LAND), AVOID_ENABLE 0, and SR1_EXT_STAT 2
+# so FENCE_STATUS and SYS_STATUS stream directly to MavlinkAdapter over serial1.
+POLYGON_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line not in ("ARMING_CHECK 0", "FENCE_ENABLE 0")
+    )
+    + (
+        f"ARMING_CHECK {ARMING_CHECK_ALL}",
+        "FENCE_ENABLE 1",
+        f"FENCE_TYPE {FENCE_TYPE_POLYGON}",
+        f"FENCE_ACTION {FENCE_ACTION_RTL_AND_LAND}",
+        f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+        "FENCE_AUTOENABLE 0",
+        f"AVOID_ENABLE {FENCE_AVOID_ENABLE}",
+        f"RTL_ALT {FENCE_RTL_ALT_CM}",
+        f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+        f"RTL_CONE_SLOPE {FENCE_RTL_CONE_SLOPE}",
+        f"SR1_EXT_STAT {SR1_EXT_STAT_HZ}",
+    )
+)
+
+# Dynamic wind + turning/stopping follow + dropout mission-RTL scenario: enables
+# ARMING_CHECK 1, circle + altitude fences, RC/GCS failsafes, SR1_EXT_STAT 2, and
+# SITL wind/turbulence, with RTL_ALT_FINAL 0 / RTL_LOIT_TIME 0 for touchdown/disarm.
+DYNAMIC_RTL_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line not in ("ARMING_CHECK 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0", "FENCE_ENABLE 0")
+    )
+    + (
+        f"ARMING_CHECK {ARMING_CHECK_ALL}",
+        "FENCE_ENABLE 1",
+        f"FENCE_TYPE {FENCE_TYPE_ALT_AND_CIRCLE}",
+        f"FENCE_ACTION {FENCE_ACTION_RTL_AND_LAND}",
+        f"FENCE_RADIUS {FENCE_RADIUS_M:.0f}",
+        f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+        f"FENCE_ALT_MAX {FENCE_ALT_MAX_M:.0f}",
+        "FENCE_AUTOENABLE 0",
+        f"AVOID_ENABLE {FENCE_AVOID_ENABLE}",
+        f"RTL_ALT {FENCE_RTL_ALT_CM}",
+        f"RTL_ALT_FINAL {COMBINED_RTL_ALT_FINAL_CM}",
+        f"RTL_LOIT_TIME {COMBINED_RTL_LOIT_TIME_MS}",
+        f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+        f"RTL_CONE_SLOPE {FENCE_RTL_CONE_SLOPE}",
+        f"FS_THR_ENABLE {FS_THR_ENABLE_RTL}",
+        f"FS_THR_VALUE {FS_THR_VALUE}",
+        f"RC_FS_TIMEOUT {RC_FS_TIMEOUT_S:g}",
+        f"FS_GCS_ENABLE {FS_GCS_ENABLE_RTL}",
+        f"FS_GCS_TIMEOUT {FS_GCS_TIMEOUT_S:g}",
+        f"SR1_EXT_STAT {SR1_EXT_STAT_HZ}",
+        f"SIM_WIND_SPD {DYNAMIC_RTL_WIND_SPD_MPS:g}",
+        f"SIM_WIND_DIR {DYNAMIC_RTL_WIND_DIR_DEG:g}",
+        f"SIM_WIND_TURB {DYNAMIC_RTL_WIND_TURB:g}",
+    )
+)
+
 
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
@@ -357,11 +490,61 @@ def combined_expected() -> dict[str, float]:
     }
 
 
+def polygon_expected() -> dict[str, float]:
+    return {
+        "ARMING_CHECK": float(ARMING_CHECK_ALL),
+        "FENCE_ENABLE": 1.0,
+        "FENCE_TYPE": float(FENCE_TYPE_POLYGON),
+        "FENCE_ACTION": float(FENCE_ACTION_RTL_AND_LAND),
+        "FENCE_MARGIN": FENCE_MARGIN_M,
+        "FENCE_AUTOENABLE": 0.0,
+        "AVOID_ENABLE": float(FENCE_AVOID_ENABLE),
+        "RTL_ALT": float(FENCE_RTL_ALT_CM),
+        "RTL_SPEED": float(FENCE_RTL_SPEED_CM_S),
+        "RTL_CONE_SLOPE": float(FENCE_RTL_CONE_SLOPE),
+        "SR1_EXT_STAT": float(SR1_EXT_STAT_HZ),
+    }
+
+
+def dynamic_rtl_expected() -> dict[str, float]:
+    return {
+        "ARMING_CHECK": float(ARMING_CHECK_ALL),
+        "FENCE_ENABLE": 1.0,
+        "FENCE_TYPE": float(FENCE_TYPE_ALT_AND_CIRCLE),
+        "FENCE_ACTION": float(FENCE_ACTION_RTL_AND_LAND),
+        "FENCE_RADIUS": FENCE_RADIUS_M,
+        "FENCE_MARGIN": FENCE_MARGIN_M,
+        "FENCE_ALT_MAX": FENCE_ALT_MAX_M,
+        "FENCE_AUTOENABLE": 0.0,
+        "AVOID_ENABLE": float(FENCE_AVOID_ENABLE),
+        "RTL_ALT": float(FENCE_RTL_ALT_CM),
+        "RTL_ALT_FINAL": float(COMBINED_RTL_ALT_FINAL_CM),
+        "RTL_LOIT_TIME": float(COMBINED_RTL_LOIT_TIME_MS),
+        "RTL_SPEED": float(FENCE_RTL_SPEED_CM_S),
+        "RTL_CONE_SLOPE": float(FENCE_RTL_CONE_SLOPE),
+        "FS_THR_ENABLE": float(FS_THR_ENABLE_RTL),
+        "FS_THR_VALUE": float(FS_THR_VALUE),
+        "RC_FS_TIMEOUT": RC_FS_TIMEOUT_S,
+        "FS_GCS_ENABLE": float(FS_GCS_ENABLE_RTL),
+        "FS_GCS_TIMEOUT": FS_GCS_TIMEOUT_S,
+        "SYSID_MYGCS": 255.0,
+        "FS_OPTIONS": 0.0,
+        "SR1_EXT_STAT": float(SR1_EXT_STAT_HZ),
+        "SIM_WIND_SPD": DYNAMIC_RTL_WIND_SPD_MPS,
+        "SIM_WIND_DIR": DYNAMIC_RTL_WIND_DIR_DEG,
+        "SIM_WIND_TURB": DYNAMIC_RTL_WIND_TURB,
+    }
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
     if scenario == "combined":
         return COMBINED_PARAM_LINES
+    if scenario == "polygon":
+        return POLYGON_PARAM_LINES
+    if scenario == "dynamic_rtl":
+        return DYNAMIC_RTL_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -416,6 +599,124 @@ def failsafe_param_mismatches(values: dict[str, float | None], scenario: str) ->
 
 def combined_param_mismatches(values: dict[str, float | None]) -> list[str]:
     return param_mismatches(values, combined_expected())
+
+
+def polygon_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, polygon_expected())
+
+
+def dynamic_rtl_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, dynamic_rtl_expected())
+
+
+def en_to_latlon(
+    home_lat: float, home_lon: float, east_m: float, north_m: float
+) -> tuple[float, float]:
+    """Convert local (east_m, north_m) offsets around (home_lat, home_lon) to (lat, lon)."""
+    dlat = north_m / 111320.0
+    dlon = east_m / (111320.0 * math.cos(math.radians(home_lat)))
+    return home_lat + dlat, home_lon + dlon
+
+
+def is_polygon_breach_text(text: str) -> bool:
+    lowered = text.lower()
+    return "polygon" in lowered and "breach" in lowered
+
+
+def is_fence_cleared_text(text: str) -> bool:
+    return "fence breach cleared" in text.lower()
+
+
+def dynamic_rider_position(
+    elapsed_s: float,
+    home_e: float,
+    home_n: float,
+    base_heading_deg: float,
+    *,
+    radius_m: float = DYNAMIC_RTL_RIDER_RADIUS_M,
+    turn_duration_s: float = DYNAMIC_RTL_TURN_DURATION_S,
+    total_turn_deg: float = DYNAMIC_RTL_TURN_DEG,
+) -> tuple[float, float, bool]:
+    """Deterministic turning-then-stopping rider path centered inside the 30 m fence.
+
+    Returns `(east_m, north_m, stopped)`.
+    """
+    t = max(0.0, float(elapsed_s))
+    stopped = t >= turn_duration_s
+    frac = 1.0 if stopped else t / turn_duration_s
+    bearing_rad = math.radians(base_heading_deg + total_turn_deg * frac)
+    east = home_e + radius_m * math.sin(bearing_rad)
+    north = home_n + radius_m * math.cos(bearing_rad)
+    return east, north, stopped
+
+
+def upload_inclusion_polygon(
+    master,
+    vertices_latlon: list[tuple[float, float]],
+    *,
+    timeout: float = 15.0,
+) -> tuple[bool, list[int], int | None, list[str]]:
+    """Upload a MAV_MISSION_TYPE_FENCE inclusion polygon before checked arming."""
+    if len(vertices_latlon) < 3:
+        raise ValueError("inclusion polygon requires at least 3 vertices")
+    count = len(vertices_latlon)
+    master.mav.mission_count_send(
+        master.target_system,
+        master.target_component,
+        count,
+        MAV_MISSION_TYPE_FENCE,
+    )
+    requested: list[int] = []
+    ack_type: int | None = None
+    statustexts: list[str] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = master.recv_msg()
+        if msg is None:
+            time.sleep(0.01)
+            continue
+        kind = msg.get_type()
+        if kind in ("MISSION_REQUEST_INT", "MISSION_REQUEST"):
+            if not _is_autopilot_msg(msg, master.target_system):
+                continue
+            mtype = getattr(msg, "mission_type", None)
+            if mtype is None or int(mtype) != MAV_MISSION_TYPE_FENCE:
+                continue
+            seq = int(msg.seq)
+            if not 0 <= seq < count:
+                continue
+            requested.append(seq)
+            lat, lon = vertices_latlon[seq]
+            master.mav.mission_item_int_send(
+                master.target_system,
+                master.target_component,
+                seq,
+                MAV_FRAME_GLOBAL_INT,
+                MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+                0,
+                0,
+                float(count),
+                0.0,
+                0.0,
+                0.0,
+                int(round(lat * 1e7)),
+                int(round(lon * 1e7)),
+                0.0,
+                MAV_MISSION_TYPE_FENCE,
+            )
+        elif kind == "MISSION_ACK":
+            if not _is_autopilot_msg(msg, master.target_system):
+                continue
+            mtype = getattr(msg, "mission_type", None)
+            if mtype is None or int(mtype) != MAV_MISSION_TYPE_FENCE:
+                continue
+            ack_type = int(msg.type)
+            break
+        elif kind == "STATUSTEXT":
+            if _is_autopilot_msg(msg, master.target_system):
+                statustexts.append(str(getattr(msg, "text", "")))
+    ok = ack_type == MAV_MISSION_ACCEPTED and set(requested) == set(range(count))
+    return ok, requested, ack_type, statustexts
 
 
 def angular_diff_deg(a: float, b: float) -> float:
@@ -849,6 +1150,368 @@ def evaluate_combined_observation(
             obs.adapter_kill_reason,
         ),
         report.check("combined_adapter_fresh", obs.adapter_fresh),
+    ]
+    return all(results)
+
+
+@dataclass
+class PolygonFenceObservation:
+    upload_accepted: bool = False
+    upload_vertex_count: int = 0
+    upload_ack_type: int | None = None
+    valid_arm_result: int | None = None
+    valid_armed: bool = False
+    adapter_initial_clear_seen: bool = False
+    adapter_sys_status_seen: bool = False
+    adapter_breach_status_seen: bool = False
+    adapter_breach_type: int | None = None
+    adapter_breach_count: int = 0
+    adapter_breach_mitigation: int | None = None
+    pose_outside_polygon_seen: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    mode_rtl: bool = False
+    mode_rtl_last: bool = False
+    mode_rtl_exited: bool = False
+    adapter_mode_rtl: bool = False
+    last_custom_mode: int | None = None
+    armed: bool = True
+    supervisor_clamped: bool = False
+    supervisor_kill: bool = False
+    supervisor_forward_at_breach: float | None = None
+    forward_frame_at_breach: bool = False
+    return_decrease_m: float = 0.0
+    adapter_breach_cleared: bool = False
+    final_inside_polygon: bool = False
+    adapter_framing_errors_startup: int = -1
+    adapter_framing_errors_delta: int = -1
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    adapter_fresh: bool = False
+    adapter_kill_reason: str | None = None
+
+
+def evaluate_polygon_fence_observation(
+    report: Report, obs: PolygonFenceObservation
+) -> bool:
+    """Apply the polygon-inclusion-fence checks fail-closed."""
+    framing_ok = (
+        0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
+        and obs.adapter_framing_errors_delta == 0
+    )
+    results = [
+        report.check("polygon_upload_accepted", obs.upload_accepted, obs.upload_ack_type),
+        report.check(
+            "polygon_upload_vertices_4",
+            obs.upload_vertex_count == 4,
+            obs.upload_vertex_count,
+        ),
+        report.check(
+            "polygon_checked_arm_accepted",
+            obs.valid_arm_result == MAV_RESULT_ACCEPTED and obs.valid_armed,
+            obs.valid_arm_result,
+        ),
+        report.check(
+            "polygon_adapter_fence_status_initial_clear", obs.adapter_initial_clear_seen
+        ),
+        report.check("polygon_adapter_sys_status_received", obs.adapter_sys_status_seen),
+        report.check("polygon_adapter_breach_status", obs.adapter_breach_status_seen),
+        report.check(
+            "polygon_adapter_breach_type_boundary",
+            obs.adapter_breach_type == FENCE_BREACH_BOUNDARY,
+            obs.adapter_breach_type,
+        ),
+        report.check(
+            "polygon_adapter_breach_mitigation_rtl",
+            obs.adapter_breach_mitigation == FENCE_MITIGATE_RTL,
+            obs.adapter_breach_mitigation,
+        ),
+        report.check(
+            "polygon_adapter_breach_count",
+            obs.adapter_breach_count >= 1,
+            obs.adapter_breach_count,
+        ),
+        report.check("polygon_pose_crossed_boundary", obs.pose_outside_polygon_seen),
+        report.check(
+            "polygon_statustext_breach",
+            any(is_polygon_breach_text(text) for text in obs.statustexts),
+        ),
+        report.check("polygon_mode_rtl", obs.mode_rtl),
+        report.check(
+            "polygon_mode_stays_rtl", obs.mode_rtl_last and not obs.mode_rtl_exited
+        ),
+        report.check("polygon_adapter_mode_rtl", obs.adapter_mode_rtl),
+        report.check("polygon_still_armed", obs.armed),
+        report.check("polygon_supervisor_no_clamp", not obs.supervisor_clamped),
+        report.check("polygon_supervisor_no_kill", not obs.supervisor_kill),
+        report.check(
+            "polygon_supervisor_forward_at_breach",
+            obs.supervisor_forward_at_breach is not None
+            and obs.supervisor_forward_at_breach > 0.5,
+            obs.supervisor_forward_at_breach,
+        ),
+        report.check("polygon_forward_frame_at_breach", obs.forward_frame_at_breach),
+        report.check(
+            "polygon_return_motion_2m",
+            math.isfinite(obs.return_decrease_m) and obs.return_decrease_m >= 2.0,
+            round(obs.return_decrease_m, 3)
+            if math.isfinite(obs.return_decrease_m)
+            else obs.return_decrease_m,
+        ),
+        report.check("polygon_adapter_breach_cleared", obs.adapter_breach_cleared),
+        report.check(
+            "polygon_statustext_cleared",
+            any(is_fence_cleared_text(text) for text in obs.statustexts),
+        ),
+        report.check("polygon_final_inside_polygon", obs.final_inside_polygon),
+        report.check(
+            "polygon_adapter_framing_errors_zero",
+            framing_ok,
+            f"startup={obs.adapter_framing_errors_startup} delta={obs.adapter_framing_errors_delta}",
+        ),
+        report.check(
+            "polygon_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+        report.check("polygon_adapter_fresh", obs.adapter_fresh),
+        report.check(
+            "polygon_adapter_not_killed",
+            obs.adapter_kill_reason is None,
+            obs.adapter_kill_reason,
+        ),
+    ]
+    return all(results)
+
+
+@dataclass
+class DynamicRtlObservation:
+    valid_arm_result: int | None = None
+    valid_armed: bool = False
+    follow_filtered_enabled: bool = False
+    adapter_sys_status_seen: bool = False
+    tracking_mode_seen: bool = False
+    max_abs_yaw_rate_rps: float = 0.0
+    max_yaw_change_deg: float = 0.0
+    follow_motion_m: float = 0.0
+    stop_phase_completed: bool = False
+    follow_no_clamp_or_kill: bool = False
+    dead_reckoning_seen: bool = False
+    hold_seen: bool = False
+    return_home_requested_seen: bool = False
+    escalation_order: list[str] = field(default_factory=list)
+    command_long_rtl_count: int = 0
+    supervisor_rtl_latched: bool = False
+    command_ack_command: int | None = None
+    command_ack_result: int | None = None
+    command_ack_target_system: int | None = None
+    command_ack_target_component: int | None = None
+    command_ack_s: float | None = None
+    non_guided_suppressed: bool = False
+    post_rtl_nonzero_setpoints: int = 0
+    rtl_mode_gcs: bool = False
+    rtl_mode_stays_rtl: bool = False
+    rtl_mode_exited: bool = False
+    rtl_mode_adapter: bool = False
+    rtl_response_s: float | None = None
+    no_fence_breach: bool = True
+    altitude_before_rtl_m: float = 0.0
+    min_altitude_m: float = 999.0
+    final_altitude_m: float = 999.0
+    final_home_distance_m: float | None = None
+    sim_hit_ground_seen: bool = False
+    disarm_statustext: bool = False
+    gcs_disarmed: bool = False
+    gcs_rearmed_after_disarm: bool = False
+    adapter_disarmed: bool = False
+    disarm_time_s: float | None = None
+    supervisor_kill: bool = False
+    supervisor_tick_count: int = 0
+    adapter_kill_reason: str | None = None
+    adapter_fresh: bool = False
+    adapter_framing_errors_startup: int = -1
+    adapter_framing_errors_delta: int = -1
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    last_custom_mode: int | None = None
+    armed_last: bool = True
+
+
+def evaluate_dynamic_rtl_observation(
+    report: Report,
+    obs: DynamicRtlObservation,
+    *,
+    min_yaw_rate_rps: float = DYNAMIC_RTL_MIN_YAW_RATE_RPS,
+    min_yaw_change_deg: float = DYNAMIC_RTL_MIN_YAW_CHANGE_DEG,
+    min_motion_m: float = DYNAMIC_RTL_MIN_MOTION_M,
+    ack_limit_s: float = DYNAMIC_RTL_ACK_LIMIT_S,
+    rtl_limit_s: float = DYNAMIC_RTL_RTL_RESPONSE_LIMIT_S,
+    disarm_limit_s: float = DYNAMIC_RTL_DISARM_LIMIT_S,
+    touchdown_min_alt_m: float = COMBINED_TOUCHDOWN_MIN_ALT_M,
+    touchdown_alt_m: float = COMBINED_TOUCHDOWN_ALT_M,
+    home_radius_m: float = DYNAMIC_RTL_HOME_RADIUS_M,
+) -> bool:
+    """Apply the dynamic wind/turning follow + dropout mission-RTL checks fail-closed."""
+    yaw_rate_ok = (
+        math.isfinite(obs.max_abs_yaw_rate_rps) and obs.max_abs_yaw_rate_rps >= min_yaw_rate_rps
+    )
+    yaw_change_ok = (
+        math.isfinite(obs.max_yaw_change_deg) and obs.max_yaw_change_deg >= min_yaw_change_deg
+    )
+    motion_ok = math.isfinite(obs.follow_motion_m) and obs.follow_motion_m >= min_motion_m
+    ack_ok = (
+        obs.command_ack_command == MAV_CMD_NAV_RETURN_TO_LAUNCH
+        and obs.command_ack_result == MAV_RESULT_ACCEPTED
+        and obs.command_ack_target_system == 1
+        and obs.command_ack_target_component == 190
+    )
+    ack_time_ok = (
+        obs.command_ack_s is not None
+        and math.isfinite(obs.command_ack_s)
+        and 0.0 <= obs.command_ack_s <= ack_limit_s
+    )
+    rtl_time_ok = (
+        obs.rtl_response_s is not None
+        and math.isfinite(obs.rtl_response_s)
+        and 0.0 <= obs.rtl_response_s <= rtl_limit_s
+    )
+    alt_before_ok = (
+        math.isfinite(obs.altitude_before_rtl_m) and obs.altitude_before_rtl_m >= 4.0
+    )
+    touchdown_ok = (
+        math.isfinite(obs.min_altitude_m)
+        and math.isfinite(obs.final_altitude_m)
+        and touchdown_min_alt_m <= obs.min_altitude_m <= touchdown_alt_m
+        and touchdown_min_alt_m <= obs.final_altitude_m <= touchdown_alt_m
+    )
+    home_ok = (
+        obs.final_home_distance_m is not None
+        and math.isfinite(obs.final_home_distance_m)
+        and 0.0 <= obs.final_home_distance_m <= home_radius_m
+    )
+    disarm_time_ok = (
+        obs.disarm_time_s is not None
+        and math.isfinite(obs.disarm_time_s)
+        and 0.0 <= obs.disarm_time_s <= disarm_limit_s
+    )
+    framing_ok = (
+        0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
+        and obs.adapter_framing_errors_delta == 0
+    )
+    results = [
+        report.check(
+            "dynamic_rtl_checked_arm_accepted",
+            obs.valid_arm_result == MAV_RESULT_ACCEPTED and obs.valid_armed,
+            obs.valid_arm_result,
+        ),
+        report.check("dynamic_rtl_follow_filtered_enabled", obs.follow_filtered_enabled),
+        report.check("dynamic_rtl_adapter_sys_status_received", obs.adapter_sys_status_seen),
+        report.check("dynamic_rtl_tracking_mode_seen", obs.tracking_mode_seen),
+        report.check(
+            "dynamic_rtl_nonzero_yaw_rate_sent",
+            yaw_rate_ok,
+            round(obs.max_abs_yaw_rate_rps, 4)
+            if math.isfinite(obs.max_abs_yaw_rate_rps)
+            else obs.max_abs_yaw_rate_rps,
+        ),
+        report.check(
+            "dynamic_rtl_attitude_yaw_rotated",
+            yaw_change_ok,
+            round(obs.max_yaw_change_deg, 3)
+            if math.isfinite(obs.max_yaw_change_deg)
+            else obs.max_yaw_change_deg,
+        ),
+        report.check(
+            "dynamic_rtl_follow_motion_2m",
+            motion_ok,
+            round(obs.follow_motion_m, 3)
+            if math.isfinite(obs.follow_motion_m)
+            else obs.follow_motion_m,
+        ),
+        report.check("dynamic_rtl_stop_phase_completed", obs.stop_phase_completed),
+        report.check("dynamic_rtl_follow_no_clamp_or_kill", obs.follow_no_clamp_or_kill),
+        report.check("dynamic_rtl_mode_dead_reckoning_seen", obs.dead_reckoning_seen),
+        report.check("dynamic_rtl_mode_hold_seen", obs.hold_seen),
+        report.check("dynamic_rtl_mode_return_home_seen", obs.return_home_requested_seen),
+        report.check(
+            "dynamic_rtl_escalation_order_valid",
+            obs.escalation_order == ["tracking", "dead_reckoning", "hold", "return_home_requested"],
+            obs.escalation_order,
+        ),
+        report.check(
+            "dynamic_rtl_command_long_sent",
+            obs.command_long_rtl_count == 1,
+            obs.command_long_rtl_count,
+        ),
+        report.check("dynamic_rtl_supervisor_rtl_latched", obs.supervisor_rtl_latched),
+        report.check(
+            "dynamic_rtl_command_ack_accepted",
+            ack_ok,
+            (
+                obs.command_ack_command,
+                obs.command_ack_result,
+                obs.command_ack_target_system,
+                obs.command_ack_target_component,
+            ),
+        ),
+        report.check("dynamic_rtl_command_ack_time", ack_time_ok, obs.command_ack_s),
+        report.check("dynamic_rtl_non_guided_suppressed", obs.non_guided_suppressed),
+        report.check(
+            "dynamic_rtl_post_rtl_setpoints_zero",
+            obs.post_rtl_nonzero_setpoints == 0,
+            obs.post_rtl_nonzero_setpoints,
+        ),
+        report.check("dynamic_rtl_rtl_mode_gcs", obs.rtl_mode_gcs),
+        report.check(
+            "dynamic_rtl_rtl_mode_stays_rtl",
+            obs.rtl_mode_stays_rtl and not obs.rtl_mode_exited,
+        ),
+        report.check("dynamic_rtl_rtl_mode_adapter", obs.rtl_mode_adapter),
+        report.check("dynamic_rtl_rtl_response_time", rtl_time_ok, obs.rtl_response_s),
+        report.check("dynamic_rtl_no_fence_breach", obs.no_fence_breach),
+        report.check(
+            "dynamic_rtl_altitude_before_rtl_4m",
+            alt_before_ok,
+            round(obs.altitude_before_rtl_m, 3)
+            if math.isfinite(obs.altitude_before_rtl_m)
+            else obs.altitude_before_rtl_m,
+        ),
+        report.check(
+            "dynamic_rtl_descended_to_touchdown",
+            touchdown_ok,
+            f"min={obs.min_altitude_m:.3f} final={obs.final_altitude_m:.3f}",
+        ),
+        report.check("dynamic_rtl_returned_home", home_ok, obs.final_home_distance_m),
+        report.check("dynamic_rtl_sim_hit_ground", obs.sim_hit_ground_seen),
+        report.check("dynamic_rtl_disarm_statustext", obs.disarm_statustext),
+        report.check(
+            "dynamic_rtl_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm,
+        ),
+        report.check("dynamic_rtl_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check("dynamic_rtl_auto_disarm_time", disarm_time_ok, obs.disarm_time_s),
+        report.check("dynamic_rtl_supervisor_no_kill", not obs.supervisor_kill),
+        report.check(
+            "dynamic_rtl_supervisor_ticking_during_rtl",
+            obs.supervisor_tick_count >= 5,
+            obs.supervisor_tick_count,
+        ),
+        report.check(
+            "dynamic_rtl_adapter_not_killed",
+            obs.adapter_kill_reason is None,
+            obs.adapter_kill_reason,
+        ),
+        report.check("dynamic_rtl_adapter_fresh", obs.adapter_fresh),
+        report.check(
+            "dynamic_rtl_adapter_framing_errors_zero",
+            framing_ok,
+            f"startup={obs.adapter_framing_errors_startup} delta={obs.adapter_framing_errors_delta}",
+        ),
+        report.check(
+            "dynamic_rtl_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
     ]
     return all(results)
 
@@ -1556,6 +2219,28 @@ class Runner:
             ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
             report.check(f"combined_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
         report.require("combined_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def polygon_params(self, report: Report) -> dict[str, float | None]:
+        expected = polygon_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("polygon_params", values)
+        mismatches = polygon_param_mismatches(values)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"polygon_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("polygon_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def dynamic_rtl_params(self, report: Report) -> dict[str, float | None]:
+        expected = dynamic_rtl_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("dynamic_rtl_params", values)
+        mismatches = dynamic_rtl_param_mismatches(values)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"dynamic_rtl_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("dynamic_rtl_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
     def ingest_failsafe(
@@ -2638,6 +3323,745 @@ def run_combined_phase(
     report.require("combined_response_complete", evaluate_combined_observation(report, obs))
 
 
+def _ingest_polygon_gcs_messages(
+    obs: PolygonFenceObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "STATUSTEXT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.statustexts.append(str(getattr(msg, "text", "")))
+        elif kind == "HEARTBEAT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.armed = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.last_custom_mode = int(msg.custom_mode)
+            if obs.last_custom_mode == rtl_custom_mode:
+                obs.mode_rtl = True
+                obs.mode_rtl_last = not obs.mode_rtl_exited
+            elif obs.mode_rtl:
+                obs.mode_rtl_exited = True
+                obs.mode_rtl_last = False
+            else:
+                obs.mode_rtl_last = False
+
+
+def run_polygon_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    master,
+    rc: RcSender,
+    *,
+    framing_errors_before: int,
+) -> None:
+    """Upload a 4-vertex inclusion polygon before checked arming and prove autopilot breach/RTL."""
+    obs = PolygonFenceObservation()
+    obs.adapter_framing_errors_startup = framing_errors_before
+    report.metric("polygon_framing_errors_startup", framing_errors_before)
+
+    mapping = master.mode_mapping() or {}
+    rtl_custom_mode = mapping.get("RTL")
+    report.require("polygon_rtl_mode_available", rtl_custom_mode is not None)
+    rtl_mode = int(rtl_custom_mode)
+
+    vertices_latlon = [
+        en_to_latlon(HOME_LAT, HOME_LON, east_m, north_m)
+        for east_m, north_m in POLYGON_VERTICES_EN
+    ]
+    report.metric("polygon_vertices_en", [list(v) for v in POLYGON_VERTICES_EN])
+    upload_ok, requested_seqs, ack_type, upload_texts = upload_inclusion_polygon(
+        master, vertices_latlon
+    )
+    obs.upload_accepted = upload_ok
+    obs.upload_vertex_count = len(set(requested_seqs))
+    obs.upload_ack_type = ack_type
+    obs.statustexts.extend(upload_texts)
+    report.metric("polygon_upload_requested_seqs", requested_seqs)
+    report.metric("polygon_upload_ack_type", ack_type)
+    report.metric("polygon_upload_statustexts", upload_texts[:10])
+    report.require("polygon_upload_required", upload_ok)
+
+    runner.guided()
+    rc.neutral = True
+    rc_deadline = time.monotonic() + 3.0
+    while time.monotonic() < rc_deadline:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    arm_obs = FailsafeObservation(marker="fence")
+    arm_res, arm_armed = runner.arm_checked(obs=arm_obs, phase="clear")
+    rc.neutral = False
+    obs.valid_arm_result = arm_res
+    obs.valid_armed = arm_armed
+    obs.statustexts.extend(arm_obs.statustexts)
+    report.metric("polygon_valid_arm_result", arm_res)
+    report.metric("polygon_valid_arm_statustexts", arm_obs.statustexts[:10])
+    report.require("polygon_valid_arm_required", arm_res == MAV_RESULT_ACCEPTED and arm_armed)
+
+    runner.takeoff()
+    runner.setup_supervisor(
+        max_radius_m=POLYGON_SUPERVISOR_RADIUS_M,
+        max_altitude_m=POLYGON_SUPERVISOR_ALT_M,
+    )
+    report.check(
+        "polygon_supervisor_envelope_500",
+        runner.supervisor.envelope.max_radius_m == POLYGON_SUPERVISOR_RADIUS_M
+        and runner.supervisor.envelope.max_altitude_m == POLYGON_SUPERVISOR_ALT_M
+        and runner.supervisor.envelope.polygon_en is None,
+        [
+            runner.supervisor.envelope.max_radius_m,
+            runner.supervisor.envelope.max_altitude_m,
+        ],
+    )
+    adapter_a.hover_speed_mps = 3.0
+
+    with runner.lock:
+        home_pose = adapter_a.pose()
+    report.metric("polygon_home_en", [round(home_pose.east, 3), round(home_pose.north, 3)])
+
+    def rel_en() -> tuple[float, float]:
+        with runner.lock:
+            pose = adapter_a.pose()
+        return pose.east - home_pose.east, pose.north - home_pose.north
+
+    def tick_and_record(cmd: Command):
+        safe = runner.fence_tick(cmd)
+        if safe.clamped or any(
+            reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+        ):
+            obs.supervisor_clamped = True
+        if safe.kill_latched:
+            obs.supervisor_kill = True
+        return safe
+
+    # Confirm clear FENCE_STATUS and SYS_STATUS directly on MavlinkAdapter over serial1.
+    preflight_deadline = time.monotonic() + 8.0
+    while time.monotonic() < preflight_deadline:
+        tick_and_record(Command(0.0, 0.0, 0.0))
+        _ingest_polygon_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            fs = adapter_a.fence_status()
+            fs_fresh = adapter_a.fence_status_fresh()
+            ss = adapter_a.sys_status()
+            ss_fresh = adapter_a.sys_status_fresh()
+        if fs is not None and fs_fresh and fs.breach_status == 0 and fs.breach_count == 0:
+            obs.adapter_initial_clear_seen = True
+        if ss is not None and ss_fresh and ss.voltage_battery_v is not None and ss.voltage_battery_v > 0.0:
+            obs.adapter_sys_status_seen = True
+        if obs.adapter_initial_clear_seen and obs.adapter_sys_status_seen:
+            break
+        time.sleep(0.05)
+    report.require("polygon_initial_clear_required", obs.adapter_initial_clear_seen)
+
+    # Fly forward across the north inclusion edge with supervisor envelope out of range.
+    breach_t: float | None = None
+    max_distance_m = 0.0
+    fly_deadline = time.monotonic() + 45.0
+    while time.monotonic() < fly_deadline and not obs.adapter_breach_status_seen:
+        mark = len(transport.sent_log)
+        safe = tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        current = math.hypot(de, dn)
+        max_distance_m = max(max_distance_m, current)
+        if not point_in_polygon(de, dn, POLYGON_VERTICES_EN):
+            obs.pose_outside_polygon_seen = True
+        _ingest_polygon_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            fs = adapter_a.fence_status()
+        if fs is not None and fs.breach_status != 0:
+            obs.adapter_breach_status_seen = True
+            obs.adapter_breach_type = fs.breach_type
+            obs.adapter_breach_count = max(obs.adapter_breach_count, fs.breach_count)
+            obs.adapter_breach_mitigation = fs.breach_mitigation
+            obs.supervisor_forward_at_breach = safe.command.forward
+            for _stamp, _datagram, fields in runner.id84_since(mark):
+                if fields["vx"] > 0.0:
+                    obs.forward_frame_at_breach = True
+            breach_t = time.monotonic()
+        time.sleep(TICK_S)
+
+    mode_start = time.monotonic()
+    mode_deadline = mode_start + 8.0
+    adapter_rtl_exited = False
+    while time.monotonic() < mode_deadline and not (obs.mode_rtl and obs.adapter_mode_rtl):
+        tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        max_distance_m = max(max_distance_m, math.hypot(de, dn))
+        if not point_in_polygon(de, dn, POLYGON_VERTICES_EN):
+            obs.pose_outside_polygon_seen = True
+        _ingest_polygon_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            ap_now = adapter_a.autopilot_state()
+        if ap_now is not None:
+            if ap_now.custom_mode == rtl_mode:
+                obs.adapter_mode_rtl = True
+            elif obs.adapter_mode_rtl:
+                adapter_rtl_exited = True
+        time.sleep(0.05)
+    report.timing("polygon_mode_switch_s", time.monotonic() - (breach_t or mode_start))
+
+    peak = max_distance_m
+    return_t = time.monotonic()
+    return_deadline = return_t + 30.0
+    while time.monotonic() < return_deadline:
+        tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        current = math.hypot(de, dn)
+        obs.return_decrease_m = max(obs.return_decrease_m, peak - current)
+        if not point_in_polygon(de, dn, POLYGON_VERTICES_EN):
+            obs.pose_outside_polygon_seen = True
+        _ingest_polygon_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            ap_now = adapter_a.autopilot_state()
+            fs = adapter_a.fence_status()
+        if ap_now is not None and obs.adapter_mode_rtl and ap_now.custom_mode != rtl_mode:
+            adapter_rtl_exited = True
+        if fs is not None and fs.breach_status == 0 and fs.breach_count >= 1 and point_in_polygon(
+            de, dn, POLYGON_VERTICES_EN
+        ):
+            obs.adapter_breach_cleared = True
+        if obs.return_decrease_m >= 2.0 and obs.adapter_breach_cleared and any(
+            is_fence_cleared_text(t) for t in obs.statustexts
+        ):
+            break
+        time.sleep(TICK_S)
+    report.timing("polygon_return_clear_s", time.monotonic() - return_t)
+
+    clear_deadline = time.monotonic() + 20.0
+    while time.monotonic() < clear_deadline and not (
+        obs.adapter_breach_cleared and any(is_fence_cleared_text(t) for t in obs.statustexts)
+    ):
+        tick_and_record(Command(0.0, 1.0, 0.0))
+        de, dn = rel_en()
+        obs.return_decrease_m = max(obs.return_decrease_m, peak - math.hypot(de, dn))
+        _ingest_polygon_gcs_messages(
+            obs, _drain_messages(master), target_system=master.target_system, rtl_custom_mode=rtl_mode
+        )
+        with runner.lock:
+            fs = adapter_a.fence_status()
+            ap_now = adapter_a.autopilot_state()
+        if ap_now is not None and obs.adapter_mode_rtl and ap_now.custom_mode != rtl_mode:
+            adapter_rtl_exited = True
+        if fs is not None and fs.breach_status == 0 and fs.breach_count >= 1 and point_in_polygon(
+            de, dn, POLYGON_VERTICES_EN
+        ):
+            obs.adapter_breach_cleared = True
+        time.sleep(0.05)
+
+    final_de, final_dn = rel_en()
+    obs.final_inside_polygon = point_in_polygon(final_de, final_dn, POLYGON_VERTICES_EN)
+    with runner.lock:
+        ap_final = adapter_a.autopilot_state()
+        ss_final = adapter_a.sys_status()
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count + adapter_a.framing_error_count
+        )
+        obs.adapter_fresh = adapter_a.fresh()
+        obs.adapter_kill_reason = adapter_a.kill_reason()
+        fence_status_count_s1 = transport.inbound_msg_counts.get(MSG_FENCE_STATUS, 0)
+        sys_status_count_s1 = transport.inbound_msg_counts.get(MSG_SYS_STATUS, 0)
+    obs.adapter_mode_rtl = (
+        obs.adapter_mode_rtl
+        and not adapter_rtl_exited
+        and ap_final is not None
+        and ap_final.custom_mode == rtl_mode
+    )
+    obs.mode_rtl = obs.mode_rtl and obs.mode_rtl_last and not obs.mode_rtl_exited
+
+    report.metric("polygon_peak_distance_m", round(peak, 3))
+    report.metric("polygon_return_decrease_m", round(obs.return_decrease_m, 3))
+    report.metric("polygon_final_rel_en", [round(final_de, 3), round(final_dn, 3)])
+    report.metric("polygon_adapter_breach_type", obs.adapter_breach_type)
+    report.metric("polygon_adapter_breach_count", obs.adapter_breach_count)
+    report.metric("polygon_adapter_breach_mitigation", obs.adapter_breach_mitigation)
+    report.metric("polygon_fence_status_count_s1", fence_status_count_s1)
+    report.metric("polygon_sys_status_count_s1", sys_status_count_s1)
+    report.metric(
+        "polygon_sys_status_voltage_v",
+        None if ss_final is None else ss_final.voltage_battery_v,
+    )
+    report.metric("polygon_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("polygon_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("polygon_statustexts", obs.statustexts[:30])
+    report.metric("polygon_last_custom_mode", obs.last_custom_mode)
+    report.require(
+        "polygon_response_complete", evaluate_polygon_fence_observation(report, obs)
+    )
+
+
+def _ingest_dynamic_rtl_messages(
+    obs: DynamicRtlObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+    t0: float | None = None,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            fields = fence_status_fields(msg)
+            if fields["breach_status"] or fields["breach_count"] > 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            text = str(getattr(msg, "text", ""))
+            obs.statustexts.append(text)
+            if is_disarming_text(text):
+                obs.disarm_statustext = True
+            if "sim hit ground" in text.lower():
+                obs.sim_hit_ground_seen = True
+        elif kind == "HEARTBEAT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.armed_last = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.last_custom_mode = int(msg.custom_mode)
+            if obs.last_custom_mode == rtl_custom_mode:
+                if not obs.rtl_mode_gcs and t0 is not None:
+                    obs.rtl_response_s = time.monotonic() - t0
+                obs.rtl_mode_gcs = True
+                obs.rtl_mode_stays_rtl = not obs.rtl_mode_exited
+            elif obs.rtl_mode_gcs:
+                obs.rtl_mode_exited = True
+                obs.rtl_mode_stays_rtl = False
+            else:
+                obs.rtl_mode_stays_rtl = False
+            if obs.rtl_mode_gcs and not obs.armed_last:
+                if not obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm and t0 is not None:
+                    obs.disarm_time_s = time.monotonic() - t0
+                obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+            elif obs.gcs_disarmed and obs.armed_last:
+                obs.gcs_rearmed_after_disarm = True
+                obs.gcs_disarmed = False
+
+
+def run_dynamic_rtl_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    master,
+    rc: RcSender,
+    *,
+    framing_errors_before: int,
+) -> None:
+    """Fly live Council(follow_filtered=True) under wind/turning then sensor-dropout mission RTL."""
+    obs = DynamicRtlObservation()
+    obs.adapter_framing_errors_startup = framing_errors_before
+    report.metric("dynamic_rtl_framing_errors_startup", framing_errors_before)
+
+    mapping = master.mode_mapping() or {}
+    guided_custom_mode = mapping.get("GUIDED")
+    rtl_custom_mode = mapping.get("RTL")
+    report.require("dynamic_rtl_guided_mode_available", guided_custom_mode is not None)
+    report.require("dynamic_rtl_rtl_mode_available", rtl_custom_mode is not None)
+    guided_mode = int(guided_custom_mode)
+    rtl_mode = int(rtl_custom_mode)
+
+    runner.guided()
+    rc.neutral = True
+    rc_deadline = time.monotonic() + 3.0
+    while time.monotonic() < rc_deadline:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    arm_obs = FailsafeObservation(marker="wind")
+    arm_res, arm_armed = runner.arm_checked(obs=arm_obs, phase="clear")
+    rc.neutral = False
+    obs.valid_arm_result = arm_res
+    obs.valid_armed = arm_armed
+    report.metric("dynamic_rtl_valid_arm_result", arm_res)
+    report.metric("dynamic_rtl_valid_arm_statustexts", arm_obs.statustexts[:10])
+    report.require("dynamic_rtl_valid_arm_required", arm_res == MAV_RESULT_ACCEPTED and arm_armed)
+
+    runner.takeoff()
+    with runner.lock:
+        home_pose = adapter_a.pose()
+        ss_init = adapter_a.sys_status()
+        ss_init_fresh = adapter_a.sys_status_fresh()
+    takeoff_heading = home_pose.heading_deg
+    report.metric("dynamic_rtl_home_en", [round(home_pose.east, 3), round(home_pose.north, 3)])
+    report.metric("dynamic_rtl_takeoff_heading_deg", round(takeoff_heading, 3))
+    report.metric("dynamic_rtl_dead_reckon_s", DYNAMIC_RTL_DEAD_RECKON_S)
+    report.metric("dynamic_rtl_return_home_s", DYNAMIC_RTL_RETURN_HOME_S)
+    if (
+        ss_init is not None
+        and ss_init_fresh
+        and ss_init.voltage_battery_v is not None
+        and ss_init.voltage_battery_v > 0.0
+    ):
+        obs.adapter_sys_status_seen = True
+
+    council = Council(
+        machine=ModeMachine(
+            dead_reckon_s=DYNAMIC_RTL_DEAD_RECKON_S,
+            return_home_s=DYNAMIC_RTL_RETURN_HOME_S,
+        ),
+        speed_scale_mps=adapter_a.hover_speed_mps,
+        follow_filtered=True,
+    )
+    obs.follow_filtered_enabled = council.follow_filtered
+    supervisor = SafetySupervisor(
+        SafetyEnvelope(
+            max_radius_m=FENCE_RADIUS_M,
+            min_altitude_m=1.5,
+            max_altitude_m=FENCE_ALT_MAX_M,
+            home_en=(home_pose.east, home_pose.north),
+        ),
+        escalate_return_home=True,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+    )
+
+    def record_mode(mode_value: str) -> None:
+        if not obs.escalation_order or obs.escalation_order[-1] != mode_value:
+            obs.escalation_order.append(mode_value)
+
+    def check_adapter_fence() -> None:
+        with runner.lock:
+            fs = adapter_a.fence_status()
+        if fs is not None and (fs.breach_status != 0 or fs.breach_count > 0):
+            obs.no_fence_breach = False
+
+    # Phase 1: Turning + stopping rider under SIM_WIND_SPD / SIM_WIND_TURB with follow_filtered=True.
+    _drain_messages(master)
+    last_command: Command | None = None
+    follow_no_clamp = True
+    follow_no_kill = True
+    follow_duration = DYNAMIC_RTL_TURN_DURATION_S + DYNAMIC_RTL_STOP_DURATION_S
+    follow_start = time.monotonic()
+    next_t = follow_start
+    while time.monotonic() - follow_start < follow_duration:
+        elapsed = time.monotonic() - follow_start
+        rider_e, rider_n, stopped = dynamic_rider_position(
+            elapsed, home_pose.east, home_pose.north, takeoff_heading
+        )
+        mark = len(transport.sent_log)
+        with runner.lock:
+            now = adapter_a.now()
+            pose = adapter_a.pose()
+            est = offset_estimate(
+                rider_e - pose.east, rider_n - pose.north, 1.0, pose.heading_deg
+            )
+            reading = Reading("phone_gnss", est, age_s=0.0)
+            result = council.tick([reading], Conditions(), now=now, pose=pose)
+            if result.hold_last_command and last_command is not None:
+                command = last_command
+            else:
+                command = result.command
+                last_command = command
+            safe = supervisor.step_adapter(
+                adapter_a,
+                command,
+                now=now,
+                mode=result.mode,
+                request_return_home=result.request_return_home,
+            )
+            pose_after = adapter_a.pose()
+            ss_now = adapter_a.sys_status()
+            ss_fresh = adapter_a.sys_status_fresh()
+            kill_reason_now = adapter_a.kill_reason()
+        if (
+            ss_now is not None
+            and ss_fresh
+            and ss_now.voltage_battery_v is not None
+            and ss_now.voltage_battery_v > 0.0
+        ):
+            obs.adapter_sys_status_seen = True
+        record_mode(result.mode.value)
+        if result.mode is Mode.TRACKING:
+            obs.tracking_mode_seen = True
+        if stopped and elapsed >= follow_duration - 2 * TICK_S:
+            obs.stop_phase_completed = True
+        obs.follow_motion_m = max(
+            obs.follow_motion_m,
+            math.hypot(pose_after.east - home_pose.east, pose_after.north - home_pose.north),
+        )
+        obs.max_yaw_change_deg = max(
+            obs.max_yaw_change_deg, angular_diff_deg(pose_after.heading_deg, takeoff_heading)
+        )
+        for _stamp, _datagram, fields in runner.id84_since(mark):
+            obs.max_abs_yaw_rate_rps = max(obs.max_abs_yaw_rate_rps, abs(fields["yaw_rate"]))
+        if safe.clamped or any(
+            reason.startswith(("geofence", "altitude")) for reason in safe.reasons
+        ):
+            follow_no_clamp = False
+        if safe.kill_latched or kill_reason_now is not None:
+            follow_no_kill = False
+        for msg in _drain_messages(master):
+            if msg.get_type() == "FENCE_STATUS" and _is_autopilot_msg(msg, master.target_system):
+                fields = fence_status_fields(msg)
+                if fields["breach_status"] or fields["breach_count"] > 0:
+                    obs.no_fence_breach = False
+        check_adapter_fence()
+        next_t += TICK_S
+        time.sleep(max(0.0, next_t - time.monotonic()))
+
+    obs.follow_no_clamp_or_kill = follow_no_clamp and follow_no_kill
+    with runner.lock:
+        obs.altitude_before_rtl_m = adapter_a.altitude_m()
+    report.metric("dynamic_rtl_max_abs_yaw_rate_rps", round(obs.max_abs_yaw_rate_rps, 4))
+    report.metric("dynamic_rtl_max_yaw_change_deg", round(obs.max_yaw_change_deg, 3))
+    report.metric("dynamic_rtl_follow_motion_m", round(obs.follow_motion_m, 3))
+    report.metric("dynamic_rtl_altitude_before_rtl_m", round(obs.altitude_before_rtl_m, 3))
+
+    # Phase 2: Sensor dropout -> DEAD_RECKONING -> HOLD -> RETURN_HOME_REQUESTED -> bridge RTL -> disarm.
+    _drain_messages(master)
+    t_rtl_req: float | None = None
+    disarm_seen_t: float | None = None
+    adapter_rtl_exited = False
+    adapter_rearmed = False
+    phase2_rtl_cmd_long_count = 0
+    live_non_guided_seen = False
+    probe_non_guided_ok = False
+    dropout_deadline = time.monotonic() + DYNAMIC_RTL_RETURN_HOME_S + DYNAMIC_RTL_DISARM_LIMIT_S + 15.0
+    next_t = time.monotonic()
+    while time.monotonic() < dropout_deadline:
+        mark = len(transport.sent_log)
+        with runner.lock:
+            now = adapter_a.now()
+            pose = adapter_a.pose()
+            result = council.tick([], Conditions(), now=now, pose=pose)
+            if result.hold_last_command and last_command is not None:
+                command = last_command
+            else:
+                command = result.command
+                last_command = command
+            safe = supervisor.step_adapter(
+                adapter_a,
+                command,
+                now=now,
+                mode=result.mode,
+                request_return_home=result.request_return_home,
+            )
+            alt_now = adapter_a.altitude_m()
+            pose_now = adapter_a.pose()
+            ap_now = adapter_a.autopilot_state()
+            ack_now = adapter_a.last_command_ack(command=MAV_CMD_NAV_RETURN_TO_LAUNCH)
+            rtl_latched_now = supervisor.rtl_requested
+
+        record_mode(result.mode.value)
+        if result.mode is Mode.DEAD_RECKONING:
+            obs.dead_reckoning_seen = True
+        elif result.mode is Mode.HOLD:
+            obs.hold_seen = True
+        elif result.mode is Mode.RETURN_HOME_REQUESTED:
+            obs.return_home_requested_seen = True
+            if t_rtl_req is None:
+                t_rtl_req = time.monotonic()
+            if rtl_latched_now:
+                obs.supervisor_rtl_latched = True
+
+        if safe.kill_latched:
+            obs.supervisor_kill = True
+
+        for _stamp, datagram in runner.outbound_frames_since(mark):
+            try:
+                frame = decode_frame(datagram)
+            except MavlinkError:
+                continue
+            if (
+                frame.msgid == MSG_COMMAND_LONG
+                and int(frame.fields["command"]) == MAV_CMD_NAV_RETURN_TO_LAUNCH
+            ):
+                phase2_rtl_cmd_long_count += 1
+            elif (
+                t_rtl_req is not None
+                and frame.msgid == MSG_SET_POSITION_TARGET_LOCAL_NED
+                and not runner.all_zero(dict(frame.fields))
+            ):
+                obs.post_rtl_nonzero_setpoints += 1
+
+        if t_rtl_req is not None:
+            obs.supervisor_tick_count += 1
+            if ack_now is not None and obs.command_ack_s is None:
+                obs.command_ack_s = time.monotonic() - t_rtl_req
+                obs.command_ack_command = ack_now.command
+                obs.command_ack_result = ack_now.result
+                obs.command_ack_target_system = ack_now.target_system
+                obs.command_ack_target_component = ack_now.target_component
+
+            _ingest_dynamic_rtl_messages(
+                obs,
+                _drain_messages(master),
+                target_system=master.target_system,
+                rtl_custom_mode=rtl_mode,
+                t0=t_rtl_req,
+            )
+            obs.min_altitude_m = min(obs.min_altitude_m, alt_now)
+            obs.final_altitude_m = alt_now
+            obs.final_home_distance_m = math.hypot(
+                pose_now.east - home_pose.east, pose_now.north - home_pose.north
+            )
+            if ap_now is not None:
+                if ap_now.custom_mode == rtl_mode:
+                    obs.rtl_mode_adapter = True
+                    if "autopilot_non_guided" in safe.reasons:
+                        live_non_guided_seen = True
+                    # Prove opt-in non-GUIDED suppression independently while live autopilot is in RTL.
+                    if not probe_non_guided_ok:
+                        probe_sup = SafetySupervisor(
+                            supervisor.envelope,
+                            suppress_non_guided=True,
+                            guided_custom_mode=guided_mode,
+                        )
+                        with runner.lock:
+                            probe_mark = len(transport.sent_log)
+                            probe_safe = probe_sup.step_adapter(
+                                adapter_a, Command(0.3, 0.8, 0.2), now=adapter_a.now()
+                            )
+                            probe_frames = runner.id84_since(probe_mark)
+                        probe_zeros = bool(probe_frames) and all(
+                            runner.all_zero(fields) for _s, _d, fields in probe_frames
+                        )
+                        if (
+                            probe_safe.clamped
+                            and probe_safe.command == Command(0.0, 0.0, 0.0)
+                            and "autopilot_non_guided" in probe_safe.reasons
+                            and probe_zeros
+                        ):
+                            probe_non_guided_ok = True
+                    if live_non_guided_seen and probe_non_guided_ok:
+                        obs.non_guided_suppressed = True
+                elif obs.rtl_mode_adapter:
+                    adapter_rtl_exited = True
+                if obs.rtl_mode_adapter and not ap_now.armed and ap_now.custom_mode == rtl_mode:
+                    obs.adapter_disarmed = not adapter_rearmed
+                elif obs.adapter_disarmed and ap_now.armed:
+                    adapter_rearmed = True
+                    obs.adapter_disarmed = False
+            if obs.gcs_disarmed and obs.adapter_disarmed:
+                if disarm_seen_t is None:
+                    disarm_seen_t = time.monotonic()
+                elif time.monotonic() - disarm_seen_t >= 1.5:
+                    break
+        else:
+            for msg in _drain_messages(master):
+                if msg.get_type() == "FENCE_STATUS" and _is_autopilot_msg(msg, master.target_system):
+                    fields = fence_status_fields(msg)
+                    if fields["breach_status"] or fields["breach_count"] > 0:
+                        obs.no_fence_breach = False
+        check_adapter_fence()
+        next_t += TICK_S
+        time.sleep(max(0.0, next_t - time.monotonic()))
+
+    with runner.lock:
+        obs.adapter_kill_reason = adapter_a.kill_reason()
+        obs.adapter_fresh = adapter_a.fresh()
+        ap_final = adapter_a.autopilot_state()
+        ss_final = adapter_a.sys_status()
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count + adapter_a.framing_error_count
+        )
+        command_ack_count_s1 = transport.inbound_msg_counts.get(MSG_COMMAND_ACK, 0)
+        command_long_count_out = transport.outbound_msg_counts.get(MSG_COMMAND_LONG, 0)
+        sys_status_count_s1 = transport.inbound_msg_counts.get(MSG_SYS_STATUS, 0)
+    if phase2_rtl_cmd_long_count == 0:
+        obs.command_long_rtl_count = 0
+    elif command_long_count_out != phase2_rtl_cmd_long_count:
+        obs.command_long_rtl_count = command_long_count_out
+    else:
+        obs.command_long_rtl_count = phase2_rtl_cmd_long_count
+    obs.rtl_mode_stays_rtl = obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl and not obs.rtl_mode_exited
+    obs.rtl_mode_gcs = obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl
+    obs.rtl_mode_adapter = (
+        obs.rtl_mode_adapter
+        and not adapter_rtl_exited
+        and ap_final is not None
+        and ap_final.custom_mode == rtl_mode
+    )
+    obs.gcs_disarmed = (
+        obs.gcs_disarmed and not obs.armed_last and not obs.gcs_rearmed_after_disarm
+    )
+    obs.adapter_disarmed = (
+        obs.adapter_disarmed
+        and not adapter_rearmed
+        and ap_final is not None
+        and not ap_final.armed
+        and ap_final.custom_mode == rtl_mode
+    )
+
+    if obs.command_ack_s is not None:
+        report.timing("dynamic_rtl_command_ack_s", obs.command_ack_s)
+    if obs.rtl_response_s is not None:
+        report.timing("dynamic_rtl_response_s", obs.rtl_response_s)
+    if obs.disarm_time_s is not None:
+        report.timing("dynamic_rtl_auto_disarm_s", obs.disarm_time_s)
+    report.metric("dynamic_rtl_escalation_order", obs.escalation_order)
+    report.metric(
+        "dynamic_rtl_command_ack",
+        {
+            "command": obs.command_ack_command,
+            "result": obs.command_ack_result,
+            "target_system": obs.command_ack_target_system,
+            "target_component": obs.command_ack_target_component,
+        },
+    )
+    report.metric("dynamic_rtl_command_ack_count_s1", command_ack_count_s1)
+    report.metric("dynamic_rtl_command_long_count_out", command_long_count_out)
+    report.metric("dynamic_rtl_sys_status_count_s1", sys_status_count_s1)
+    report.metric(
+        "dynamic_rtl_sys_status_voltage_v",
+        None if ss_final is None else ss_final.voltage_battery_v,
+    )
+    report.metric("dynamic_rtl_min_altitude_m", round(obs.min_altitude_m, 3))
+    report.metric("dynamic_rtl_final_altitude_m", round(obs.final_altitude_m, 3))
+    report.metric(
+        "dynamic_rtl_final_home_distance_m",
+        None if obs.final_home_distance_m is None else round(obs.final_home_distance_m, 3),
+    )
+    report.metric("dynamic_rtl_sim_hit_ground", obs.sim_hit_ground_seen)
+    report.metric("dynamic_rtl_post_rtl_nonzero_setpoints", obs.post_rtl_nonzero_setpoints)
+    report.metric("dynamic_rtl_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("dynamic_rtl_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("dynamic_rtl_statustexts", obs.statustexts[:30])
+    report.metric("dynamic_rtl_last_custom_mode", obs.last_custom_mode)
+    report.metric("dynamic_rtl_armed_final_gcs", obs.armed_last)
+    report.metric(
+        "dynamic_rtl_final_autopilot_state",
+        None
+        if ap_final is None
+        else {
+            "armed": ap_final.armed,
+            "custom_mode": ap_final.custom_mode,
+            "system_status": ap_final.system_status,
+        },
+    )
+    report.require(
+        "dynamic_rtl_response_complete", evaluate_dynamic_rtl_observation(report, obs)
+    )
+
+
 def finish_adapter_a(
     report: Report, poller: Poller, adapter: MavlinkAdapter, transport: AltitudeRefreshTransport
 ) -> None:
@@ -2859,7 +4283,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.require("gcs_heartbeat", heartbeat is not None)
         report.metric("gcs_heartbeat_sysid", heartbeat.get_srcSystem())
         report.metric("gcs_heartbeat_compid", heartbeat.get_srcComponent())
-        if args.scenario in ("gcs_loss", "combined"):
+        if args.scenario in ("gcs_loss", "combined", "dynamic_rtl"):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
             report.metric("gcs_heartbeat_started", True)
@@ -2893,6 +4317,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.check("synthetic_compid_literal_190", transport.synthetic_compid == 190, transport.synthetic_compid)
         report.metric("adapter_a_decode_errors", adapter_a.decode_error_count)
         report.metric("unknown_frames", transport.unknown_frames)
+        with lock:
+            framing_errors_at_fresh = adapter_a.framing_error_count
 
         if args.scenario in FENCE_SCENARIO_PARAM_LINES:
             runner.fence_params(report, args.scenario)
@@ -2900,8 +4326,36 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.failsafe_params(report, args.scenario)
         elif args.scenario == "combined":
             runner.combined_params(report)
+        elif args.scenario == "polygon":
+            runner.polygon_params(report)
+        elif args.scenario == "dynamic_rtl":
+            runner.dynamic_rtl_params(report)
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "polygon":
+            run_polygon_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "dynamic_rtl":
+            run_dynamic_rtl_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+            )
             finish_adapter_a(report, poller_a, adapter_a, transport)
             return
         if args.scenario in FAILSAFE_SCENARIOS:
