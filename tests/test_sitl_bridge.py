@@ -106,11 +106,14 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         76: 152,
         77: 143,
         84: 143,
+        132: 85,
         141: 47,
         162: 189,
+        242: 104,
         245: 130,
         253: 83,
         256: 71,
+        330: 23,
     }
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
@@ -123,11 +126,14 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         76: "COMMAND_LONG",
         77: "COMMAND_ACK",
         84: "SET_POSITION_TARGET_LOCAL_NED",
+        132: "DISTANCE_SENSOR",
         141: "ALTITUDE",
         162: "FENCE_STATUS",
+        242: "HOME_POSITION",
         245: "EXTENDED_SYS_STATE",
         253: "STATUSTEXT",
         256: "SETUP_SIGNING",
+        330: "OBSTACLE_DISTANCE",
     }
     assert bridge.MESSAGE_LENGTHS == {
         0: 9,
@@ -140,11 +146,14 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         76: 33,
         77: 10,
         84: 53,
+        132: 39,
         141: 32,
         162: 9,
+        242: 60,
         245: 2,
         253: 54,
         256: 42,
+        330: 167,
     }
     for body, extra in (
         (b"", 50),
@@ -5014,7 +5023,7 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     harness = load_harness()
     assert "gnss_land" in harness.SCENARIOS
     assert "link_recovery" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 12
+    assert len(harness.SCENARIOS) == 14
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -5330,4 +5339,862 @@ def test_wave4_harness_link_recovery_evaluation_fails_closed(
     setattr(obs, field, value)
     report = harness.Report()
     harness.evaluate_link_recovery_observation(report, obs)
+    assert report.checks[check] is False
+
+
+def test_wave5_distance_home_obstacle_wire_roundtrip_and_validation() -> None:
+    # DISTANCE_SENSOR (132) full and zero-trimmed round-trip.
+    raw_ds = bridge.encode_distance_sensor(
+        seq=3,
+        time_boot_ms=4200,
+        min_distance=20,
+        max_distance=5000,
+        current_distance=499,
+        type=bridge.MAV_DISTANCE_SENSOR_LASER,
+        id=1,
+        orientation=bridge.MAV_SENSOR_ROTATION_PITCH_270,
+        covariance=15,
+        horizontal_fov=0.5,
+        vertical_fov=0.25,
+        quaternion=(1.0, 0.0, 0.0, 0.0),
+        signal_quality=92,
+    )
+    f_ds = bridge.decode_frame(raw_ds)
+    assert f_ds.msgid == bridge.MSG_DISTANCE_SENSOR
+    assert f_ds.fields["current_distance"] == 499
+    assert f_ds.fields["orientation"] == bridge.MAV_SENSOR_ROTATION_PITCH_270
+    assert f_ds.fields["quaternion"] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert f_ds.fields["signal_quality"] == 92
+
+    # 13-byte zero-trimmed Copter-4.6.3 DISTANCE_SENSOR decodes cleanly via MAVLink 2 zero-extension.
+    trimmed_ds = bridge.encode_distance_sensor(
+        seq=4,
+        time_boot_ms=100,
+        min_distance=20,
+        max_distance=5000,
+        current_distance=510,
+        type=4,
+        id=0,
+        orientation=25,
+        covariance=0,
+        horizontal_fov=0.0,
+        vertical_fov=0.0,
+        quaternion=(0.0, 0.0, 0.0, 0.0),
+        signal_quality=0,
+    )
+    assert trimmed_ds[1] <= 14
+    f_ds_trim = bridge.decode_frame(trimmed_ds)
+    assert f_ds_trim.fields["current_distance"] == 510
+    assert f_ds_trim.fields["orientation"] == 25
+
+    # HOME_POSITION (242) round-trip.
+    raw_home = bridge.encode_home_position(
+        seq=5,
+        latitude=-353632610,
+        longitude=1491652299,
+        altitude=584090,
+        x=1.25,
+        y=-2.5,
+        z=0.5,
+        q=(1.0, 0.0, 0.0, 0.0),
+        approach_x=0.0,
+        approach_y=0.0,
+        approach_z=-1.0,
+        time_usec=123456789,
+    )
+    f_home = bridge.decode_frame(raw_home)
+    assert f_home.msgid == bridge.MSG_HOME_POSITION
+    assert f_home.fields["latitude"] == -353632610
+    assert f_home.fields["longitude"] == 1491652299
+    assert f_home.fields["q"] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert f_home.fields["time_usec"] == 123456789
+
+    # OBSTACLE_DISTANCE (330) signed + unsigned round-trip.
+    dists = [bridge.OBSTACLE_DISTANCE_UNKNOWN_CM] * bridge.OBSTACLE_DISTANCE_BINS
+    dists[0] = 450
+    dists[36] = 1200
+    signing = bridge.MavlinkSigning(b"\x33" * 32, link_id=7, initial_timestamp=5000)
+    raw_obs = bridge.encode_obstacle_distance(
+        seq=6,
+        time_usec=987654,
+        distances=dists,
+        min_distance=20,
+        max_distance=2500,
+        sensor_type=bridge.MAV_DISTANCE_SENSOR_LASER,
+        increment=5,
+        increment_f=5.0,
+        angle_offset=0.0,
+        frame=bridge.MAV_FRAME_BODY_FRD,
+        signing=signing,
+    )
+    f_obs = bridge.decode_frame(raw_obs, signing=signing.derive_link(7, initial_timestamp=5000))
+    assert f_obs.msgid == bridge.MSG_OBSTACLE_DISTANCE and f_obs.signed is True
+    assert len(f_obs.fields["distances"]) == 72
+    assert f_obs.fields["distances"][0] == 450
+    assert f_obs.fields["distances"][36] == 1200
+    assert f_obs.fields["frame"] == bridge.MAV_FRAME_BODY_FRD
+
+    # Strict validation checks for array fields and bounds.
+    with pytest.raises(bridge.FrameError, match="min_distance"):
+        bridge.encode_distance_sensor(seq=0, min_distance=500, max_distance=100)
+    with pytest.raises(bridge.MavlinkError, match="quaternion"):
+        bridge.encode_distance_sensor(seq=0, quaternion=(1.0, 0.0))
+    with pytest.raises(bridge.MavlinkError, match="q"):
+        bridge.encode_home_position(seq=0, q=(1.0, float("nan"), 0.0, 0.0))
+    with pytest.raises(bridge.FrameError, match="72 bins"):
+        bridge.encode_obstacle_distance(seq=0, distances=[100] * 71)
+    with pytest.raises(bridge.FrameError, match="distances"):
+        bridge.encode_obstacle_distance(seq=0, distances="not-a-seq")  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="min_distance"):
+        bridge.encode_obstacle_distance(seq=0, distances=dists, min_distance=3000, max_distance=2500)
+    with pytest.raises(bridge.FrameError, match="increment_f"):
+        bridge.encode_obstacle_distance(seq=0, distances=dists, increment_f=-1.0)
+    with pytest.raises(bridge.FrameError, match="angle_offset"):
+        bridge.encode_obstacle_distance(seq=0, distances=dists, angle_offset=float("nan"))
+
+    # Optional byte-exact pymavlink parity when installed in the test environment.
+    try:
+        from pymavlink.dialects.v20 import common as m2
+    except ImportError:
+        return
+    mav = m2.MAVLink(None, srcSystem=1, srcComponent=1)
+    mav.seq = 3
+    p_ds = mav.distance_sensor_encode(
+        4200, 20, 5000, 499, 0, 1, 25, 15, 0.5, 0.25, [1.0, 0.0, 0.0, 0.0], 92
+    ).pack(mav)
+    assert p_ds == raw_ds
+    mav.seq = 5
+    p_home = mav.home_position_encode(
+        -353632610, 1491652299, 584090, 1.25, -2.5, 0.5, [1.0, 0.0, 0.0, 0.0], 0.0, 0.0, -1.0, 123456789
+    ).pack(mav)
+    assert p_home == raw_home
+    mav.seq = 6
+    p_obs = mav.obstacle_distance_encode(
+        987654, 0, dists, 5, 20, 2500, 5.0, 0.0, 12
+    ).pack(mav)
+    assert p_obs == bridge.encode_obstacle_distance(
+        seq=6, time_usec=987654, distances=dists, min_distance=20, max_distance=2500,
+        sensor_type=0, increment=5, increment_f=5.0, angle_offset=0.0, frame=12,
+    )
+
+
+def test_wave5_adapter_distance_home_attitude_and_sensor_health() -> None:
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, target_system=1, target_component=1)
+
+    # Wrong-source DISTANCE_SENSOR and HOME_POSITION are ignored.
+    transport.inbox.extend(
+        [
+            bridge.encode_distance_sensor(seq=0, current_distance=500, orientation=25, sysid=2, compid=1),
+            bridge.encode_distance_sensor(seq=1, current_distance=500, orientation=25, sysid=1, compid=190),
+            bridge.encode_home_position(seq=2, latitude=-353632610, longitude=1491652299, sysid=2, compid=1),
+        ]
+    )
+    adapter.poll()
+    assert adapter.distance_sensor() is None
+    assert adapter.downward_range_m() is None
+    assert adapter.forward_obstacle_m() is None
+    assert adapter.home_position() is None
+
+    # Out-of-range distance sensor (0 cm < min 20 cm, or 0xFFFF) fails closed to None on downward_range_m().
+    transport.inbox.append(
+        bridge.encode_distance_sensor(
+            seq=3, min_distance=20, max_distance=5000, current_distance=0, orientation=25
+        )
+    )
+    adapter.poll()
+    ds_zero = adapter.distance_sensor(25)
+    assert ds_zero is not None and ds_zero.in_range is False and ds_zero.current_distance_m is None
+    assert adapter.downward_range_m() is None
+
+    # Valid downward (25) and forward (0) distance sensors + HOME_POSITION + ATTITUDE + SYS_STATUS proximity bit.
+    transport.inbox.extend(
+        [
+            bridge.encode_distance_sensor(
+                seq=4, min_distance=20, max_distance=5000, current_distance=512, orientation=25
+            ),
+            bridge.encode_distance_sensor(
+                seq=5, min_distance=20, max_distance=2500, current_distance=380, orientation=0
+            ),
+            bridge.encode_home_position(
+                seq=6, latitude=-353632610, longitude=1491652299, altitude=584090,
+                x=0.0, y=0.0, z=0.0, q=(1.0, 0.0, 0.0, 0.0), time_usec=1000,
+            ),
+            bridge.encode_attitude(
+                seq=7, time_boot_ms=500, roll=math.radians(10.0), pitch=math.radians(-18.0),
+                yaw=math.radians(90.0), rollspeed=0.1, pitchspeed=-0.2, yawspeed=0.3,
+            ),
+            bridge.encode_sys_status(
+                seq=8,
+                onboard_control_sensors_present=bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY,
+                onboard_control_sensors_enabled=bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY,
+                onboard_control_sensors_health=0,
+                voltage_battery=12600,
+            ),
+        ]
+    )
+    adapter.poll()
+    assert adapter.downward_range_m() == pytest.approx(5.12)
+    assert adapter.forward_obstacle_m() == pytest.approx(3.80)
+    assert set(adapter.distance_sensors().keys()) == {0, 25}
+    home = adapter.home_position()
+    assert home is not None and home.lat_deg == pytest.approx(-35.3632610, abs=1e-7)
+    assert adapter.home_position_fresh() is True
+    att = adapter.attitude()
+    assert att is not None and adapter.attitude_state_fresh() is True
+    assert att.roll_deg == pytest.approx(10.0, abs=1e-3)
+    assert att.pitch_deg == pytest.approx(-18.0, abs=1e-3)
+    assert att.max_tilt_deg == pytest.approx(18.0, abs=1e-3)
+    ss = adapter.sys_status()
+    assert ss is not None and ss.sensor_healthy(bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY) is False
+    with pytest.raises(bridge.FrameError):
+        ss.sensor_healthy(0)
+
+    # Proximity bit turns healthy; invalid HOME_POSITION lat/lon does not overwrite valid home.
+    transport.inbox.extend(
+        [
+            bridge.encode_sys_status(
+                seq=9,
+                onboard_control_sensors_present=bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY,
+                onboard_control_sensors_enabled=bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY,
+                onboard_control_sensors_health=bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY,
+                voltage_battery=12600,
+            ),
+            bridge.encode_home_position(seq=10, latitude=950_000_000, longitude=0),
+        ]
+    )
+    adapter.poll()
+    assert adapter.sys_status().sensor_healthy(bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY) is True
+    assert adapter.home_position() == home
+
+    # Freshness expiry on distance_sensor, home_position, and attitude_state.
+    clock.t = 103.0
+    assert adapter.distance_sensor_fresh(25) is False
+    assert adapter.downward_range_m() is None
+    assert adapter.forward_obstacle_m() is None
+    assert adapter.home_position_fresh() is False
+    assert adapter.attitude_state_fresh() is False
+
+    # Non-finite roll on ATTITUDE updates yaw (if yaw finite) without refreshing AttitudeState.
+    bad_att_payload = struct.pack("<I6f", 900, float("nan"), 0.0, math.radians(45.0), 0.0, 0.0, 0.0)
+    hdr = bytes((bridge.MAVLINK_V2_STX, len(bad_att_payload), 0, 0, 11, 1, 1)) + (30).to_bytes(3, "little")
+    crc = bridge.mavlink_crc(hdr[1:] + bad_att_payload, bridge.CRC_EXTRA[30])
+    transport.inbox.append(hdr + bad_att_payload + bytes((crc & 0xFF, crc >> 8)))
+    adapter.poll()
+    assert adapter.attitude_fresh() is True
+    assert adapter.attitude_state_fresh() is False
+
+
+def test_wave5_adapter_request_message_send_obstacle_distance_and_key_rotation() -> None:
+    clock = Clock(50.0)
+    transport = FakeTransport()
+    key_a = b"\x11" * 32
+    key_b = b"\x22" * 32
+    sig_a = bridge.MavlinkSigning(key_a, link_id=2, initial_timestamp=10_000)
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=clock, system_id=1, component_id=190, signing=sig_a
+    )
+
+    # request_message(HOME_POSITION) signs and sends COMMAND_LONG(512, 242).
+    adapter.request_message(bridge.MSG_HOME_POSITION)
+    f_req = bridge.decode_frame(transport.sent[-1], signing=sig_a.derive_link(2, initial_timestamp=10_000))
+    assert f_req.msgid == bridge.MSG_COMMAND_LONG and f_req.signed is True
+    assert f_req.fields["command"] == bridge.MAV_CMD_REQUEST_MESSAGE
+    assert f_req.fields["param1"] == float(bridge.MSG_HOME_POSITION)
+
+    # send_obstacle_distance signs and sends OBSTACLE_DISTANCE (330).
+    dists = [bridge.OBSTACLE_DISTANCE_UNKNOWN_CM] * 72
+    dists[0] = 600
+    adapter.send_obstacle_distance(dists, min_distance_cm=20, max_distance_cm=2500)
+    f_obs = bridge.decode_frame(transport.sent[-1], signing=sig_a.derive_link(2, initial_timestamp=10_000))
+    assert f_obs.msgid == bridge.MSG_OBSTACLE_DISTANCE and f_obs.signed is True
+    assert f_obs.fields["distances"][0] == 600
+    assert adapter.frames_signed_sent == 2
+
+    # Disarmed key rotation via setup_signing(sig_b) signs SETUP_SIGNING under prior key_a, then switches to key_b.
+    sig_b = bridge.MavlinkSigning(key_b, link_id=2, initial_timestamp=sig_a.timestamp + 10)
+    adapter.setup_signing(sig_b, send_setup=True)
+    f_rot = bridge.decode_frame(transport.sent[-1], signing=sig_a.derive_link(2, initial_timestamp=10_000))
+    assert f_rot.msgid == bridge.MSG_SETUP_SIGNING and f_rot.signed is True
+    assert f_rot.fields["secret_key"] == key_b
+
+    # Subsequent inbound frame signed with retired key_a is rejected; frame signed with key_b is accepted.
+    old_pkt = bridge.encode_heartbeat(seq=0, signing=sig_a.derive_link(1, initial_timestamp=sig_b.timestamp + 100))
+    new_pkt = bridge.encode_heartbeat(seq=1, signing=sig_b.derive_link(1, initial_timestamp=sig_b.timestamp + 100))
+    transport.inbox.extend([old_pkt, new_pkt])
+    decoded = adapter.poll()
+    assert decoded == 1
+    assert adapter.signature_error_count == 1
+    assert adapter.frames_signed_verified == 1
+
+    # Preserves _seq on no-peer MavlinkError and rejects invalid params / closed adapter.
+    class NoPeerTransport:
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            return []
+
+        def send(self, datagram: bytes) -> None:
+            raise bridge.MavlinkError("no peer yet")
+
+    no_peer_adapter = bridge.MavlinkAdapter(NoPeerTransport(), clock=clock)
+    seq_before = no_peer_adapter._seq
+    with pytest.raises(bridge.MavlinkError, match="no peer"):
+        no_peer_adapter.send_obstacle_distance(dists)
+    assert no_peer_adapter._seq == seq_before
+    with pytest.raises(bridge.MavlinkError, match="no peer"):
+        no_peer_adapter.request_message(bridge.MSG_HOME_POSITION)
+    assert no_peer_adapter._seq == seq_before
+    with pytest.raises(bridge.FrameError, match="param2"):
+        no_peer_adapter.request_message(bridge.MSG_HOME_POSITION, param2=float("nan"))
+    no_peer_adapter.close()
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        no_peer_adapter.send_obstacle_distance(dists)
+
+
+def test_wave5_home_position_nan_q_and_bytes_array_rejection() -> None:
+    """ArduPilot sends q=[NaN,NaN,NaN,NaN] in HOME_POSITION; map NaN -> None, reject inf & bytes."""
+    with pytest.raises(bridge.FrameError, match="quaternion"):
+        bridge.encode_distance_sensor(seq=0, quaternion=b"1234")  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="quaternion"):
+        bridge.encode_distance_sensor(seq=0, quaternion=1234)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="q"):
+        bridge.encode_home_position(seq=0, q=b"1234")  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="q"):
+        bridge.encode_home_position(seq=0, q="1234")  # type: ignore[arg-type]
+
+    clock = Clock(10.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, target_system=1, target_component=1)
+
+    # Raw MAVLink 2 HOME_POSITION with q=(NaN, NaN, NaN, NaN) and zero-trimmed trailing bytes.
+    nan = float("nan")
+    payload_nan_q = struct.pack(
+        "<iiifff4ffffQ",
+        -353632610,
+        1491652299,
+        584090,
+        0.0,
+        0.0,
+        0.0,
+        nan,
+        nan,
+        nan,
+        nan,
+        0.0,
+        0.0,
+        0.0,
+        123456,
+    ).rstrip(b"\x00")
+    transport.inbox.append(
+        frame_with(bridge.MSG_HOME_POSITION, payload_nan_q, crc_extra=bridge.CRC_EXTRA[bridge.MSG_HOME_POSITION])
+    )
+    adapter.poll()
+    hp = adapter.home_position()
+    assert hp is not None
+    assert hp.lat_deg == pytest.approx(-35.3632610, abs=1e-7)
+    assert hp.lon_deg == pytest.approx(149.1652299, abs=1e-7)
+    assert hp.alt_m == pytest.approx(584.09, abs=1e-3)
+    assert hp.x_m == 0.0 and hp.y_m == 0.0 and hp.z_m == 0.0
+    assert hp.q is None
+
+    # Raw HOME_POSITION with x=inf or q=(inf,...) must be rejected without overwriting hp.
+    inf = float("inf")
+    payload_inf = struct.pack(
+        "<iiifff4ffffQ",
+        -100000000,
+        100000000,
+        100000,
+        inf,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        999999,
+    )
+    transport.inbox.append(
+        frame_with(bridge.MSG_HOME_POSITION, payload_inf, crc_extra=bridge.CRC_EXTRA[bridge.MSG_HOME_POSITION])
+    )
+    adapter.poll()
+    assert adapter.home_position() == hp
+
+    # Partial-NaN HOME_POSITION (q=(1, NaN, 0, 0), x=NaN, y=2.0, z=3.0) maps only NaN fields to None.
+    payload_partial = struct.pack(
+        "<iiifff4ffffQ",
+        -353632610,
+        1491652299,
+        584090,
+        nan,
+        2.0,
+        3.0,
+        1.0,
+        nan,
+        0.0,
+        0.0,
+        nan,
+        1.0,
+        -1.0,
+        42,
+    )
+    transport.inbox.append(
+        frame_with(
+            bridge.MSG_HOME_POSITION,
+            payload_partial,
+            seq=2,
+            crc_extra=bridge.CRC_EXTRA[bridge.MSG_HOME_POSITION],
+        )
+    )
+    adapter.poll()
+    hp_part = adapter.home_position()
+    assert hp_part is not None
+    assert hp_part.x_m is None and hp_part.y_m == pytest.approx(2.0) and hp_part.z_m == pytest.approx(3.0)
+    assert hp_part.q is None
+    assert hp_part.approach_x_m is None and hp_part.approach_y_m == pytest.approx(1.0)
+
+
+def test_wave5_review_memoryview_clock_overflow_multibit_sensor_3d_tilt_and_zero_trim() -> None:
+    # 1. memoryview is rejected everywhere array_fields are validated.
+    with pytest.raises(bridge.FrameError, match="quaternion"):
+        bridge.encode_distance_sensor(seq=0, quaternion=memoryview(b"1234"))  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="q"):
+        bridge.encode_home_position(seq=0, q=memoryview(b"1234"))  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="distances"):
+        bridge.encode_obstacle_distance(seq=0, distances=memoryview(b"a" * 72))  # type: ignore[arg-type]
+    with pytest.raises(bridge.MavlinkError, match="quaternion"):
+        bridge.encode_message(
+            bridge.MSG_DISTANCE_SENSOR,
+            [0, 20, 500, 100, 0, 0, 0, 0, 0.0, 0.0, memoryview(b"1234"), 0],  # type: ignore[list-item]
+            seq=0,
+        )
+
+    # 2. Extreme zero-trimmed payloads (1, 5, 10, 13, 30 bytes) decode cleanly via zero-extension.
+    for msgid in (bridge.MSG_DISTANCE_SENSOR, bridge.MSG_HOME_POSITION, bridge.MSG_OBSTACLE_DISTANCE):
+        mdef = bridge._MESSAGES[msgid]
+        for plen in (1, 5, 10, 13, 30):
+            if plen > mdef.payload_len:
+                continue
+            payload = b"\x01" + b"\x00" * (plen - 1)
+            raw = frame_with(msgid, payload, seq=0, crc_extra=mdef.crc_extra)
+            dec = bridge.decode_frame(raw)
+            assert dec.msgid == msgid and len(dec.payload) == mdef.payload_len
+
+    # 3. SysStatus.sensor_healthy requires ALL bits in a multi-bit mask to be present, enabled, and healthy.
+    ss_partial = bridge.SysStatus(0b11, 0b11, 0b01, 0, 12600, -1, 100, 0, 0, 1.0)
+    assert ss_partial.sensor_healthy(0b01) is True
+    assert ss_partial.sensor_healthy(0b10) is False
+    assert ss_partial.sensor_healthy(0b11) is False
+    ss_all = bridge.SysStatus(0b11, 0b11, 0b11, 0, 12600, -1, 100, 0, 0, 1.0)
+    assert ss_all.sensor_healthy(0b11) is True
+
+    # 4. AttitudeState.total_tilt_deg captures combined roll+pitch 3D tilt and guards >=180 deg wrap.
+    att_diag = bridge.AttitudeState(
+        time_boot_ms=100,
+        roll_deg=30.0,
+        pitch_deg=30.0,
+        yaw_deg=0.0,
+        rollspeed_rps=0.0,
+        pitchspeed_rps=0.0,
+        yawspeed_rps=0.0,
+        updated_s=1.0,
+    )
+    assert att_diag.max_tilt_deg == pytest.approx(30.0)
+    assert att_diag.total_tilt_deg == pytest.approx(41.409622, abs=1e-4)
+    att_wrap = bridge.AttitudeState(
+        time_boot_ms=100,
+        roll_deg=360.0,
+        pitch_deg=0.0,
+        yaw_deg=0.0,
+        rollspeed_rps=0.0,
+        pitchspeed_rps=0.0,
+        yawspeed_rps=0.0,
+        updated_s=1.0,
+    )
+    assert att_wrap.total_tilt_deg == pytest.approx(360.0)
+
+    # 5. send_obstacle_distance and send fail closed with MavlinkError on huge-clock overflow or bool clock.
+    t_box: list[object] = [0.0]
+    ad = bridge.MavlinkAdapter(FakeTransport(), clock=lambda: t_box[0], heartbeat_interval_s=None)  # type: ignore[arg-type]
+    t_box[0] = 1e305
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send_obstacle_distance([bridge.OBSTACLE_DISTANCE_UNKNOWN_CM] * 72)
+    t_box[0] = 1e307
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send(Command(0.0, 0.5, 0.0))
+    t_box[0] = True
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send_obstacle_distance([bridge.OBSTACLE_DISTANCE_UNKNOWN_CM] * 72)
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send(Command(0.0, 0.5, 0.0))
+
+
+def test_wave5_harness_args_params_and_helpers() -> None:
+    harness = load_harness()
+    assert harness.parse_args(["--scenario", "avoidance"]).scenario == "avoidance"
+    assert harness.parse_args(["--scenario", "gps_land_escalation"]).scenario == "gps_land_escalation"
+
+    av_lines = harness.param_lines("avoidance")
+    assert "PRX1_TYPE 2" in av_lines
+    assert "AVOID_ENABLE 2" in av_lines
+    assert "RNGFND1_TYPE 100" in av_lines
+    assert "FENCE_ACTION 0" in av_lines
+    av_exp = harness.avoidance_expected()
+    assert harness.avoidance_param_mismatches(av_exp) == []
+    bad_av = dict(av_exp)
+    bad_av["AVOID_ENABLE"] = 0.0
+    assert any("AVOID_ENABLE" in m for m in harness.avoidance_param_mismatches(bad_av))
+
+    gl_lines = harness.param_lines("gps_land_escalation")
+    assert "FS_EKF_ACTION 1" in gl_lines
+    assert "AVOID_ENABLE 0" in gl_lines
+    gl_exp = harness.gps_land_escalation_expected()
+    assert harness.gps_land_escalation_param_mismatches(gl_exp) == []
+    bad_gl = dict(gl_exp)
+    bad_gl["FS_EKF_ACTION"] = 0.0
+    assert any("FS_EKF_ACTION" in m for m in harness.gps_land_escalation_param_mismatches(bad_gl))
+
+    assert harness.is_proximity_prearm_text("Arm: PRX1: No Data") is True
+    assert harness.is_proximity_prearm_text("PreArm: Proximity sensor unhealthy") is True
+    assert harness.is_proximity_prearm_text("PreArm: Battery 1 below minimum") is False
+
+    # Virtual wall ahead at 10 m along north (heading=0): bin 0 (dead ahead) ~ 1000 cm; bin 36 (behind) unknown.
+    bins, perp = harness.virtual_wall_obstacle_bins(harness.Pose(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, 10.0)
+    assert len(bins) == bridge.OBSTACLE_DISTANCE_BINS
+    assert perp == pytest.approx(10.0)
+    assert bins[0] == 1000
+    assert bins[36] == bridge.OBSTACLE_DISTANCE_UNKNOWN_CM
+    # Past the wall (perp <= 0) clamps forward rays to min_distance_cm.
+    bins_past, perp_past = harness.virtual_wall_obstacle_bins(harness.Pose(0.0, 11.0, 0.0), 0.0, 0.0, 0.0, 10.0)
+    assert perp_past == pytest.approx(-1.0)
+    assert bins_past[0] == 20
+
+    # ClearObstaclePumper stop-before-start, live send, and double-stop safety.
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(0.0))
+    lock = threading.RLock()
+    pumper_unused = harness.ClearObstaclePumper(adapter, lock, interval_s=0.05)
+    pumper_unused.stop()
+    pumper_unused.stop()
+    assert pumper_unused.error is None
+
+    pumper = harness.ClearObstaclePumper(adapter, lock, interval_s=0.02)
+    pumper.start()
+    time.sleep(0.08)
+    pumper.stop()
+    pumper.stop()
+    assert pumper.error is None
+    assert pumper.sent >= 1
+    assert any(bridge.decode_frame(pkt).msgid == bridge.MSG_OBSTACLE_DISTANCE for pkt in transport.sent)
+
+
+def passing_avoidance_observation(harness):
+    return harness.AvoidanceObservation(
+        home_ack_accepted=True,
+        home_position_aligned=True,
+        home_distance_m=0.01,
+        distance_interval_ack_accepted=True,
+        ext_interval_ack_accepted=True,
+        ground_landed_state_ok=True,
+        initial_proximity_unhealthy=True,
+        negative_arm_result=4,
+        negative_armed=False,
+        negative_arm_prearm_text=True,
+        proximity_healthy_after_stream=True,
+        valid_arm_result=0,
+        valid_armed=True,
+        in_air_landed_state_ok=True,
+        hover_rangefinder_m=4.95,
+        hover_rangefinder_aligned=True,
+        peak_rangefinder_m=7.15,
+        post_descent_rangefinder_m=5.05,
+        vertical_supervisor_no_clamp_or_kill=True,
+        attitude_state_seen=True,
+        max_tilt_observed_deg=18.5,
+        ground_clearance_clamp_blocked_down=True,
+        ground_clearance_clamp_allowed_up=True,
+        outbound_obstacle_frames=105,
+        max_along_with_wall_m=7.3,
+        final_along_with_wall_m=3.9,
+        wall_supervisor_no_clamp_or_kill=True,
+        software_obstacle_clamp_blocked_fwd=True,
+        software_obstacle_clamp_allowed_back=True,
+        report_only_breach_seen=True,
+        report_only_breach_type=harness.FENCE_BREACH_BOUNDARY,
+        report_only_breach_mitigation=harness.FENCE_MITIGATE_NONE,
+        report_only_breach_count=1,
+        report_only_stayed_guided=True,
+        report_only_max_radius_m=15.1,
+        software_fence_breach_suppressed=True,
+        rtl_ack_accepted=True,
+        rtl_ack_s=0.11,
+        rtl_mode_gcs=True,
+        rtl_mode_stays_rtl=True,
+        rtl_mode_exited=False,
+        rtl_mode_adapter=True,
+        rtl_breach_cleared=True,
+        rtl_statustext_cleared=True,
+        altitude_before_rtl_m=5.0,
+        min_altitude_m=0.0,
+        final_altitude_m=0.0,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground_seen=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        gcs_disarmed=True,
+        gcs_rearmed_after_disarm=False,
+        adapter_disarmed=True,
+        disarm_time_s=24.0,
+        adapter_framing_errors_startup=3,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=2000,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave5_harness_avoidance_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "avoidance"
+    report.report_path = tmp_path / "avoidance-report.json"
+    assert harness.evaluate_avoidance_observation(report, passing_avoidance_observation(harness)) is True
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "avoidance"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("home_ack_accepted", False, "avoidance_home_ack_accepted"),
+        ("home_position_aligned", False, "avoidance_home_position_aligned"),
+        ("home_distance_m", 3.5, "avoidance_home_position_aligned"),
+        ("home_distance_m", float("nan"), "avoidance_home_position_aligned"),
+        ("distance_interval_ack_accepted", False, "avoidance_interval_acks_accepted"),
+        ("ext_interval_ack_accepted", False, "avoidance_interval_acks_accepted"),
+        ("ground_landed_state_ok", False, "avoidance_ground_landed_state"),
+        ("initial_proximity_unhealthy", False, "avoidance_initial_proximity_unhealthy"),
+        ("negative_arm_result", 0, "avoidance_negative_arm_rejected_no_prx"),
+        ("negative_armed", True, "avoidance_negative_arm_rejected_no_prx"),
+        ("negative_arm_prearm_text", False, "avoidance_negative_arm_rejected_no_prx"),
+        ("proximity_healthy_after_stream", False, "avoidance_proximity_healthy_after_stream"),
+        ("valid_arm_result", 4, "avoidance_checked_arm_accepted"),
+        ("in_air_landed_state_ok", False, "avoidance_in_air_landed_state"),
+        ("hover_rangefinder_aligned", False, "avoidance_hover_rangefinder_aligned"),
+        ("hover_rangefinder_m", float("nan"), "avoidance_hover_rangefinder_aligned"),
+        ("peak_rangefinder_m", 6.0, "avoidance_3d_climb_descent_rangefinder"),
+        ("post_descent_rangefinder_m", 6.2, "avoidance_3d_climb_descent_rangefinder"),
+        ("vertical_supervisor_no_clamp_or_kill", False, "avoidance_3d_climb_descent_rangefinder"),
+        ("attitude_state_seen", False, "avoidance_attitude_within_tilt_limit"),
+        ("max_tilt_observed_deg", 50.0, "avoidance_attitude_within_tilt_limit"),
+        ("max_tilt_observed_deg", float("nan"), "avoidance_attitude_within_tilt_limit"),
+        ("ground_clearance_clamp_blocked_down", False, "avoidance_ground_clearance_probe"),
+        ("ground_clearance_clamp_allowed_up", False, "avoidance_ground_clearance_probe"),
+        ("outbound_obstacle_frames", 10, "avoidance_autopilot_wall_braked"),
+        ("max_along_with_wall_m", 10.5, "avoidance_autopilot_wall_braked"),
+        ("max_along_with_wall_m", 1.0, "avoidance_autopilot_wall_braked"),
+        ("final_along_with_wall_m", 8.5, "avoidance_autopilot_wall_braked"),
+        ("wall_supervisor_no_clamp_or_kill", False, "avoidance_autopilot_wall_braked"),
+        ("software_obstacle_clamp_blocked_fwd", False, "avoidance_software_obstacle_probe"),
+        ("software_obstacle_clamp_allowed_back", False, "avoidance_software_obstacle_probe"),
+        ("report_only_breach_seen", False, "avoidance_report_only_fence_breach_guided"),
+        ("report_only_breach_type", 2, "avoidance_report_only_fence_breach_guided"),
+        ("report_only_breach_mitigation", 0, "avoidance_report_only_fence_breach_guided"),
+        ("report_only_breach_mitigation", 2, "avoidance_report_only_fence_breach_guided"),
+        ("report_only_stayed_guided", False, "avoidance_report_only_fence_breach_guided"),
+        ("report_only_max_radius_m", 12.0, "avoidance_report_only_fence_breach_guided"),
+        ("software_fence_breach_suppressed", False, "avoidance_software_fence_breach_suppressed"),
+        ("rtl_ack_accepted", False, "avoidance_rtl_ack_accepted"),
+        ("rtl_ack_s", 5.0, "avoidance_rtl_ack_accepted"),
+        ("rtl_mode_gcs", False, "avoidance_rtl_mode_entered"),
+        ("rtl_mode_stays_rtl", False, "avoidance_rtl_mode_entered"),
+        ("rtl_mode_exited", True, "avoidance_rtl_mode_entered"),
+        ("rtl_mode_adapter", False, "avoidance_rtl_mode_entered"),
+        ("rtl_breach_cleared", False, "avoidance_rtl_fence_breach_cleared"),
+        ("rtl_statustext_cleared", False, "avoidance_rtl_fence_breach_cleared"),
+        ("altitude_before_rtl_m", 3.0, "avoidance_altitude_before_rtl_4m"),
+        ("final_altitude_m", 0.5, "avoidance_descended_to_touchdown"),
+        ("ext_state_landing_seen", False, "avoidance_ext_state_landing_seen"),
+        ("ext_state_on_ground_final", False, "avoidance_ext_state_on_ground_final"),
+        ("sim_hit_ground_seen", False, "avoidance_sim_hit_ground"),
+        ("disarm_statustext_gcs", False, "avoidance_disarm_statustext_gcs"),
+        ("disarm_statustext_adapter", False, "avoidance_disarm_statustext_adapter"),
+        ("gcs_disarmed", False, "avoidance_gcs_auto_disarmed"),
+        ("gcs_rearmed_after_disarm", True, "avoidance_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "avoidance_adapter_auto_disarmed"),
+        ("disarm_time_s", 60.0, "avoidance_auto_disarm_time"),
+        ("adapter_framing_errors_startup", -1, "avoidance_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_delta", 1, "avoidance_adapter_framing_errors_zero"),
+        ("adapter_decode_counter_consistent", False, "avoidance_adapter_unknown_msgid_split"),
+    ],
+)
+def test_wave5_harness_avoidance_evaluation_fails_closed(field: str, value: object, check: str) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_avoidance_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_avoidance_observation(report, obs)
+    assert report.checks[check] is False
+
+
+def passing_gps_land_escalation_observation(harness):
+    return harness.GpsLandEscalationObservation(
+        key_a_verified_frames=7,
+        key_b_rotation_sent=True,
+        key_b_verified_frames=14,
+        retired_key_a_inbound_rejected=True,
+        retired_key_a_pose_unchanged=True,
+        retired_key_a_cmd_rejected_by_autopilot=True,
+        signed_home_ack_accepted=True,
+        signed_home_position_aligned=True,
+        signed_home_distance_m=0.01,
+        interval_ack_accepted=True,
+        ground_landed_state_ok=True,
+        valid_arm_result=0,
+        valid_armed=True,
+        in_air_landed_state_ok=True,
+        adapter_sys_status_seen=True,
+        clear_camera_kept=True,
+        clear_camera_weight=1.0,
+        rain_wind_camera_weight=0.28,
+        bystander_camera_rejected=True,
+        bystander_gnss_kept=True,
+        follow_motion_m=2.3,
+        follow_no_clamp_or_kill=True,
+        attitude_state_seen=True,
+        max_tilt_observed_deg=6.2,
+        sim_gps_disable_set=True,
+        gps_loss_detected_s=0.6,
+        gps_fix_type_after_loss=1,
+        supervisor_land_latched=True,
+        supervisor_land_reason_seen=True,
+        signed_land_command_count=1,
+        rtl_command_not_sent=True,
+        signed_land_ack_accepted=True,
+        signed_land_ack_s=0.9,
+        land_mode_gcs=True,
+        land_mode_stays_land=True,
+        land_mode_exited=False,
+        land_mode_adapter=True,
+        land_mode_response_s=1.0,
+        ekf_failsafe_seen=False,
+        post_loss_nonzero_setpoints=0,
+        non_guided_suppressed=True,
+        no_fence_breach=True,
+        altitude_before_loss_m=5.0,
+        min_global_rel_alt_m=0.0,
+        final_global_rel_alt_m=0.01,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground_seen=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        gcs_disarmed=True,
+        gcs_rearmed_after_disarm=False,
+        adapter_disarmed=True,
+        disarm_time_s=14.2,
+        rc_kill_reported=True,
+        rc_kill_outranked_land_escalation=True,
+        rc_kill_no_extra_command_long=True,
+        signed_frames_verified_final=200,
+        signed_frames_sent_final=60,
+        signature_errors_transition=12,
+        signature_errors_delta=1,
+        adapter_framing_errors_startup=3,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=1500,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave5_harness_gps_land_escalation_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "gps_land_escalation"
+    report.report_path = tmp_path / "gps-land-esc-report.json"
+    assert (
+        harness.evaluate_gps_land_escalation_observation(
+            report, passing_gps_land_escalation_observation(harness)
+        )
+        is True
+    )
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "gps_land_escalation"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("key_a_verified_frames", 2, "gps_land_esc_key_rotation_succeeded"),
+        ("key_b_rotation_sent", False, "gps_land_esc_key_rotation_succeeded"),
+        ("key_b_verified_frames", 3, "gps_land_esc_key_rotation_succeeded"),
+        ("retired_key_a_inbound_rejected", False, "gps_land_esc_retired_key_a_inbound_rejected"),
+        ("retired_key_a_pose_unchanged", False, "gps_land_esc_retired_key_a_inbound_rejected"),
+        ("retired_key_a_cmd_rejected_by_autopilot", False, "gps_land_esc_retired_key_a_cmd_rejected"),
+        ("signed_home_ack_accepted", False, "gps_land_esc_signed_home_position"),
+        ("signed_home_distance_m", 3.0, "gps_land_esc_signed_home_position"),
+        ("signed_home_distance_m", float("nan"), "gps_land_esc_signed_home_position"),
+        ("interval_ack_accepted", False, "gps_land_esc_interval_ack_accepted"),
+        ("ground_landed_state_ok", False, "gps_land_esc_ground_landed_state"),
+        ("valid_arm_result", 4, "gps_land_esc_checked_arm_accepted"),
+        ("in_air_landed_state_ok", False, "gps_land_esc_in_air_landed_state"),
+        ("adapter_sys_status_seen", False, "gps_land_esc_adapter_sys_status_received"),
+        ("clear_camera_kept", False, "gps_land_esc_camera_weather_attention"),
+        ("rain_wind_camera_weight", 0.9, "gps_land_esc_camera_weather_attention"),
+        ("bystander_camera_rejected", False, "gps_land_esc_bystander_camera_rejected"),
+        ("bystander_gnss_kept", False, "gps_land_esc_bystander_camera_rejected"),
+        ("follow_motion_m", 1.1, "gps_land_esc_follow_motion_2m"),
+        ("follow_no_clamp_or_kill", False, "gps_land_esc_follow_no_clamp_or_kill"),
+        ("max_tilt_observed_deg", 50.0, "gps_land_esc_attitude_within_tilt_limit"),
+        ("sim_gps_disable_set", False, "gps_land_esc_sim_gps_disable_set"),
+        ("gps_loss_detected_s", 6.0, "gps_land_esc_gps_loss_detected"),
+        ("gps_fix_type_after_loss", 3, "gps_land_esc_gps_loss_detected"),
+        ("supervisor_land_latched", False, "gps_land_esc_supervisor_land_latched"),
+        ("supervisor_land_reason_seen", False, "gps_land_esc_supervisor_land_latched"),
+        ("signed_land_command_count", 2, "gps_land_esc_single_shot_signed_land_cmd"),
+        ("rtl_command_not_sent", False, "gps_land_esc_single_shot_signed_land_cmd"),
+        ("signed_land_ack_accepted", False, "gps_land_esc_signed_land_ack"),
+        ("signed_land_ack_s", 5.0, "gps_land_esc_signed_land_ack"),
+        ("land_mode_gcs", False, "gps_land_esc_land_mode_before_ekf"),
+        ("land_mode_exited", True, "gps_land_esc_land_mode_before_ekf"),
+        ("ekf_failsafe_seen", True, "gps_land_esc_land_mode_before_ekf"),
+        ("land_mode_response_s", 6.0, "gps_land_esc_land_mode_before_ekf"),
+        ("post_loss_nonzero_setpoints", 1, "gps_land_esc_post_loss_setpoints_zero"),
+        ("non_guided_suppressed", False, "gps_land_esc_non_guided_suppressed"),
+        ("no_fence_breach", False, "gps_land_esc_no_fence_breach"),
+        ("altitude_before_loss_m", 3.5, "gps_land_esc_altitude_before_loss_4m"),
+        ("final_global_rel_alt_m", 0.5, "gps_land_esc_descended_to_touchdown"),
+        ("ext_state_landing_seen", False, "gps_land_esc_ext_state_landing_seen"),
+        ("ext_state_on_ground_final", False, "gps_land_esc_ext_state_on_ground_final"),
+        ("sim_hit_ground_seen", False, "gps_land_esc_sim_hit_ground"),
+        ("disarm_statustext_gcs", False, "gps_land_esc_disarm_statustext_gcs"),
+        ("disarm_statustext_adapter", False, "gps_land_esc_disarm_statustext_adapter"),
+        ("gcs_disarmed", False, "gps_land_esc_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "gps_land_esc_adapter_auto_disarmed"),
+        ("disarm_time_s", 50.0, "gps_land_esc_auto_disarm_time"),
+        ("rc_kill_reported", False, "gps_land_esc_rc_kill_outranks_escalation"),
+        ("rc_kill_outranked_land_escalation", False, "gps_land_esc_rc_kill_outranks_escalation"),
+        ("rc_kill_no_extra_command_long", False, "gps_land_esc_rc_kill_outranks_escalation"),
+        ("signature_errors_transition", 61, "gps_land_esc_signature_errors_exact"),
+        ("signature_errors_delta", 2, "gps_land_esc_signature_errors_exact"),
+        ("signed_frames_verified_final", 10, "gps_land_esc_signature_errors_exact"),
+        ("adapter_framing_errors_startup", -1, "gps_land_esc_adapter_framing_errors_zero"),
+        ("adapter_framing_errors_delta", 1, "gps_land_esc_adapter_framing_errors_zero"),
+        ("adapter_decode_counter_consistent", False, "gps_land_esc_adapter_unknown_msgid_split"),
+    ],
+)
+def test_wave5_harness_gps_land_escalation_evaluation_fails_closed(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_gps_land_escalation_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_gps_land_escalation_observation(report, obs)
     assert report.checks[check] is False

@@ -1014,3 +1014,430 @@ def test_wave4_supervisor_battery_gate_and_manual_kill_priority():
     assert s_kill.kill_latched is True
     assert s_kill.reasons == ("manual_kill_latched",)
     assert ap.land_calls == 0 and ap.rtl_calls == 0
+
+
+class _FakeFenceStatus:
+    def __init__(self, breach_status: int) -> None:
+        self.breach_status = breach_status
+
+
+class _FakeAttitude:
+    def __init__(self, max_tilt_deg: float) -> None:
+        self.max_tilt_deg = max_tilt_deg
+
+
+class Wave5FakeAutopilot(TelemetryFakeAutopilot):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fence = None
+        self.fence_fresh = True
+        self.att = None
+        self.att_fresh = True
+        self.downward_m = None
+        self.forward_obs_m = None
+
+    def fence_status(self):
+        return self.fence
+
+    def fence_status_fresh(self, now: float | None = None) -> bool:
+        return self.fence_fresh
+
+    def attitude(self):
+        return self.att
+
+    def attitude_state_fresh(self, now: float | None = None) -> bool:
+        return self.att_fresh
+
+    def downward_range_m(self, now: float | None = None):
+        return self.downward_m
+
+    def forward_obstacle_m(self, now: float | None = None):
+        return self.forward_obs_m
+
+
+def test_wave5_supervisor_validation_errors():
+    with pytest.raises(ValueError, match="suppress_on_fence_breach"):
+        SafetySupervisor(suppress_on_fence_breach=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_obstacle_distance_m"):
+        SafetySupervisor(min_obstacle_distance_m=0.0)
+    with pytest.raises(ValueError, match="min_obstacle_distance_m"):
+        SafetySupervisor(min_obstacle_distance_m=float("nan"))
+    with pytest.raises(ValueError, match="min_obstacle_distance_m"):
+        SafetySupervisor(min_obstacle_distance_m=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_ground_clearance_m"):
+        SafetySupervisor(min_ground_clearance_m=-1.0)
+    with pytest.raises(ValueError, match="min_ground_clearance_m"):
+        SafetySupervisor(min_ground_clearance_m=float("inf"))
+    with pytest.raises(ValueError, match="max_tilt_deg"):
+        SafetySupervisor(max_tilt_deg=0.0)
+    with pytest.raises(ValueError, match="max_tilt_deg"):
+        SafetySupervisor(max_tilt_deg=91.0)
+    with pytest.raises(ValueError, match="max_tilt_deg"):
+        SafetySupervisor(max_tilt_deg=True)  # type: ignore[arg-type]
+
+    sup = SafetySupervisor()
+    for kw in (
+        {"autopilot_fence_breached": 1},
+        {"fence_status_stale": 1},
+        {"obstacle_telemetry_stale": 1},
+        {"ground_clearance_stale": 1},
+        {"attitude_telemetry_stale": 1},
+        {"forward_obstacle_m": True},
+        {"forward_obstacle_m": "5.0"},
+        {"ground_clearance_m": True},
+        {"tilt_deg": True},
+    ):
+        with pytest.raises(ValueError):
+            sup.filter(Command(0.0, 0.0, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, **kw)  # type: ignore[arg-type]
+
+    for kw in (
+        {"forward_obstacle_m": float("nan")},
+        {"ground_clearance_m": float("inf")},
+        {"tilt_deg": float("-inf")},
+    ):
+        res = sup.filter(Command(0.0, 0.5, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, **kw)
+        assert res.clamped is True and res.command == Command(0.0, 0.0, 0.0)
+        assert res.reasons == ("non_finite_input",)
+
+
+def test_wave5_supervisor_fence_breach_and_tilt_gates():
+    ap = Wave5FakeAutopilot()
+    sup = SafetySupervisor(
+        suppress_on_fence_breach=True,
+        max_tilt_deg=35.0,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+    )
+    ap.ap = _FakeApState(custom_mode=4)
+
+    # Missing fence status and attitude fail closed.
+    s0 = sup.step_adapter(ap, Command(0.1, 0.5, 0.0))
+    assert s0.clamped is True and s0.command == Command(0.0, 0.0, 0.0)
+    assert "fence_status_stale" in s0.reasons
+    assert "attitude_telemetry_stale" in s0.reasons
+
+    # Healthy clear fence + level attitude pass cleanly.
+    ap.fence = _FakeFenceStatus(0)
+    ap.att = _FakeAttitude(12.5)
+    s_ok = sup.step_adapter(ap, Command(0.1, 0.5, 0.0))
+    assert s_ok.clamped is False and s_ok.command == Command(0.1, 0.5, 0.0)
+
+    # Active autopilot fence breach fails closed even while GUIDED (e.g. FENCE_ACTION=0 Report Only).
+    ap.fence = _FakeFenceStatus(1)
+    s_breach = sup.step_adapter(ap, Command(0.1, 0.5, 0.2))
+    assert s_breach.clamped is True and s_breach.command == Command(0.0, 0.0, 0.0)
+    assert s_breach.reasons == ("autopilot_fence_breach",)
+
+    # Stale fence status after a known active breach STILL reports autopilot_fence_breach.
+    ap.fence_fresh = False
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("autopilot_fence_breach",)
+
+    # Stale clear fence status fails closed with fence_status_stale; bad breach type fails closed.
+    ap.fence = _FakeFenceStatus(0)
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("fence_status_stale",)
+    ap.fence_fresh = True
+    ap.fence = _FakeFenceStatus(True)  # type: ignore[arg-type]
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("fence_status_stale",)
+
+    # Restore clear fence and test excessive tilt + stale/invalid tilt.
+    ap.fence = _FakeFenceStatus(0)
+    ap.att = _FakeAttitude(42.0)
+    s_tilt = sup.step_adapter(ap, Command(0.2, 0.5, 0.1))
+    assert s_tilt.clamped is True and s_tilt.command == Command(0.0, 0.0, 0.0)
+    assert s_tilt.reasons == ("excessive_tilt",)
+
+    ap.att = _FakeAttitude(-1.0)
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("attitude_telemetry_stale",)
+    ap.att = _FakeAttitude(float("nan"))
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("attitude_telemetry_stale",)
+    ap.att = _FakeAttitude(10.0)
+    ap.att_fresh = False
+    assert sup.step_adapter(ap, Command(0.0, 0.5, 0.0)).reasons == ("attitude_telemetry_stale",)
+
+
+def test_wave5_supervisor_obstacle_proximity_and_ground_clearance_clamps():
+    # Obstacle proximity: proportional step-aware clamp on forward > 0, never blocks backing away or yaw!
+    sup_obs = SafetySupervisor(min_obstacle_distance_m=4.0)
+    pose = Pose(0.0, 0.0, 0.0)
+
+    # Clear scan (None) or distant obstacle passes unclamped.
+    assert sup_obs.filter(
+        Command(0.2, 0.8, 0.1), pose, 5.0, False, dt=0.5, max_speed_mps=2.0, forward_obstacle_m=None
+    ).clamped is False
+    assert sup_obs.filter(
+        Command(0.2, 0.8, 0.1), pose, 5.0, False, dt=0.5, max_speed_mps=2.0, forward_obstacle_m=10.0
+    ).clamped is False
+
+    # Step-aware proportional braking: 4.5 m obstacle, 4.0 m min, step_scale=1.0 m -> forward clamped to 0.5.
+    s_prop = sup_obs.filter(
+        Command(0.3, 1.0, 0.2), pose, 5.0, False, dt=0.5, max_speed_mps=2.0, forward_obstacle_m=4.5
+    )
+    assert s_prop.clamped is True and s_prop.reasons == ("obstacle_proximity",)
+    assert s_prop.command.forward == pytest.approx(0.5)
+    assert s_prop.command.yaw == pytest.approx(0.3)
+    assert s_prop.command.climb == pytest.approx(0.2)
+
+    # Inside min_obstacle_distance_m: forward > 0 blocked, forward < 0 (backing away) & yaw allowed!
+    s_stop = sup_obs.filter(
+        Command(0.4, 0.7, 0.1), pose, 5.0, False, dt=0.5, max_speed_mps=2.0, forward_obstacle_m=3.2
+    )
+    assert s_stop.clamped is True and s_stop.command == Command(0.4, 0.0, 0.1)
+    assert s_stop.reasons == ("obstacle_proximity",)
+
+    s_back = sup_obs.filter(
+        Command(0.4, -0.6, 0.1), pose, 5.0, False, dt=0.5, max_speed_mps=2.0, forward_obstacle_m=2.0
+    )
+    assert s_back.clamped is False and s_back.command == Command(0.4, -0.6, 0.1)
+
+    # Lookahead (non-step-aware) obstacle clamp.
+    s_la = sup_obs.filter(Command(0.0, 1.0, 0.0), pose, 5.0, False, forward_obstacle_m=4.2)
+    assert s_la.clamped is True and s_la.command.forward == 0.0 and s_la.reasons == ("obstacle_proximity",)
+
+    # Ground clearance floor: blocks descent only, permits climb and horizontal flight.
+    sup_gnd = SafetySupervisor(min_ground_clearance_m=2.0)
+    ap = Wave5FakeAutopilot()
+
+    # Missing downward rangefinder blocks descent with ground_clearance_stale, permits climb!
+    s_stale_down = sup_gnd.step_adapter(ap, Command(0.1, 0.5, -0.5), dt=0.5, max_climb_mps=1.0)
+    assert s_stale_down.clamped is True
+    assert s_stale_down.command == Command(0.1, 0.5, 0.0)
+    assert s_stale_down.reasons == ("ground_clearance_stale",)
+
+    s_stale_up = sup_gnd.step_adapter(ap, Command(0.1, 0.5, 0.5), dt=0.5, max_climb_mps=1.0)
+    assert s_stale_up.clamped is False and s_stale_up.command == Command(0.1, 0.5, 0.5)
+
+    # Step-aware proportional ground-clearance floor: 2.25 m AGL, min 2.0 m, step_scale=0.5 m -> climb=-0.5.
+    ap.downward_m = 2.25
+    s_gnd_prop = sup_gnd.step_adapter(ap, Command(0.0, 0.4, -1.0), dt=0.5, max_climb_mps=1.0)
+    assert s_gnd_prop.clamped is True and s_gnd_prop.reasons == ("ground_clearance_floor",)
+    assert s_gnd_prop.command.climb == pytest.approx(-0.5)
+    assert s_gnd_prop.command.forward == pytest.approx(0.4)
+
+    # At/below ground clearance floor: climb < 0 zeroed, climb > 0 allowed.
+    ap.downward_m = 1.8
+    s_gnd_zero = sup_gnd.step_adapter(ap, Command(0.0, 0.4, -0.8), dt=0.5, max_climb_mps=1.0)
+    assert s_gnd_zero.clamped is True and s_gnd_zero.command == Command(0.0, 0.4, 0.0)
+    assert s_gnd_zero.reasons == ("ground_clearance_floor",)
+    s_gnd_climb = sup_gnd.step_adapter(ap, Command(0.0, 0.4, 0.8), dt=0.5, max_climb_mps=1.0)
+    assert s_gnd_climb.clamped is False and s_gnd_climb.command == Command(0.0, 0.4, 0.8)
+
+    # Adapter forward_obstacle_m() automatic lookup & invalid non-finite sanitization in step_adapter.
+    ap_obs = Wave5FakeAutopilot()
+    ap_obs.forward_obs_m = 3.0
+    s_ap_obs = sup_obs.step_adapter(ap_obs, Command(0.0, 0.8, 0.0), dt=0.5, max_speed_mps=2.0)
+    assert s_ap_obs.clamped is True and s_ap_obs.command.forward == 0.0
+    ap_obs.forward_obs_m = float("nan")
+    s_ap_nan = sup_obs.step_adapter(ap_obs, Command(0.0, 0.8, 0.0), dt=0.5, max_speed_mps=2.0)
+    assert s_ap_nan.clamped is True and s_ap_nan.command.forward == 0.0
+
+    # Manual kill ALWAYS outranks active LAND escalation, fence breach, tilt, obstacle, and ground gates!
+    ap_prio = Wave5FakeAutopilot()
+    ap_prio.gps = _FakeGps(has_3d_fix=False)
+    ap_prio.fence = _FakeFenceStatus(1)
+    ap_prio.att = _FakeAttitude(60.0)
+    sup_all = SafetySupervisor(
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        suppress_on_fence_breach=True,
+        max_tilt_deg=30.0,
+        min_obstacle_distance_m=4.0,
+        min_ground_clearance_m=2.0,
+    )
+    # First latch GPS-loss LAND escalation.
+    s_esc = sup_all.step_adapter(ap_prio, Command(0.0, 0.5, -0.5))
+    assert sup_all.land_requested is True and s_esc.kill_latched is False
+    assert ap_prio.land_calls == 1
+    # Now trigger manual RC kill -> MUST immediately override active escalation!
+    ap_prio._manual_kill = True
+    ap_prio._kill_reason = "rc"
+    s_override = sup_all.step_adapter(ap_prio, Command(0.0, 0.5, -0.5))
+    assert s_override.kill_latched is True
+    assert s_override.reasons == ("manual_kill_latched",)
+    assert s_override.command == Command(0.0, 0.0, 0.0)
+    assert ap_prio.land_calls == 1
+
+
+def test_wave5_review_fail_closed_obstacle_sensor_3d_tilt_and_combined_gates():
+    from follow_me import sitl_bridge as bridge
+
+    class _FakeClock:
+        def __init__(self, t: float = 100.0) -> None:
+            self.t = t
+
+        def __call__(self) -> float:
+            return self.t
+
+    class _MemTransport:
+        def __init__(self) -> None:
+            self.inbox: list[bytes] = []
+            self.sent: list[bytes] = []
+
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            out = self.inbox[:max_datagrams]
+            del self.inbox[:max_datagrams]
+            return out
+
+        def send(self, datagram: bytes) -> None:
+            self.sent.append(datagram)
+
+    clk = _FakeClock(100.0)
+    tr = _MemTransport()
+    ad = bridge.MavlinkAdapter(tr, clock=clk, heartbeat_interval_s=None)
+
+    def push_base(seq_start: int) -> None:
+        tr.inbox.extend(
+            [
+                bridge.encode_heartbeat(seq=seq_start, custom_mode=4, type=2, autopilot=3, base_mode=0x81),
+                bridge.encode_local_position_ned(
+                    seq=seq_start + 1, time_boot_ms=int(clk.t * 1000), x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+                ),
+                bridge.encode_altitude(seq=seq_start + 2, time_usec=int(clk.t * 1_000_000), altitude_relative=5.0),
+            ]
+        )
+
+    sup_obs = SafetySupervisor(min_obstacle_distance_m=3.0)
+
+    # 1. Missing forward sensor fails closed on forward > 0, allows backing away / yaw / climb.
+    push_base(0)
+    s_missing = sup_obs.step_adapter(ad, Command(0.2, 0.8, 0.3), dt=0.5, max_speed_mps=2.0)
+    assert s_missing.clamped is True
+    assert s_missing.command == Command(0.2, 0.0, 0.3)
+    assert s_missing.reasons == ("obstacle_telemetry_stale",)
+    s_missing_back = sup_obs.step_adapter(ad, Command(0.2, -0.5, 0.3), dt=0.5, max_speed_mps=2.0)
+    assert s_missing_back.clamped is False and s_missing_back.command == Command(0.2, -0.5, 0.3)
+
+    # 2. Obstacle inside sensor min_distance dead zone (10 cm < 20 cm) fails closed as obstacle_proximity!
+    tr.inbox.append(
+        bridge.encode_distance_sensor(seq=3, min_distance=20, max_distance=2500, current_distance=10, orientation=0)
+    )
+    s_deadzone = sup_obs.step_adapter(ad, Command(0.1, 1.0, 0.0), dt=0.5, max_speed_mps=2.0)
+    assert s_deadzone.clamped is True
+    assert s_deadzone.command == Command(0.1, 0.0, 0.0)
+    assert s_deadzone.reasons == ("obstacle_proximity",)
+
+    # 3. Fresh out-of-range-high reading (< 0xFFFF) passes when sensor max range exceeds min_obstacle + step,
+    #    but fails closed when sensor max range (1.5 m) is shorter than required 3.0 m clearance!
+    tr.inbox.append(
+        bridge.encode_distance_sensor(seq=4, min_distance=20, max_distance=2500, current_distance=2501, orientation=0)
+    )
+    s_clear_sky = sup_obs.step_adapter(ad, Command(0.1, 1.0, 0.0), dt=0.5, max_speed_mps=2.0)
+    assert s_clear_sky.clamped is False and s_clear_sky.command == Command(0.1, 1.0, 0.0)
+
+    tr.inbox.append(
+        bridge.encode_distance_sensor(seq=5, min_distance=20, max_distance=150, current_distance=151, orientation=0)
+    )
+    s_short_sensor = sup_obs.step_adapter(ad, Command(0.1, 1.0, 0.0), dt=0.5, max_speed_mps=2.0)
+    assert s_short_sensor.clamped is True
+    assert s_short_sensor.command.forward == 0.0
+    assert s_short_sensor.reasons == ("obstacle_proximity",)
+
+    # 4. 0xFFFF unknown/fault fails closed with obstacle_telemetry_stale.
+    tr.inbox.append(
+        bridge.encode_distance_sensor(seq=6, min_distance=20, max_distance=2500, current_distance=0xFFFF, orientation=0)
+    )
+    s_fault = sup_obs.step_adapter(ad, Command(0.1, 1.0, 0.0), dt=0.5, max_speed_mps=2.0)
+    assert s_fault.clamped is True and s_fault.command.forward == 0.0
+    assert s_fault.reasons == ("obstacle_telemetry_stale",)
+
+    # 5. Forward sensor seen then goes stale (> stale_after_s) fails closed with obstacle_telemetry_stale!
+    tr.inbox.append(
+        bridge.encode_distance_sensor(seq=7, min_distance=20, max_distance=2500, current_distance=600, orientation=0)
+    )
+    assert sup_obs.step_adapter(ad, Command(0.0, 1.0, 0.0), dt=0.5, max_speed_mps=2.0).clamped is False
+    clk.t = 103.0
+    push_base(8)
+    s_stale = sup_obs.step_adapter(ad, Command(0.2, 1.0, 0.0), dt=0.5, max_speed_mps=2.0)
+    assert s_stale.clamped is True
+    assert s_stale.command == Command(0.2, 0.0, 0.0)
+    assert s_stale.reasons == ("obstacle_telemetry_stale",)
+
+    # Direct filter() obstacle_telemetry_stale check.
+    s_filt_stale = sup_obs.filter(
+        Command(0.3, 0.9, -0.1), Pose(0.0, 0.0, 0.0), 5.0, False, obstacle_telemetry_stale=True
+    )
+    assert s_filt_stale.clamped is True
+    assert s_filt_stale.command == Command(0.3, 0.0, -0.1)
+    assert s_filt_stale.reasons == ("obstacle_telemetry_stale",)
+
+    # 6. Combined roll=30 deg + pitch=30 deg has true 3D tilt 41.41 deg -> caught by max_tilt_deg=35!
+    tr.inbox.append(
+        bridge.encode_attitude(seq=11, time_boot_ms=103000, roll=math.radians(30.0), pitch=math.radians(30.0), yaw=0.0)
+    )
+    sup_tilt = SafetySupervisor(max_tilt_deg=35.0)
+    s_diag_tilt = sup_tilt.step_adapter(ad, Command(0.0, 1.0, 0.0))
+    assert s_diag_tilt.clamped is True
+    assert s_diag_tilt.command == Command(0.0, 0.0, 0.0)
+    assert s_diag_tilt.reasons == ("excessive_tilt",)
+
+    # 7. Simultaneous inclusion + exclusion polygons + obstacle + ground clearance + tilt + fence + step dt.
+    env = SafetyEnvelope(
+        max_radius_m=20.0,
+        min_altitude_m=1.0,
+        max_altitude_m=15.0,
+        polygon_en=((-15.0, -15.0), (15.0, -15.0), (15.0, 15.0), (-15.0, 15.0)),
+        exclusion_polygons_en=(((-3.0, 4.0), (3.0, 4.0), (3.0, 8.0), (-3.0, 8.0)),),
+    )
+    sup_combo = SafetySupervisor(
+        env,
+        suppress_on_fence_breach=True,
+        min_obstacle_distance_m=3.0,
+        min_ground_clearance_m=2.0,
+        max_tilt_deg=30.0,
+    )
+    # Exclusion at 0.5 m ahead, obstacle clearance 0.2 m, ground clearance 0.1 m, tilt at exact limit 30.0 deg.
+    s_combo = sup_combo.filter(
+        Command(0.2, 1.0, -1.0),
+        Pose(0.0, 3.5, 0.0),
+        altitude_m=2.3,
+        manual_kill=False,
+        dt=0.5,
+        max_speed_mps=2.0,
+        max_climb_mps=1.0,
+        forward_obstacle_m=3.2,
+        ground_clearance_m=2.1,
+        tilt_deg=30.0,
+    )
+    assert s_combo.clamped is True
+    assert s_combo.command.forward == pytest.approx(0.2)
+    assert s_combo.command.climb == pytest.approx(-0.2)
+    assert s_combo.command.yaw == pytest.approx(0.2)
+    assert s_combo.reasons == ("geofence_exclusion", "obstacle_proximity", "ground_clearance_floor")
+
+    # Tilt exceeding edge tolerance zeroes all 3 axes; zero/negative obstacle & ground clearances fail closed.
+    s_edge = sup_combo.filter(
+        Command(0.2, 1.0, -1.0),
+        Pose(0.0, 0.0, 0.0),
+        altitude_m=5.0,
+        manual_kill=False,
+        tilt_deg=30.0 + 1e-8,
+        ground_clearance_m=5.0,
+    )
+    assert s_edge.clamped is True and s_edge.command == Command(0.0, 0.0, 0.0)
+    assert s_edge.reasons == ("excessive_tilt",)
+
+    s_zero = sup_combo.filter(
+        Command(0.2, 1.0, -1.0),
+        Pose(0.0, 0.0, 0.0),
+        altitude_m=5.0,
+        manual_kill=False,
+        dt=0.5,
+        max_speed_mps=2.0,
+        max_climb_mps=1.0,
+        forward_obstacle_m=0.0,
+        ground_clearance_m=0.0,
+        tilt_deg=0.0,
+    )
+    assert s_zero.command == Command(0.2, 0.0, 0.0)
+    assert s_zero.reasons == ("obstacle_proximity", "ground_clearance_floor")
+
+    s_neg = sup_combo.filter(
+        Command(0.2, 1.0, -1.0),
+        Pose(0.0, 0.0, 0.0),
+        altitude_m=5.0,
+        manual_kill=False,
+        forward_obstacle_m=-2.0,
+        ground_clearance_m=-2.0,
+        tilt_deg=0.0,
+    )
+    assert s_neg.command == Command(0.2, 0.0, 0.0)
+    assert s_neg.reasons == ("obstacle_proximity", "ground_clearance_stale")
