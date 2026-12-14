@@ -1441,3 +1441,900 @@ def test_wave5_review_fail_closed_obstacle_sensor_3d_tilt_and_combined_gates():
     )
     assert s_neg.command == Command(0.2, 0.0, 0.0)
     assert s_neg.reasons == ("obstacle_proximity", "ground_clearance_stale")
+
+
+def _make_bridge_harness(t0: float = 10.0, *, kill_channel: int | None = None):
+    from follow_me import sitl_bridge as bridge
+
+    class _Clock:
+        def __init__(self, t: float) -> None:
+            self.t = t
+
+        def __call__(self) -> float:
+            return self.t
+
+    class _Transport:
+        def __init__(self) -> None:
+            self.inbox: list[bytes] = []
+            self.sent: list[bytes] = []
+            self.fail_next_cmd_long = False
+
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            out = self.inbox[:max_datagrams]
+            del self.inbox[:max_datagrams]
+            return out
+
+        def send(self, datagram: bytes) -> None:
+            if self.fail_next_cmd_long:
+                frame = bridge.decode_frame(datagram)
+                if frame.msgid == bridge.MSG_COMMAND_LONG:
+                    self.fail_next_cmd_long = False
+                    raise OSError("transient ENOBUFS")
+            self.sent.append(datagram)
+
+    clk = _Clock(t0)
+    tr = _Transport()
+    ad = bridge.MavlinkAdapter(
+        tr,
+        clock=clk,
+        heartbeat_interval_s=None,
+        system_id=1,
+        component_id=190,
+        kill_channel=kill_channel,
+    )
+    seq_box = [0]
+
+    def next_seq() -> int:
+        val = seq_box[0]
+        seq_box[0] = (val + 1) % 256
+        return val
+
+    def push_fresh(*, custom_mode: int = 4, gps_fix: int | None = None) -> None:
+        tr.inbox.extend(
+            [
+                bridge.encode_heartbeat(
+                    seq=next_seq(), custom_mode=custom_mode, type=2, autopilot=3, base_mode=0x81
+                ),
+                bridge.encode_local_position_ned(
+                    seq=next_seq(),
+                    time_boot_ms=int(clk.t * 1000),
+                    x=0.0,
+                    y=0.0,
+                    z=-5.0,
+                    vx=0.0,
+                    vy=0.0,
+                    vz=0.0,
+                ),
+                bridge.encode_altitude(
+                    seq=next_seq(), time_usec=int(clk.t * 1_000_000), altitude_relative=5.0
+                ),
+            ]
+        )
+        if gps_fix is not None:
+            tr.inbox.append(
+                bridge.encode_gps_raw_int(
+                    seq=next_seq(), time_usec=int(clk.t * 1_000_000), fix_type=gps_fix, satellites_visible=10
+                )
+            )
+
+    def sent_cmd_longs() -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        for raw in tr.sent:
+            fr = bridge.decode_frame(raw)
+            if fr.msgid == bridge.MSG_COMMAND_LONG:
+                out.append((int(fr.fields["command"]), int(fr.fields["confirmation"])))
+        return out
+
+    return bridge, clk, tr, ad, next_seq, push_fresh, sent_cmd_longs
+
+
+def test_escalation_retry_validation_rejects_inconsistent_params() -> None:
+    for bad_interval in (0.0, -0.5, float("nan"), float("inf"), True, False, "0.5"):
+        with pytest.raises(ValueError, match="escalation_retry_interval_s"):
+            SafetySupervisor(
+                escalation_retry_interval_s=bad_interval,  # type: ignore[arg-type]
+                escalation_max_attempts=3,
+            )
+    for bad_max in (0, -1, 21, True, False, 2.5):
+        with pytest.raises(ValueError, match="escalation_max_attempts"):
+            SafetySupervisor(
+                escalation_retry_interval_s=0.5,
+                escalation_max_attempts=bad_max,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="escalation_max_attempts"):
+        SafetySupervisor(escalation_retry_interval_s=0.5, escalation_max_attempts=1)
+    with pytest.raises(ValueError, match="escalation_retry_interval_s"):
+        SafetySupervisor(escalation_retry_interval_s=None, escalation_max_attempts=3)
+    for bad_mode in (-1, True, False, 6.0, "6"):
+        with pytest.raises(ValueError, match="rtl_custom_mode"):
+            SafetySupervisor(rtl_custom_mode=bad_mode)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="land_custom_mode"):
+            SafetySupervisor(land_custom_mode=bad_mode)  # type: ignore[arg-type]
+
+    sup_default = SafetySupervisor()
+    assert sup_default.escalation_attempts == 0
+    assert sup_default.escalation_confirmed is False
+    assert sup_default.escalation_exhausted is False
+    assert sup_default.escalation_last_ack_result is None
+
+    sup_ok = SafetySupervisor(
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=20,
+        rtl_custom_mode=6,
+        land_custom_mode=9,
+    )
+    assert sup_ok.escalation_retry_interval_s == 0.5
+    assert sup_ok.escalation_max_attempts == 20
+    assert sup_ok.rtl_custom_mode == 6
+    assert sup_ok.land_custom_mode == 9
+
+
+def test_escalation_retries_until_accepted_ack_with_incrementing_confirmation() -> None:
+    bridge, clk, tr, ad, next_seq, push_fresh, sent_cmd_longs = _make_bridge_harness(10.0)
+    sup = SafetySupervisor(
+        escalate_return_home=True,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=5,
+        rtl_custom_mode=6,
+    )
+    push_fresh(custom_mode=4)
+    s0 = sup.step_adapter(ad, Command(0.2, 0.8, 0.1), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s0.command == Command(0.0, 0.0, 0.0)
+    assert sup.escalation_attempts == 1
+    assert sup.escalation_confirmed is False
+    assert sup.escalation_exhausted is False
+    assert sent_cmd_longs() == [(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0)]
+
+    # Before retry interval expires -> zero extra commands.
+    clk.t = 10.2
+    push_fresh(custom_mode=4)
+    s_wait = sup.step_adapter(ad, Command(0.2, 0.8, 0.1), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s_wait.command == Command(0.0, 0.0, 0.0)
+    assert sup.escalation_attempts == 1
+
+    # Attempt 1 (confirmation=1) at t=10.5.
+    clk.t = 10.5
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.2, 0.8, 0.1), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 2
+    assert sent_cmd_longs() == [(20, 0), (20, 1)]
+
+    # Attempt 2 (confirmation=2) at t=11.0.
+    clk.t = 11.0
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.2, 0.8, 0.1), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 3
+    assert sent_cmd_longs() == [(20, 0), (20, 1), (20, 2)]
+
+    # Accepted ACK arrives at t=11.1 -> confirmed, zero further sends.
+    clk.t = 11.1
+    push_fresh(custom_mode=4)
+    tr.inbox.append(
+        bridge.encode_command_ack(
+            seq=next_seq(),
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    s_acc = sup.step_adapter(ad, Command(0.2, 0.8, 0.1), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s_acc.command == Command(0.0, 0.0, 0.0)
+    assert sup.escalation_attempts == 3
+    assert sup.escalation_confirmed is True
+    assert sup.escalation_exhausted is False
+    assert sup.escalation_last_ack_result == bridge.MAV_RESULT_ACCEPTED
+
+    clk.t = 12.5
+    push_fresh(custom_mode=6)
+    s_post = sup.step_adapter(ad, Command(0.2, 0.8, 0.1), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s_post.command == Command(0.0, 0.0, 0.0)
+    assert sent_cmd_longs() == [(20, 0), (20, 1), (20, 2)]
+
+    # All transmitted velocity commands (ID 84) were strictly zero.
+    for raw in tr.sent:
+        fr = bridge.decode_frame(raw)
+        if fr.msgid == bridge.MSG_SET_POSITION_TARGET_LOCAL_NED:
+            assert (fr.fields["vx"], fr.fields["vy"], fr.fields["vz"], fr.fields["yaw_rate"]) == (
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            )
+
+    # reset_escalation() resets all diagnostic properties cleanly.
+    sup.reset_escalation(confirmed_disarmed=True)
+    assert sup.escalation_attempts == 0
+    assert sup.escalation_confirmed is False
+    assert sup.escalation_exhausted is False
+    assert sup.escalation_last_ack_result is None
+
+    # Zero-arg custom fake adapter (without confirmation kwarg) remains compatible in retry mode.
+    class _ZeroArgFake(FakeAutopilot):
+        def __init__(self) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.rtl_calls = 0
+
+        def request_return_to_launch(self) -> None:
+            self.rtl_calls += 1
+
+    fake = _ZeroArgFake()
+    sup_fake = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=3,
+    )
+    sup_fake.step_adapter(fake, Command(0.0, 0.5, 0.0), now=1.0, mode=Mode.RETURN_HOME_REQUESTED)
+    sup_fake.step_adapter(fake, Command(0.0, 0.5, 0.0), now=1.6, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.rtl_calls == 2
+    assert sup_fake.escalation_attempts == 2
+
+
+def test_escalation_confirms_via_autopilot_mode_when_ack_dropped() -> None:
+    # Part A: RTL mode confirmation when COMMAND_ACK is never delivered.
+    bridge, clk, tr, ad, _, push_fresh, sent_cmd_longs = _make_bridge_harness(10.0)
+    sup_rtl = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=5,
+        rtl_custom_mode=6,
+    )
+    push_fresh(custom_mode=4)
+    sup_rtl.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup_rtl.escalation_attempts == 1
+    assert sup_rtl.escalation_confirmed is False
+
+    clk.t = 10.2
+    push_fresh(custom_mode=6)
+    sup_rtl.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup_rtl.escalation_confirmed is True
+    assert sup_rtl.escalation_attempts == 1
+    assert sup_rtl.escalation_last_ack_result is None
+
+    clk.t = 12.0
+    push_fresh(custom_mode=6)
+    sup_rtl.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sent_cmd_longs() == [(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0)]
+
+    # Part B: LAND mode confirmation when COMMAND_ACK(21) is dropped.
+    bridge2, clk2, _, ad2, _, push_fresh2, sent_cmd_longs2 = _make_bridge_harness(20.0)
+    sup_land = SafetySupervisor(
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=5,
+        land_custom_mode=9,
+    )
+    push_fresh2(custom_mode=4, gps_fix=1)
+    sup_land.step_adapter(ad2, Command(0.0, 0.5, 0.0))
+    assert sup_land.escalation_attempts == 1
+    assert sup_land.escalation_confirmed is False
+    assert sent_cmd_longs2() == [(bridge2.MAV_CMD_NAV_LAND, 0)]
+
+    clk2.t = 20.2
+    push_fresh2(custom_mode=9, gps_fix=1)
+    sup_land.step_adapter(ad2, Command(0.0, 0.5, 0.0))
+    assert sup_land.escalation_confirmed is True
+    assert sup_land.escalation_attempts == 1
+
+    clk2.t = 22.0
+    push_fresh2(custom_mode=9, gps_fix=1)
+    sup_land.step_adapter(ad2, Command(0.0, 0.5, 0.0))
+    assert sent_cmd_longs2() == [(bridge2.MAV_CMD_NAV_LAND, 0)]
+
+
+def test_escalation_in_progress_ack_defers_and_exhaustion_bounds_attempts() -> None:
+    bridge, clk, tr, ad, next_seq, push_fresh, sent_cmd_longs = _make_bridge_harness(10.0)
+    sup = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=3,
+    )
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 1
+
+    # IN_PROGRESS ACK at t=10.2 records result=5 without false confirmation and defers t=10.5 retry.
+    clk.t = 10.2
+    push_fresh(custom_mode=4)
+    tr.inbox.append(
+        bridge.encode_command_ack(
+            seq=next_seq(),
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_IN_PROGRESS,
+            progress=40,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_last_ack_result == bridge.MAV_RESULT_IN_PROGRESS
+    assert sup.escalation_confirmed is False
+    assert sup.escalation_attempts == 1
+
+    clk.t = 10.5
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 1
+
+    # Once IN_PROGRESS ages >= retry_interval_s (10.7 - 10.2 == 0.5), retry proceeds.
+    clk.t = 10.7
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 2
+    assert sent_cmd_longs() == [(20, 0), (20, 1)]
+
+    # Local transport OSError does NOT burn an attempt.
+    clk.t = 11.2
+    push_fresh(custom_mode=4)
+    tr.fail_next_cmd_long = True
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert ad.transport_error_count == 1
+    assert sup.escalation_attempts == 2
+    assert sup.escalation_exhausted is False
+
+    # Next tick succeeds and reaches max_attempts=3 -> exhausted.
+    clk.t = 11.3
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 3
+    assert sup.escalation_exhausted is True
+    assert sent_cmd_longs() == [(20, 0), (20, 1), (20, 2)]
+
+    # Further ticks never exceed escalation_max_attempts.
+    for t in (12.0, 13.0, 14.0):
+        clk.t = t
+        push_fresh(custom_mode=4)
+        sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 3
+    assert sup.escalation_exhausted is True
+    assert len(sent_cmd_longs()) == 3
+
+    # Late ACCEPTED ACK after exhaustion still marks confirmed and clears exhausted.
+    clk.t = 14.1
+    push_fresh(custom_mode=4)
+    tr.inbox.append(
+        bridge.encode_command_ack(
+            seq=next_seq(),
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_confirmed is True
+    assert sup.escalation_exhausted is False
+
+
+def test_manual_kill_aborts_pending_escalation_retries() -> None:
+    bridge, clk, tr, ad, next_seq, push_fresh, sent_cmd_longs = _make_bridge_harness(
+        10.0, kill_channel=7
+    )
+    sup = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=5,
+    )
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 1
+    assert sent_cmd_longs() == [(20, 0)]
+
+    # Latch RC manual kill before attempt 1's retry timer expires.
+    clk.t = 10.2
+    push_fresh(custom_mode=4)
+    channels = [1000] * 18
+    channels[6] = 1900
+    tr.inbox.append(
+        bridge.encode_rc_channels(seq=next_seq(), time_boot_ms=10200, channels=channels)
+    )
+    s_kill = sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s_kill.kill_latched is True
+    assert s_kill.reasons == ("manual_kill_latched",)
+    assert s_kill.command == Command(0.0, 0.0, 0.0)
+
+    # Advance well past retry interval -> ZERO additional COMMAND_LONG frames transmitted.
+    for t in (10.6, 11.2, 12.0):
+        clk.t = t
+        push_fresh(custom_mode=4)
+        s_after = sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+        assert s_after.kill_latched is True
+        assert s_after.command == Command(0.0, 0.0, 0.0)
+    assert sup.escalation_attempts == 1
+    assert sent_cmd_longs() == [(20, 0)]
+
+
+def test_stale_ack_does_not_confirm_new_escalation() -> None:
+    bridge, clk, tr, ad, next_seq, push_fresh, sent_cmd_longs = _make_bridge_harness(5.0)
+    sup = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=5,
+    )
+    # First escalation cycle accepted at t=5.1.
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    clk.t = 5.1
+    push_fresh(custom_mode=4)
+    tr.inbox.append(
+        bridge.encode_command_ack(
+            seq=next_seq(),
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_confirmed is True
+
+    # Reset escalation; stale t=5.1 ACK remains cached in adapter.last_command_ack(command=20).
+    sup.reset_escalation(confirmed_disarmed=True)
+    assert ad.last_command_ack(command=20).updated_s == 5.1
+
+    clk.t = 20.0
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 1
+    assert sup.escalation_confirmed is False
+
+    # Stale ACK must NOT falsely confirm; retry fires at t=20.5.
+    clk.t = 20.5
+    push_fresh(custom_mode=4)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 2
+    assert sup.escalation_confirmed is False
+    assert sent_cmd_longs() == [(20, 0), (20, 0), (20, 1)]
+
+    # Fresh ACK at t=20.6 confirms the new escalation cleanly.
+    clk.t = 20.6
+    push_fresh(custom_mode=4)
+    tr.inbox.append(
+        bridge.encode_command_ack(
+            seq=next_seq(),
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_confirmed is True
+    assert sup.escalation_attempts == 2
+
+    # Also verify against a fake adapter exposing ONLY last_command_ack (no pending_command).
+    class _AckOnlyFake(FakeAutopilot):
+        def __init__(self) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.calls: list[int] = []
+            self.ack = bridge.CommandAck(20, 0, 0, 0, 1, 190, updated_s=5.1)
+
+        def last_command_ack(self, *, command: int | None = None):
+            return self.ack if (command is None or command == 20) else None
+
+        def request_return_to_launch(self, confirmation: int = 0) -> None:
+            self.calls.append(confirmation)
+
+    fake_ack = _AckOnlyFake()
+    sup2 = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=4,
+    )
+    sup2.step_adapter(fake_ack, Command(0.0, 0.5, 0.0), now=20.0, mode=Mode.RETURN_HOME_REQUESTED)
+    sup2.step_adapter(fake_ack, Command(0.0, 0.5, 0.0), now=20.5, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_ack.calls == [0, 1]
+    assert sup2.escalation_confirmed is False
+    fake_ack.ack = bridge.CommandAck(20, 0, 0, 0, 1, 190, updated_s=20.6)
+    sup2.step_adapter(fake_ack, Command(0.0, 0.5, 0.0), now=20.6, mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup2.escalation_confirmed is True
+
+
+def test_gps_loss_preempts_in_flight_rtl_retries_with_land() -> None:
+    bridge, clk, tr, ad, next_seq, push_fresh, sent_cmd_longs = _make_bridge_harness(10.0)
+    sup = SafetySupervisor(
+        escalate_return_home=True,
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=5,
+        rtl_custom_mode=6,
+        land_custom_mode=9,
+    )
+    # Start RTL retries while GPS has 3D fix.
+    push_fresh(custom_mode=4, gps_fix=3)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    clk.t = 10.5
+    push_fresh(custom_mode=4, gps_fix=3)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_attempts == 2
+    assert sent_cmd_longs() == [(20, 0), (20, 1)]
+
+    # GPS loss mid-RTL retry cleanly switches to LAND starting at confirmation=0.
+    clk.t = 10.7
+    push_fresh(custom_mode=4, gps_fix=1)
+    s_gps = sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert s_gps.command == Command(0.0, 0.0, 0.0)
+    assert sup.land_requested is True
+    assert sup.escalation_attempts == 1
+    assert sup.escalation_confirmed is False
+    assert sent_cmd_longs() == [(20, 0), (20, 1), (21, 0)]
+
+    # LAND ACK confirms cleanly and stops all further retries.
+    clk.t = 10.8
+    push_fresh(custom_mode=9, gps_fix=1)
+    tr.inbox.append(
+        bridge.encode_command_ack(
+            seq=next_seq(),
+            command=bridge.MAV_CMD_NAV_LAND,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_confirmed is True
+    assert sup.escalation_attempts == 1
+
+    clk.t = 12.0
+    push_fresh(custom_mode=9, gps_fix=1)
+    sup.step_adapter(ad, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sent_cmd_longs() == [(20, 0), (20, 1), (21, 0)]
+
+
+def test_step_adapter_forwards_explicit_now_to_kill_checks() -> None:
+    _, clk, _, ad, _, push_fresh, _ = _make_bridge_harness(100.0)
+    sup = SafetySupervisor()
+    push_fresh(custom_mode=4)
+    # Explicit now=100.5 is fresh (clock remains 100.0).
+    s_ok = sup.step_adapter(ad, Command(0.0, 0.5, 0.0), now=100.5)
+    assert s_ok.kill_latched is False
+    assert s_ok.command.forward == pytest.approx(0.5)
+
+    # Explicit now=105.0 exceeds stale_after_s=2.0 even though adapter clock is still 100.0.
+    s_stale = sup.step_adapter(ad, Command(0.0, 0.5, 0.0), now=105.0)
+    assert s_stale.kill_latched is True
+    assert s_stale.reasons == ("telemetry_stale",)
+    assert s_stale.command == Command(0.0, 0.0, 0.0)
+
+    # Zero-arg custom fake adapter stays compatible with explicit now=.
+    class _ZeroArgKillFake(FakeAutopilot):
+        def poll(self) -> None:
+            pass
+
+        def kill_reason(self) -> str | None:
+            return None
+
+        def manual_kill_active(self) -> bool:
+            return False
+
+    sup_fake = SafetySupervisor()
+    s_fake = sup_fake.step_adapter(
+        _ZeroArgKillFake(Pose(0.0, 0.0, 0.0), 5.0), Command(0.0, 0.4, 0.0), now=105.0
+    )
+    assert s_fake.kill_latched is False
+    assert s_fake.command.forward == pytest.approx(0.4)
+
+
+def test_step_adapter_rejects_invalid_explicit_now_and_huge_int_overflow() -> None:
+    sup = SafetySupervisor()
+    fake = FakeAutopilot(Pose(0.0, 0.0, 0.0), 5.0)
+    for bad_now in (True, False, "10.0", 10**400):
+        with pytest.raises(ValueError, match="now must be finite"):
+            sup.step_adapter(fake, Command(0.0, 0.2, 0.0), now=bad_now)  # type: ignore[arg-type]
+
+    # Non-finite float now= preserves the pre-existing baseline no-poison contract without raising.
+    res_nan = sup.step_adapter(fake, Command(0.0, 0.2, 0.0), now=float("nan"))
+    assert res_nan.kill_latched is False
+    assert sup._last_step_s is None
+
+    with pytest.raises(ValueError, match="escalation_retry_interval_s must be finite"):
+        SafetySupervisor(
+            escalation_retry_interval_s=10**400,  # type: ignore[arg-type]
+            escalation_max_attempts=2,
+        )
+
+    # Faulty adapter.now() returning 10**400 silently falls back without raising OverflowError.
+    class _OverflowClockFake(FakeAutopilot):
+        def now(self) -> int:
+            return 10**400
+
+    res = sup.step_adapter(_OverflowClockFake(Pose(0.0, 0.0, 0.0), 5.0), Command(0.0, 0.3, 0.0))
+    assert res.kill_latched is False
+    assert res.command.forward == pytest.approx(0.3)
+
+
+def test_escalation_dt_driven_retries_on_clockless_adapter() -> None:
+    from follow_me.sitl_bridge import CommandAck, MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_RESULT_ACCEPTED
+
+    class _ClocklessRetryFake(FakeAutopilot):
+        def __init__(self, initial_ack: CommandAck | None = None) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.confirmations: list[int] = []
+            self.ack: CommandAck | None = initial_ack
+
+        def request_return_to_launch(self, *, confirmation: int = 0) -> None:
+            self.confirmations.append(confirmation)
+
+        def last_command_ack(self, command: int | None = None) -> CommandAck | None:
+            if command is None or (self.ack is not None and self.ack.command == command):
+                return self.ack
+            return None
+
+    # Pre-existing stale ACK cached before attempt 0 must NEVER falsely confirm a clockless cycle!
+    stale_ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=5.0,
+    )
+    fake = _ClocklessRetryFake(initial_ack=stale_ack)
+    sup = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=3,
+    )
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0]
+    assert sup.escalation_attempts == 1
+    assert sup.escalation_confirmed is False
+
+    # Tick 1: elapsed 0.25 < 0.5 -> still 1 attempt, stale ACK still rejected!
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0]
+    assert sup.escalation_confirmed is False
+
+    # Tick 2: elapsed 0.50 >= 0.5 -> retries cleanly at confirmation=1!
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1]
+    assert sup.escalation_attempts == 2
+    assert sup.escalation_confirmed is False
+
+    # Tick 3 & 4: elapsed 0.25 -> 0.50 -> retries cleanly at confirmation=2!
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1]
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1, 2]
+    assert sup.escalation_attempts == 3
+    assert sup.escalation_exhausted is True
+
+    # Further dt ticks do not exceed max_attempts=3.
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.5, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1, 2]
+
+    # A fresh ACK (newer timestamp) DOES confirm cleanly.
+    fake.ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=12.0,
+    )
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_confirmed is True
+    assert sup.escalation_exhausted is False
+
+
+def test_escalation_nan_clock_glitch_on_attempt_zero_no_stale_bypass_no_deadlock() -> None:
+    from follow_me.sitl_bridge import CommandAck, MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_RESULT_ACCEPTED
+
+    class _GlitchClockFake(FakeAutopilot):
+        def __init__(self, times: list[float], initial_ack: CommandAck | None = None) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self._times = list(times)
+            self.confirmations: list[int] = []
+            self.ack: CommandAck | None = initial_ack
+
+        def now(self) -> float:
+            return self._times.pop(0)
+
+        def request_return_to_launch(self, *, confirmation: int = 0) -> None:
+            self.confirmations.append(confirmation)
+
+        def last_command_ack(self, command: int | None = None) -> CommandAck | None:
+            if command is None or (self.ack is not None and self.ack.command == command):
+                return self.ack
+            return None
+
+    # Case A: NaN clock glitch on attempt 0 WITH pre-existing stale ACK -> MUST NOT false-confirm AND MUST NOT deadlock.
+    stale_ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=5.0,
+    )
+    fake_a = _GlitchClockFake([float("nan"), 20.1, 20.3, 20.6, 20.7], initial_ack=stale_ack)
+    sup_a = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=4,
+    )
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0]
+    assert sup_a.escalation_confirmed is False
+
+    # t=20.1: stale t=5.0 ACK rejected, retry timer anchored at 20.1.
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0]
+    assert sup_a.escalation_confirmed is False
+
+    # t=20.3: < 0.5s since 20.1 anchor -> waits.
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0]
+
+    # t=20.6: >= 0.5s since 20.1 anchor -> retries at confirmation=1 (no deadlock!).
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0, 1]
+    assert sup_a.escalation_attempts == 2
+    assert sup_a.escalation_confirmed is False
+
+    # t=20.7: fresh ACK confirms cleanly!
+    fake_a.ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=20.7,
+    )
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup_a.escalation_confirmed is True
+    assert fake_a.confirmations == [0, 1]
+
+    # Case B: NaN clock glitch on attempt 0 WITHOUT any stale ACK -> MUST NOT deadlock.
+    fake_b = _GlitchClockFake([float("nan"), 30.1, 30.6], initial_ack=None)
+    sup_b = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=4,
+    )
+    sup_b.step_adapter(fake_b, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_b.confirmations == [0]
+    sup_b.step_adapter(fake_b, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_b.confirmations == [0]
+    sup_b.step_adapter(fake_b, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_b.confirmations == [0, 1]
+    assert sup_b.escalation_attempts == 2
+
+
+    # Case C: Explicit now=float("nan") on attempt 0 with stale ACK also blocks stale bypass and avoids deadlock.
+    fake_c = _GlitchClockFake([99.0], initial_ack=stale_ack)
+    sup_c = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=4,
+    )
+    sup_c.step_adapter(fake_c, Command(0.0, 0.5, 0.0), now=float("nan"), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_c.confirmations == [0]
+    assert sup_c._last_step_s is None
+    assert sup_c.escalation_confirmed is False
+    sup_c.step_adapter(fake_c, Command(0.0, 0.5, 0.0), now=40.1, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_c.confirmations == [0]
+    assert sup_c.escalation_confirmed is False
+    sup_c.step_adapter(fake_c, Command(0.0, 0.5, 0.0), now=40.6, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_c.confirmations == [0, 1]
+    assert sup_c.escalation_attempts == 2
+
+
+def test_step_adapter_forwards_now_to_send_and_handles_fresh_signatures() -> None:
+    from follow_me.sitl_bridge import AutopilotState
+
+    # 1. Explicit now= is forwarded to adapter.send(cmd, now=current) even if adapter._clock() is NaN!
+    bridge, clk, _, ad, _, push_fresh, _ = _make_bridge_harness(100.0)
+    push_fresh(custom_mode=4)
+    ad.poll(now=100.0)
+    clk.t = float("nan")
+    sup = SafetySupervisor()
+    res = sup.step_adapter(ad, Command(0.0, 0.4, 0.0), now=100.5)
+    assert res.kill_latched is False
+    assert res.command.forward == pytest.approx(0.4)
+
+    # 2. Custom adapters with 0-arg, kw-only (*, now=None), and positional-only (t, /) autopilot_state_fresh all work!
+    class _ZeroArgFreshFake(FakeAutopilot):
+        def __init__(self, cm: int) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.cm = cm
+            self.updated_s = 10.0
+            self.rtl_calls = 0
+
+        def autopilot_state(self) -> AutopilotState:
+            return AutopilotState(
+                armed=True, custom_mode=self.cm, system_status=4, base_mode=0x80, updated_s=self.updated_s
+            )
+
+        def autopilot_state_fresh(self) -> bool:
+            return True
+
+        def request_return_to_launch(self) -> None:
+            self.rtl_calls += 1
+
+    class _KwOnlyFreshFake(_ZeroArgFreshFake):
+        def __init__(self, cm: int) -> None:
+            super().__init__(cm)
+            self.seen_now: list[float | None] = []
+
+        def autopilot_state_fresh(self, *, now: float | None = None) -> bool:
+            self.seen_now.append(now)
+            return True
+
+    class _PosOnlyFreshFake(_ZeroArgFreshFake):
+        def __init__(self, cm: int) -> None:
+            super().__init__(cm)
+            self.seen_t: list[float | None] = []
+
+        def autopilot_state_fresh(self, t: float | None = None, /) -> bool:
+            self.seen_t.append(t)
+            return True
+
+    for fake_cls in (_ZeroArgFreshFake, _KwOnlyFreshFake, _PosOnlyFreshFake):
+        fake = fake_cls(4)
+        sup_f = SafetySupervisor(
+            escalate_return_home=True,
+            suppress_non_guided=True,
+            guided_custom_mode=4,
+            escalation_retry_interval_s=0.5,
+            escalation_max_attempts=3,
+            rtl_custom_mode=6,
+        )
+        s0 = sup_f.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.0, mode=Mode.TRACKING)
+        assert s0.command.forward == pytest.approx(0.5)
+        sup_f.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.2, mode=Mode.RETURN_HOME_REQUESTED)
+        assert fake.rtl_calls == 1
+        fake.cm = 6
+        fake.updated_s = 10.3
+        sup_f.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.3, mode=Mode.RETURN_HOME_REQUESTED)
+        assert sup_f.escalation_confirmed is True
+        if isinstance(fake, _KwOnlyFreshFake):
+            assert 10.3 in fake.seen_now
+        if isinstance(fake, _PosOnlyFreshFake):
+            assert 10.3 in fake.seen_t
+
+
+def test_escalation_mode_confirmation_rejects_bool_custom_mode() -> None:
+    from follow_me.sitl_bridge import AutopilotState
+
+    class _BoolModeFake(FakeAutopilot):
+        def __init__(self, mode_val: object) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.mode_val = mode_val
+            self.rtl_calls = 0
+
+        def autopilot_state(self) -> AutopilotState:
+            return AutopilotState(
+                armed=True,
+                custom_mode=self.mode_val,  # type: ignore[arg-type]
+                system_status=4,
+                base_mode=0x80,
+                updated_s=10.5,
+            )
+
+        def autopilot_state_fresh(self, now: float | None = None) -> bool:
+            return True
+
+        def request_return_to_launch(self, *, confirmation: int = 0) -> None:
+            self.rtl_calls += 1
+
+    for bool_val, target in ((False, 0), (True, 1)):
+        fake = _BoolModeFake(bool_val)
+        sup = SafetySupervisor(
+            escalate_return_home=True,
+            escalation_retry_interval_s=0.5,
+            escalation_max_attempts=3,
+            rtl_custom_mode=target,
+        )
+        sup.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.0, mode=Mode.RETURN_HOME_REQUESTED)
+        sup.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.2, mode=Mode.RETURN_HOME_REQUESTED)
+        assert sup.escalation_confirmed is False
+        assert fake.rtl_calls == 1

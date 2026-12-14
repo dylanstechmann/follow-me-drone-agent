@@ -51,6 +51,13 @@ failure. Separate opt-in tests cover:
   `SafetySupervisor(escalate_on_gps_loss=True)` single-shot signed `LAND` ahead of EKF
   failsafe on `SIM_GPS_DISABLE=1`, touchdown/auto-disarm, and live manual RC kill
   priority over active LAND escalation (`--scenario gps_land_escalation`)
+- reliable ACK- and mode-confirmed bounded escalation retries under RF loss, wire-level
+  sequence-gap separation (`wire_seq_gap_events == 0` under 0% impairment while legacy
+  `seq_gap_events > 0`), signed out-of-order UTF-8 multi-chunk `STATUSTEXT` reassembly,
+  dropped outbound `COMMAND_LONG(RTL)` recovery at `confirmation=2`, `GUIDED` recovery +
+  `reset_escalation()`, and dropped inbound `COMMAND_ACK(LAND)` mode-transition
+  confirmation through `EXTENDED_SYS_STATE` touchdown and auto-disarm
+  (`--scenario impaired_escalation`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -977,3 +984,58 @@ GPS_LAND_ESCALATION_REQUIRED_CHECKS = (
 
 def test_live_sitl_gps_land_escalation_gate() -> None:
     _run_failsafe_gate("gps_land_escalation", GPS_LAND_ESCALATION_REQUIRED_CHECKS)
+
+
+IMPAIRED_ESCALATION_REQUIRED_CHECKS = (
+    "imp_esc_params_applied",
+    "imp_esc_param_arming_check",
+    "imp_esc_param_fence_enable",
+    "imp_esc_param_fs_ekf_action",
+    "imp_esc_param_fs_ekf_thresh",
+    "imp_esc_param_sr1_ext_stat",
+    "imp_esc_modes_available",
+    "imp_esc_signed_stream_ready",
+    "imp_esc_valid_arm_required",
+    "imp_esc_sim_gps_disable_required",
+    "imp_esc_interval_ack_accepted",
+    "imp_esc_ground_landed_state",
+    "imp_esc_checked_arm_accepted",
+    "imp_esc_in_air_landed_state",
+    "imp_esc_adapter_sys_status_received",
+    "imp_esc_follow_motion_2m",
+    "imp_esc_follow_no_clamp_or_kill",
+    "imp_esc_wire_seq_zero_gap_under_clean_link",
+    "imp_esc_statustext_utf8_multichunk_reassembled",
+    "imp_esc_dropout_escalation_order_valid",
+    "imp_esc_rtl_first_two_attempts_dropped",
+    "imp_esc_rtl_retry_confirmed_at_confirmation_2",
+    "imp_esc_rtl_no_extra_commands_after_confirm",
+    "imp_esc_rtl_mode_entered",
+    "imp_esc_rtl_non_guided_and_zero_setpoints",
+    "imp_esc_guided_recovery_and_reset",
+    "imp_esc_sim_gps_disable_set",
+    "imp_esc_gps_loss_detected",
+    "imp_esc_land_ack_dropped_in_transport",
+    "imp_esc_land_confirmed_via_mode_transition",
+    "imp_esc_land_mode_before_ekf",
+    "imp_esc_land_post_loss_setpoints_zero",
+    "imp_esc_no_fence_breach",
+    "imp_esc_altitude_before_land_4m",
+    "imp_esc_descended_to_touchdown",
+    "imp_esc_ext_state_landing_seen",
+    "imp_esc_ext_state_on_ground_final",
+    "imp_esc_sim_hit_ground",
+    "imp_esc_disarm_statustext_gcs",
+    "imp_esc_disarm_statustext_adapter_reassembled",
+    "imp_esc_gcs_auto_disarmed",
+    "imp_esc_adapter_auto_disarmed",
+    "imp_esc_auto_disarm_time",
+    "imp_esc_signed_traffic_and_errors_clean",
+    "imp_esc_adapter_framing_errors_zero",
+    "imp_esc_adapter_unknown_msgid_split",
+    "imp_esc_response_complete",
+)
+
+
+def test_live_sitl_impaired_escalation_gate() -> None:
+    _run_failsafe_gate("impaired_escalation", IMPAIRED_ESCALATION_REQUIRED_CHECKS)
