@@ -84,7 +84,7 @@
           </li>
           <li>
             <span class="gate-num">3</span>
-            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across fourteen scenarios (bridge, circle/altitude/inclusion-polygon/exclusion-polygon/Report-Only fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, MAVLink 2 SHA-256-48 signing and disarmed key rotation with multi-sensor BLE/ToF/camera/weather/bystander follow, GNSS-loss EKF LAND and active supervisor GPS-loss LAND escalation with RC-kill override, signed RF drop/reorder/blackout with <code>BRAKE</code>-&gt;<code>GUIDED</code> fence recovery and two-tier battery <code>RTL</code>-&gt;<code>LAND</code>, proximity virtual-wall avoidance with downward rangefinder AGL, and touchdown/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
+            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across fifteen scenarios (bridge, circle/altitude/inclusion-polygon/exclusion-polygon/Report-Only fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, MAVLink 2 SHA-256-48 signing and disarmed key rotation with multi-sensor BLE/ToF/camera/weather/bystander follow, GNSS-loss EKF LAND and active supervisor GPS-loss LAND escalation with RC-kill override, signed RF drop/reorder/blackout with <code>BRAKE</code>-&gt;<code>GUIDED</code> fence recovery and two-tier battery <code>RTL</code>-&gt;<code>LAND</code>, proximity virtual-wall avoidance with downward rangefinder AGL, ACK-/mode-confirmed bounded escalation retries under dropped commands/ACKs with wire-level sequence-gap separation and UTF-8 multi-chunk <code>STATUSTEXT</code> reassembly, and touchdown/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
             <span class="chip"><span class="dot" style="background: var(--warning)"></span>◐ Pinned ArduPilot SITL only</span>
           </li>
           <li>
@@ -203,6 +203,12 @@
                 <td><code>gps_land_escalation</code></td>
                 <td>Disarmed key rotation, camera/weather/bystander follow, active GPS-loss <code>LAND</code> &amp; RC-kill priority</td>
                 <td>Disarmed <code>key_a</code>-&gt;<code>key_b</code> rotation revoking <code>key_a</code> on inbound frames &amp; autopilot commands, signed <code>HOME_POSITION</code>, live camera + <code>WeatherReport</code> attention + bystander outlier rejection, active <code>escalate_on_gps_loss=True</code> single-shot signed <code>LAND</code> (&le;1 s, ahead of EKF failsafe), touchdown &amp; auto-disarm, live RC-kill outranking active <code>LAND</code> escalation</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>impaired_escalation</code></td>
+                <td>Reliable ACK-/mode-confirmed bounded escalation retries, wire-seq separation &amp; multi-chunk <code>STATUSTEXT</code></td>
+                <td>Signed link proving <code>wire_seq_gap_events == 0</code> under 0% loss (while legacy <code>seq_gap_events &gt; 0</code>) + signed out-of-order 3-chunk UTF-8 <code>STATUSTEXT</code> reassembly, dropped outbound <code>COMMAND_LONG(RTL)</code> attempts <code>0..1</code> recovered at <code>confirmation=2</code> via signed <code>COMMAND_ACK(20, 0)</code> with zero extra sends, signed <code>GUIDED</code> recovery + <code>reset_escalation()</code>, and dropped inbound <code>COMMAND_ACK(LAND)</code> confirmed via fresh <code>custom_mode == 9</code> through <code>EXTENDED_SYS_STATE</code> touchdown &amp; auto-disarm</td>
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>

@@ -97,6 +97,17 @@ MAV_CMD_DO_SET_MODE: Final[int] = 176
 MAV_CMD_SET_MESSAGE_INTERVAL: Final[int] = 511
 MAV_CMD_REQUEST_MESSAGE: Final[int] = 512
 MAV_RESULT_ACCEPTED: Final[int] = 0
+MAV_RESULT_TEMPORARILY_REJECTED: Final[int] = 1
+MAV_RESULT_DENIED: Final[int] = 2
+MAV_RESULT_UNSUPPORTED: Final[int] = 3
+MAV_RESULT_FAILED: Final[int] = 4
+MAV_RESULT_IN_PROGRESS: Final[int] = 5
+MAV_RESULT_CANCELLED: Final[int] = 6
+MAV_RESULT_COMMAND_LONG_ONLY: Final[int] = 7
+MAV_RESULT_COMMAND_INT_ONLY: Final[int] = 8
+MAV_RESULT_COMMAND_UNSUPPORTED_MAV_FRAME: Final[int] = 9
+_MAX_PENDING_STATUSTEXT: Final[int] = 16
+_MAX_STATUSTEXT_CHUNKS: Final[int] = 16
 MAV_LANDED_STATE_UNDEFINED: Final[int] = 0
 MAV_LANDED_STATE_ON_GROUND: Final[int] = 1
 MAV_LANDED_STATE_IN_AIR: Final[int] = 2
@@ -143,6 +154,43 @@ class SignatureError(FrameError):
 
 class UnknownMessageError(MavlinkError):
     """A structurally valid MAVLink 2 frame carrying an unsupported message ID."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        msgid: int | None = None,
+        sysid: int | None = None,
+        compid: int | None = None,
+        seq: int | None = None,
+        signed: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self._msgid = msgid
+        self._sysid = sysid
+        self._compid = compid
+        self._seq = seq
+        self._signed = signed
+
+    @property
+    def msgid(self) -> int | None:
+        return self._msgid
+
+    @property
+    def sysid(self) -> int | None:
+        return self._sysid
+
+    @property
+    def compid(self) -> int | None:
+        return self._compid
+
+    @property
+    def seq(self) -> int | None:
+        return self._seq
+
+    @property
+    def signed(self) -> bool:
+        return self._signed
 
 
 class StaleStateError(MavlinkError):
@@ -784,7 +832,7 @@ def encode_message(
     """Encode one MAVLink 2 datagram, truncating trailing zero payload bytes."""
     definition = _MESSAGES.get(msgid)
     if definition is None:
-        raise UnknownMessageError(f"unknown message id {msgid}")
+        raise UnknownMessageError(f"unknown message id {msgid}", msgid=msgid)
     if signing is not None and not isinstance(signing, MavlinkSigning):
         raise MavlinkError("signing must be a MavlinkSigning instance or None")
     _check_int(seq, "seq", 0, 255)
@@ -872,6 +920,26 @@ class StatusText:
 
 
 @dataclass(frozen=True)
+class ReassembledStatusText:
+    """Read-only MAVLink 2 STATUSTEXT message reassembled from raw byte chunks."""
+
+    severity: int
+    text: str
+    chunk_id: int
+    chunk_count: int
+    updated_s: float
+
+
+@dataclass
+class _PendingStatusText:
+    severity: int
+    chunks: dict[int, bytes]
+    final_seq: int | None
+    first_s: float
+    last_s: float
+
+
+@dataclass(frozen=True)
 class AutopilotState:
     """Read-only autopilot state snapshot decoded from accepted HEARTBEAT frames."""
 
@@ -893,6 +961,17 @@ class CommandAck:
     target_system: int
     target_component: int
     updated_s: float
+
+
+@dataclass(frozen=True)
+class PendingCommand:
+    """Read-only record of an outbound COMMAND_LONG and its latest correlated ACK."""
+
+    command: int
+    confirmation: int
+    sent_s: float
+    attempts: int
+    ack: CommandAck | None
 
 
 @dataclass(frozen=True)
@@ -1175,7 +1254,14 @@ def decode_frame(
     if definition is None:
         if signing is not None and sig_info is not None and commit_signature:
             signing.commit_frame(sig_info[0], sysid, compid, sig_info[1])
-        raise UnknownMessageError(f"unknown message id {msgid}")
+        raise UnknownMessageError(
+            f"unknown message id {msgid}",
+            msgid=msgid,
+            sysid=sysid,
+            compid=compid,
+            seq=seq,
+            signed=is_signed and sig_info is not None,
+        )
     if payload_len > definition.payload_len:
         raise FrameError(
             f"{definition.name} payload length {payload_len} exceeds expected {definition.payload_len}"
@@ -1959,6 +2045,7 @@ class MavlinkAdapter:
         self._autopilot_state: AutopilotState | None = None
         self._last_command_ack: CommandAck | None = None
         self._command_acks: dict[int, CommandAck] = {}
+        self._pending_commands: dict[int, PendingCommand] = {}
         self._fence_status: FenceStatus | None = None
         self._sys_status: SysStatus | None = None
         self._gps_raw: GpsRaw | None = None
@@ -1968,12 +2055,18 @@ class MavlinkAdapter:
         self._home_position: HomePosition | None = None
         self._last_status_text: StatusText | None = None
         self._status_texts: deque[StatusText] = deque(maxlen=64)
+        self._last_reassembled_status_text: ReassembledStatusText | None = None
+        self._reassembled_status_texts: deque[ReassembledStatusText] = deque(maxlen=64)
+        self._pending_statustexts: dict[tuple[int, int, int], _PendingStatusText] = {}
+        self.statustext_incomplete_dropped = 0
         self._manual_kill = False
         self._kill_cause: str | None = None
         self._seq = 0
         self._boot_s = self._clock()
         self._last_seqs: dict[tuple[int, int], int] = {}
         self._stale_streak: dict[tuple[int, int], int] = {}
+        self._wire_last_seqs: dict[tuple[int, int], int] = {}
+        self._wire_stale_streak: dict[tuple[int, int], int] = {}
         self._peer_seen = False
         self._closed = False
         self._observed_transport_errors = 0
@@ -1995,6 +2088,11 @@ class MavlinkAdapter:
         self.frames_seq_restarts = 0
         self.seq_gap_events = 0
         self.seq_gap_frames = 0
+        self.wire_frames_duplicate = 0
+        self.wire_frames_dropped_stale = 0
+        self.wire_frames_seq_restarts = 0
+        self.wire_seq_gap_events = 0
+        self.wire_seq_gap_frames = 0
         self.frames_filtered = 0
 
     @property
@@ -2059,10 +2157,147 @@ class MavlinkAdapter:
         return True
 
     def _now(self, now: float | None) -> float:
-        value = self._clock() if now is None else float(now)
-        if isinstance(value, bool) or not math.isfinite(value):
+        raw = self._clock() if now is None else now
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise MavlinkError("now must be finite")
+        value = float(raw)
+        if not math.isfinite(value):
             raise MavlinkError("now must be finite")
         return value
+
+    def _update_seq_tracker(
+        self,
+        key: tuple[int, int],
+        seq: int,
+        last_seqs: dict[tuple[int, int], int],
+        stale_streaks: dict[tuple[int, int], int],
+        *,
+        wire: bool,
+    ) -> bool:
+        """Advance per-source sequence tracker; returns False iff frame is stale-dropped."""
+        last = last_seqs.get(key)
+        streak = stale_streaks.get(key, 0)
+        if last is not None:
+            delta = (seq - last) % 256
+            if delta == 0:
+                # A repeat is still live: constant-seq harnesses rely on it.
+                if wire:
+                    self.wire_frames_duplicate += 1
+                else:
+                    self.frames_duplicate += 1
+            elif delta > 128:
+                # Genuinely older than the last accepted frame. Two such
+                # frames in a row mean the sender restarted: accept the
+                # second and re-synchronise instead of dropping forever.
+                streak += 1
+                stale_streaks[key] = streak
+                if streak < 2:
+                    if wire:
+                        self.wire_frames_dropped_stale += 1
+                    else:
+                        self.frames_dropped_stale += 1
+                    return False
+                if wire:
+                    self.wire_frames_seq_restarts += 1
+                else:
+                    self.frames_seq_restarts += 1
+                streak = 0
+            else:
+                if delta > 1:
+                    if wire:
+                        self.wire_seq_gap_events += 1
+                        self.wire_seq_gap_frames += delta - 1
+                    else:
+                        self.seq_gap_events += 1
+                        self.seq_gap_frames += delta - 1
+                streak = 0
+        stale_streaks[key] = streak
+        last_seqs[key] = seq
+        return True
+
+    def _prune_pending_statustexts(self, now: float) -> None:
+        if not self._pending_statustexts:
+            return
+        expiry_s = max(self.stale_after_s * 4.0, 10.0)
+        expired = [
+            key
+            for key, state in self._pending_statustexts.items()
+            if now - state.last_s > expiry_s
+        ]
+        for key in expired:
+            del self._pending_statustexts[key]
+            self.statustext_incomplete_dropped += 1
+
+    def _ingest_statustext_chunk(
+        self,
+        sysid: int,
+        compid: int,
+        severity: int,
+        raw_text: bytes,
+        chunk_id: int,
+        chunk_seq: int,
+        now: float,
+    ) -> None:
+        self._prune_pending_statustexts(now)
+        if chunk_id == 0:
+            decoded = raw_text.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            reass = ReassembledStatusText(
+                severity=severity,
+                text=decoded,
+                chunk_id=0,
+                chunk_count=1,
+                updated_s=now,
+            )
+            self._last_reassembled_status_text = reass
+            self._reassembled_status_texts.append(reass)
+            return
+        key = (sysid, compid, chunk_id)
+        if chunk_seq >= _MAX_STATUSTEXT_CHUNKS:
+            self._pending_statustexts.pop(key, None)
+            self.statustext_incomplete_dropped += 1
+            return
+        has_nul = b"\x00" in raw_text
+        chunk_bytes = raw_text.split(b"\x00", 1)[0] if has_nul else raw_text
+        state = self._pending_statustexts.get(key)
+        if state is None:
+            while len(self._pending_statustexts) >= _MAX_PENDING_STATUSTEXT:
+                oldest_key = min(
+                    self._pending_statustexts.items(), key=lambda kv: kv[1].last_s
+                )[0]
+                del self._pending_statustexts[oldest_key]
+                self.statustext_incomplete_dropped += 1
+            state = _PendingStatusText(
+                severity=severity,
+                chunks={},
+                final_seq=None,
+                first_s=now,
+                last_s=now,
+            )
+            self._pending_statustexts[key] = state
+        state.last_s = now
+        if chunk_seq == 0:
+            state.severity = severity
+        state.chunks[chunk_seq] = chunk_bytes
+        if has_nul and (state.final_seq is None or chunk_seq < state.final_seq):
+            state.final_seq = chunk_seq
+        if state.final_seq is not None and all(
+            idx in state.chunks for idx in range(state.final_seq + 1)
+        ):
+            del self._pending_statustexts[key]
+            combined = b"".join(state.chunks[idx] for idx in range(state.final_seq + 1))
+            decoded = combined.decode("utf-8", errors="replace")
+            reass = ReassembledStatusText(
+                severity=state.severity,
+                text=decoded,
+                chunk_id=chunk_id,
+                chunk_count=state.final_seq + 1,
+                updated_s=now,
+            )
+            self._last_reassembled_status_text = reass
+            self._reassembled_status_texts.append(reass)
+        elif state.final_seq is None and len(state.chunks) >= _MAX_STATUSTEXT_CHUNKS:
+            del self._pending_statustexts[key]
+            self.statustext_incomplete_dropped += 1
 
     def _poll_transport(self, max_datagrams: int) -> list[bytes]:
         poll_fn = self._transport.poll
@@ -2149,6 +2384,24 @@ class MavlinkAdapter:
             except UnknownMessageError as exc:
                 self.unknown_msgid_count += 1
                 self.last_decode_error = _error_text(exc)
+                if (
+                    exc.sysid is not None
+                    and exc.compid is not None
+                    and exc.seq is not None
+                    and (self._accept_system_id is None or exc.sysid == self._accept_system_id)
+                    and (
+                        self._accept_component_id is None
+                        or exc.compid == self._accept_component_id
+                    )
+                    and (self._signing is None or exc.signed)
+                ):
+                    self._update_seq_tracker(
+                        (exc.sysid, exc.compid),
+                        exc.seq,
+                        self._wire_last_seqs,
+                        self._wire_stale_streak,
+                        wire=True,
+                    )
                 continue
             except SignatureError as exc:
                 self.signature_error_count += 1
@@ -2169,31 +2422,13 @@ class MavlinkAdapter:
                 self.frames_filtered += 1
                 continue
             key = (frame.sysid, frame.compid)
-            last = self._last_seqs.get(key)
-            streak = self._stale_streak.get(key, 0)
-            if last is not None:
-                delta = (frame.seq - last) % 256
-                if delta == 0:
-                    # A repeat is still live: constant-seq harnesses rely on it.
-                    self.frames_duplicate += 1
-                elif delta > 128:
-                    # Genuinely older than the last accepted frame. Two such
-                    # frames in a row mean the sender restarted: accept the
-                    # second and re-synchronise instead of dropping forever.
-                    streak += 1
-                    self._stale_streak[key] = streak
-                    if streak < 2:
-                        self.frames_dropped_stale += 1
-                        continue
-                    self.frames_seq_restarts += 1
-                    streak = 0
-                else:
-                    if delta > 1:
-                        self.seq_gap_events += 1
-                        self.seq_gap_frames += delta - 1
-                    streak = 0
-            self._stale_streak[key] = streak
-            self._last_seqs[key] = frame.seq
+            self._update_seq_tracker(
+                key, frame.seq, self._wire_last_seqs, self._wire_stale_streak, wire=True
+            )
+            if not self._update_seq_tracker(
+                key, frame.seq, self._last_seqs, self._stale_streak, wire=False
+            ):
+                continue
             decoded += 1
             self.frames_decoded += 1
             if frame.signed:
@@ -2321,6 +2556,15 @@ class MavlinkAdapter:
             )
             self._last_command_ack = ack
             self._command_acks[ack.command] = ack
+            pending = self._pending_commands.get(ack.command)
+            if pending is not None and now >= pending.sent_s:
+                self._pending_commands[ack.command] = PendingCommand(
+                    command=pending.command,
+                    confirmation=pending.confirmation,
+                    sent_s=pending.sent_s,
+                    attempts=pending.attempts,
+                    ack=ack,
+                )
         elif frame.msgid == MSG_FENCE_STATUS:
             if not self._is_autopilot_source(frame):
                 return
@@ -2359,16 +2603,22 @@ class MavlinkAdapter:
             raw_text = frame.fields["text"]
             if not isinstance(raw_text, bytes):
                 return
+            severity = int(frame.fields["severity"])
+            chunk_id = int(frame.fields["id"])
+            chunk_seq = int(frame.fields["chunk_seq"])
             text = raw_text.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
             entry = StatusText(
-                severity=int(frame.fields["severity"]),
+                severity=severity,
                 text=text,
-                chunk_id=int(frame.fields["id"]),
-                chunk_seq=int(frame.fields["chunk_seq"]),
+                chunk_id=chunk_id,
+                chunk_seq=chunk_seq,
                 updated_s=now,
             )
             self._last_status_text = entry
             self._status_texts.append(entry)
+            self._ingest_statustext_chunk(
+                frame.sysid, frame.compid, severity, raw_text, chunk_id, chunk_seq, now
+            )
         elif frame.msgid == MSG_GPS_RAW_INT:
             if not self._is_autopilot_source(frame):
                 return
@@ -2526,6 +2776,15 @@ class MavlinkAdapter:
             return self._command_acks.get(command)
         return self._last_command_ack
 
+    def pending_command(self, command: int) -> PendingCommand | None:
+        """Read-only latest outbound COMMAND_LONG record for `command`, or None."""
+        _check_int(command, "command", 0, 0xFFFF)
+        return self._pending_commands.get(command)
+
+    def pending_commands(self) -> dict[int, PendingCommand]:
+        """Read-only shallow copy of tracked outbound COMMAND_LONG records."""
+        return dict(self._pending_commands)
+
     def fence_status(self) -> FenceStatus | None:
         """Read-only FENCE_STATUS snapshot from the accepted autopilot, or None."""
         return self._fence_status
@@ -2557,6 +2816,14 @@ class MavlinkAdapter:
     def status_texts(self) -> tuple[StatusText, ...]:
         """Read-only bounded history (latest 64) of accepted autopilot STATUSTEXT frames."""
         return tuple(self._status_texts)
+
+    def last_reassembled_status_text(self) -> ReassembledStatusText | None:
+        """Read-only latest reassembled MAVLink 2 STATUSTEXT message, or None."""
+        return self._last_reassembled_status_text
+
+    def reassembled_status_texts(self) -> tuple[ReassembledStatusText, ...]:
+        """Read-only bounded history (latest 64) of reassembled MAVLink 2 STATUSTEXT messages."""
+        return tuple(self._reassembled_status_texts)
 
     def gps_raw(self) -> GpsRaw | None:
         """Read-only GPS_RAW_INT snapshot from the accepted autopilot, or None."""
@@ -2776,11 +3043,13 @@ class MavlinkAdapter:
         param5: float = 0.0,
         param6: float = 0.0,
         param7: float = 0.0,
+        now: float | None = None,
     ) -> None:
         if self._closed:
             raise MavlinkError("adapter is closed")
         _check_int(command, "command", 0, 0xFFFF)
         _check_int(confirmation, "confirmation", 0, 255)
+        current = self._now(now)
         signing = self._signing
         datagram = encode_command_long(
             seq=self._seq,
@@ -2800,17 +3069,32 @@ class MavlinkAdapter:
             signing=signing,
         )
         sent = self._transmit(datagram)
+        if not sent:
+            return
         self._seq = (self._seq + 1) % 256
-        if sent and signing is not None and signing.sign_outgoing:
+        if signing is not None and signing.sign_outgoing:
             self.frames_signed_sent += 1
+        prior = self._pending_commands.get(command)
+        attempts = (prior.attempts + 1) if (prior is not None and confirmation > 0) else 1
+        self._pending_commands[command] = PendingCommand(
+            command=command,
+            confirmation=confirmation,
+            sent_s=current,
+            attempts=attempts,
+            ack=None,
+        )
 
-    def request_return_to_launch(self, confirmation: int = 0) -> None:
+    def request_return_to_launch(
+        self, confirmation: int = 0, *, now: float | None = None
+    ) -> None:
         """Opt-in: send COMMAND_LONG MAV_CMD_NAV_RETURN_TO_LAUNCH to the target autopilot."""
-        self._send_command_long(MAV_CMD_NAV_RETURN_TO_LAUNCH, confirmation=confirmation)
+        self._send_command_long(
+            MAV_CMD_NAV_RETURN_TO_LAUNCH, confirmation=confirmation, now=now
+        )
 
-    def request_land(self, confirmation: int = 0) -> None:
+    def request_land(self, confirmation: int = 0, *, now: float | None = None) -> None:
         """Opt-in: send COMMAND_LONG MAV_CMD_NAV_LAND (21) to the target autopilot."""
-        self._send_command_long(MAV_CMD_NAV_LAND, confirmation=confirmation)
+        self._send_command_long(MAV_CMD_NAV_LAND, confirmation=confirmation, now=now)
 
     def request_mode(
         self,
@@ -2818,6 +3102,7 @@ class MavlinkAdapter:
         *,
         base_mode: int = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
         confirmation: int = 0,
+        now: float | None = None,
     ) -> None:
         """Opt-in: send COMMAND_LONG MAV_CMD_DO_SET_MODE (176) to the target autopilot."""
         _check_int(custom_mode, "custom_mode", 0, COMMAND_LONG_EXACT_INT_MAX)
@@ -2827,6 +3112,7 @@ class MavlinkAdapter:
             confirmation=confirmation,
             param1=float(base_mode),
             param2=float(custom_mode),
+            now=now,
         )
 
     def request_message_interval(
@@ -2835,6 +3121,7 @@ class MavlinkAdapter:
         interval_us: int,
         *,
         confirmation: int = 0,
+        now: float | None = None,
     ) -> None:
         """Opt-in: send COMMAND_LONG MAV_CMD_SET_MESSAGE_INTERVAL (511) to the target autopilot."""
         _check_int(msgid, "msgid", 0, 0xFFFFFF)
@@ -2844,6 +3131,7 @@ class MavlinkAdapter:
             confirmation=confirmation,
             param1=float(msgid),
             param2=float(interval_us),
+            now=now,
         )
 
     def request_message(
@@ -2852,6 +3140,7 @@ class MavlinkAdapter:
         *,
         param2: float = 0.0,
         confirmation: int = 0,
+        now: float | None = None,
     ) -> None:
         """Opt-in: send COMMAND_LONG MAV_CMD_REQUEST_MESSAGE (512) to the target autopilot."""
         _check_int(msgid, "msgid", 0, 0xFFFFFF)
@@ -2862,6 +3151,7 @@ class MavlinkAdapter:
             confirmation=confirmation,
             param1=float(msgid),
             param2=float(param2),
+            now=now,
         )
 
     def send_obstacle_distance(
@@ -2910,7 +3200,7 @@ class MavlinkAdapter:
         if sent and signing is not None and signing.sign_outgoing:
             self.frames_signed_sent += 1
 
-    def send(self, cmd: Command) -> None:
+    def send(self, cmd: Command, *, now: float | None = None) -> None:
         """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""
         if self._closed:
             raise MavlinkError("adapter is closed")
@@ -2920,7 +3210,7 @@ class MavlinkAdapter:
                 raise MavlinkError(f"{name} must be finite")
             values.append(max(-1.0, min(1.0, float(value))))
         yaw, forward, climb = values
-        now_s = self._now(None)
+        now_s = self._now(now)
         elapsed_ms = max(0.0, now_s - self._boot_s) * 1000.0
         if not math.isfinite(elapsed_ms):
             raise MavlinkError("clock elapsed time must be finite")

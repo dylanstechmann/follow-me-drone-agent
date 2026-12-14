@@ -10,6 +10,7 @@ isolated 3D climb + constant/gust wind kinematic verification harness without
 altering sim.py's 2D defaults.
 """
 
+import inspect
 import math
 from dataclasses import dataclass
 from typing import Final, Protocol
@@ -22,6 +23,12 @@ from follow_me.fusion import Reading
 from follow_me.mode import Mode
 from follow_me.motion import Pose
 from follow_me.sim import RiderFix
+from follow_me.sitl_bridge import (
+    MAV_CMD_NAV_LAND,
+    MAV_CMD_NAV_RETURN_TO_LAUNCH,
+    MAV_RESULT_ACCEPTED,
+    MAV_RESULT_IN_PROGRESS,
+)
 
 # Retained legacy name; the module is SITL-exercised but pre-flight only.
 SYNTHETIC_PRE_SITL: Final[bool] = True
@@ -31,7 +38,7 @@ _EPS: Final[float] = 1e-9
 
 
 def _check_finite(value: float, name: str) -> float:
-    if isinstance(value, bool) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{name} must be finite")
     return float(value)
 
@@ -41,6 +48,22 @@ def _check_finite_positive(value: float, name: str) -> float:
     if out <= 0.0:
         raise ValueError(f"{name} must be finite and positive")
     return out
+
+
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 class AutopilotAdapter(Protocol):
@@ -409,6 +432,10 @@ class SafetySupervisor:
         min_obstacle_distance_m: float | None = None,
         min_ground_clearance_m: float | None = None,
         max_tilt_deg: float | None = None,
+        escalation_retry_interval_s: float | None = None,
+        escalation_max_attempts: int = 1,
+        rtl_custom_mode: int | None = None,
+        land_custom_mode: int | None = None,
     ) -> None:
         self.envelope = envelope or SafetyEnvelope()
         self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
@@ -450,6 +477,36 @@ class SafetySupervisor:
             max_tilt_deg = _check_finite_positive(max_tilt_deg, "max_tilt_deg")
             if max_tilt_deg > 90.0:
                 raise ValueError("max_tilt_deg must be in (0, 90]")
+        if escalation_retry_interval_s is not None:
+            escalation_retry_interval_s = _check_finite_positive(
+                escalation_retry_interval_s, "escalation_retry_interval_s"
+            )
+        if (
+            isinstance(escalation_max_attempts, bool)
+            or not isinstance(escalation_max_attempts, int)
+            or not 1 <= escalation_max_attempts <= 20
+        ):
+            raise ValueError("escalation_max_attempts must be an integer in 1..20")
+        if escalation_retry_interval_s is not None and escalation_max_attempts < 2:
+            raise ValueError(
+                "escalation_max_attempts must be >= 2 when escalation_retry_interval_s is set"
+            )
+        if escalation_max_attempts > 1 and escalation_retry_interval_s is None:
+            raise ValueError(
+                "escalation_retry_interval_s is required when escalation_max_attempts > 1"
+            )
+        if rtl_custom_mode is not None and (
+            isinstance(rtl_custom_mode, bool)
+            or not isinstance(rtl_custom_mode, int)
+            or rtl_custom_mode < 0
+        ):
+            raise ValueError("rtl_custom_mode must be a non-negative integer")
+        if land_custom_mode is not None and (
+            isinstance(land_custom_mode, bool)
+            or not isinstance(land_custom_mode, int)
+            or land_custom_mode < 0
+        ):
+            raise ValueError("land_custom_mode must be a non-negative integer")
         self.escalate_return_home = escalate_return_home
         self.escalate_action = escalate_action
         self.suppress_non_guided = suppress_non_guided
@@ -461,12 +518,22 @@ class SafetySupervisor:
         self.min_obstacle_distance_m = min_obstacle_distance_m
         self.min_ground_clearance_m = min_ground_clearance_m
         self.max_tilt_deg = max_tilt_deg
+        self.escalation_retry_interval_s = escalation_retry_interval_s
+        self.escalation_max_attempts = escalation_max_attempts
+        self.rtl_custom_mode = rtl_custom_mode
+        self.land_custom_mode = land_custom_mode
         self._kill_latched = False
         self._kill_cause: str | None = None
         self._rtl_requested = False
         self._rtl_command_sent = False
         self._land_requested = False
         self._land_command_sent = False
+        self._escalation_active_cmd: int | None = None
+        self._escalation_attempts: int = 0
+        self._escalation_first_attempt_s: float | None = None
+        self._escalation_last_attempt_s: float | None = None
+        self._escalation_confirmed: bool = False
+        self._escalation_last_ack_result: int | None = None
         self._last_step_s: float | None = None
 
     @property
@@ -483,6 +550,25 @@ class SafetySupervisor:
             self._rtl_requested and self.escalate_action == "land"
         )
 
+    @property
+    def escalation_attempts(self) -> int:
+        return self._escalation_attempts
+
+    @property
+    def escalation_confirmed(self) -> bool:
+        return self._escalation_confirmed
+
+    @property
+    def escalation_exhausted(self) -> bool:
+        return (
+            not self._escalation_confirmed
+            and self._escalation_attempts >= self.escalation_max_attempts
+        )
+
+    @property
+    def escalation_last_ack_result(self) -> int | None:
+        return self._escalation_last_ack_result
+
     def reset_rtl(self, *, confirmed_disarmed: bool = False) -> None:
         """Clear latched mission RTL/LAND escalations only after explicit disarm confirmation."""
         if confirmed_disarmed is not True:
@@ -491,6 +577,12 @@ class SafetySupervisor:
         self._rtl_command_sent = False
         self._land_requested = False
         self._land_command_sent = False
+        self._escalation_active_cmd = None
+        self._escalation_attempts = 0
+        self._escalation_first_attempt_s = None
+        self._escalation_last_attempt_s = None
+        self._escalation_confirmed = False
+        self._escalation_last_ack_result = None
 
     def reset_escalation(self, *, confirmed_disarmed: bool = False) -> None:
         """Alias for `reset_rtl(confirmed_disarmed=True)` clearing RTL and LAND latches."""
@@ -941,23 +1033,34 @@ class SafetySupervisor:
         fails closed by suppressing non-zero commands whenever the adapter does
         not report a fresh autopilot `custom_mode == guided_custom_mode`.
         """
-        poll = getattr(adapter, "poll", None)
-        if callable(poll):
-            poll()
-        reason_getter = getattr(adapter, "kill_reason", None)
-        kill_reason = reason_getter() if callable(reason_getter) else None
-
         current = now
         if current is None:
             clock = getattr(adapter, "now", None)
             if callable(clock):
                 current = clock()
         if current is not None and (
-            isinstance(current, bool) or not math.isfinite(current)
+            isinstance(current, bool)
+            or not isinstance(current, (int, float))
+            or not math.isfinite(current)
         ):
             # Do not poison the baseline: a non-finite reading would otherwise
             # make this and the next finite step skip prediction.
             current = None
+        poll = getattr(adapter, "poll", None)
+        if callable(poll):
+            if current is not None and _accepts_kwarg(poll, "now"):
+                poll(now=current)
+            else:
+                poll()
+        reason_getter = getattr(adapter, "kill_reason", None)
+        if callable(reason_getter):
+            kill_reason = (
+                reason_getter(now=current)
+                if current is not None and _accepts_kwarg(reason_getter, "now")
+                else reason_getter()
+            )
+        else:
+            kill_reason = None
         step = dt
         if step is None and current is not None and self._last_step_s is not None:
             delta = current - self._last_step_s
@@ -1175,11 +1278,17 @@ class SafetySupervisor:
             else:
                 ground_clearance_m = float(raw_rng)
 
+        kill_getter = adapter.manual_kill_active
+        manual_kill = (
+            kill_getter(now=current)
+            if current is not None and _accepts_kwarg(kill_getter, "now")
+            else kill_getter()
+        )
         safe = self.filter(
             command=command,
             pose=adapter.pose(),
             altitude_m=adapter.altitude_m(),
-            manual_kill=adapter.manual_kill_active(),
+            manual_kill=manual_kill,
             kill_reason=kill_reason,
             dt=step,
             max_speed_mps=speed,
@@ -1201,49 +1310,238 @@ class SafetySupervisor:
             attitude_telemetry_stale=attitude_telemetry_stale,
         )
         if self._land_requested and not safe.kill_latched:
-            if not self._land_command_sent and not (
-                self.escalate_action == "land" and self._rtl_command_sent
-            ):
-                land_sender = getattr(adapter, "request_land", None)
-                if callable(land_sender):
-                    err_before = getattr(adapter, "transport_error_count", None)
-                    land_sender()
-                    err_after = getattr(adapter, "transport_error_count", None)
-                    if not (
-                        not isinstance(err_before, bool)
-                        and not isinstance(err_after, bool)
-                        and isinstance(err_before, int)
-                        and isinstance(err_after, int)
-                        and err_after > err_before
-                    ):
-                        self._land_command_sent = True
+            self._dispatch_escalation(
+                adapter,
+                cmd_id=MAV_CMD_NAV_LAND,
+                sender_name="request_land",
+                target_mode=self.land_custom_mode,
+                current=current,
+                is_land=True,
+            )
         elif (
             self.escalate_return_home
             and self._rtl_requested
-            and not self._rtl_command_sent
             and not self._land_requested
             and not safe.kill_latched
         ):
-            sender_name = (
-                "request_land" if self.escalate_action == "land" else "request_return_to_launch"
+            is_land = self.escalate_action == "land"
+            self._dispatch_escalation(
+                adapter,
+                cmd_id=MAV_CMD_NAV_LAND if is_land else MAV_CMD_NAV_RETURN_TO_LAUNCH,
+                sender_name="request_land" if is_land else "request_return_to_launch",
+                target_mode=self.land_custom_mode if is_land else self.rtl_custom_mode,
+                current=current,
+                is_land=is_land,
             )
-            esc_sender = getattr(adapter, sender_name, None)
-            if callable(esc_sender):
-                err_before = getattr(adapter, "transport_error_count", None)
-                esc_sender()
-                err_after = getattr(adapter, "transport_error_count", None)
-                if not (
-                    not isinstance(err_before, bool)
-                    and not isinstance(err_after, bool)
-                    and isinstance(err_before, int)
-                    and isinstance(err_after, int)
-                    and err_after > err_before
-                ):
-                    self._rtl_command_sent = True
-                    if self.escalate_action == "land":
-                        self._land_command_sent = True
         adapter.send(safe.command)
         return safe
+
+    def _check_escalation_confirmation(
+        self,
+        adapter: AutopilotAdapter,
+        *,
+        cmd_id: int,
+        target_mode: int | None,
+        current: float | None,
+    ) -> tuple[bool, bool]:
+        """Return `(confirmed, in_progress_fresh)` for the active escalation cycle."""
+        first_s = self._escalation_first_attempt_s
+        in_progress_fresh = False
+
+        ack = None
+        used_pending = False
+        pending_getter = getattr(adapter, "pending_command", None)
+        if callable(pending_getter):
+            pending = pending_getter(cmd_id)
+            if pending is not None:
+                sent_s = getattr(pending, "sent_s", None)
+                if first_s is None or (
+                    not isinstance(sent_s, bool)
+                    and isinstance(sent_s, (int, float))
+                    and math.isfinite(sent_s)
+                    and float(sent_s) >= first_s
+                ):
+                    used_pending = True
+                    ack = getattr(pending, "ack", None)
+        if not used_pending:
+            ack_getter = getattr(adapter, "last_command_ack", None)
+            if callable(ack_getter):
+                try:
+                    ack = ack_getter(command=cmd_id)
+                except TypeError:
+                    ack = ack_getter()
+        if ack is not None:
+            ack_cmd = getattr(ack, "command", None)
+            ack_result = getattr(ack, "result", None)
+            ack_time = getattr(ack, "updated_s", None)
+            ack_time_valid = (
+                not isinstance(ack_time, bool)
+                and isinstance(ack_time, (int, float))
+                and math.isfinite(ack_time)
+            )
+            fresh_for_cycle = first_s is None or (
+                ack_time_valid and float(ack_time) >= first_s
+            )
+            if (
+                ack_cmd == cmd_id
+                and not isinstance(ack_result, bool)
+                and isinstance(ack_result, int)
+                and fresh_for_cycle
+            ):
+                self._escalation_last_ack_result = ack_result
+                if ack_result == MAV_RESULT_ACCEPTED:
+                    return (True, False)
+                if (
+                    ack_result == MAV_RESULT_IN_PROGRESS
+                    and self.escalation_retry_interval_s is not None
+                    and current is not None
+                    and ack_time_valid
+                    and current - float(ack_time) + _EPS < self.escalation_retry_interval_s
+                ):
+                    in_progress_fresh = True
+
+        if target_mode is not None:
+            ap_getter = getattr(adapter, "autopilot_state", None)
+            ap_state = ap_getter() if callable(ap_getter) else None
+            if ap_state is not None:
+                fresh_getter = getattr(adapter, "autopilot_state_fresh", None)
+                if callable(fresh_getter):
+                    ap_fresh = (
+                        fresh_getter(current) if current is not None else fresh_getter()
+                    )
+                else:
+                    ap_fresh = True
+                ap_updated_s = getattr(ap_state, "updated_s", None)
+                ap_after_attempt = first_s is None or ap_updated_s is None or (
+                    not isinstance(ap_updated_s, bool)
+                    and isinstance(ap_updated_s, (int, float))
+                    and math.isfinite(ap_updated_s)
+                    and float(ap_updated_s) >= first_s
+                )
+                if (
+                    ap_fresh is True
+                    and ap_after_attempt
+                    and getattr(ap_state, "custom_mode", None) == target_mode
+                ):
+                    return (True, False)
+
+        return (False, in_progress_fresh)
+
+    def _dispatch_escalation(
+        self,
+        adapter: AutopilotAdapter,
+        *,
+        cmd_id: int,
+        sender_name: str,
+        target_mode: int | None,
+        current: float | None,
+        is_land: bool,
+    ) -> None:
+        if self._escalation_active_cmd is not None and self._escalation_active_cmd != cmd_id:
+            self._escalation_active_cmd = cmd_id
+            self._escalation_attempts = 0
+            self._escalation_first_attempt_s = None
+            self._escalation_last_attempt_s = None
+            self._escalation_confirmed = False
+            self._escalation_last_ack_result = None
+        elif self._escalation_active_cmd is None:
+            self._escalation_active_cmd = cmd_id
+
+        if self._escalation_confirmed:
+            return
+
+        in_progress_fresh = False
+        if self._escalation_attempts > 0:
+            confirmed, in_progress_fresh = self._check_escalation_confirmation(
+                adapter,
+                cmd_id=cmd_id,
+                target_mode=target_mode,
+                current=current,
+            )
+            if confirmed:
+                self._escalation_confirmed = True
+                return
+
+        if self.escalation_retry_interval_s is None:
+            already_sent = (
+                self._land_command_sent
+                or (self.escalate_action == "land" and self._rtl_command_sent)
+                if is_land
+                else self._rtl_command_sent
+            )
+            if already_sent:
+                return
+            sender = getattr(adapter, sender_name, None)
+            if not callable(sender):
+                return
+            kwargs: dict[str, object] = {}
+            if current is not None and _accepts_kwarg(sender, "now"):
+                kwargs["now"] = current
+            err_before = getattr(adapter, "transport_error_count", None)
+            sender(**kwargs)
+            err_after = getattr(adapter, "transport_error_count", None)
+            transport_failed = (
+                not isinstance(err_before, bool)
+                and not isinstance(err_after, bool)
+                and isinstance(err_before, int)
+                and isinstance(err_after, int)
+                and err_after > err_before
+            )
+            if not transport_failed:
+                self._escalation_attempts = 1
+                self._escalation_first_attempt_s = current
+                self._escalation_last_attempt_s = current
+                if is_land:
+                    self._land_command_sent = True
+                    if self._rtl_requested and self.escalate_action == "land":
+                        self._rtl_command_sent = True
+                else:
+                    self._rtl_command_sent = True
+            return
+
+        if self._escalation_attempts >= self.escalation_max_attempts:
+            return
+        if in_progress_fresh:
+            return
+        if self._escalation_attempts > 0:
+            if current is None or self._escalation_last_attempt_s is None:
+                return
+            if (
+                current - self._escalation_last_attempt_s + _EPS
+                < self.escalation_retry_interval_s
+            ):
+                return
+
+        sender = getattr(adapter, sender_name, None)
+        if not callable(sender):
+            return
+        attempt_index = self._escalation_attempts
+        kwargs = {}
+        if _accepts_kwarg(sender, "confirmation"):
+            kwargs["confirmation"] = attempt_index
+        if current is not None and _accepts_kwarg(sender, "now"):
+            kwargs["now"] = current
+        err_before = getattr(adapter, "transport_error_count", None)
+        sender(**kwargs)
+        err_after = getattr(adapter, "transport_error_count", None)
+        transport_failed = (
+            not isinstance(err_before, bool)
+            and not isinstance(err_after, bool)
+            and isinstance(err_before, int)
+            and isinstance(err_after, int)
+            and err_after > err_before
+        )
+        if not transport_failed:
+            if self._escalation_attempts == 0:
+                self._escalation_first_attempt_s = current
+            self._escalation_attempts += 1
+            self._escalation_last_attempt_s = current
+            if is_land:
+                self._land_command_sent = True
+                if self._rtl_requested and self.escalate_action == "land":
+                    self._rtl_command_sent = True
+            else:
+                self._rtl_command_sent = True
 
 
 # ---- Isolated 3D climb + wind disturbance kinematic verification harness ----

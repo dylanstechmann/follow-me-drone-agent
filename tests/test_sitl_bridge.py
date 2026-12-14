@@ -5023,7 +5023,7 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     harness = load_harness()
     assert "gnss_land" in harness.SCENARIOS
     assert "link_recovery" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 14
+    assert len(harness.SCENARIOS) == 15
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -6197,4 +6197,660 @@ def test_wave5_harness_gps_land_escalation_evaluation_fails_closed(
     setattr(obs, field, value)
     report = harness.Report()
     harness.evaluate_gps_land_escalation_observation(report, obs)
+    assert report.checks[check] is False
+
+
+def _unknown_v2_frame(
+    msgid: int,
+    *,
+    seq: int,
+    sysid: int = 1,
+    compid: int = 1,
+    payload: bytes = b"\x01\x02\x03\x04",
+    signing: bridge.MavlinkSigning | None = None,
+) -> bytes:
+    incompat = bridge.MAVLINK_IFLAG_SIGNED if (signing is not None and signing.sign_outgoing) else 0
+    header = bytes((bridge.MAVLINK_V2_STX, len(payload), incompat, 0, seq, sysid, compid))
+    header += msgid.to_bytes(3, "little")
+    crc = reference_crc(header[1:] + payload, 0)
+    raw = header + payload + bytes((crc & 0xFF, crc >> 8))
+    if incompat and signing is not None:
+        return signing.sign_frame(raw)
+    return raw
+
+
+def test_now_rejects_bool_explicit_arg() -> None:
+    transport = FakeTransport()
+    clock = Clock(100.0)
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, heartbeat_interval_s=None)
+    for bad_now in (True, False, "10.0", object()):
+        with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+            adapter.poll(now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+            adapter.fresh(now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+            adapter.send(Command(0.0, 0.0, 0.0), now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+            adapter.send_heartbeat(now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+            adapter.request_return_to_launch(now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+            adapter.kill_reason(now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+            adapter.manual_kill_active(now=bad_now)  # type: ignore[arg-type]
+    # Non-finite / bool clock reading is also rejected before float().
+    bool_clock_adapter = bridge.MavlinkAdapter(
+        FakeTransport(), clock=lambda: True, heartbeat_interval_s=None  # type: ignore[arg-type,return-value]
+    )
+    with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+        bool_clock_adapter.fresh()
+
+
+def test_pending_command_tracking_and_ack_correlation() -> None:
+    assert bridge.MAV_RESULT_ACCEPTED == 0
+    assert bridge.MAV_RESULT_TEMPORARILY_REJECTED == 1
+    assert bridge.MAV_RESULT_DENIED == 2
+    assert bridge.MAV_RESULT_UNSUPPORTED == 3
+    assert bridge.MAV_RESULT_FAILED == 4
+    assert bridge.MAV_RESULT_IN_PROGRESS == 5
+    assert bridge.MAV_RESULT_CANCELLED == 6
+    assert bridge.MAV_RESULT_COMMAND_LONG_ONLY == 7
+    assert bridge.MAV_RESULT_COMMAND_INT_ONLY == 8
+    assert bridge.MAV_RESULT_COMMAND_UNSUPPORTED_MAV_FRAME == 9
+
+    transport = FakeTransport()
+    clock = Clock(10.0)
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=clock, heartbeat_interval_s=None, system_id=1, component_id=190
+    )
+    assert adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH) is None
+    assert adapter.pending_commands() == {}
+    for bad_cmd in (-1, 0x10000, True):
+        with pytest.raises(bridge.FrameError, match="command"):
+            adapter.pending_command(bad_cmd)  # type: ignore[arg-type]
+
+    adapter.request_return_to_launch(confirmation=0, now=10.0)
+    pending0 = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pending0 == bridge.PendingCommand(
+        command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        confirmation=0,
+        sent_s=10.0,
+        attempts=1,
+        ack=None,
+    )
+    snap = adapter.pending_commands()
+    assert snap == {bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH: pending0}
+    snap.clear()
+    assert adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH) == pending0
+
+    # Stale ACK older than sent_s updates legacy last_command_ack, but NOT pending.ack.
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=0,
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=9.5) == 1
+    assert adapter.last_command_ack(command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH) is not None
+    assert adapter.last_command_ack(command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH).updated_s == 9.5
+    assert adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH).ack is None
+
+    # Fresh IN_PROGRESS ACK correlates cleanly.
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=1,
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_IN_PROGRESS,
+            progress=50,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=10.2) == 1
+    pending_prog = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pending_prog is not None and pending_prog.ack is not None
+    assert pending_prog.ack.result == bridge.MAV_RESULT_IN_PROGRESS
+    assert pending_prog.ack.updated_s == 10.2
+
+    # Retry with confirmation=1 increments attempts, updates sent_s, and clears ack.
+    adapter.request_return_to_launch(confirmation=1, now=10.6)
+    pending1 = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pending1 == bridge.PendingCommand(
+        command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        confirmation=1,
+        sent_s=10.6,
+        attempts=2,
+        ack=None,
+    )
+
+    # Fresh ACCEPTED ACK correlates cleanly.
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=2,
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=10.8) == 1
+    pending_acc = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pending_acc is not None and pending_acc.ack is not None
+    assert pending_acc.ack.result == bridge.MAV_RESULT_ACCEPTED
+    assert pending_acc.attempts == 2
+    assert pending_acc.confirmation == 1
+
+    # Fresh cycle with confirmation=0 resets attempts to 1 and clears ack.
+    adapter.request_return_to_launch(confirmation=0, now=20.0)
+    assert adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH) == bridge.PendingCommand(
+        command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        confirmation=0,
+        sent_s=20.0,
+        attempts=1,
+        ack=None,
+    )
+
+    # All other request_* helpers accept optional now= and track PendingCommand.
+    adapter.request_land(confirmation=0, now=21.0)
+    assert adapter.pending_command(bridge.MAV_CMD_NAV_LAND).sent_s == 21.0
+    adapter.request_mode(4, confirmation=0, now=22.0)
+    assert adapter.pending_command(bridge.MAV_CMD_DO_SET_MODE).sent_s == 22.0
+    adapter.request_message_interval(245, 500_000, confirmation=0, now=23.0)
+    assert adapter.pending_command(bridge.MAV_CMD_SET_MESSAGE_INTERVAL).sent_s == 23.0
+    adapter.request_message(242, confirmation=0, now=24.0)
+    assert adapter.pending_command(bridge.MAV_CMD_REQUEST_MESSAGE).sent_s == 24.0
+
+    # No-peer MavlinkError and local OSError must NOT mutate _seq or _pending_commands.
+    class FailingSendTransport:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+
+        def send(self, datagram: bytes) -> None:
+            raise self.exc
+
+        def poll(self) -> list[bytes]:
+            return []
+
+    no_peer_ad = bridge.MavlinkAdapter(
+        FailingSendTransport(bridge.MavlinkError("no peer yet")),
+        clock=Clock(30.0),
+        heartbeat_interval_s=None,
+    )
+    with pytest.raises(bridge.MavlinkError, match="no peer yet"):
+        no_peer_ad.request_return_to_launch(now=30.0)
+    assert no_peer_ad._seq == 0
+    assert no_peer_ad.pending_commands() == {}
+
+    oserr_ad = bridge.MavlinkAdapter(
+        FailingSendTransport(OSError("ENOBUFS")),
+        clock=Clock(30.0),
+        heartbeat_interval_s=None,
+    )
+    oserr_ad.request_return_to_launch(now=30.0)
+    assert oserr_ad.transport_error_count == 1
+    assert oserr_ad._seq == 0
+    assert oserr_ad.pending_commands() == {}
+
+
+def test_statustext_utf8_boundary_split_and_bounded_eviction() -> None:
+    transport = FakeTransport()
+    clock = Clock(10.0)
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, heartbeat_interval_s=None)
+    assert adapter.reassembled_status_texts() == ()
+    assert adapter.last_reassembled_status_text() is None
+    assert adapter.statustext_incomplete_dropped == 0
+
+    # 4-byte UTF-8 rocket emoji split across bytes 48-49 of chunk 0 and bytes 0-1 of chunk 1.
+    full_msg = ("A" * 48) + "\U0001F680" + ("B" * 52)
+    raw_utf8 = full_msg.encode("utf-8")
+    assert len(raw_utf8) == 104
+    c0 = raw_utf8[0:50]
+    c1 = raw_utf8[50:100]
+    c2 = raw_utf8[100:]
+    assert len(c0) == 50 and len(c1) == 50 and len(c2) == 4
+
+    # Deliver out of order: [1, 0, 2].
+    transport.inbox.append(bridge.encode_statustext(seq=0, severity=4, text=c1, id=7, chunk_seq=1))
+    assert adapter.poll(now=10.0) == 1
+    assert adapter.last_reassembled_status_text() is None
+    transport.inbox.append(bridge.encode_statustext(seq=1, severity=4, text=c0, id=7, chunk_seq=0))
+    assert adapter.poll(now=10.1) == 1
+    assert adapter.last_reassembled_status_text() is None
+    transport.inbox.append(bridge.encode_statustext(seq=2, severity=4, text=c2, id=7, chunk_seq=2))
+    assert adapter.poll(now=10.2) == 1
+
+    reass = adapter.last_reassembled_status_text()
+    assert reass == bridge.ReassembledStatusText(
+        severity=4, text=full_msg, chunk_id=7, chunk_count=3, updated_s=10.2
+    )
+    assert "\ufffd" not in reass.text
+    # Legacy status_texts() remains 100% backward compatible (all 3 raw chunks present).
+    assert len(adapter.status_texts()) == 3
+
+    # Reverse arrival order [2, 1, 0] (final chunk arrives first) also reassembles cleanly.
+    rev_msg = ("C" * 50) + ("D" * 50) + "END"
+    rev_bytes = rev_msg.encode("utf-8")
+    transport.inbox.extend(
+        [
+            bridge.encode_statustext(seq=3, severity=5, text=rev_bytes[100:], id=8, chunk_seq=2),
+            bridge.encode_statustext(seq=4, severity=5, text=rev_bytes[50:100], id=8, chunk_seq=1),
+            bridge.encode_statustext(seq=5, severity=3, text=rev_bytes[0:50], id=8, chunk_seq=0),
+        ]
+    )
+    assert adapter.poll(now=10.5) == 3
+    assert adapter.last_reassembled_status_text() == bridge.ReassembledStatusText(
+        severity=3, text=rev_msg, chunk_id=8, chunk_count=3, updated_s=10.5
+    )
+
+    # Exact 100-byte message terminated by an empty NUL-only chunk_seq=2.
+    exact_100 = "E" * 100
+    transport.inbox.extend(
+        [
+            bridge.encode_statustext(seq=6, severity=6, text=exact_100[:50], id=9, chunk_seq=0),
+            bridge.encode_statustext(seq=7, severity=6, text=exact_100[50:], id=9, chunk_seq=1),
+            bridge.encode_statustext(seq=8, severity=6, text=b"", id=9, chunk_seq=2),
+        ]
+    )
+    assert adapter.poll(now=10.6) == 3
+    assert adapter.last_reassembled_status_text() == bridge.ReassembledStatusText(
+        severity=6, text=exact_100, chunk_id=9, chunk_count=3, updated_s=10.6
+    )
+
+    # Single-frame chunk_id=0 emits immediately.
+    transport.inbox.append(bridge.encode_statustext(seq=9, severity=6, text="Single frame", id=0, chunk_seq=0))
+    assert adapter.poll(now=10.7) == 1
+    assert adapter.last_reassembled_status_text() == bridge.ReassembledStatusText(
+        severity=6, text="Single frame", chunk_id=0, chunk_count=1, updated_s=10.7
+    )
+
+    # Bounded pending buffer: 20 distinct unterminated chunk_ids evict oldest and stay <= 16.
+    seq_cursor = 10
+    for cid in range(100, 120):
+        transport.inbox.append(
+            bridge.encode_statustext(seq=seq_cursor, severity=6, text=b"X" * 50, id=cid, chunk_seq=0)
+        )
+        seq_cursor += 1
+    assert adapter.poll(now=11.0) == 20
+    assert len(adapter._pending_statustexts) <= 16
+    assert adapter.statustext_incomplete_dropped >= 4
+
+    # Expired partials drop on subsequent chunk arrival rather than corrupting a new chunk.
+    dropped_before = adapter.statustext_incomplete_dropped
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq_cursor, severity=6, text=b"tail", id=119, chunk_seq=1)
+    )
+    assert adapter.poll(now=30.0) == 1
+    assert adapter.statustext_incomplete_dropped > dropped_before
+    # The old chunk 0 of id=119 expired, so chunk 1 alone did NOT emit a corrupt combined message!
+    assert adapter.last_reassembled_status_text().chunk_id == 0
+
+
+def test_wire_seq_gap_separates_unknown_msgids_from_rf_loss() -> None:
+    unknown_raw = _unknown_v2_frame(111, seq=1, sysid=1, compid=1)
+    with pytest.raises(bridge.UnknownMessageError) as exc_info:
+        bridge.decode_frame(unknown_raw)
+    exc = exc_info.value
+    assert exc.msgid == 111
+    assert exc.sysid == 1
+    assert exc.compid == 1
+    assert exc.seq == 1
+    assert exc.signed is False
+    with pytest.raises(AttributeError):
+        exc.msgid = 0  # type: ignore[misc]
+
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=Clock(10.0), heartbeat_interval_s=None, accept_system_id=1, accept_component_id=1
+    )
+    transport.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=0, sysid=1, compid=1),
+            _unknown_v2_frame(111, seq=1, sysid=1, compid=1),
+            _unknown_v2_frame(241, seq=2, sysid=1, compid=1),
+            bridge.encode_heartbeat(seq=3, sysid=1, compid=1),
+            _unknown_v2_frame(111, seq=4, sysid=1, compid=1),
+            _unknown_v2_frame(241, seq=5, sysid=1, compid=1),
+            bridge.encode_heartbeat(seq=6, sysid=1, compid=1),
+            # Filtered component unknown frame must NOT affect wire-seq tracking.
+            _unknown_v2_frame(111, seq=99, sysid=1, compid=2),
+        ]
+    )
+    assert adapter.poll(now=10.0) == 3
+    assert adapter.seq_gap_events == 2
+    assert adapter.seq_gap_frames == 4
+    assert adapter.wire_seq_gap_events == 0
+    assert adapter.wire_seq_gap_frames == 0
+    assert adapter.wire_frames_duplicate == 0
+    assert adapter.wire_frames_dropped_stale == 0
+    assert adapter.wire_frames_seq_restarts == 0
+
+    # Real RF drop of seq=7 -> deliver seq=8.
+    transport.inbox.append(bridge.encode_heartbeat(seq=8, sysid=1, compid=1))
+    assert adapter.poll(now=10.5) == 1
+    assert adapter.wire_seq_gap_events == 1
+    assert adapter.wire_seq_gap_frames == 1
+
+    # Duplicate unknown seq=8 and stale+restart on unknown frames.
+    transport.inbox.extend(
+        [
+            _unknown_v2_frame(111, seq=8, sysid=1, compid=1),
+            _unknown_v2_frame(111, seq=5, sysid=1, compid=1),
+            _unknown_v2_frame(111, seq=6, sysid=1, compid=1),
+        ]
+    )
+    assert adapter.poll(now=11.0) == 0
+    assert adapter.wire_frames_duplicate == 1
+    assert adapter.wire_frames_dropped_stale == 1
+    assert adapter.wire_frames_seq_restarts == 1
+
+
+def test_wire_seq_ignores_unsigned_unknown_when_signing_active() -> None:
+    key = bytes(range(1, 33))
+    tx_sign = bridge.MavlinkSigning(key, link_id=1, initial_timestamp=1_000_000)
+    rx_sign = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1_000_000, allow_unsigned=True)
+
+    unsigned_unknown = _unknown_v2_frame(111, seq=11, sysid=1, compid=1, signing=None)
+    with pytest.raises(bridge.UnknownMessageError) as u_exc:
+        bridge.decode_frame(unsigned_unknown, signing=rx_sign, commit_signature=False)
+    assert u_exc.value.signed is False
+    assert u_exc.value.seq == 11
+
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=Clock(10.0), heartbeat_interval_s=None, signing=rx_sign
+    )
+
+    # Signed HB (seq=10), then UNSIGNED unknown (seq=11), then signed HB (seq=12).
+    hb10 = bridge.encode_heartbeat(seq=10, sysid=1, compid=1, signing=tx_sign)
+    hb12 = bridge.encode_heartbeat(seq=12, sysid=1, compid=1, signing=tx_sign)
+    transport.inbox.extend([hb10, unsigned_unknown, hb12])
+    assert adapter.poll(now=10.0) == 2
+    assert adapter.wire_seq_gap_events == 1
+    assert adapter.wire_seq_gap_frames == 1
+
+    # Bad-MAC signed unknown (seq=13) raises SignatureError and does NOT advance wire seq.
+    signed_unk13 = _unknown_v2_frame(111, seq=13, sysid=1, compid=1, signing=tx_sign)
+    tampered_unk13 = signed_unk13[:-1] + bytes((signed_unk13[-1] ^ 0xFF,))
+    transport.inbox.append(tampered_unk13)
+    assert adapter.poll(now=10.1) == 0
+    assert adapter.signature_error_count == 1
+
+    # Validly signed unknown (seq=13) DOES advance _wire_last_seqs -> zero gap at signed HB (seq=14).
+    hb14 = bridge.encode_heartbeat(seq=14, sysid=1, compid=1, signing=tx_sign)
+    transport.inbox.extend([signed_unk13, hb14])
+    assert adapter.poll(now=10.2) == 1
+    assert adapter.wire_seq_gap_events == 1
+    assert adapter.wire_seq_gap_frames == 1
+
+
+def test_wave6_harness_impaired_escalation_params_selective_drop_and_ingestor() -> None:
+    harness = load_harness()
+    args = harness.parse_args(["--scenario", "impaired_escalation", "--report", "/tmp/imp.json"])
+    assert args.scenario == "impaired_escalation"
+    report = harness.new_report(args)
+    assert report.scenario == "impaired_escalation"
+
+    lines = harness.param_lines("impaired_escalation")
+    assert len([ln.split()[0] for ln in lines]) == len(set(ln.split()[0] for ln in lines))
+    for req in ("ARMING_CHECK 1", "FENCE_ENABLE 1", "FS_EKF_ACTION 1", "SR1_EXT_STAT 2"):
+        assert req in lines
+    assert harness.impaired_escalation_param_mismatches(dict(harness.impaired_escalation_expected())) == []
+    bad = dict(harness.impaired_escalation_expected())
+    bad["FS_EKF_ACTION"] = 0.0
+    assert any(m.startswith("FS_EKF_ACTION=") for m in harness.impaired_escalation_param_mismatches(bad))
+
+    # SelectiveDropTransport drops exactly configured signed outbound COMMAND_LONG and inbound COMMAND_ACK.
+    key = bytes(range(1, 33))
+    tx_sig = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=1_000_000)
+    rx_sig = bridge.MavlinkSigning(key, link_id=1, initial_timestamp=1_000_000)
+    inner = FakeTransport()
+    sel = harness.SelectiveDropTransport(inner)
+    sel.set_signing(tx_sig.derive_link(99, initial_timestamp=0))
+    sel.set_drop_outbound_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, 2)
+    with pytest.raises(ValueError, match="command"):
+        sel.set_drop_outbound_command(-1, 1)
+    with pytest.raises(ValueError, match="count"):
+        sel.set_drop_outbound_command(20, -1)
+    with pytest.raises(ValueError, match="command"):
+        sel.set_drop_inbound_ack(70000)
+
+    # Non-matching outbound command and heartbeat pass through; first 2 RTL attempts drop; 3rd passes.
+    sel.send(bridge.encode_heartbeat(seq=0, signing=tx_sig))
+    sel.send(bridge.encode_command_long(seq=1, command=bridge.MAV_CMD_NAV_LAND, confirmation=0, signing=tx_sig))
+    sel.send(bridge.encode_command_long(seq=2, command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, confirmation=0, signing=tx_sig))
+    sel.send(bridge.encode_command_long(seq=3, command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, confirmation=1, signing=tx_sig))
+    sel.send(bridge.encode_command_long(seq=4, command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, confirmation=2, signing=tx_sig))
+    assert sel.dropped_outbound_confirmations == [0, 1]
+    assert len(inner.sent) == 3
+
+    # Inbound COMMAND_ACK(LAND) drops while other ACKs and heartbeats pass through.
+    sel.set_drop_inbound_ack(bridge.MAV_CMD_NAV_LAND)
+    inner.inbox.extend(
+        [
+            bridge.encode_heartbeat(seq=10, signing=rx_sig),
+            bridge.encode_command_ack(seq=11, command=bridge.MAV_CMD_NAV_LAND, result=0, signing=rx_sig),
+            bridge.encode_command_ack(seq=12, command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, result=0, signing=rx_sig),
+        ]
+    )
+    polled = sel.poll()
+    assert len(polled) == 2
+    assert sel.dropped_inbound_acks == 1
+
+    # Ingestor ignores non-autopilot compid=190 and latches RTL/recover/LAND/disarm transitions.
+    obs = harness.ImpairedEscalationObservation()
+    harness._ingest_impaired_escalation_messages(
+        obs,
+        [heartbeat_message(harness, compid=190, armed=True, status=4, mode=6)],
+        target_system=1,
+        guided_custom_mode=4,
+        rtl_custom_mode=6,
+        land_custom_mode=9,
+        phase="rtl",
+        t0=time.monotonic() - 1.0,
+    )
+    assert obs.rtl_mode_gcs is False
+    harness._ingest_impaired_escalation_messages(
+        obs,
+        [heartbeat_message(harness, compid=1, armed=True, status=4, mode=6)],
+        target_system=1,
+        guided_custom_mode=4,
+        rtl_custom_mode=6,
+        land_custom_mode=9,
+        phase="rtl",
+        t0=time.monotonic() - 1.2,
+    )
+    assert obs.rtl_mode_gcs is True and obs.rtl_response_s is not None
+    harness._ingest_impaired_escalation_messages(
+        obs,
+        [heartbeat_message(harness, compid=1, armed=True, status=4, mode=4)],
+        target_system=1,
+        guided_custom_mode=4,
+        rtl_custom_mode=6,
+        land_custom_mode=9,
+        phase="recover",
+    )
+    assert obs.guided_restored_gcs is True
+    harness._ingest_impaired_escalation_messages(
+        obs,
+        [
+            heartbeat_message(harness, compid=1, armed=True, status=4, mode=9),
+            statustext_message("SIM Hit ground at 0.50 m/s", compid=1),
+            statustext_message("Disarming motors", compid=1),
+            heartbeat_message(harness, compid=1, armed=False, status=3, mode=9),
+        ],
+        target_system=1,
+        guided_custom_mode=4,
+        rtl_custom_mode=6,
+        land_custom_mode=9,
+        phase="land",
+        t0=time.monotonic() - 10.0,
+    )
+    assert obs.land_mode_gcs is True and obs.sim_hit_ground_seen is True
+    assert obs.disarm_statustext_gcs is True and obs.gcs_disarmed is True
+
+
+def passing_impaired_escalation_observation(harness):
+    return harness.ImpairedEscalationObservation(
+        signed_stream_verified=25,
+        interval_ack_accepted=True,
+        ground_landed_state_ok=True,
+        valid_arm_result=0,
+        valid_armed=True,
+        in_air_landed_state_ok=True,
+        adapter_sys_status_seen=True,
+        follow_motion_m=2.5,
+        follow_no_clamp_or_kill=True,
+        wire_seq_gap_events_clean=0,
+        wire_seq_gap_frames_clean=0,
+        legacy_seq_gap_events_clean=40,
+        legacy_seq_gap_frames_clean=60,
+        unknown_msgid_delta_clean=60,
+        statustext_utf8_reassembled_ok=True,
+        statustext_utf8_chunk_count=3,
+        escalation_order=["tracking", "dead_reckoning", "hold", "return_home_requested"],
+        rtl_dropped_confirmations=[0, 1],
+        rtl_stayed_guided_during_drops=True,
+        rtl_supervisor_confirmed=True,
+        rtl_supervisor_attempts=3,
+        rtl_supervisor_exhausted=False,
+        rtl_supervisor_last_ack_result=0,
+        rtl_pending_confirmation=2,
+        rtl_pending_attempts=3,
+        rtl_pending_ack_accepted=True,
+        rtl_command_long_count=3,
+        rtl_mode_gcs=True,
+        rtl_mode_adapter=True,
+        rtl_response_s=1.2,
+        rtl_non_guided_suppressed=True,
+        rtl_post_dropout_nonzero_setpoints=0,
+        guided_recovery_ack_accepted=True,
+        guided_restored_gcs=True,
+        guided_restored_adapter=True,
+        supervisor_reset_clean=True,
+        sim_gps_disable_set=True,
+        gps_loss_detected_s=0.6,
+        gps_fix_type_after_loss=1,
+        land_dropped_ack_count=1,
+        land_adapter_ack_is_none=True,
+        wire_seq_gap_events_post_ack_drop=1,
+        land_supervisor_confirmed=True,
+        land_supervisor_attempts=1,
+        land_supervisor_exhausted=False,
+        land_supervisor_last_ack_result=None,
+        land_command_long_count=1,
+        land_mode_gcs=True,
+        land_mode_stays_land=True,
+        land_mode_exited=False,
+        land_mode_adapter=True,
+        land_mode_response_s=1.1,
+        ekf_failsafe_seen=False,
+        land_post_loss_nonzero_setpoints=0,
+        land_non_guided_suppressed=True,
+        no_fence_breach=True,
+        altitude_before_land_m=4.9,
+        min_global_rel_alt_m=0.0,
+        final_global_rel_alt_m=0.01,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground_seen=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter_reassembled=True,
+        gcs_disarmed=True,
+        gcs_rearmed_after_disarm=False,
+        adapter_disarmed=True,
+        disarm_time_s=14.2,
+        signed_frames_verified_final=300,
+        signed_frames_sent_final=80,
+        signature_errors_transition=5,
+        signature_errors_delta=0,
+        adapter_framing_errors_startup=3,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=1200,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave6_harness_impaired_escalation_evaluation_passes_complete_observation(tmp_path: Path) -> None:
+    harness = load_harness()
+    report = harness.Report()
+    report.scenario = "impaired_escalation"
+    report.report_path = tmp_path / "impaired-esc-report.json"
+    assert (
+        harness.evaluate_impaired_escalation_observation(
+            report, passing_impaired_escalation_observation(harness)
+        )
+        is True
+    )
+    assert all(report.checks.values())
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True and payload["scenario"] == "impaired_escalation"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("interval_ack_accepted", False, "imp_esc_interval_ack_accepted"),
+        ("ground_landed_state_ok", False, "imp_esc_ground_landed_state"),
+        ("valid_arm_result", 4, "imp_esc_checked_arm_accepted"),
+        ("in_air_landed_state_ok", False, "imp_esc_in_air_landed_state"),
+        ("adapter_sys_status_seen", False, "imp_esc_adapter_sys_status_received"),
+        ("follow_motion_m", 1.2, "imp_esc_follow_motion_2m"),
+        ("follow_no_clamp_or_kill", False, "imp_esc_follow_no_clamp_or_kill"),
+        ("wire_seq_gap_events_clean", 1, "imp_esc_wire_seq_zero_gap_under_clean_link"),
+        ("wire_seq_gap_frames_clean", 1, "imp_esc_wire_seq_zero_gap_under_clean_link"),
+        ("legacy_seq_gap_events_clean", 0, "imp_esc_wire_seq_zero_gap_under_clean_link"),
+        ("statustext_utf8_reassembled_ok", False, "imp_esc_statustext_utf8_multichunk_reassembled"),
+        ("statustext_utf8_chunk_count", 2, "imp_esc_statustext_utf8_multichunk_reassembled"),
+        ("escalation_order", ["tracking", "hold"], "imp_esc_dropout_escalation_order_valid"),
+        ("rtl_dropped_confirmations", [0], "imp_esc_rtl_first_two_attempts_dropped"),
+        ("rtl_stayed_guided_during_drops", False, "imp_esc_rtl_first_two_attempts_dropped"),
+        ("rtl_supervisor_confirmed", False, "imp_esc_rtl_retry_confirmed_at_confirmation_2"),
+        ("rtl_supervisor_attempts", 2, "imp_esc_rtl_retry_confirmed_at_confirmation_2"),
+        ("rtl_pending_confirmation", 1, "imp_esc_rtl_retry_confirmed_at_confirmation_2"),
+        ("rtl_command_long_count", 4, "imp_esc_rtl_no_extra_commands_after_confirm"),
+        ("rtl_mode_gcs", False, "imp_esc_rtl_mode_entered"),
+        ("rtl_response_s", 0.2, "imp_esc_rtl_mode_entered"),
+        ("rtl_post_dropout_nonzero_setpoints", 1, "imp_esc_rtl_non_guided_and_zero_setpoints"),
+        ("guided_recovery_ack_accepted", False, "imp_esc_guided_recovery_and_reset"),
+        ("supervisor_reset_clean", False, "imp_esc_guided_recovery_and_reset"),
+        ("sim_gps_disable_set", False, "imp_esc_sim_gps_disable_set"),
+        ("gps_fix_type_after_loss", 3, "imp_esc_gps_loss_detected"),
+        ("land_dropped_ack_count", 0, "imp_esc_land_ack_dropped_in_transport"),
+        ("land_adapter_ack_is_none", False, "imp_esc_land_ack_dropped_in_transport"),
+        ("wire_seq_gap_events_post_ack_drop", 0, "imp_esc_land_ack_dropped_in_transport"),
+        ("land_supervisor_confirmed", False, "imp_esc_land_confirmed_via_mode_transition"),
+        ("land_supervisor_attempts", 4, "imp_esc_land_confirmed_via_mode_transition"),
+        ("land_supervisor_last_ack_result", 0, "imp_esc_land_confirmed_via_mode_transition"),
+        ("land_command_long_count", 2, "imp_esc_land_confirmed_via_mode_transition"),
+        ("ekf_failsafe_seen", True, "imp_esc_land_mode_before_ekf"),
+        ("land_mode_exited", True, "imp_esc_land_mode_before_ekf"),
+        ("land_post_loss_nonzero_setpoints", 1, "imp_esc_land_post_loss_setpoints_zero"),
+        ("no_fence_breach", False, "imp_esc_no_fence_breach"),
+        ("altitude_before_land_m", 3.5, "imp_esc_altitude_before_land_4m"),
+        ("final_global_rel_alt_m", 0.5, "imp_esc_descended_to_touchdown"),
+        ("ext_state_landing_seen", False, "imp_esc_ext_state_landing_seen"),
+        ("ext_state_on_ground_final", False, "imp_esc_ext_state_on_ground_final"),
+        ("sim_hit_ground_seen", False, "imp_esc_sim_hit_ground"),
+        ("disarm_statustext_gcs", False, "imp_esc_disarm_statustext_gcs"),
+        ("disarm_statustext_adapter_reassembled", False, "imp_esc_disarm_statustext_adapter_reassembled"),
+        ("gcs_rearmed_after_disarm", True, "imp_esc_gcs_auto_disarmed"),
+        ("adapter_disarmed", False, "imp_esc_adapter_auto_disarmed"),
+        ("disarm_time_s", 50.0, "imp_esc_auto_disarm_time"),
+        ("signature_errors_delta", 1, "imp_esc_signed_traffic_and_errors_clean"),
+        ("adapter_framing_errors_delta", 1, "imp_esc_adapter_framing_errors_zero"),
+        ("adapter_decode_counter_consistent", False, "imp_esc_adapter_unknown_msgid_split"),
+    ],
+)
+def test_wave6_harness_impaired_escalation_evaluation_fails_closed(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_impaired_escalation_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    harness.evaluate_impaired_escalation_observation(report, obs)
     assert report.checks[check] is False
