@@ -84,7 +84,7 @@
           </li>
           <li>
             <span class="gate-num">3</span>
-            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across twelve scenarios (bridge, circle/altitude/inclusion-polygon/exclusion-polygon fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, MAVLink 2 SHA-256-48 signing with multi-sensor BLE/ToF/camera-gate follow, GNSS-loss EKF LAND with live <code>GLOBAL_POSITION_INT</code>/<code>EXTENDED_SYS_STATE</code> + places, signed RF drop/reorder/blackout with <code>BRAKE</code>-&gt;<code>GUIDED</code> fence recovery and two-tier battery <code>RTL</code>-&gt;<code>LAND</code>, and touchdown/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
+            <div><p class="name">Simulator</p><p>The follow logic against a simulated PX4 or ArduPilot drone. Opt-in synthetic ArduPilot Copter SITL runs have passed on one pinned binary across fourteen scenarios (bridge, circle/altitude/inclusion-polygon/exclusion-polygon/Report-Only fences, RC/GCS/battery failsafes, wind/turning follow with dropout mission-RTL, MAVLink 2 SHA-256-48 signing and disarmed key rotation with multi-sensor BLE/ToF/camera/weather/bystander follow, GNSS-loss EKF LAND and active supervisor GPS-loss LAND escalation with RC-kill override, signed RF drop/reorder/blackout with <code>BRAKE</code>-&gt;<code>GUIDED</code> fence recovery and two-tier battery <code>RTL</code>-&gt;<code>LAND</code>, proximity virtual-wall avoidance with downward rangefinder AGL, and touchdown/auto-disarm); PX4, other versions, and real hardware remain untested.</p></div>
             <span class="chip"><span class="dot" style="background: var(--warning)"></span>◐ Pinned ArduPilot SITL only</span>
           </li>
           <li>
@@ -194,9 +194,21 @@
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>
+                <td><code>avoidance</code></td>
+                <td>18-message proximity avoidance, downward rangefinder AGL &amp; Report-Only fence gate</td>
+                <td><code>request_message(242)</code> <code>HOME_POSITION</code> alignment, <code>PRX1_TYPE 2</code> PreArm rejection -&gt; <code>OBSTACLE_DISTANCE</code> health arming, 3D <code>DISTANCE_SENSOR</code> climb/descent + <code>min_ground_clearance_m</code> probe, <code>AVOID_ENABLE 2</code> 10 m virtual-wall braking + <code>min_obstacle_distance_m</code> probe, <code>FENCE_ACTION 0</code> Report-Only breach + <code>suppress_on_fence_breach=True</code> in <code>GUIDED</code>, RTL &amp; auto-disarm</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
+                <td><code>gps_land_escalation</code></td>
+                <td>Disarmed key rotation, camera/weather/bystander follow, active GPS-loss <code>LAND</code> &amp; RC-kill priority</td>
+                <td>Disarmed <code>key_a</code>-&gt;<code>key_b</code> rotation revoking <code>key_a</code> on inbound frames &amp; autopilot commands, signed <code>HOME_POSITION</code>, live camera + <code>WeatherReport</code> attention + bystander outlier rejection, active <code>escalate_on_gps_loss=True</code> single-shot signed <code>LAND</code> (&le;1 s, ahead of EKF failsafe), touchdown &amp; auto-disarm, live RC-kill outranking active <code>LAND</code> escalation</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
                 <td><strong>Open gaps</strong></td>
                 <td>PX4, other ArduPilot versions, hardware &amp; flight</td>
-                <td>Hardware key provisioning, real RF/GPS/IMU hardware, real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>
+                <td>Hardware key provisioning, real lidar/rangefinder/RF/GPS/IMU hardware, real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>
                 <td><span class="chip">○ Open / not started</span></td>
               </tr>
             </tbody>

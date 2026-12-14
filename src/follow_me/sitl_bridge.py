@@ -4,7 +4,7 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against one pinned ArduPilot Copter SITL build through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for fifteen
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for eighteen
 messages, opt-in MAVLink 2 SHA-256-48 packet signing, a loopback-only UDP transport,
 deterministic test/SITL transport wrappers (`AltitudeRefreshTransport`,
 `LinkImpairmentTransport`), and a `MavlinkAdapter` implementing
@@ -64,11 +64,14 @@ MSG_RC_CHANNELS: Final[int] = 65
 MSG_COMMAND_LONG: Final[int] = 76
 MSG_COMMAND_ACK: Final[int] = 77
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
+MSG_DISTANCE_SENSOR: Final[int] = 132
 MSG_ALTITUDE: Final[int] = 141
 MSG_FENCE_STATUS: Final[int] = 162
+MSG_HOME_POSITION: Final[int] = 242
 MSG_EXTENDED_SYS_STATE: Final[int] = 245
 MSG_STATUSTEXT: Final[int] = 253
 MSG_SETUP_SIGNING: Final[int] = 256
+MSG_OBSTACLE_DISTANCE: Final[int] = 330
 
 MAVLINK_IFLAG_SIGNED: Final[int] = 0x01
 SIGNATURE_LEN: Final[int] = 13
@@ -78,7 +81,9 @@ SIGNATURE_EPOCH_OFFSET_S: Final[int] = 1420070400  # 2015-01-01T00:00:00Z
 SIGNATURE_NEW_STREAM_WINDOW_10US: Final[int] = 6_000_000  # 60 seconds in 10 us ticks
 STATUSTEXT_MAX_LEN: Final[int] = 50
 
+MAV_FRAME_GLOBAL: Final[int] = 0
 MAV_FRAME_BODY_NED: Final[int] = 8
+MAV_FRAME_BODY_FRD: Final[int] = 12
 MAV_TYPE_QUADROTOR: Final[int] = 2
 MAV_TYPE_GCS: Final[int] = 6
 MAV_AUTOPILOT_GENERIC: Final[int] = 0
@@ -90,12 +95,20 @@ MAV_CMD_NAV_RETURN_TO_LAUNCH: Final[int] = 20
 MAV_CMD_NAV_LAND: Final[int] = 21
 MAV_CMD_DO_SET_MODE: Final[int] = 176
 MAV_CMD_SET_MESSAGE_INTERVAL: Final[int] = 511
+MAV_CMD_REQUEST_MESSAGE: Final[int] = 512
 MAV_RESULT_ACCEPTED: Final[int] = 0
 MAV_LANDED_STATE_UNDEFINED: Final[int] = 0
 MAV_LANDED_STATE_ON_GROUND: Final[int] = 1
 MAV_LANDED_STATE_IN_AIR: Final[int] = 2
 MAV_LANDED_STATE_TAKEOFF: Final[int] = 3
 MAV_LANDED_STATE_LANDING: Final[int] = 4
+MAV_DISTANCE_SENSOR_LASER: Final[int] = 0
+MAV_DISTANCE_SENSOR_UNKNOWN: Final[int] = 4
+MAV_SENSOR_ROTATION_NONE: Final[int] = 0
+MAV_SENSOR_ROTATION_PITCH_270: Final[int] = 25
+OBSTACLE_DISTANCE_BINS: Final[int] = 72
+OBSTACLE_DISTANCE_UNKNOWN_CM: Final[int] = 0xFFFF
+MAV_SYS_STATUS_SENSOR_PROXIMITY: Final[int] = 0x4000000
 GPS_FIX_TYPE_NO_GPS: Final[int] = 0
 GPS_FIX_TYPE_NO_FIX: Final[int] = 1
 GPS_FIX_TYPE_2D: Final[int] = 2
@@ -145,6 +158,7 @@ class _MessageDef:
     payload_len: int
     crc_extra: int
     bytes_fields: tuple[tuple[str, int], ...] = ()
+    array_fields: tuple[tuple[str, int], ...] = ()
 
 
 # Wire order is the MAVLink over-the-air order (fields sorted by size, then
@@ -308,6 +322,28 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         53,
         143,
     ),
+    MSG_DISTANCE_SENSOR: _MessageDef(
+        MSG_DISTANCE_SENSOR,
+        "DISTANCE_SENSOR",
+        "<IHHHBBBBff4fB",
+        (
+            "time_boot_ms",
+            "min_distance",
+            "max_distance",
+            "current_distance",
+            "type",
+            "id",
+            "orientation",
+            "covariance",
+            "horizontal_fov",
+            "vertical_fov",
+            "quaternion",
+            "signal_quality",
+        ),
+        39,
+        85,
+        array_fields=(("quaternion", 4),),
+    ),
     MSG_ALTITUDE: _MessageDef(
         MSG_ALTITUDE,
         "ALTITUDE",
@@ -338,6 +374,27 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         9,
         189,
     ),
+    MSG_HOME_POSITION: _MessageDef(
+        MSG_HOME_POSITION,
+        "HOME_POSITION",
+        "<iiifff4ffffQ",
+        (
+            "latitude",
+            "longitude",
+            "altitude",
+            "x",
+            "y",
+            "z",
+            "q",
+            "approach_x",
+            "approach_y",
+            "approach_z",
+            "time_usec",
+        ),
+        60,
+        104,
+        array_fields=(("q", 4),),
+    ),
     MSG_EXTENDED_SYS_STATE: _MessageDef(
         MSG_EXTENDED_SYS_STATE,
         "EXTENDED_SYS_STATE",
@@ -363,6 +420,25 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         42,
         71,
         bytes_fields=(("secret_key", SIGNATURE_SECRET_KEY_LEN),),
+    ),
+    MSG_OBSTACLE_DISTANCE: _MessageDef(
+        MSG_OBSTACLE_DISTANCE,
+        "OBSTACLE_DISTANCE",
+        "<Q72HHHBBffB",
+        (
+            "time_usec",
+            "distances",
+            "min_distance",
+            "max_distance",
+            "sensor_type",
+            "increment",
+            "increment_f",
+            "angle_offset",
+            "frame",
+        ),
+        167,
+        23,
+        array_fields=(("distances", OBSTACLE_DISTANCE_BINS),),
     ),
 }
 
@@ -636,7 +712,8 @@ class MavlinkSigning:
 
 
 def _coerce_fields(
-    definition: _MessageDef, fields: Sequence[float | bytes] | Mapping[str, float | bytes]
+    definition: _MessageDef,
+    fields: Sequence[float | bytes | Sequence[float]] | Mapping[str, float | bytes | Sequence[float]],
 ) -> list[float | bytes]:
     if isinstance(fields, Mapping):
         missing = [name for name in definition.field_names if name not in fields]
@@ -645,7 +722,9 @@ def _coerce_fields(
             raise MavlinkError(f"{definition.name}: missing fields {missing}")
         if extra:
             raise MavlinkError(f"{definition.name}: unknown fields {extra}")
-        values: list[float | bytes] = [fields[name] for name in definition.field_names]
+        values: list[float | bytes | Sequence[float]] = [
+            fields[name] for name in definition.field_names
+        ]
     else:
         values = list(fields)
         if len(values) != len(definition.field_names):
@@ -653,9 +732,11 @@ def _coerce_fields(
                 f"{definition.name}: expected {len(definition.field_names)} fields, got {len(values)}"
             )
     bytes_limits = dict(definition.bytes_fields)
+    array_lengths = dict(definition.array_fields)
     out: list[float | bytes] = []
     for name, value in zip(definition.field_names, values):
         max_bytes = bytes_limits.get(name)
+        arr_len = array_lengths.get(name)
         if max_bytes is not None:
             if not isinstance(value, (bytes, bytearray)):
                 raise MavlinkError(f"{definition.name}.{name} must be bytes")
@@ -665,6 +746,21 @@ def _coerce_fields(
                     f"{definition.name}.{name} length {len(raw)} exceeds {max_bytes}"
                 )
             out.append(raw)
+        elif arr_len is not None:
+            if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+                raise MavlinkError(
+                    f"{definition.name}.{name} must be a sequence of {arr_len} numbers"
+                )
+            if len(value) != arr_len:
+                raise MavlinkError(
+                    f"{definition.name}.{name} expected {arr_len} elements, got {len(value)}"
+                )
+            for idx, elem in enumerate(value):
+                if isinstance(elem, bool) or not isinstance(elem, (int, float)):
+                    raise MavlinkError(f"{definition.name}.{name}[{idx}] must be a number")
+                if not math.isfinite(elem):
+                    raise MavlinkError(f"{definition.name}.{name}[{idx}] must be finite")
+                out.append(elem)
         else:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise MavlinkError(f"{definition.name}.{name} must be a number")
@@ -676,7 +772,7 @@ def _coerce_fields(
 
 def encode_message(
     msgid: int,
-    fields: Sequence[float | bytes] | Mapping[str, float | bytes],
+    fields: Sequence[float | bytes | Sequence[float]] | Mapping[str, float | bytes | Sequence[float]],
     *,
     seq: int,
     sysid: int = 1,
@@ -720,12 +816,31 @@ class MavlinkFrame:
     compid: int
     msgid: int
     payload: bytes
-    fields: Mapping[str, float | bytes]
+    fields: Mapping[str, float | bytes | tuple[float, ...]]
     incompat_flags: int
     compat_flags: int
     signed: bool = False
     signature_link_id: int | None = None
     signature_timestamp: int | None = None
+
+
+@dataclass(frozen=True)
+class AttitudeState:
+    """Read-only ATTITUDE snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    roll_deg: float
+    pitch_deg: float
+    yaw_deg: float
+    rollspeed_rps: float
+    pitchspeed_rps: float
+    yawspeed_rps: float
+    updated_s: float
+
+    @property
+    def max_tilt_deg(self) -> float:
+        """Maximum absolute roll or pitch tilt angle in degrees."""
+        return max(abs(self.roll_deg), abs(self.pitch_deg))
 
 
 @dataclass(frozen=True)
@@ -796,6 +911,79 @@ class SysStatus:
         if self.voltage_battery_mv == SYS_STATUS_VOLTAGE_INVALID_MV:
             return None
         return self.voltage_battery_mv / 1000.0
+
+    def sensor_healthy(self, sensor_bit: int) -> bool:
+        """True when `sensor_bit` is present, enabled, and healthy in SYS_STATUS bitmaps."""
+        _check_int(sensor_bit, "sensor_bit", 1, 0xFFFFFFFF)
+        return bool(
+            (self.onboard_control_sensors_present & sensor_bit)
+            and (self.onboard_control_sensors_enabled & sensor_bit)
+            and (self.onboard_control_sensors_health & sensor_bit)
+        )
+
+
+@dataclass(frozen=True)
+class DistanceSensor:
+    """Read-only DISTANCE_SENSOR snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    min_distance_cm: int
+    max_distance_cm: int
+    current_distance_cm: int
+    sensor_type: int
+    sensor_id: int
+    orientation: int
+    covariance: int
+    signal_quality: int
+    updated_s: float
+
+    @property
+    def min_distance_m(self) -> float:
+        return self.min_distance_cm / 100.0
+
+    @property
+    def max_distance_m(self) -> float:
+        return self.max_distance_cm / 100.0
+
+    @property
+    def in_range(self) -> bool:
+        """True when current_distance_cm is valid (not 0xFFFF) and within min..max bounds."""
+        return (
+            self.current_distance_cm != UINT16_UNKNOWN
+            and self.max_distance_cm > 0
+            and self.min_distance_cm <= self.current_distance_cm <= self.max_distance_cm
+        )
+
+    @property
+    def current_distance_m(self) -> float | None:
+        """Distance in meters when in_range, else None (fail-closed)."""
+        if not self.in_range:
+            return None
+        return self.current_distance_cm / 100.0
+
+
+@dataclass(frozen=True)
+class HomePosition:
+    """Read-only HOME_POSITION snapshot decoded from accepted autopilot frames.
+
+    Per MAVLink common `HOME_POSITION` (and ArduPilot `GCS_MAVLINK::send_home_position`),
+    unused orientation quaternions `q` and unavailable local NED coordinates `x/y/z`
+    arrive as IEEE-754 `NaN` on the wire; those map to `None` here while infinities
+    are rejected fail-closed.
+    """
+
+    lat_deg: float
+    lon_deg: float
+    alt_m: float
+    x_m: float | None
+    y_m: float | None
+    z_m: float | None
+    q: tuple[float, float, float, float] | None
+    approach_x_m: float | None
+    approach_y_m: float | None
+    approach_z_m: float | None
+    time_usec: int
+    updated_s: float
 
 
 @dataclass(frozen=True)
@@ -982,6 +1170,20 @@ def decode_frame(
         raise FrameError(f"bad checksum 0x{received_crc:04X}, computed 0x{computed_crc:04X}")
     payload = data[HEADER_LEN:crc_offset].ljust(definition.payload_len, b"\x00")
     unpacked = struct.unpack(definition.struct_format, payload)
+    if definition.array_fields:
+        array_lengths = dict(definition.array_fields)
+        fields_dict: dict[str, float | bytes | tuple[float, ...]] = {}
+        pos = 0
+        for name in definition.field_names:
+            arr_len = array_lengths.get(name)
+            if arr_len is not None:
+                fields_dict[name] = tuple(unpacked[pos : pos + arr_len])
+                pos += arr_len
+            else:
+                fields_dict[name] = unpacked[pos]
+                pos += 1
+    else:
+        fields_dict = dict(zip(definition.field_names, unpacked))
     if signing is not None and sig_info is not None and commit_signature:
         signing.commit_frame(sig_info[0], sysid, compid, sig_info[1])
     return MavlinkFrame(
@@ -990,7 +1192,7 @@ def decode_frame(
         compid=compid,
         msgid=msgid,
         payload=payload,
-        fields=dict(zip(definition.field_names, unpacked)),
+        fields=fields_dict,
         incompat_flags=incompat_flags,
         compat_flags=compat_flags,
         signed=is_signed,
@@ -1658,14 +1860,18 @@ class MavlinkAdapter:
     datagrams from a spoofed source, and `link_state` (`no_peer`, `peer_seen`,
     `closed`). `kill_reason()` separates `rc`, `rc_invalid` and `stale`.
     `attitude_fresh()` tracks true nose yaw from `ATTITUDE`, and read-only
-    `autopilot_state()`/`autopilot_state_fresh()`, `last_command_ack()`,
-    `fence_status()`/`fence_status_fresh()`, `sys_status()`/`sys_status_fresh()`,
-    `gps_raw()`/`gps_raw_fresh()`, `global_position()`/`global_position_fresh()`,
-    `drone_pose()`, `extended_sys_state()`/`extended_sys_state_fresh()`,
-    and `last_status_text()`/`status_texts()` expose autopilot telemetry without
-    changing kill semantics. Opt-in `request_return_to_launch()`, `request_land()`,
-    `request_mode()`, and `request_message_interval()` send `COMMAND_LONG` frames,
-    and opt-in `setup_signing()` provisions and activates MAVLink 2 SHA-256-48 signing.
+    `attitude()`/`attitude_state_fresh()`, `autopilot_state()`/`autopilot_state_fresh()`,
+    `last_command_ack()`, `fence_status()`/`fence_status_fresh()`,
+    `sys_status()`/`sys_status_fresh()`, `gps_raw()`/`gps_raw_fresh()`,
+    `global_position()`/`global_position_fresh()`, `drone_pose()`,
+    `extended_sys_state()`/`extended_sys_state_fresh()`,
+    `distance_sensor()`/`distance_sensor_fresh()`/`downward_range_m()`/`forward_obstacle_m()`,
+    `home_position()`/`home_position_fresh()`, and `last_status_text()`/`status_texts()`
+    expose autopilot telemetry without changing kill semantics. Opt-in
+    `request_return_to_launch()`, `request_land()`, `request_mode()`,
+    `request_message_interval()`, and `request_message()` send `COMMAND_LONG` frames,
+    opt-in `send_obstacle_distance()` transmits `OBSTACLE_DISTANCE` frames, and opt-in
+    `setup_signing()` provisions and activates MAVLink 2 SHA-256-48 signing.
     """
 
     def __init__(
@@ -1732,6 +1938,7 @@ class MavlinkAdapter:
         self._last_altitude_s: float | None = None
         self._last_attitude_s: float | None = None
         self._attitude_yaw_deg: float | None = None
+        self._attitude: AttitudeState | None = None
         self._autopilot_state: AutopilotState | None = None
         self._last_command_ack: CommandAck | None = None
         self._command_acks: dict[int, CommandAck] = {}
@@ -1740,6 +1947,8 @@ class MavlinkAdapter:
         self._gps_raw: GpsRaw | None = None
         self._global_position: GlobalPosition | None = None
         self._extended_sys_state: ExtendedSysState | None = None
+        self._distance_sensors: dict[int, DistanceSensor] = {}
+        self._home_position: HomePosition | None = None
         self._last_status_text: StatusText | None = None
         self._status_texts: deque[StatusText] = deque(maxlen=64)
         self._manual_kill = False
@@ -2001,6 +2210,25 @@ class MavlinkAdapter:
             )
             self._attitude_yaw_deg = yaw_deg
             self._last_attitude_s = now
+            roll = frame.fields["roll"]
+            pitch = frame.fields["pitch"]
+            rollspeed = frame.fields["rollspeed"]
+            pitchspeed = frame.fields["pitchspeed"]
+            yawspeed = frame.fields["yawspeed"]
+            if all(
+                isinstance(v, (int, float)) and math.isfinite(v)
+                for v in (roll, pitch, rollspeed, pitchspeed, yawspeed)
+            ):
+                self._attitude = AttitudeState(
+                    time_boot_ms=int(frame.fields["time_boot_ms"]),
+                    roll_deg=math.degrees(float(roll)),
+                    pitch_deg=math.degrees(float(pitch)),
+                    yaw_deg=yaw_deg,
+                    rollspeed_rps=float(rollspeed),
+                    pitchspeed_rps=float(pitchspeed),
+                    yawspeed_rps=float(yawspeed),
+                    updated_s=now,
+                )
         elif frame.msgid == MSG_LOCAL_POSITION_NED:
             x = frame.fields["x"]
             y = frame.fields["y"]
@@ -2165,6 +2393,66 @@ class MavlinkAdapter:
                 landed_state=int(frame.fields["landed_state"]),
                 updated_s=now,
             )
+        elif frame.msgid == MSG_DISTANCE_SENSOR:
+            if not self._is_autopilot_source(frame):
+                return
+            orientation = int(frame.fields["orientation"])
+            self._distance_sensors[orientation] = DistanceSensor(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                min_distance_cm=int(frame.fields["min_distance"]),
+                max_distance_cm=int(frame.fields["max_distance"]),
+                current_distance_cm=int(frame.fields["current_distance"]),
+                sensor_type=int(frame.fields["type"]),
+                sensor_id=int(frame.fields["id"]),
+                orientation=orientation,
+                covariance=int(frame.fields["covariance"]),
+                signal_quality=int(frame.fields["signal_quality"]),
+                updated_s=now,
+            )
+        elif frame.msgid == MSG_HOME_POSITION:
+            if not self._is_autopilot_source(frame):
+                return
+            lat_deg = int(frame.fields["latitude"]) / 1e7
+            lon_deg = int(frame.fields["longitude"]) / 1e7
+            if not (-90.0 <= lat_deg <= 90.0 and -180.0 <= lon_deg <= 180.0):
+                return
+            q_raw = frame.fields["q"]
+            if not isinstance(q_raw, tuple) or len(q_raw) != 4:
+                return
+            scalars_raw = (
+                frame.fields["x"],
+                frame.fields["y"],
+                frame.fields["z"],
+                frame.fields["approach_x"],
+                frame.fields["approach_y"],
+                frame.fields["approach_z"],
+            )
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (*scalars_raw, *q_raw)):
+                return
+            if any(math.isinf(v) for v in (*scalars_raw, *q_raw)):
+                return
+            x_m, y_m, z_m, approach_x, approach_y, approach_z = (
+                None if math.isnan(v) else float(v) for v in scalars_raw
+            )
+            q_val = (
+                None
+                if any(math.isnan(v) for v in q_raw)
+                else (float(q_raw[0]), float(q_raw[1]), float(q_raw[2]), float(q_raw[3]))
+            )
+            self._home_position = HomePosition(
+                lat_deg=lat_deg,
+                lon_deg=lon_deg,
+                alt_m=int(frame.fields["altitude"]) / 1000.0,
+                x_m=x_m,
+                y_m=y_m,
+                z_m=z_m,
+                q=q_val,
+                approach_x_m=approach_x,
+                approach_y_m=approach_y,
+                approach_z_m=approach_z,
+                time_usec=int(frame.fields["time_usec"]),
+                updated_s=now,
+            )
 
     def fresh(self, now: float | None = None) -> bool:
         """True only when heartbeat, position and altitude are all recent enough."""
@@ -2188,6 +2476,18 @@ class MavlinkAdapter:
         return (
             self._last_attitude_s is not None
             and current - self._last_attitude_s <= self.stale_after_s
+        )
+
+    def attitude(self) -> AttitudeState | None:
+        """Read-only full ATTITUDE snapshot (roll/pitch/yaw/rates) from accepted autopilot, or None."""
+        return self._attitude
+
+    def attitude_state_fresh(self, now: float | None = None) -> bool:
+        """True when a complete finite ATTITUDE snapshot arrived within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._attitude is not None
+            and current - self._attitude.updated_s <= self.stale_after_s
         )
 
     def autopilot_state(self) -> AutopilotState | None:
@@ -2308,6 +2608,54 @@ class MavlinkAdapter:
         return (
             self._extended_sys_state is not None
             and current - self._extended_sys_state.updated_s <= self.stale_after_s
+        )
+
+    def distance_sensor(
+        self, orientation: int = MAV_SENSOR_ROTATION_PITCH_270
+    ) -> DistanceSensor | None:
+        """Read-only DISTANCE_SENSOR snapshot for `orientation`, or None."""
+        _check_int(orientation, "orientation", 0, 255)
+        return self._distance_sensors.get(orientation)
+
+    def distance_sensor_fresh(
+        self, orientation: int = MAV_SENSOR_ROTATION_PITCH_270, now: float | None = None
+    ) -> bool:
+        """True when a DISTANCE_SENSOR snapshot for `orientation` arrived within `stale_after_s`."""
+        _check_int(orientation, "orientation", 0, 255)
+        current = self._now(now)
+        ds = self._distance_sensors.get(orientation)
+        return ds is not None and current - ds.updated_s <= self.stale_after_s
+
+    def distance_sensors(self) -> dict[int, DistanceSensor]:
+        """Read-only shallow copy of latest accepted DISTANCE_SENSOR snapshots keyed by orientation."""
+        return dict(self._distance_sensors)
+
+    def downward_range_m(self, now: float | None = None) -> float | None:
+        """Fresh in-range downward (PITCH_270) DISTANCE_SENSOR reading in meters, or None."""
+        current = self._now(now)
+        if not self.distance_sensor_fresh(MAV_SENSOR_ROTATION_PITCH_270, current):
+            return None
+        ds = self._distance_sensors.get(MAV_SENSOR_ROTATION_PITCH_270)
+        return None if ds is None else ds.current_distance_m
+
+    def forward_obstacle_m(self, now: float | None = None) -> float | None:
+        """Fresh in-range forward (ROTATION_NONE) DISTANCE_SENSOR reading in meters, or None."""
+        current = self._now(now)
+        if not self.distance_sensor_fresh(MAV_SENSOR_ROTATION_NONE, current):
+            return None
+        ds = self._distance_sensors.get(MAV_SENSOR_ROTATION_NONE)
+        return None if ds is None else ds.current_distance_m
+
+    def home_position(self) -> HomePosition | None:
+        """Read-only HOME_POSITION snapshot from the accepted autopilot, or None."""
+        return self._home_position
+
+    def home_position_fresh(self, now: float | None = None) -> bool:
+        """True when the read-only HOME_POSITION snapshot is within `stale_after_s`."""
+        current = self._now(now)
+        return (
+            self._home_position is not None
+            and current - self._home_position.updated_s <= self.stale_after_s
         )
 
     def manual_kill_latched(self) -> bool:
@@ -2480,6 +2828,68 @@ class MavlinkAdapter:
             param1=float(msgid),
             param2=float(interval_us),
         )
+
+    def request_message(
+        self,
+        msgid: int,
+        *,
+        param2: float = 0.0,
+        confirmation: int = 0,
+    ) -> None:
+        """Opt-in: send COMMAND_LONG MAV_CMD_REQUEST_MESSAGE (512) to the target autopilot."""
+        _check_int(msgid, "msgid", 0, 0xFFFFFF)
+        if isinstance(param2, bool) or not isinstance(param2, (int, float)) or not math.isfinite(param2):
+            raise FrameError("param2 must be finite")
+        self._send_command_long(
+            MAV_CMD_REQUEST_MESSAGE,
+            confirmation=confirmation,
+            param1=float(msgid),
+            param2=float(param2),
+        )
+
+    def send_obstacle_distance(
+        self,
+        distances_cm: Sequence[int],
+        *,
+        min_distance_cm: int = 20,
+        max_distance_cm: int = 2500,
+        increment_deg: int = 5,
+        increment_f: float = 5.0,
+        angle_offset_deg: float = 0.0,
+        sensor_type: int = MAV_DISTANCE_SENSOR_LASER,
+        frame: int = MAV_FRAME_BODY_FRD,
+        time_usec: int | None = None,
+    ) -> None:
+        """Opt-in: send one OBSTACLE_DISTANCE (ID 330) proximity scan frame to the autopilot."""
+        if self._closed:
+            raise MavlinkError("adapter is closed")
+        if time_usec is None:
+            elapsed = self._clock() - self._boot_s
+            if not math.isfinite(elapsed):
+                raise MavlinkError("clock elapsed time must be finite")
+            stamp_us = int(max(0.0, elapsed) * 1_000_000.0) & 0xFFFFFFFFFFFFFFFF
+        else:
+            stamp_us = time_usec
+        signing = self._signing
+        datagram = encode_obstacle_distance(
+            seq=self._seq,
+            time_usec=stamp_us,
+            distances=distances_cm,
+            min_distance=min_distance_cm,
+            max_distance=max_distance_cm,
+            sensor_type=sensor_type,
+            increment=increment_deg,
+            increment_f=increment_f,
+            angle_offset=angle_offset_deg,
+            frame=frame,
+            sysid=self._system_id,
+            compid=self._component_id,
+            signing=signing,
+        )
+        sent = self._transmit(datagram)
+        self._seq = (self._seq + 1) % 256
+        if sent and signing is not None and signing.sign_outgoing:
+            self.frames_signed_sent += 1
 
     def send(self, cmd: Command) -> None:
         """Encode a normalized command as a body-frame velocity + yaw-rate setpoint."""
@@ -3037,6 +3447,176 @@ def encode_extended_sys_state(
     return encode_message(
         MSG_EXTENDED_SYS_STATE,
         (vtol_state, landed_state),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_distance_sensor(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    min_distance: int = 20,
+    max_distance: int = 5000,
+    current_distance: int = 0,
+    type: int = MAV_DISTANCE_SENSOR_LASER,
+    id: int = 0,
+    orientation: int = MAV_SENSOR_ROTATION_PITCH_270,
+    covariance: int = 255,
+    horizontal_fov: float = 0.0,
+    vertical_fov: float = 0.0,
+    quaternion: Sequence[float] = (0.0, 0.0, 0.0, 0.0),
+    signal_quality: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode DISTANCE_SENSOR (ID 132, 39-byte full MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    _check_int(min_distance, "min_distance", 0, 0xFFFF)
+    _check_int(max_distance, "max_distance", 0, 0xFFFF)
+    if min_distance > max_distance:
+        raise FrameError("min_distance must be <= max_distance")
+    _check_int(current_distance, "current_distance", 0, 0xFFFF)
+    _check_int(type, "type", 0, 255)
+    _check_int(id, "id", 0, 255)
+    _check_int(orientation, "orientation", 0, 255)
+    _check_int(covariance, "covariance", 0, 255)
+    _check_int(signal_quality, "signal_quality", 0, 255)
+    if not isinstance(quaternion, Sequence) or isinstance(quaternion, (str, bytes, bytearray)):
+        raise FrameError("quaternion must be a sequence of 4 finite numbers")
+    return encode_message(
+        MSG_DISTANCE_SENSOR,
+        (
+            time_boot_ms,
+            min_distance,
+            max_distance,
+            current_distance,
+            type,
+            id,
+            orientation,
+            covariance,
+            horizontal_fov,
+            vertical_fov,
+            quaternion,
+            signal_quality,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_home_position(
+    *,
+    seq: int,
+    latitude: int = 0,
+    longitude: int = 0,
+    altitude: int = 0,
+    x: float = 0.0,
+    y: float = 0.0,
+    z: float = 0.0,
+    q: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
+    approach_x: float = 0.0,
+    approach_y: float = 0.0,
+    approach_z: float = 0.0,
+    time_usec: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode HOME_POSITION (ID 242, 60-byte full MAVLink 2 common dialect layout)."""
+    _check_int(latitude, "latitude", -0x80000000, 0x7FFFFFFF)
+    _check_int(longitude, "longitude", -0x80000000, 0x7FFFFFFF)
+    _check_int(altitude, "altitude", -0x80000000, 0x7FFFFFFF)
+    _check_int(time_usec, "time_usec", 0, 0xFFFFFFFFFFFFFFFF)
+    if not isinstance(q, Sequence) or isinstance(q, (str, bytes, bytearray)):
+        raise FrameError("q must be a sequence of 4 finite numbers")
+    return encode_message(
+        MSG_HOME_POSITION,
+        (
+            latitude,
+            longitude,
+            altitude,
+            x,
+            y,
+            z,
+            q,
+            approach_x,
+            approach_y,
+            approach_z,
+            time_usec,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_obstacle_distance(
+    *,
+    seq: int,
+    time_usec: int = 0,
+    distances: Sequence[int],
+    min_distance: int = 20,
+    max_distance: int = 2500,
+    sensor_type: int = MAV_DISTANCE_SENSOR_LASER,
+    increment: int = 5,
+    increment_f: float = 5.0,
+    angle_offset: float = 0.0,
+    frame: int = MAV_FRAME_BODY_FRD,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode OBSTACLE_DISTANCE (ID 330, 167-byte full MAVLink 2 common dialect layout)."""
+    _check_int(time_usec, "time_usec", 0, 0xFFFFFFFFFFFFFFFF)
+    if not isinstance(distances, Sequence) or isinstance(distances, (str, bytes, bytearray)):
+        raise FrameError(f"distances must be a sequence of {OBSTACLE_DISTANCE_BINS} integers")
+    if len(distances) != OBSTACLE_DISTANCE_BINS:
+        raise FrameError(
+            f"distances must contain exactly {OBSTACLE_DISTANCE_BINS} bins, got {len(distances)}"
+        )
+    checked_distances = tuple(
+        _check_int(val, f"distances[{idx}]", 0, 0xFFFF) for idx, val in enumerate(distances)
+    )
+    _check_int(min_distance, "min_distance", 0, 0xFFFF)
+    _check_int(max_distance, "max_distance", 0, 0xFFFF)
+    if min_distance > max_distance:
+        raise FrameError("min_distance must be <= max_distance")
+    _check_int(sensor_type, "sensor_type", 0, 255)
+    _check_int(increment, "increment", 0, 255)
+    if (
+        isinstance(increment_f, bool)
+        or not isinstance(increment_f, (int, float))
+        or not math.isfinite(increment_f)
+        or increment_f < 0.0
+    ):
+        raise FrameError("increment_f must be finite and >= 0")
+    if (
+        isinstance(angle_offset, bool)
+        or not isinstance(angle_offset, (int, float))
+        or not math.isfinite(angle_offset)
+    ):
+        raise FrameError("angle_offset must be finite")
+    _check_int(frame, "frame", 0, 255)
+    return encode_message(
+        MSG_OBSTACLE_DISTANCE,
+        (
+            time_usec,
+            checked_distances,
+            min_distance,
+            max_distance,
+            sensor_type,
+            increment,
+            float(increment_f),
+            float(angle_offset),
+            frame,
+        ),
         seq=seq,
         sysid=sysid,
         compid=compid,

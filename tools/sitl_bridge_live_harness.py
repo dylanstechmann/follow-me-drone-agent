@@ -105,6 +105,31 @@ EKF-LAND failsafe and RF link-degradation resilience with BRAKE fence recovery:
   transport-layer 2.6 s RF blackout proving fail-closed `telemetry_stale` kill
   and recovery without `SIGSTOP`.
 
+Two further additive scenarios cover autopilot proximity avoidance, downward
+rangefinder AGL clearance, report-only fence suppression, disarmed signing key
+rotation, camera-in-the-loop outlier rejection, and active GPS-loss LAND escalation:
+- `avoidance`: enables `ARMING_CHECK 1`, `PRX1_TYPE 2` (MAVLink proximity),
+  `AVOID_ENABLE 2` (`AVOID_MARGIN 4.0`, `AVOID_BEHAVE 1`), `RNGFND1_TYPE 100`
+  (downward SITL lidar), and `FENCE_ACTION 0` (Report Only, 15 m circle). Proves
+  `request_message(HOME_POSITION)` on serial1, negative checked-arm rejection
+  before `OBSTACLE_DISTANCE` (ID 330) streams and positive checked-arm acceptance
+  once proximity turns healthy in `SYS_STATUS`, live 3D climb/descent tracked by
+  real downward `DISTANCE_SENSOR` (ID 132) + `min_ground_clearance_m` floor clamp,
+  autopilot-enforced braking short of a virtual 10 m wall streamed via
+  `send_obstacle_distance()` + software `min_obstacle_distance_m` clamp probe,
+  wall-clear resumption through the Report-Only circle fence with live
+  `SafetySupervisor(suppress_on_fence_breach=True)` fail-closed clamping while
+  staying in `GUIDED`, and RTL breach-clear, touchdown, and persistent auto-disarm.
+- `gps_land_escalation`: provisions MAVLink 2 signing with `key_a`, performs
+  disarmed cryptographic key rotation (`key_a -> key_b` via signed `SETUP_SIGNING`)
+  revoking `key_a` on both adapter and autopilot while proving signed
+  `request_message(HOME_POSITION)` under `key_b`, drives live camera-in-the-loop
+  (`camera_estimate`) + `WeatherReport` attention + bystander outlier rejection
+  follow, injects `SIM_GPS_DISABLE 1` so live `SafetySupervisor(require_gps_3d_fix=True,
+  escalate_on_gps_loss=True)` sends single-shot signed `request_land()` ahead of
+  EKF failsafe through `EXTENDED_SYS_STATE` touchdown/auto-disarm, and proves live
+  manual RC-kill priority overriding active LAND escalation.
+
 Nothing here is flight evidence. The run is synthetic SITL only.
 """
 
@@ -163,8 +188,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from follow_me.companion import CompanionFix, companion_estimate, offset_estimate  # noqa: E402
-from follow_me.context import Conditions  # noqa: E402
-from follow_me.controller import Command  # noqa: E402
+from follow_me.context import Conditions, WeatherReport  # noqa: E402
+from follow_me.controller import Command, Detection  # noqa: E402
 from follow_me.council import Council  # noqa: E402
 from follow_me.fusion import Reading  # noqa: E402
 from follow_me.geo import haversine_m  # noqa: E402
@@ -173,6 +198,7 @@ from follow_me.motion import Pose  # noqa: E402
 from follow_me.places import Place, active_places, combined_attention  # noqa: E402
 from follow_me.range_only import rssi_to_range, tof_range  # noqa: E402
 from follow_me.safety_supervisor import SafetyEnvelope, SafetySupervisor, point_in_polygon  # noqa: E402
+from follow_me.sources import camera_estimate, estimate_to_detection  # noqa: E402
 from follow_me.sitl_bridge import (  # noqa: E402
     AltitudeRefreshTransport,
     LinkImpairmentTransport,
@@ -180,24 +206,30 @@ from follow_me.sitl_bridge import (  # noqa: E402
     MAV_CMD_DO_SET_MODE,
     MAV_CMD_NAV_LAND,
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
+    MAV_CMD_REQUEST_MESSAGE,
     MAV_CMD_SET_MESSAGE_INTERVAL,
-    MAV_LANDED_STATE_IN_AIR,
-    MAV_LANDED_STATE_LANDING,
-    MAV_LANDED_STATE_ON_GROUND,
+    MAV_FRAME_BODY_FRD,
+    MAV_SENSOR_ROTATION_PITCH_270,
+    MAV_SYS_STATUS_SENSOR_PROXIMITY,
     MavlinkAdapter,
     MavlinkError,
     MavlinkSigning,
     MSG_ATTITUDE,
     MSG_COMMAND_ACK,
     MSG_COMMAND_LONG,
+    MSG_DISTANCE_SENSOR,
     MSG_EXTENDED_SYS_STATE,
     MSG_FENCE_STATUS,
     MSG_GLOBAL_POSITION_INT,
     MSG_GPS_RAW_INT,
+    MSG_HOME_POSITION,
+    MSG_OBSTACLE_DISTANCE,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
     MSG_SETUP_SIGNING,
     MSG_STATUSTEXT,
     MSG_SYS_STATUS,
+    OBSTACLE_DISTANCE_BINS,
+    OBSTACLE_DISTANCE_UNKNOWN_CM,
     SYNTHETIC_ALTITUDE_COMPID,
     TYPE_MASK_VELOCITY_YAW_RATE,
     UdpTransport,
@@ -235,6 +267,8 @@ SCENARIOS = (
     "signed_rtl",
     "gnss_land",
     "link_recovery",
+    "avoidance",
+    "gps_land_escalation",
 )
 
 FENCE_RADIUS_M = 30.0
@@ -380,6 +414,36 @@ LINK_RECOVERY_MIN_MOTION_M = 2.0
 LINK_RECOVERY_ACK_LIMIT_S = 4.0
 LINK_RECOVERY_BATT_RESPONSE_LIMIT_S = 6.0
 LINK_RECOVERY_DISARM_LIMIT_S = 45.0
+
+FENCE_ACTION_REPORT_ONLY = 0
+AVOID_ENABLE_PROXIMITY = 2
+AVOID_MARGIN_M = 4.0
+AVOID_BEHAVE_STOP = 1
+PRX1_TYPE_MAVLINK = 2
+RNGFND1_TYPE_SITL = 100
+RNGFND1_MIN_CM = 20
+RNGFND1_MAX_CM = 5000
+DISTANCE_SENSOR_INTERVAL_US = 200_000
+AVOIDANCE_FENCE_RADIUS_M = 15.0
+AVOIDANCE_WALL_ALONG_M = 10.0
+AVOIDANCE_WALL_MIN_ADVANCE_M = 2.0
+AVOIDANCE_WALL_MAX_ALONG_M = 8.5
+AVOIDANCE_WALL_SETTLE_MAX_ALONG_M = 7.5
+AVOIDANCE_CLIMB_TARGET_AGL_M = 7.0
+AVOIDANCE_DESCENT_TARGET_AGL_M = 5.2
+AVOIDANCE_MIN_CLIMB_DELTA_M = 1.5
+AVOIDANCE_ACK_LIMIT_S = 4.0
+AVOIDANCE_DISARM_LIMIT_S = 45.0
+AVOIDANCE_MAX_TILT_DEG = 45.0
+
+GPS_LAND_ESC_KEY_A = hashlib.sha256(b"follow-me-sitl-wave5-key-a-synthetic").digest()
+GPS_LAND_ESC_KEY_B = hashlib.sha256(b"follow-me-sitl-wave5-key-b-synthetic").digest()
+GPS_LAND_ESC_MIN_MOTION_M = 2.0
+GPS_LAND_ESC_GPS_LOSS_LIMIT_S = 3.0
+GPS_LAND_ESC_ACK_LIMIT_S = 3.0
+GPS_LAND_ESC_LAND_MODE_LIMIT_S = 4.0
+GPS_LAND_ESC_DISARM_LIMIT_S = 35.0
+GPS_LAND_ESC_MAX_TILT_DEG = 45.0
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -660,6 +724,46 @@ LINK_RECOVERY_PARAM_LINES = (
     )
 )
 
+# Proximity obstacle avoidance + downward rangefinder AGL + Report-Only fence scenario.
+AVOIDANCE_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line not in ("ARMING_CHECK 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0", "FENCE_ENABLE 0")
+    )
+    + (
+        f"ARMING_CHECK {ARMING_CHECK_ALL}",
+        "FENCE_ENABLE 1",
+        f"FENCE_TYPE {FENCE_TYPE_CIRCLE}",
+        f"FENCE_ACTION {FENCE_ACTION_REPORT_ONLY}",
+        f"FENCE_RADIUS {AVOIDANCE_FENCE_RADIUS_M:.0f}",
+        f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+        "FENCE_AUTOENABLE 0",
+        f"AVOID_ENABLE {AVOID_ENABLE_PROXIMITY}",
+        f"AVOID_MARGIN {AVOID_MARGIN_M:g}",
+        f"AVOID_BEHAVE {AVOID_BEHAVE_STOP}",
+        f"PRX1_TYPE {PRX1_TYPE_MAVLINK}",
+        f"RNGFND1_TYPE {RNGFND1_TYPE_SITL}",
+        f"RNGFND1_MIN_CM {RNGFND1_MIN_CM}",
+        f"RNGFND1_MAX_CM {RNGFND1_MAX_CM}",
+        f"RNGFND1_ORIENT {MAV_SENSOR_ROTATION_PITCH_270}",
+        f"RTL_ALT {FENCE_RTL_ALT_CM}",
+        f"RTL_ALT_FINAL {COMBINED_RTL_ALT_FINAL_CM}",
+        f"RTL_LOIT_TIME {COMBINED_RTL_LOIT_TIME_MS}",
+        f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+        f"RTL_CONE_SLOPE {FENCE_RTL_CONE_SLOPE}",
+        f"FS_THR_ENABLE {FS_THR_ENABLE_RTL}",
+        f"FS_THR_VALUE {FS_THR_VALUE}",
+        f"RC_FS_TIMEOUT {RC_FS_TIMEOUT_S:g}",
+        f"FS_GCS_ENABLE {FS_GCS_ENABLE_RTL}",
+        f"FS_GCS_TIMEOUT {FS_GCS_TIMEOUT_S:g}",
+        f"SR1_EXT_STAT {SR1_EXT_STAT_HZ}",
+    )
+)
+
+# Signed key rotation + camera/weather/bystander follow + active GPS-loss LAND escalation scenario.
+GPS_LAND_ESCALATION_PARAM_LINES = GNSS_LAND_PARAM_LINES
+
 
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
@@ -877,6 +981,43 @@ def link_recovery_expected() -> dict[str, float]:
     }
 
 
+def avoidance_expected() -> dict[str, float]:
+    return {
+        "ARMING_CHECK": float(ARMING_CHECK_ALL),
+        "FENCE_ENABLE": 1.0,
+        "FENCE_TYPE": float(FENCE_TYPE_CIRCLE),
+        "FENCE_ACTION": float(FENCE_ACTION_REPORT_ONLY),
+        "FENCE_RADIUS": AVOIDANCE_FENCE_RADIUS_M,
+        "FENCE_MARGIN": FENCE_MARGIN_M,
+        "FENCE_AUTOENABLE": 0.0,
+        "AVOID_ENABLE": float(AVOID_ENABLE_PROXIMITY),
+        "AVOID_MARGIN": AVOID_MARGIN_M,
+        "AVOID_BEHAVE": float(AVOID_BEHAVE_STOP),
+        "PRX1_TYPE": float(PRX1_TYPE_MAVLINK),
+        "RNGFND1_TYPE": float(RNGFND1_TYPE_SITL),
+        "RNGFND1_MIN_CM": float(RNGFND1_MIN_CM),
+        "RNGFND1_MAX_CM": float(RNGFND1_MAX_CM),
+        "RNGFND1_ORIENT": float(MAV_SENSOR_ROTATION_PITCH_270),
+        "RTL_ALT": float(FENCE_RTL_ALT_CM),
+        "RTL_ALT_FINAL": float(COMBINED_RTL_ALT_FINAL_CM),
+        "RTL_LOIT_TIME": float(COMBINED_RTL_LOIT_TIME_MS),
+        "RTL_SPEED": float(FENCE_RTL_SPEED_CM_S),
+        "RTL_CONE_SLOPE": float(FENCE_RTL_CONE_SLOPE),
+        "FS_THR_ENABLE": float(FS_THR_ENABLE_RTL),
+        "FS_THR_VALUE": float(FS_THR_VALUE),
+        "RC_FS_TIMEOUT": RC_FS_TIMEOUT_S,
+        "FS_GCS_ENABLE": float(FS_GCS_ENABLE_RTL),
+        "FS_GCS_TIMEOUT": FS_GCS_TIMEOUT_S,
+        "SYSID_MYGCS": 255.0,
+        "FS_OPTIONS": 0.0,
+        "SR1_EXT_STAT": float(SR1_EXT_STAT_HZ),
+    }
+
+
+def gps_land_escalation_expected() -> dict[str, float]:
+    return gnss_land_expected()
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
@@ -894,6 +1035,10 @@ def param_lines(scenario: str) -> tuple[str, ...]:
         return GNSS_LAND_PARAM_LINES
     if scenario == "link_recovery":
         return LINK_RECOVERY_PARAM_LINES
+    if scenario == "avoidance":
+        return AVOIDANCE_PARAM_LINES
+    if scenario == "gps_land_escalation":
+        return GPS_LAND_ESCALATION_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -972,6 +1117,53 @@ def gnss_land_param_mismatches(values: dict[str, float | None]) -> list[str]:
 
 def link_recovery_param_mismatches(values: dict[str, float | None]) -> list[str]:
     return param_mismatches(values, link_recovery_expected())
+
+
+def avoidance_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, avoidance_expected())
+
+
+def gps_land_escalation_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, gps_land_escalation_expected())
+
+
+def is_proximity_prearm_text(text: str) -> bool:
+    lowered = text.lower()
+    return "prx1" in lowered or "proximity" in lowered
+
+
+def virtual_wall_obstacle_bins(
+    pose: Pose,
+    home_e: float,
+    home_n: float,
+    wall_heading_deg: float,
+    wall_along_m: float,
+    *,
+    min_distance_cm: int = 20,
+    max_distance_cm: int = 2500,
+) -> tuple[list[int], float]:
+    """Build 72-bin BODY_FRD OBSTACLE_DISTANCE distances (cm) for a vertical wall at `wall_along_m`.
+
+    Returns `(distances_cm, perpendicular_distance_m)`.
+    """
+    wh = math.radians(wall_heading_deg)
+    hx = math.sin(wh)
+    hy = math.cos(wh)
+    along = (pose.east - home_e) * hx + (pose.north - home_n) * hy
+    perp_dist = wall_along_m - along
+    bins = [OBSTACLE_DISTANCE_UNKNOWN_CM] * OBSTACLE_DISTANCE_BINS
+    for idx in range(OBSTACLE_DISTANCE_BINS):
+        ray_rad = math.radians(pose.heading_deg + idx * 5.0)
+        cos_rel = math.sin(ray_rad) * hx + math.cos(ray_rad) * hy
+        if cos_rel <= 0.15:
+            continue
+        if perp_dist <= 0.0:
+            bins[idx] = min_distance_cm
+            continue
+        d_cm = int(round((perp_dist / cos_rel) * 100.0))
+        if d_cm <= max_distance_cm:
+            bins[idx] = max(min_distance_cm, d_cm)
+    return bins, perp_dist
 
 
 def is_ekf_failsafe_text(text: str) -> bool:
@@ -2851,6 +3043,493 @@ def evaluate_link_recovery_observation(report: Report, obs: LinkRecoveryObservat
     return all(results)
 
 
+@dataclass
+class AvoidanceObservation:
+    """Recorded observations for the additive proximity avoidance, rangefinder AGL & report-only fence gate."""
+
+    home_ack_accepted: bool = False
+    home_position_aligned: bool = False
+    home_distance_m: float | None = None
+    distance_interval_ack_accepted: bool = False
+    ext_interval_ack_accepted: bool = False
+    ground_landed_state_ok: bool = False
+    initial_proximity_unhealthy: bool = False
+    negative_arm_result: int | None = None
+    negative_armed: bool = False
+    negative_arm_prearm_text: bool = False
+    proximity_healthy_after_stream: bool = False
+    valid_arm_result: int | None = None
+    valid_armed: bool = False
+    in_air_landed_state_ok: bool = False
+    hover_rangefinder_m: float | None = None
+    hover_rangefinder_aligned: bool = False
+    peak_rangefinder_m: float = 0.0
+    post_descent_rangefinder_m: float | None = None
+    vertical_supervisor_no_clamp_or_kill: bool = True
+    attitude_state_seen: bool = False
+    max_tilt_observed_deg: float = 0.0
+    ground_clearance_clamp_blocked_down: bool = False
+    ground_clearance_clamp_allowed_up: bool = False
+    outbound_obstacle_frames: int = 0
+    max_along_with_wall_m: float = 0.0
+    final_along_with_wall_m: float = 0.0
+    wall_supervisor_no_clamp_or_kill: bool = True
+    software_obstacle_clamp_blocked_fwd: bool = False
+    software_obstacle_clamp_allowed_back: bool = False
+    report_only_breach_seen: bool = False
+    report_only_breach_type: int | None = None
+    report_only_breach_count: int = 0
+    report_only_stayed_guided: bool = False
+    report_only_max_radius_m: float = 0.0
+    software_fence_breach_suppressed: bool = False
+    rtl_ack_accepted: bool = False
+    rtl_ack_s: float | None = None
+    rtl_mode_gcs: bool = False
+    rtl_mode_adapter: bool = False
+    rtl_breach_cleared: bool = False
+    rtl_statustext_cleared: bool = False
+    altitude_before_rtl_m: float = 0.0
+    min_altitude_m: float = float("inf")
+    final_altitude_m: float = float("inf")
+    ext_state_landing_seen: bool = False
+    ext_state_on_ground_final: bool = False
+    sim_hit_ground_seen: bool = False
+    disarm_statustext_gcs: bool = False
+    disarm_statustext_adapter: bool = False
+    gcs_disarmed: bool = False
+    gcs_rearmed_after_disarm: bool = False
+    adapter_disarmed: bool = False
+    disarm_time_s: float | None = None
+    armed_last: bool = True
+    last_custom_mode: int | None = None
+    adapter_framing_errors_startup: int = 0
+    adapter_framing_errors_delta: int = 0
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    adapter_statustexts: list[str] = field(default_factory=list)
+
+
+def evaluate_avoidance_observation(report: Report, obs: AvoidanceObservation) -> bool:
+    """Check proximity avoidance, rangefinder AGL, report-only fence suppression, and touchdown fail-closed."""
+    climb_ok = (
+        math.isfinite(obs.peak_rangefinder_m)
+        and obs.peak_rangefinder_m >= AVOIDANCE_CLIMB_TARGET_AGL_M
+        and obs.post_descent_rangefinder_m is not None
+        and math.isfinite(obs.post_descent_rangefinder_m)
+        and 0.0 <= obs.post_descent_rangefinder_m <= AVOIDANCE_DESCENT_TARGET_AGL_M
+        and (obs.peak_rangefinder_m - obs.post_descent_rangefinder_m) >= AVOIDANCE_MIN_CLIMB_DELTA_M
+    )
+    wall_ok = (
+        obs.outbound_obstacle_frames >= 50
+        and math.isfinite(obs.max_along_with_wall_m)
+        and math.isfinite(obs.final_along_with_wall_m)
+        and AVOIDANCE_WALL_MIN_ADVANCE_M <= obs.max_along_with_wall_m <= AVOIDANCE_WALL_MAX_ALONG_M
+        and obs.final_along_with_wall_m <= AVOIDANCE_WALL_SETTLE_MAX_ALONG_M
+    )
+    rtl_ack_ok = (
+        obs.rtl_ack_accepted
+        and obs.rtl_ack_s is not None
+        and math.isfinite(obs.rtl_ack_s)
+        and 0.0 <= obs.rtl_ack_s <= AVOIDANCE_ACK_LIMIT_S
+    )
+    alt_before_ok = (
+        math.isfinite(obs.altitude_before_rtl_m) and obs.altitude_before_rtl_m >= 4.0
+    )
+    touchdown_ok = (
+        math.isfinite(obs.min_altitude_m)
+        and math.isfinite(obs.final_altitude_m)
+        and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.min_altitude_m <= COMBINED_TOUCHDOWN_ALT_M
+        and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.final_altitude_m <= COMBINED_TOUCHDOWN_ALT_M
+    )
+    disarm_time_ok = (
+        obs.disarm_time_s is not None
+        and math.isfinite(obs.disarm_time_s)
+        and 0.0 <= obs.disarm_time_s <= AVOIDANCE_DISARM_LIMIT_S
+    )
+    framing_ok = (
+        0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
+        and obs.adapter_framing_errors_delta == 0
+    )
+    results = [
+        report.check("avoidance_home_ack_accepted", obs.home_ack_accepted),
+        report.check(
+            "avoidance_home_position_aligned",
+            obs.home_position_aligned
+            and obs.home_distance_m is not None
+            and math.isfinite(obs.home_distance_m)
+            and 0.0 <= obs.home_distance_m <= 2.0,
+            obs.home_distance_m,
+        ),
+        report.check(
+            "avoidance_interval_acks_accepted",
+            obs.distance_interval_ack_accepted and obs.ext_interval_ack_accepted,
+        ),
+        report.check("avoidance_ground_landed_state", obs.ground_landed_state_ok),
+        report.check("avoidance_initial_proximity_unhealthy", obs.initial_proximity_unhealthy),
+        report.check(
+            "avoidance_negative_arm_rejected_no_prx",
+            obs.negative_arm_result is not None
+            and obs.negative_arm_result != MAV_RESULT_ACCEPTED
+            and not obs.negative_armed
+            and obs.negative_arm_prearm_text,
+            obs.negative_arm_result,
+        ),
+        report.check("avoidance_proximity_healthy_after_stream", obs.proximity_healthy_after_stream),
+        report.check(
+            "avoidance_checked_arm_accepted",
+            obs.valid_arm_result == MAV_RESULT_ACCEPTED and obs.valid_armed,
+            obs.valid_arm_result,
+        ),
+        report.check("avoidance_in_air_landed_state", obs.in_air_landed_state_ok),
+        report.check(
+            "avoidance_hover_rangefinder_aligned",
+            obs.hover_rangefinder_aligned
+            and obs.hover_rangefinder_m is not None
+            and math.isfinite(obs.hover_rangefinder_m)
+            and obs.hover_rangefinder_m > 0.0,
+            obs.hover_rangefinder_m,
+        ),
+        report.check(
+            "avoidance_3d_climb_descent_rangefinder",
+            climb_ok and obs.vertical_supervisor_no_clamp_or_kill,
+            f"peak={obs.peak_rangefinder_m:.2f} post={obs.post_descent_rangefinder_m}",
+        ),
+        report.check(
+            "avoidance_attitude_within_tilt_limit",
+            obs.attitude_state_seen
+            and math.isfinite(obs.max_tilt_observed_deg)
+            and 0.0 <= obs.max_tilt_observed_deg < AVOIDANCE_MAX_TILT_DEG,
+            round(obs.max_tilt_observed_deg, 2) if math.isfinite(obs.max_tilt_observed_deg) else obs.max_tilt_observed_deg,
+        ),
+        report.check(
+            "avoidance_ground_clearance_probe",
+            obs.ground_clearance_clamp_blocked_down and obs.ground_clearance_clamp_allowed_up,
+        ),
+        report.check(
+            "avoidance_autopilot_wall_braked",
+            wall_ok and obs.wall_supervisor_no_clamp_or_kill,
+            f"obs={obs.outbound_obstacle_frames} max={obs.max_along_with_wall_m:.2f} final={obs.final_along_with_wall_m:.2f}",
+        ),
+        report.check(
+            "avoidance_software_obstacle_probe",
+            obs.software_obstacle_clamp_blocked_fwd and obs.software_obstacle_clamp_allowed_back,
+        ),
+        report.check(
+            "avoidance_report_only_fence_breach_guided",
+            obs.report_only_breach_seen
+            and obs.report_only_breach_type == FENCE_BREACH_BOUNDARY
+            and obs.report_only_breach_count >= 1
+            and obs.report_only_stayed_guided
+            and math.isfinite(obs.report_only_max_radius_m)
+            and obs.report_only_max_radius_m >= AVOIDANCE_FENCE_RADIUS_M,
+            f"r={obs.report_only_max_radius_m:.2f} type={obs.report_only_breach_type} guided={obs.report_only_stayed_guided}",
+        ),
+        report.check(
+            "avoidance_software_fence_breach_suppressed",
+            obs.software_fence_breach_suppressed,
+        ),
+        report.check("avoidance_rtl_ack_accepted", rtl_ack_ok, obs.rtl_ack_s),
+        report.check(
+            "avoidance_rtl_mode_entered",
+            obs.rtl_mode_gcs and obs.rtl_mode_adapter,
+        ),
+        report.check(
+            "avoidance_rtl_fence_breach_cleared",
+            obs.rtl_breach_cleared and obs.rtl_statustext_cleared,
+        ),
+        report.check(
+            "avoidance_altitude_before_rtl_4m",
+            alt_before_ok,
+            round(obs.altitude_before_rtl_m, 3) if math.isfinite(obs.altitude_before_rtl_m) else obs.altitude_before_rtl_m,
+        ),
+        report.check(
+            "avoidance_descended_to_touchdown",
+            touchdown_ok,
+            f"min={obs.min_altitude_m:.3f} final={obs.final_altitude_m:.3f}",
+        ),
+        report.check("avoidance_ext_state_landing_seen", obs.ext_state_landing_seen),
+        report.check("avoidance_ext_state_on_ground_final", obs.ext_state_on_ground_final),
+        report.check("avoidance_sim_hit_ground", obs.sim_hit_ground_seen),
+        report.check("avoidance_disarm_statustext_gcs", obs.disarm_statustext_gcs),
+        report.check("avoidance_disarm_statustext_adapter", obs.disarm_statustext_adapter),
+        report.check(
+            "avoidance_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm,
+        ),
+        report.check("avoidance_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check("avoidance_auto_disarm_time", disarm_time_ok, obs.disarm_time_s),
+        report.check(
+            "avoidance_adapter_framing_errors_zero",
+            framing_ok,
+            f"startup={obs.adapter_framing_errors_startup} delta={obs.adapter_framing_errors_delta}",
+        ),
+        report.check(
+            "avoidance_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+    ]
+    return all(results)
+
+
+@dataclass
+class GpsLandEscalationObservation:
+    """Recorded observations for disarmed key rotation, camera/weather/bystander follow, active GPS-loss LAND escalation & RC-kill priority."""
+
+    key_a_verified_frames: int = 0
+    key_b_rotation_sent: bool = False
+    key_b_verified_frames: int = 0
+    retired_key_a_inbound_rejected: bool = False
+    retired_key_a_pose_unchanged: bool = False
+    retired_key_a_cmd_rejected_by_autopilot: bool = False
+    signed_home_ack_accepted: bool = False
+    signed_home_position_aligned: bool = False
+    signed_home_distance_m: float | None = None
+    interval_ack_accepted: bool = False
+    ground_landed_state_ok: bool = False
+    valid_arm_result: int | None = None
+    valid_armed: bool = False
+    in_air_landed_state_ok: bool = False
+    adapter_sys_status_seen: bool = False
+    clear_camera_kept: bool = False
+    clear_camera_weight: float | None = None
+    rain_wind_camera_weight: float | None = None
+    bystander_camera_rejected: bool = False
+    bystander_gnss_kept: bool = False
+    follow_motion_m: float = 0.0
+    follow_no_clamp_or_kill: bool = True
+    attitude_state_seen: bool = False
+    max_tilt_observed_deg: float = 0.0
+    sim_gps_disable_set: bool = False
+    gps_loss_detected_s: float | None = None
+    gps_fix_type_after_loss: int | None = None
+    supervisor_land_latched: bool = False
+    supervisor_land_reason_seen: bool = False
+    signed_land_command_count: int = 0
+    rtl_command_not_sent: bool = True
+    signed_land_ack_accepted: bool = False
+    signed_land_ack_s: float | None = None
+    land_mode_gcs: bool = False
+    land_mode_stays_land: bool = False
+    land_mode_exited: bool = False
+    land_mode_adapter: bool = False
+    land_mode_response_s: float | None = None
+    post_loss_nonzero_setpoints: int = 0
+    non_guided_suppressed: bool = False
+    no_fence_breach: bool = True
+    altitude_before_loss_m: float = 0.0
+    min_global_rel_alt_m: float = float("inf")
+    final_global_rel_alt_m: float = float("inf")
+    ext_state_landing_seen: bool = False
+    ext_state_on_ground_final: bool = False
+    sim_hit_ground_seen: bool = False
+    disarm_statustext_gcs: bool = False
+    disarm_statustext_adapter: bool = False
+    gcs_disarmed: bool = False
+    gcs_rearmed_after_disarm: bool = False
+    adapter_disarmed: bool = False
+    disarm_time_s: float | None = None
+    rc_kill_reported: bool = False
+    rc_kill_outranked_land_escalation: bool = False
+    rc_kill_no_extra_command_long: bool = False
+    armed_last: bool = True
+    last_custom_mode: int | None = None
+    signed_frames_verified_final: int = 0
+    signed_frames_sent_final: int = 0
+    signature_errors_delta: int = 0
+    adapter_framing_errors_startup: int = 0
+    adapter_framing_errors_delta: int = 0
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    adapter_statustexts: list[str] = field(default_factory=list)
+
+
+def evaluate_gps_land_escalation_observation(
+    report: Report, obs: GpsLandEscalationObservation
+) -> bool:
+    """Check key rotation, camera/weather/bystander follow, active GPS-loss LAND escalation, and RC-kill override fail-closed."""
+    weather_ok = (
+        obs.clear_camera_weight is not None
+        and math.isfinite(obs.clear_camera_weight)
+        and abs(obs.clear_camera_weight - 1.0) <= 0.02
+        and obs.rain_wind_camera_weight is not None
+        and math.isfinite(obs.rain_wind_camera_weight)
+        and abs(obs.rain_wind_camera_weight - 0.28) <= 0.02
+    )
+    gps_loss_ok = (
+        obs.gps_loss_detected_s is not None
+        and math.isfinite(obs.gps_loss_detected_s)
+        and 0.0 <= obs.gps_loss_detected_s <= GPS_LAND_ESC_GPS_LOSS_LIMIT_S
+        and obs.gps_fix_type_after_loss is not None
+        and obs.gps_fix_type_after_loss < 3
+    )
+    ack_ok = (
+        obs.signed_land_ack_accepted
+        and obs.signed_land_ack_s is not None
+        and math.isfinite(obs.signed_land_ack_s)
+        and 0.0 <= obs.signed_land_ack_s <= GPS_LAND_ESC_ACK_LIMIT_S
+    )
+    land_time_ok = (
+        obs.land_mode_response_s is not None
+        and math.isfinite(obs.land_mode_response_s)
+        and 0.0 <= obs.land_mode_response_s <= GPS_LAND_ESC_LAND_MODE_LIMIT_S
+    )
+    alt_before_ok = (
+        math.isfinite(obs.altitude_before_loss_m) and obs.altitude_before_loss_m >= 4.0
+    )
+    touchdown_ok = (
+        math.isfinite(obs.min_global_rel_alt_m)
+        and math.isfinite(obs.final_global_rel_alt_m)
+        and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.min_global_rel_alt_m <= COMBINED_TOUCHDOWN_ALT_M
+        and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.final_global_rel_alt_m <= COMBINED_TOUCHDOWN_ALT_M
+    )
+    disarm_time_ok = (
+        obs.disarm_time_s is not None
+        and math.isfinite(obs.disarm_time_s)
+        and 0.0 <= obs.disarm_time_s <= GPS_LAND_ESC_DISARM_LIMIT_S
+    )
+    framing_ok = (
+        0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
+        and obs.adapter_framing_errors_delta == 0
+    )
+    results = [
+        report.check(
+            "gps_land_esc_key_rotation_succeeded",
+            obs.key_a_verified_frames >= 5
+            and obs.key_b_rotation_sent
+            and obs.key_b_verified_frames >= 10,
+            f"a={obs.key_a_verified_frames} b={obs.key_b_verified_frames}",
+        ),
+        report.check(
+            "gps_land_esc_retired_key_a_inbound_rejected",
+            obs.retired_key_a_inbound_rejected and obs.retired_key_a_pose_unchanged,
+        ),
+        report.check(
+            "gps_land_esc_retired_key_a_cmd_rejected",
+            obs.retired_key_a_cmd_rejected_by_autopilot,
+        ),
+        report.check(
+            "gps_land_esc_signed_home_position",
+            obs.signed_home_ack_accepted
+            and obs.signed_home_position_aligned
+            and obs.signed_home_distance_m is not None
+            and math.isfinite(obs.signed_home_distance_m)
+            and 0.0 <= obs.signed_home_distance_m <= 2.0,
+            obs.signed_home_distance_m,
+        ),
+        report.check("gps_land_esc_interval_ack_accepted", obs.interval_ack_accepted),
+        report.check("gps_land_esc_ground_landed_state", obs.ground_landed_state_ok),
+        report.check(
+            "gps_land_esc_checked_arm_accepted",
+            obs.valid_arm_result == MAV_RESULT_ACCEPTED and obs.valid_armed,
+            obs.valid_arm_result,
+        ),
+        report.check("gps_land_esc_in_air_landed_state", obs.in_air_landed_state_ok),
+        report.check("gps_land_esc_adapter_sys_status_received", obs.adapter_sys_status_seen),
+        report.check(
+            "gps_land_esc_camera_weather_attention",
+            obs.clear_camera_kept and weather_ok,
+            f"clear={obs.clear_camera_weight} rain_wind={obs.rain_wind_camera_weight}",
+        ),
+        report.check(
+            "gps_land_esc_bystander_camera_rejected",
+            obs.bystander_camera_rejected and obs.bystander_gnss_kept,
+        ),
+        report.check(
+            "gps_land_esc_follow_motion_2m",
+            math.isfinite(obs.follow_motion_m) and obs.follow_motion_m >= GPS_LAND_ESC_MIN_MOTION_M,
+            round(obs.follow_motion_m, 3) if math.isfinite(obs.follow_motion_m) else obs.follow_motion_m,
+        ),
+        report.check("gps_land_esc_follow_no_clamp_or_kill", obs.follow_no_clamp_or_kill),
+        report.check(
+            "gps_land_esc_attitude_within_tilt_limit",
+            obs.attitude_state_seen
+            and math.isfinite(obs.max_tilt_observed_deg)
+            and 0.0 <= obs.max_tilt_observed_deg < GPS_LAND_ESC_MAX_TILT_DEG,
+            round(obs.max_tilt_observed_deg, 2) if math.isfinite(obs.max_tilt_observed_deg) else obs.max_tilt_observed_deg,
+        ),
+        report.check("gps_land_esc_sim_gps_disable_set", obs.sim_gps_disable_set),
+        report.check(
+            "gps_land_esc_gps_loss_detected",
+            gps_loss_ok,
+            f"s={obs.gps_loss_detected_s} fix={obs.gps_fix_type_after_loss}",
+        ),
+        report.check(
+            "gps_land_esc_supervisor_land_latched",
+            obs.supervisor_land_latched and obs.supervisor_land_reason_seen,
+        ),
+        report.check(
+            "gps_land_esc_single_shot_signed_land_cmd",
+            obs.signed_land_command_count == 1 and obs.rtl_command_not_sent,
+            f"land_cmds={obs.signed_land_command_count} no_rtl={obs.rtl_command_not_sent}",
+        ),
+        report.check("gps_land_esc_signed_land_ack", ack_ok, obs.signed_land_ack_s),
+        report.check(
+            "gps_land_esc_land_mode_before_ekf",
+            obs.land_mode_gcs
+            and obs.land_mode_stays_land
+            and not obs.land_mode_exited
+            and obs.land_mode_adapter
+            and land_time_ok,
+            obs.land_mode_response_s,
+        ),
+        report.check(
+            "gps_land_esc_post_loss_setpoints_zero",
+            obs.post_loss_nonzero_setpoints == 0,
+            obs.post_loss_nonzero_setpoints,
+        ),
+        report.check("gps_land_esc_non_guided_suppressed", obs.non_guided_suppressed),
+        report.check("gps_land_esc_no_fence_breach", obs.no_fence_breach),
+        report.check(
+            "gps_land_esc_altitude_before_loss_4m",
+            alt_before_ok,
+            round(obs.altitude_before_loss_m, 3) if math.isfinite(obs.altitude_before_loss_m) else obs.altitude_before_loss_m,
+        ),
+        report.check(
+            "gps_land_esc_descended_to_touchdown",
+            touchdown_ok,
+            f"min={obs.min_global_rel_alt_m:.3f} final={obs.final_global_rel_alt_m:.3f}",
+        ),
+        report.check("gps_land_esc_ext_state_landing_seen", obs.ext_state_landing_seen),
+        report.check("gps_land_esc_ext_state_on_ground_final", obs.ext_state_on_ground_final),
+        report.check("gps_land_esc_sim_hit_ground", obs.sim_hit_ground_seen),
+        report.check("gps_land_esc_disarm_statustext_gcs", obs.disarm_statustext_gcs),
+        report.check("gps_land_esc_disarm_statustext_adapter", obs.disarm_statustext_adapter),
+        report.check(
+            "gps_land_esc_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm,
+        ),
+        report.check("gps_land_esc_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check("gps_land_esc_auto_disarm_time", disarm_time_ok, obs.disarm_time_s),
+        report.check(
+            "gps_land_esc_rc_kill_outranks_escalation",
+            obs.rc_kill_reported
+            and obs.rc_kill_outranked_land_escalation
+            and obs.rc_kill_no_extra_command_long,
+        ),
+        report.check(
+            "gps_land_esc_signature_errors_exact",
+            obs.signature_errors_delta == 1
+            and obs.signed_frames_verified_final >= 50
+            and obs.signed_frames_sent_final >= 30,
+            f"sig_delta={obs.signature_errors_delta} verified={obs.signed_frames_verified_final} sent={obs.signed_frames_sent_final}",
+        ),
+        report.check(
+            "gps_land_esc_adapter_framing_errors_zero",
+            framing_ok,
+            f"startup={obs.adapter_framing_errors_startup} delta={obs.adapter_framing_errors_delta}",
+        ),
+        report.check(
+            "gps_land_esc_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+    ]
+    return all(results)
+
+
 class HarnessFailure(RuntimeError):
     pass
 
@@ -3625,6 +4304,28 @@ class Runner:
             ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
             report.check(f"link_recovery_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
         report.require("link_recovery_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def avoidance_params(self, report: Report) -> dict[str, float | None]:
+        expected = avoidance_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("avoidance_params", values)
+        mismatches = avoidance_param_mismatches(values)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"avoidance_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("avoidance_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def gps_land_escalation_params(self, report: Report) -> dict[str, float | None]:
+        expected = gps_land_escalation_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("gps_land_escalation_params", values)
+        mismatches = gps_land_escalation_param_mismatches(values)
+        for name, want in expected.items():
+            ok = values[name] is not None and math.isfinite(values[name]) and abs(values[name] - want) <= 0.01
+            report.check(f"gps_land_esc_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}")
+        report.require("gps_land_esc_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
     def ingest_failsafe(
@@ -7861,6 +8562,1253 @@ def run_link_recovery_phase(
     )
 
 
+class ClearObstaclePumper:
+    """Short-lived thread streaming clear OBSTACLE_DISTANCE frames during checked arm/takeoff."""
+
+    def __init__(self, adapter: MavlinkAdapter, lock: threading.RLock, interval_s: float = 0.1) -> None:
+        self._adapter = adapter
+        self._lock = lock
+        self._interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.sent = 0
+        self.error: str | None = None
+        self._clear_bins = (OBSTACLE_DISTANCE_UNKNOWN_CM,) * OBSTACLE_DISTANCE_BINS
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="clear-obstacle-pumper", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                with self._lock:
+                    self._adapter.send_obstacle_distance(
+                        self._clear_bins,
+                        min_distance_cm=20,
+                        max_distance_cm=2500,
+                        increment_deg=5,
+                        increment_f=5.0,
+                        angle_offset_deg=0.0,
+                        frame=MAV_FRAME_BODY_FRD,
+                    )
+                self.sent += 1
+            except Exception as exc:
+                self.error = f"{type(exc).__name__}: {exc}"
+                return
+            self._stop.wait(self._interval_s)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+def _ingest_avoidance_messages(
+    obs: AvoidanceObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+    phase: str,
+    t0: float | None = None,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "STATUSTEXT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            text = str(getattr(msg, "text", ""))
+            obs.statustexts.append(text)
+            if phase == "rtl":
+                if is_fence_cleared_text(text):
+                    obs.rtl_statustext_cleared = True
+                if is_disarming_text(text):
+                    obs.disarm_statustext_gcs = True
+                if "sim hit ground" in text.lower():
+                    obs.sim_hit_ground_seen = True
+        elif kind == "HEARTBEAT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.armed_last = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.last_custom_mode = int(msg.custom_mode)
+            if phase == "rtl":
+                if obs.last_custom_mode == rtl_custom_mode:
+                    obs.rtl_mode_gcs = True
+                if obs.rtl_mode_gcs and not obs.armed_last:
+                    if (
+                        not obs.gcs_disarmed
+                        and not obs.gcs_rearmed_after_disarm
+                        and t0 is not None
+                    ):
+                        obs.disarm_time_s = time.monotonic() - t0
+                    obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+                elif obs.gcs_disarmed and obs.armed_last:
+                    obs.gcs_rearmed_after_disarm = True
+                    obs.gcs_disarmed = False
+
+
+def run_avoidance_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    master,
+    rc: RcSender,
+    *,
+    framing_errors_before: int,
+) -> None:
+    """Prove HOME_POSITION request, PRX1_TYPE=2 proximity avoidance, downward DISTANCE_SENSOR AGL, and Report-Only fence suppression."""
+    obs = AvoidanceObservation()
+    obs.adapter_framing_errors_startup = framing_errors_before
+    report.metric("avoidance_framing_errors_startup", framing_errors_before)
+
+    mapping = master.mode_mapping() or {}
+    guided_cm = mapping.get("GUIDED")
+    rtl_cm = mapping.get("RTL")
+    report.require("avoidance_modes_available", guided_cm is not None and rtl_cm is not None)
+    guided_mode = int(guided_cm)
+    rtl_mode = int(rtl_cm)
+    clear_bins = [OBSTACLE_DISTANCE_UNKNOWN_CM] * OBSTACLE_DISTANCE_BINS
+
+    # Phase 1: Request HOME_POSITION (512 -> 242), DISTANCE_SENSOR (511 -> 132), and EXTENDED_SYS_STATE (511 -> 245).
+    with runner.lock:
+        t_home_req = adapter_a.now()
+        adapter_a.request_message(MSG_HOME_POSITION)
+    home_deadline = time.monotonic() + 6.0
+    while time.monotonic() < home_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_home = adapter_a.last_command_ack(command=MAV_CMD_REQUEST_MESSAGE)
+            hp = adapter_a.home_position()
+            hp_fresh = adapter_a.home_position_fresh()
+        if (
+            ack_home is not None
+            and ack_home.command == MAV_CMD_REQUEST_MESSAGE
+            and ack_home.result == MAV_RESULT_ACCEPTED
+            and ack_home.target_system in (0, 1)
+            and ack_home.target_component in (0, 190)
+            and ack_home.updated_s >= t_home_req
+        ):
+            obs.home_ack_accepted = True
+        if hp is not None and hp_fresh and hp.updated_s >= t_home_req:
+            dist_home = haversine_m(hp.lat_deg, hp.lon_deg, HOME_LAT, HOME_LON)
+            obs.home_distance_m = round(dist_home, 3)
+            if dist_home <= 2.0:
+                obs.home_position_aligned = True
+        if obs.home_ack_accepted and obs.home_position_aligned:
+            break
+        time.sleep(0.05)
+
+    with runner.lock:
+        t_ds_req = adapter_a.now()
+        adapter_a.request_message_interval(MSG_DISTANCE_SENSOR, DISTANCE_SENSOR_INTERVAL_US)
+    ds_ack_deadline = time.monotonic() + 6.0
+    while time.monotonic() < ds_ack_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_ds = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
+        if (
+            ack_ds is not None
+            and ack_ds.result == MAV_RESULT_ACCEPTED
+            and ack_ds.target_system in (0, 1)
+            and ack_ds.target_component in (0, 190)
+            and ack_ds.updated_s >= t_ds_req
+        ):
+            obs.distance_interval_ack_accepted = True
+            break
+        time.sleep(0.05)
+
+    with runner.lock:
+        t_ext_req = adapter_a.now()
+        adapter_a.request_message_interval(MSG_EXTENDED_SYS_STATE, EXTENDED_SYS_STATE_INTERVAL_US)
+    ext_deadline = time.monotonic() + 6.0
+    while time.monotonic() < ext_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_ext = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
+            ext = adapter_a.extended_sys_state()
+            ext_fresh = adapter_a.extended_sys_state_fresh()
+            ss = adapter_a.sys_status()
+            ss_fresh = adapter_a.sys_status_fresh()
+        if (
+            ack_ext is not None
+            and ack_ext.result == MAV_RESULT_ACCEPTED
+            and ack_ext.target_system in (0, 1)
+            and ack_ext.target_component in (0, 190)
+            and ack_ext.updated_s >= t_ext_req
+        ):
+            obs.ext_interval_ack_accepted = True
+        if ext is not None and ext_fresh and ext.is_on_ground:
+            obs.ground_landed_state_ok = True
+        if (
+            ss is not None
+            and ss_fresh
+            and not ss.sensor_healthy(MAV_SYS_STATUS_SENSOR_PROXIMITY)
+        ):
+            obs.initial_proximity_unhealthy = True
+        if obs.ext_interval_ack_accepted and obs.ground_landed_state_ok and obs.initial_proximity_unhealthy:
+            break
+        time.sleep(0.05)
+
+    # Phase 2: Negative checked arming without proximity data -> stream OBSTACLE_DISTANCE -> positive checked arming & takeoff.
+    runner.guided()
+    rc.neutral = True
+    rc_deadline = time.monotonic() + 3.0
+    while time.monotonic() < rc_deadline:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    _drain_messages(master)
+    neg_obs = FailsafeObservation(marker="proximity")
+    neg_res, neg_armed = runner.arm_checked(obs=neg_obs, phase="negative")
+    obs.negative_arm_result = neg_res
+    obs.negative_armed = neg_armed
+    with runner.lock:
+        adapter_a.poll()
+        ad_neg_texts = [entry.text for entry in adapter_a.status_texts()]
+    obs.negative_arm_prearm_text = any(
+        is_proximity_prearm_text(t) for t in (*neg_obs.statustexts, *ad_neg_texts)
+    )
+    report.metric("avoidance_negative_arm_result", neg_res)
+    report.metric("avoidance_negative_arm_texts", neg_obs.statustexts[:10])
+
+    # Stream clear OBSTACLE_DISTANCE until proximity sensor reports healthy in SYS_STATUS, then arm and take off.
+    pumper = ClearObstaclePumper(adapter_a, runner.lock, interval_s=0.1)
+    pumper.start()
+    try:
+        prx_deadline = time.monotonic() + 6.0
+        while time.monotonic() < prx_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                ss = adapter_a.sys_status()
+                ss_fresh = adapter_a.sys_status_fresh()
+            if (
+                ss is not None
+                and ss_fresh
+                and ss.sensor_healthy(MAV_SYS_STATUS_SENSOR_PROXIMITY)
+            ):
+                obs.proximity_healthy_after_stream = True
+                break
+            time.sleep(0.05)
+
+        pos_obs = FailsafeObservation(marker="avoidance")
+        arm_res, arm_armed = runner.arm_checked(obs=pos_obs, phase="clear")
+        rc.neutral = False
+        obs.valid_arm_result = arm_res
+        obs.valid_armed = arm_armed
+        report.metric("avoidance_valid_arm_result", arm_res)
+        report.require("avoidance_valid_arm_required", arm_res == MAV_RESULT_ACCEPTED and arm_armed)
+        runner.takeoff()
+    finally:
+        rc.neutral = False
+        pumper.stop()
+    report.check("avoidance_pumper_error_none", pumper.error is None, pumper.error)
+
+    # Confirm IN_AIR and downward DISTANCE_SENSOR alignment at ~5 m hover.
+    hover_deadline = time.monotonic() + 6.0
+    while time.monotonic() < hover_deadline:
+        with runner.lock:
+            adapter_a.send_obstacle_distance(clear_bins)
+            adapter_a.poll()
+            ext = adapter_a.extended_sys_state()
+            ext_fresh = adapter_a.extended_sys_state_fresh()
+            rng_m = adapter_a.downward_range_m()
+            alt_m = adapter_a.altitude_m()
+            att = adapter_a.attitude()
+        if ext is not None and ext_fresh and ext.is_in_air:
+            obs.in_air_landed_state_ok = True
+        if att is not None:
+            obs.attitude_state_seen = True
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+        if rng_m is not None:
+            obs.hover_rangefinder_m = round(rng_m, 3)
+            if abs(rng_m - alt_m) <= 0.6 and 4.0 <= rng_m <= 6.0:
+                obs.hover_rangefinder_aligned = True
+        if obs.in_air_landed_state_ok and obs.hover_rangefinder_aligned and obs.attitude_state_seen:
+            break
+        time.sleep(0.1)
+
+    with runner.lock:
+        home_pose = adapter_a.pose()
+        adapter_a.climb_speed_mps = 1.2
+        adapter_a.hover_speed_mps = 2.0
+
+    # Phase 3: Live 3D vertical climb/descent tracked by real downward DISTANCE_SENSOR + min_ground_clearance_m floor probe.
+    wide_env = SafetyEnvelope(
+        max_radius_m=FENCE_SUPERVISOR_RADIUS_M,
+        min_altitude_m=1.5,
+        max_altitude_m=ALT_FENCE_SUPERVISOR_ALT_M,
+        home_en=(home_pose.east, home_pose.north),
+    )
+    vert_sup = SafetySupervisor(
+        wide_env,
+        min_ground_clearance_m=2.0,
+        max_tilt_deg=AVOIDANCE_MAX_TILT_DEG,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+    )
+
+    climb_deadline = time.monotonic() + 8.0
+    while time.monotonic() < climb_deadline:
+        with runner.lock:
+            adapter_a.send_obstacle_distance(clear_bins)
+            safe_v = vert_sup.step_adapter(adapter_a, Command(0.0, 0.0, 1.0), now=adapter_a.now())
+            rng_m = adapter_a.downward_range_m()
+            att = adapter_a.attitude()
+        if safe_v.clamped or safe_v.kill_latched:
+            obs.vertical_supervisor_no_clamp_or_kill = False
+        if att is not None:
+            obs.attitude_state_seen = True
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+        if rng_m is not None:
+            obs.peak_rangefinder_m = max(obs.peak_rangefinder_m, rng_m)
+            if rng_m >= AVOIDANCE_CLIMB_TARGET_AGL_M:
+                break
+        _drain_messages(master)
+        time.sleep(0.1)
+
+    descent_deadline = time.monotonic() + 8.0
+    while time.monotonic() < descent_deadline:
+        with runner.lock:
+            adapter_a.send_obstacle_distance(clear_bins)
+            safe_v = vert_sup.step_adapter(adapter_a, Command(0.0, 0.0, -1.0), now=adapter_a.now())
+            rng_m = adapter_a.downward_range_m()
+            att = adapter_a.attitude()
+        if safe_v.clamped or safe_v.kill_latched:
+            obs.vertical_supervisor_no_clamp_or_kill = False
+        if att is not None:
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+        if rng_m is not None:
+            obs.post_descent_rangefinder_m = round(rng_m, 3)
+            if rng_m <= AVOIDANCE_DESCENT_TARGET_AGL_M:
+                break
+        _drain_messages(master)
+        time.sleep(0.1)
+
+    # Settle vertical motion briefly and run live temporary min_ground_clearance_m floor clamp probe.
+    with runner.lock:
+        adapter_a.send_obstacle_distance(clear_bins)
+        vert_sup.step_adapter(adapter_a, Command(0.0, 0.0, 0.0), now=adapter_a.now())
+        cur_agl = adapter_a.downward_range_m()
+        if cur_agl is not None:
+            floor_probe = SafetySupervisor(wide_env, min_ground_clearance_m=cur_agl + 1.0)
+            mark_dn = len(transport.sent_log)
+            s_dn = floor_probe.step_adapter(adapter_a, Command(0.0, 0.0, -0.5), now=adapter_a.now())
+            dn_frames = runner.id84_since(mark_dn)
+            s_up = floor_probe.step_adapter(adapter_a, Command(0.0, 0.0, 0.5), now=adapter_a.now())
+            if (
+                s_dn.clamped
+                and s_dn.command.climb == 0.0
+                and "ground_clearance_floor" in s_dn.reasons
+                and dn_frames
+                and all(f["vz"] == 0.0 for _s, _d, f in dn_frames)
+            ):
+                obs.ground_clearance_clamp_blocked_down = True
+            if not s_up.clamped and s_up.command.climb == 0.5:
+                obs.ground_clearance_clamp_allowed_up = True
+
+    # Phase 4: Autopilot-enforced MAVLink proximity avoidance against a virtual wall at 10 m along heading.
+    wh = math.radians(home_pose.heading_deg)
+    hx = math.sin(wh)
+    hy = math.cos(wh)
+    wide_sup = SafetySupervisor(wide_env)
+    obs_before = transport.outbound_msg_counts.get(MSG_OBSTACLE_DISTANCE, 0)
+    wall_start = time.monotonic()
+    wall_deadline = wall_start + 11.0
+    last_along = 0.0
+    last_perp = AVOIDANCE_WALL_ALONG_M
+    while time.monotonic() < wall_deadline:
+        with runner.lock:
+            pose = adapter_a.pose()
+            wall_bins, perp_dist = virtual_wall_obstacle_bins(
+                pose,
+                home_pose.east,
+                home_pose.north,
+                home_pose.heading_deg,
+                AVOIDANCE_WALL_ALONG_M,
+            )
+            adapter_a.send_obstacle_distance(wall_bins)
+            safe_w = wide_sup.step_adapter(adapter_a, Command(0.0, 1.0, 0.0), now=adapter_a.now())
+            pose_after = adapter_a.pose()
+            att = adapter_a.attitude()
+        if safe_w.clamped or safe_w.kill_latched:
+            obs.wall_supervisor_no_clamp_or_kill = False
+        if att is not None:
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+        last_along = (pose_after.east - home_pose.east) * hx + (pose_after.north - home_pose.north) * hy
+        last_perp = AVOIDANCE_WALL_ALONG_M - last_along
+        obs.max_along_with_wall_m = max(obs.max_along_with_wall_m, last_along)
+        _drain_messages(master)
+        time.sleep(0.1)
+    obs.final_along_with_wall_m = last_along
+    with runner.lock:
+        obs.outbound_obstacle_frames = (
+            transport.outbound_msg_counts.get(MSG_OBSTACLE_DISTANCE, 0) - obs_before
+        )
+
+    # Software min_obstacle_distance_m probe against live perpendicular distance to the virtual wall.
+    live_obs_dist = max(0.5, last_perp)
+    obs_probe = SafetySupervisor(wide_env, min_obstacle_distance_m=live_obs_dist + 1.0)
+    with runner.lock:
+        adapter_a.send_obstacle_distance(clear_bins)
+        mark_obs = len(transport.sent_log)
+        s_fwd = obs_probe.step_adapter(
+            adapter_a,
+            Command(0.2, 0.8, 0.0),
+            now=adapter_a.now(),
+            forward_obstacle_m=live_obs_dist,
+        )
+        fwd_frames = runner.id84_since(mark_obs)
+        s_back = obs_probe.step_adapter(
+            adapter_a,
+            Command(0.2, -0.5, 0.0),
+            now=adapter_a.now(),
+            forward_obstacle_m=live_obs_dist,
+        )
+    if (
+        s_fwd.clamped
+        and s_fwd.command.forward == 0.0
+        and abs(s_fwd.command.yaw - 0.2) <= 1e-6
+        and "obstacle_proximity" in s_fwd.reasons
+        and bool(fwd_frames)
+        and all(
+            f["vx"] == 0.0
+            and abs(f["yaw_rate"] - math.radians(0.2 * adapter_a.yaw_rate_dps)) <= 1e-4
+            for _s, _d, f in fwd_frames
+        )
+    ):
+        obs.software_obstacle_clamp_blocked_fwd = True
+    if not s_back.clamped and abs(s_back.command.forward - (-0.5)) <= 1e-6:
+        obs.software_obstacle_clamp_allowed_back = True
+
+    # Phase 5: Clear wall, fly across 15 m Report-Only circle fence (FENCE_ACTION=0), prove live SafetySupervisor(suppress_on_fence_breach=True), then RTL & auto-disarm.
+    with runner.lock:
+        adapter_a.hover_speed_mps = 3.0
+    breach_deadline = time.monotonic() + 20.0
+    while time.monotonic() < breach_deadline:
+        with runner.lock:
+            adapter_a.send_obstacle_distance(clear_bins)
+            wide_sup.step_adapter(adapter_a, Command(0.0, 1.0, 0.0), now=adapter_a.now())
+            pose = adapter_a.pose()
+            fs = adapter_a.fence_status()
+            ap_now = adapter_a.autopilot_state()
+        rad_now = math.hypot(pose.east - home_pose.east, pose.north - home_pose.north)
+        obs.report_only_max_radius_m = max(obs.report_only_max_radius_m, rad_now)
+        if fs is not None and fs.breach_status != 0:
+            obs.report_only_breach_seen = True
+            obs.report_only_breach_type = fs.breach_type
+            obs.report_only_breach_count = max(obs.report_only_breach_count, fs.breach_count)
+            if ap_now is not None and ap_now.custom_mode == guided_mode:
+                obs.report_only_stayed_guided = True
+            if obs.report_only_stayed_guided and obs.report_only_max_radius_m >= AVOIDANCE_FENCE_RADIUS_M:
+                break
+        _drain_messages(master)
+        time.sleep(0.1)
+
+    # Step live SafetySupervisor(suppress_on_fence_breach=True) while breached in GUIDED!
+    fence_gate_sup = SafetySupervisor(
+        wide_env,
+        suppress_on_fence_breach=True,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+    )
+    with runner.lock:
+        adapter_a.send_obstacle_distance(clear_bins)
+        mark_fg = len(transport.sent_log)
+        s_fg = fence_gate_sup.step_adapter(adapter_a, Command(0.2, 0.6, 0.1), now=adapter_a.now())
+        fg_frames = runner.id84_since(mark_fg)
+        obs.altitude_before_rtl_m = adapter_a.altitude_m()
+    if (
+        s_fg.clamped
+        and s_fg.command == Command(0.0, 0.0, 0.0)
+        and "autopilot_fence_breach" in s_fg.reasons
+        and bool(fg_frames)
+        and all(runner.all_zero(f) for _s, _d, f in fg_frames)
+    ):
+        obs.software_fence_breach_suppressed = True
+
+    # Request RTL via bridge, observe breach clear, descent, touchdown, and persistent auto-disarm.
+    with runner.lock:
+        t_rtl_cmd = adapter_a.now()
+        t_rtl_wall = time.monotonic()
+        adapter_a.request_return_to_launch()
+    disarm_seen_t: float | None = None
+    adapter_rearmed = False
+    rtl_deadline = t_rtl_wall + AVOIDANCE_DISARM_LIMIT_S + 10.0
+    while time.monotonic() < rtl_deadline:
+        with runner.lock:
+            adapter_a.send_obstacle_distance(clear_bins)
+            adapter_a.poll()
+            ack_rtl = adapter_a.last_command_ack(command=MAV_CMD_NAV_RETURN_TO_LAUNCH)
+            ap_now = adapter_a.autopilot_state()
+            fs_now = adapter_a.fence_status()
+            ext_now = adapter_a.extended_sys_state()
+            alt_now = adapter_a.altitude_m()
+            ad_texts = [entry.text for entry in adapter_a.status_texts()]
+        if (
+            not obs.rtl_ack_accepted
+            and ack_rtl is not None
+            and ack_rtl.result == MAV_RESULT_ACCEPTED
+            and ack_rtl.target_system in (0, 1)
+            and ack_rtl.target_component in (0, 190)
+            and ack_rtl.updated_s >= t_rtl_cmd
+        ):
+            obs.rtl_ack_accepted = True
+            obs.rtl_ack_s = time.monotonic() - t_rtl_wall
+        if fs_now is not None and fs_now.breach_status == 0 and obs.report_only_breach_seen:
+            obs.rtl_breach_cleared = True
+        if any(is_fence_cleared_text(t) for t in ad_texts):
+            obs.rtl_statustext_cleared = True
+        if any(is_disarming_text(t) for t in ad_texts):
+            obs.disarm_statustext_adapter = True
+        obs.min_altitude_m = min(obs.min_altitude_m, alt_now)
+        obs.final_altitude_m = alt_now
+        if ext_now is not None:
+            if ext_now.is_landing:
+                obs.ext_state_landing_seen = True
+            if obs.ext_state_landing_seen and ext_now.is_on_ground:
+                obs.ext_state_on_ground_final = True
+        if ap_now is not None:
+            if ap_now.custom_mode == rtl_mode:
+                obs.rtl_mode_adapter = True
+            if obs.rtl_mode_adapter and not ap_now.armed and ap_now.custom_mode == rtl_mode:
+                obs.adapter_disarmed = not adapter_rearmed
+            elif obs.adapter_disarmed and ap_now.armed:
+                adapter_rearmed = True
+                obs.adapter_disarmed = False
+        _ingest_avoidance_messages(
+            obs,
+            _drain_messages(master),
+            target_system=master.target_system,
+            rtl_custom_mode=rtl_mode,
+            phase="rtl",
+            t0=t_rtl_wall,
+        )
+        if obs.gcs_disarmed and obs.adapter_disarmed and obs.ext_state_on_ground_final:
+            if disarm_seen_t is None:
+                disarm_seen_t = time.monotonic()
+            elif time.monotonic() - disarm_seen_t >= 1.5:
+                break
+        time.sleep(0.1)
+
+    with runner.lock:
+        ap_final = adapter_a.autopilot_state()
+        ext_final = adapter_a.extended_sys_state()
+        obs.adapter_statustexts = [entry.text for entry in adapter_a.status_texts()]
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count
+            + adapter_a.framing_error_count
+            + adapter_a.signature_error_count
+        )
+    obs.ext_state_on_ground_final = (
+        obs.ext_state_on_ground_final and ext_final is not None and ext_final.is_on_ground
+    )
+    obs.gcs_disarmed = (
+        obs.gcs_disarmed and not obs.armed_last and not obs.gcs_rearmed_after_disarm
+    )
+    obs.adapter_disarmed = (
+        obs.adapter_disarmed
+        and not adapter_rearmed
+        and ap_final is not None
+        and not ap_final.armed
+        and ap_final.custom_mode == rtl_mode
+    )
+
+    if obs.rtl_ack_s is not None:
+        report.timing("avoidance_rtl_ack_s", obs.rtl_ack_s)
+    if obs.disarm_time_s is not None:
+        report.timing("avoidance_auto_disarm_s", obs.disarm_time_s)
+    report.metric("avoidance_home_distance_m", obs.home_distance_m)
+    report.metric("avoidance_hover_rangefinder_m", obs.hover_rangefinder_m)
+    report.metric("avoidance_peak_rangefinder_m", round(obs.peak_rangefinder_m, 3))
+    report.metric("avoidance_post_descent_rangefinder_m", obs.post_descent_rangefinder_m)
+    report.metric("avoidance_max_tilt_deg", round(obs.max_tilt_observed_deg, 2))
+    report.metric("avoidance_outbound_obstacle_frames", obs.outbound_obstacle_frames)
+    report.metric("avoidance_max_along_with_wall_m", round(obs.max_along_with_wall_m, 3))
+    report.metric("avoidance_final_along_with_wall_m", round(obs.final_along_with_wall_m, 3))
+    report.metric("avoidance_report_only_max_radius_m", round(obs.report_only_max_radius_m, 3))
+    report.metric("avoidance_min_altitude_m", round(obs.min_altitude_m, 3))
+    report.metric("avoidance_final_altitude_m", round(obs.final_altitude_m, 3))
+    report.metric("avoidance_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("avoidance_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("avoidance_statustexts", obs.statustexts[-30:])
+    report.metric("avoidance_adapter_statustexts", obs.adapter_statustexts[-30:])
+    report.require("avoidance_response_complete", evaluate_avoidance_observation(report, obs))
+
+
+def _ingest_gps_land_esc_messages(
+    obs: GpsLandEscalationObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    land_custom_mode: int,
+    t0: float | None = None,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS" and _is_autopilot_msg(msg, target_system):
+            fields = fence_status_fields(msg)
+            if fields["breach_status"] or fields["breach_count"] > 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            text = str(getattr(msg, "text", ""))
+            obs.statustexts.append(text)
+            if is_disarming_text(text):
+                obs.disarm_statustext_gcs = True
+            if "sim hit ground" in text.lower():
+                obs.sim_hit_ground_seen = True
+        elif kind == "HEARTBEAT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            obs.armed_last = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.last_custom_mode = int(msg.custom_mode)
+            if obs.last_custom_mode == land_custom_mode:
+                if not obs.land_mode_gcs and t0 is not None:
+                    obs.land_mode_response_s = time.monotonic() - t0
+                obs.land_mode_gcs = True
+                obs.land_mode_stays_land = not obs.land_mode_exited
+            elif obs.land_mode_gcs:
+                obs.land_mode_exited = True
+                obs.land_mode_stays_land = False
+            if obs.land_mode_gcs and not obs.armed_last:
+                if (
+                    not obs.gcs_disarmed
+                    and not obs.gcs_rearmed_after_disarm
+                    and t0 is not None
+                ):
+                    obs.disarm_time_s = time.monotonic() - t0
+                obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+            elif obs.gcs_disarmed and obs.armed_last:
+                obs.gcs_rearmed_after_disarm = True
+                obs.gcs_disarmed = False
+
+
+def run_gps_land_escalation_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    master,
+    rc: RcSender,
+    *,
+    gcs_heartbeat: GcsHeartbeat | None = None,
+    framing_errors_before: int,
+) -> None:
+    """Prove disarmed key rotation, camera/weather/bystander follow, active GPS-loss LAND escalation & RC-kill priority."""
+    obs = GpsLandEscalationObservation()
+    obs.adapter_framing_errors_startup = framing_errors_before
+    report.metric("gps_land_esc_framing_errors_startup", framing_errors_before)
+
+    mapping = master.mode_mapping() or {}
+    guided_cm = mapping.get("GUIDED")
+    land_cm = mapping.get("LAND")
+    report.require("gps_land_esc_modes_available", guided_cm is not None and land_cm is not None)
+    guided_mode = int(guided_cm)
+    land_mode = int(land_cm)
+
+    # Phase 1: Provision key_a, verify stream, then rotate disarmed to key_b and revoke key_a.
+    sig_a = MavlinkSigning(
+        GPS_LAND_ESC_KEY_A,
+        link_id=SIGNED_RTL_LINK_ID,
+        allow_unsigned=False,
+        sign_outgoing=True,
+    )
+    master_send_lock = threading.RLock()
+    orig_master_send = master.mav.send
+
+    def _locked_master_send(*args, **kwargs):
+        with master_send_lock:
+            return orig_master_send(*args, **kwargs)
+
+    if gcs_heartbeat is not None:
+        gcs_heartbeat.pause()
+    setup_ok = False
+    try:
+        with runner.lock:
+            adapter_a.poll()
+            adapter_a.setup_signing(sig_a, send_setup=True)
+            transport.set_signing(sig_a.derive_link(SYNTHETIC_ALTITUDE_COMPID))
+        with master_send_lock:
+            master.mav.send = _locked_master_send
+            master.setup_signing(
+                GPS_LAND_ESC_KEY_A,
+                sign_outgoing=True,
+                initial_timestamp=sig_a.timestamp,
+                link_id=SIGNED_RTL_GCS_LINK_ID,
+            )
+        setup_ok = True
+    except Exception:
+        master.mav.send = orig_master_send
+        raise
+    finally:
+        if setup_ok and gcs_heartbeat is not None:
+            gcs_heartbeat.resume()
+
+    ka_deadline = time.monotonic() + 6.0
+    while time.monotonic() < ka_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            obs.key_a_verified_frames = adapter_a.frames_signed_verified
+        if obs.key_a_verified_frames >= 5:
+            break
+        time.sleep(0.05)
+    report.require("gps_land_esc_key_a_ready", obs.key_a_verified_frames >= 5, obs.key_a_verified_frames)
+
+    # Rotate disarmed from key_a -> key_b (SETUP_SIGNING(key_b) is signed under prior key_a).
+    if gcs_heartbeat is not None:
+        gcs_heartbeat.pause()
+    rot_ok = False
+    try:
+        with runner.lock:
+            adapter_a.poll()
+            verified_before_rot = adapter_a.frames_signed_verified
+            setup_count_before = transport.outbound_msg_counts.get(MSG_SETUP_SIGNING, 0)
+            sig_b = MavlinkSigning(
+                GPS_LAND_ESC_KEY_B,
+                link_id=SIGNED_RTL_LINK_ID,
+                initial_timestamp=sig_a.timestamp + 100,
+                allow_unsigned=False,
+                sign_outgoing=True,
+            )
+            adapter_a.setup_signing(sig_b, send_setup=True)
+            obs.key_b_rotation_sent = (
+                transport.outbound_msg_counts.get(MSG_SETUP_SIGNING, 0) > setup_count_before
+            )
+            transport.set_signing(sig_b.derive_link(SYNTHETIC_ALTITUDE_COMPID))
+        with master_send_lock:
+            master.setup_signing(
+                GPS_LAND_ESC_KEY_B,
+                sign_outgoing=True,
+                initial_timestamp=sig_b.timestamp,
+                link_id=SIGNED_RTL_GCS_LINK_ID,
+            )
+        rot_ok = True
+    finally:
+        if rot_ok and gcs_heartbeat is not None:
+            gcs_heartbeat.resume()
+
+    kb_deadline = time.monotonic() + 8.0
+    while time.monotonic() < kb_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            obs.key_b_verified_frames = adapter_a.frames_signed_verified - verified_before_rot
+            ready_b = obs.key_b_verified_frames >= 10 and adapter_a.fresh()
+        if ready_b:
+            break
+        time.sleep(0.05)
+    report.require("gps_land_esc_key_b_ready", obs.key_b_verified_frames >= 10, obs.key_b_verified_frames)
+
+    with runner.lock:
+        sig_errors_after_rot = adapter_a.signature_error_count
+        framing_errors_after_rot = adapter_a.framing_error_count
+
+    # Negative Proof 1: Retired key_a inbound frame rejected by adapter without moving pose.
+    retired_signer_in = sig_a.derive_link(1, initial_timestamp=sig_b.timestamp + 100)
+    retired_pos_pkt = encode_local_position_ned(
+        seq=240,
+        time_boot_ms=999999,
+        x=99.0,
+        y=99.0,
+        z=-5.0,
+        vx=0.0,
+        vy=0.0,
+        vz=0.0,
+        sysid=1,
+        compid=1,
+        signing=retired_signer_in,
+    )
+    with runner.lock:
+        sig_before = adapter_a.signature_error_count
+        transport.inject(retired_pos_pkt)
+        adapter_a.poll()
+        sig_after = adapter_a.signature_error_count
+        pose_after_ret = adapter_a.pose()
+    obs.retired_key_a_inbound_rejected = sig_after == sig_before + 1
+    obs.retired_key_a_pose_unchanged = (
+        abs(pose_after_ret.north - 99.0) > 10.0 and abs(pose_after_ret.east - 99.0) > 10.0
+    )
+
+    # Negative Proof 2: Retired key_a COMMAND_LONG(REQUEST_MESSAGE, HOME_POSITION) rejected by Copter.
+    retired_signer_out = sig_a.derive_link(SIGNED_RTL_LINK_ID, initial_timestamp=sig_b.timestamp + 200)
+    with runner.lock:
+        t_ret_cmd = adapter_a.now()
+        retired_req_pkt = encode_command_long(
+            seq=241,
+            command=MAV_CMD_REQUEST_MESSAGE,
+            target_system=1,
+            target_component=1,
+            param1=float(MSG_HOME_POSITION),
+            sysid=1,
+            compid=190,
+            signing=retired_signer_out,
+        )
+        transport.inner.send(retired_req_pkt)
+    ret_cmd_deadline = time.monotonic() + 1.5
+    no_ret_ack = True
+    while time.monotonic() < ret_cmd_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ret_ack = adapter_a.last_command_ack(command=MAV_CMD_REQUEST_MESSAGE)
+            if ret_ack is not None and ret_ack.updated_s >= t_ret_cmd:
+                no_ret_ack = False
+        _drain_messages(master)
+        time.sleep(0.05)
+    obs.retired_key_a_cmd_rejected_by_autopilot = no_ret_ack
+
+    # Positive Proof: Active key_b request_message(HOME_POSITION) returns signed ACK + signed HOME_POSITION.
+    with runner.lock:
+        t_home_cmd = adapter_a.now()
+        adapter_a.request_message(MSG_HOME_POSITION)
+    home_deadline = time.monotonic() + 6.0
+    while time.monotonic() < home_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_h = adapter_a.last_command_ack(command=MAV_CMD_REQUEST_MESSAGE)
+            hp = adapter_a.home_position()
+            hp_fresh = adapter_a.home_position_fresh()
+        if (
+            ack_h is not None
+            and ack_h.result == MAV_RESULT_ACCEPTED
+            and ack_h.target_system in (0, 1)
+            and ack_h.target_component in (0, 190)
+            and ack_h.updated_s >= t_home_cmd
+        ):
+            obs.signed_home_ack_accepted = True
+        if hp is not None and hp_fresh and hp.updated_s >= t_home_cmd:
+            dist_h = haversine_m(hp.lat_deg, hp.lon_deg, HOME_LAT, HOME_LON)
+            obs.signed_home_distance_m = round(dist_h, 3)
+            if dist_h <= 2.0:
+                obs.signed_home_position_aligned = True
+        if obs.signed_home_ack_accepted and obs.signed_home_position_aligned:
+            break
+        time.sleep(0.05)
+
+    # Request signed EXTENDED_SYS_STATE, arm with checks, and take off.
+    with runner.lock:
+        t_ext_cmd = adapter_a.now()
+        adapter_a.request_message_interval(MSG_EXTENDED_SYS_STATE, EXTENDED_SYS_STATE_INTERVAL_US)
+    ext_deadline = time.monotonic() + 6.0
+    while time.monotonic() < ext_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_ext = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
+            ext = adapter_a.extended_sys_state()
+            ext_fresh = adapter_a.extended_sys_state_fresh()
+        if (
+            ack_ext is not None
+            and ack_ext.result == MAV_RESULT_ACCEPTED
+            and ack_ext.target_system in (0, 1)
+            and ack_ext.target_component in (0, 190)
+            and ack_ext.updated_s >= t_ext_cmd
+        ):
+            obs.interval_ack_accepted = True
+        if ext is not None and ext_fresh and ext.is_on_ground:
+            obs.ground_landed_state_ok = True
+        if obs.interval_ack_accepted and obs.ground_landed_state_ok:
+            break
+        time.sleep(0.05)
+
+    runner.guided()
+    rc.neutral = True
+    rc_deadline = time.monotonic() + 3.0
+    while time.monotonic() < rc_deadline:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    arm_obs = FailsafeObservation(marker="gps_land_esc")
+    arm_res, arm_armed = runner.arm_checked(obs=arm_obs, phase="clear")
+    rc.neutral = False
+    obs.valid_arm_result = arm_res
+    obs.valid_armed = arm_armed
+    report.metric("gps_land_esc_valid_arm_result", arm_res)
+    report.require("gps_land_esc_valid_arm_required", arm_res == MAV_RESULT_ACCEPTED and arm_armed)
+    runner.takeoff()
+
+    air_deadline = time.monotonic() + 6.0
+    while time.monotonic() < air_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ext = adapter_a.extended_sys_state()
+            ext_fresh = adapter_a.extended_sys_state_fresh()
+            ss = adapter_a.sys_status()
+            ss_fresh = adapter_a.sys_status_fresh()
+            att = adapter_a.attitude()
+        if ext is not None and ext_fresh and ext.is_in_air:
+            obs.in_air_landed_state_ok = True
+        if ss is not None and ss_fresh and ss.voltage_battery_v is not None and ss.voltage_battery_v > 0.0:
+            obs.adapter_sys_status_seen = True
+        if att is not None:
+            obs.attitude_state_seen = True
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+        if obs.in_air_landed_state_ok and obs.adapter_sys_status_seen and obs.attitude_state_seen:
+            break
+        time.sleep(0.05)
+
+    # Phase 2: Camera-in-the-loop + WeatherReport attention + bystander outlier rejection live signed follow.
+    with runner.lock:
+        home_pose = adapter_a.pose()
+    hx = math.sin(math.radians(home_pose.heading_deg))
+    hy = math.cos(math.radians(home_pose.heading_deg))
+    council = Council(speed_scale_mps=adapter_a.hover_speed_mps, follow_filtered=True)
+    supervisor = SafetySupervisor(
+        SafetyEnvelope(
+            max_radius_m=FENCE_RADIUS_M,
+            min_altitude_m=1.5,
+            max_altitude_m=FENCE_ALT_MAX_M,
+            home_en=(home_pose.east, home_pose.north),
+        ),
+        escalate_return_home=True,
+        escalate_action="rtl",
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        max_tilt_deg=GPS_LAND_ESC_MAX_TILT_DEG,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+    )
+    clear_cond = Conditions(weather=WeatherReport(precipitation_mm=0.0, wind_mps=2.0, fog=False))
+    rain_wind_cond = Conditions(weather=WeatherReport(precipitation_mm=2.5, wind_mps=9.5, fog=False))
+
+    _drain_messages(master)
+    follow_start = time.monotonic()
+    follow_deadline = follow_start + 14.0
+    next_t = follow_start
+    while time.monotonic() < follow_deadline:
+        elapsed = time.monotonic() - follow_start
+        rider_dist = 14.0 + 0.4 * elapsed
+        rider_lat, rider_lon = en_to_latlon(
+            HOME_LAT, HOME_LON, rider_dist * hx, rider_dist * hy
+        )
+        with runner.lock:
+            now = adapter_a.now()
+            dp = adapter_a.drone_pose(now=now, require_gps_3d_fix=True)
+            pose = adapter_a.pose()
+            att = adapter_a.attitude()
+            if dp is None:
+                obs.follow_no_clamp_or_kill = False
+                break
+            est_phone = companion_estimate(CompanionFix(rider_lat, rider_lon, 1.0, now), dp, now=now)
+            est_tag = companion_estimate(CompanionFix(rider_lat, rider_lon, 1.0, now), dp, now=now)
+            assert est_phone is not None and est_tag is not None
+            cam_det = estimate_to_detection(est_phone, council.hfov_rad, council.vfov_rad)
+            est_cam = camera_estimate(cam_det, council.hfov_rad, council.vfov_rad)
+            result = council.tick(
+                [
+                    Reading("camera", est_cam, age_s=0.0),
+                    Reading("phone_gnss", est_phone, age_s=0.0),
+                    Reading("tag_gnss", est_tag, age_s=0.0),
+                ],
+                clear_cond,
+                now=now,
+                pose=pose,
+            )
+            safe = supervisor.step_adapter(
+                adapter_a,
+                result.command,
+                now=now,
+                mode=result.mode,
+                request_return_home=result.request_return_home,
+            )
+            pose_after = adapter_a.pose()
+            kill_now = adapter_a.kill_reason()
+        if att is not None:
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+        obs.clear_camera_weight = result.weights.get("camera")
+        if (
+            result.fusion is not None
+            and len(result.fusion.status) == 3
+            and result.fusion.status[0] == "kept"
+            and result.mode is Mode.TRACKING
+        ):
+            obs.clear_camera_kept = True
+        obs.follow_motion_m = max(
+            obs.follow_motion_m,
+            math.hypot(pose_after.east - home_pose.east, pose_after.north - home_pose.north),
+        )
+        if safe.clamped or safe.kill_latched or kill_now is not None:
+            obs.follow_no_clamp_or_kill = False
+        _ingest_gps_land_esc_messages(
+            obs, _drain_messages(master), target_system=master.target_system, land_custom_mode=land_mode
+        )
+        if obs.clear_camera_kept and obs.follow_motion_m >= GPS_LAND_ESC_MIN_MOTION_M:
+            break
+        next_t += TICK_S
+        time.sleep(max(0.0, next_t - time.monotonic()))
+
+    # Phase 2b: Rain+wind WeatherReport + bystander false-positive camera outlier rejected by Council!
+    for _ in range(2):
+        with runner.lock:
+            now = adapter_a.now()
+            dp = adapter_a.drone_pose(now=now, require_gps_3d_fix=True)
+            pose = adapter_a.pose()
+            if dp is not None:
+                rider_lat, rider_lon = en_to_latlon(HOME_LAT, HOME_LON, 15.0 * hx, 15.0 * hy)
+                est_phone = companion_estimate(CompanionFix(rider_lat, rider_lon, 0.8, now), dp, now=now)
+                est_tag = companion_estimate(CompanionFix(rider_lat, rider_lon, 0.8, now), dp, now=now)
+                assert est_phone is not None and est_tag is not None
+                # Bystander box far to the left (~36 deg off-axis) and wrong range -> outlier gate rejects camera!
+                bystander_est = camera_estimate(
+                    Detection(cx=0.10, cy=0.50, height=0.12), council.hfov_rad, council.vfov_rad
+                )
+                b_res = council.tick(
+                    [
+                        Reading("camera", bystander_est, age_s=0.0),
+                        Reading("phone_gnss", est_phone, age_s=0.0),
+                        Reading("tag_gnss", est_tag, age_s=0.0),
+                    ],
+                    rain_wind_cond,
+                    now=now,
+                    pose=pose,
+                )
+                obs.rain_wind_camera_weight = b_res.weights.get("camera")
+                if b_res.fusion is not None and len(b_res.fusion.status) == 3:
+                    if b_res.fusion.status[0] == "rejected":
+                        obs.bystander_camera_rejected = True
+                    if b_res.fusion.status[1] == "kept" and b_res.fusion.status[2] == "kept":
+                        obs.bystander_gnss_kept = True
+                safe_b = supervisor.step_adapter(
+                    adapter_a,
+                    b_res.command,
+                    now=now,
+                    mode=b_res.mode,
+                    request_return_home=b_res.request_return_home,
+                )
+                if safe_b.clamped or safe_b.kill_latched:
+                    obs.follow_no_clamp_or_kill = False
+        _drain_messages(master)
+        time.sleep(TICK_S)
+
+    # Phase 3: SIM_GPS_DISABLE=1 -> active SafetySupervisor(escalate_on_gps_loss=True) sends single-shot signed LAND ahead of EKF!
+    with runner.lock:
+        gp_pre = adapter_a.global_position()
+        obs.altitude_before_loss_m = (
+            gp_pre.relative_alt_m if gp_pre is not None else adapter_a.altitude_m()
+        )
+        cmd_long_mark_log = len(transport.sent_log)
+        t_loss_adapter = adapter_a.now()
+    t_loss = time.monotonic()
+    gps_val = runner.set_param("SIM_GPS_DISABLE", 1.0, PARAM_TYPE_INT8)
+    obs.sim_gps_disable_set = gps_val == 1.0
+    report.require("gps_land_esc_sim_gps_disable_required", obs.sim_gps_disable_set, str(gps_val))
+
+    disarm_seen_t: float | None = None
+    adapter_land_exited = False
+    adapter_rearmed = False
+    loss_deadline = t_loss + GPS_LAND_ESC_DISARM_LIMIT_S + 10.0
+    post_loss_mark: int | None = None
+    while time.monotonic() < loss_deadline:
+        with runner.lock:
+            now = adapter_a.now()
+            gps_now = adapter_a.gps_raw()
+            # Once GPS loss latches LAND, also feed Mode.RETURN_HOME_REQUESTED to prove RTL never overrides LAND!
+            step_mode = Mode.RETURN_HOME_REQUESTED if supervisor.land_requested else Mode.TRACKING
+            mark_step = len(transport.sent_log)
+            safe_l = supervisor.step_adapter(
+                adapter_a, Command(0.0, 0.6, 0.0), now=now, mode=step_mode
+            )
+            step_id84 = runner.id84_since(mark_step, signing=sig_b)
+            ack_land = adapter_a.last_command_ack(command=MAV_CMD_NAV_LAND)
+            ap_now = adapter_a.autopilot_state()
+            gp_now = adapter_a.global_position()
+            ext_now = adapter_a.extended_sys_state()
+            fs_now = adapter_a.fence_status()
+            ad_texts = [entry.text for entry in adapter_a.status_texts()]
+        if fs_now is not None and (fs_now.breach_status != 0 or fs_now.breach_count > 0):
+            obs.no_fence_breach = False
+        if gps_now is not None and not gps_now.has_3d_fix and obs.gps_loss_detected_s is None:
+            obs.gps_loss_detected_s = time.monotonic() - t_loss
+            obs.gps_fix_type_after_loss = gps_now.fix_type
+            post_loss_mark = mark_step
+        if supervisor.land_requested:
+            obs.supervisor_land_latched = True
+        if "gps_loss_land_requested" in safe_l.reasons:
+            obs.supervisor_land_reason_seen = True
+        if (
+            "autopilot_non_guided" in safe_l.reasons
+            and safe_l.command == Command(0.0, 0.0, 0.0)
+            and bool(step_id84)
+            and all(runner.all_zero(f) for _s, _d, f in step_id84)
+        ):
+            obs.non_guided_suppressed = True
+        if (
+            not obs.signed_land_ack_accepted
+            and ack_land is not None
+            and ack_land.result == MAV_RESULT_ACCEPTED
+            and ack_land.target_system in (0, 1)
+            and ack_land.target_component in (0, 190)
+            and ack_land.updated_s >= t_loss_adapter
+        ):
+            obs.signed_land_ack_accepted = True
+            obs.signed_land_ack_s = time.monotonic() - t_loss
+        if gp_now is not None:
+            obs.min_global_rel_alt_m = min(obs.min_global_rel_alt_m, gp_now.relative_alt_m)
+            obs.final_global_rel_alt_m = gp_now.relative_alt_m
+        if ext_now is not None:
+            if ext_now.is_landing:
+                obs.ext_state_landing_seen = True
+            if obs.ext_state_landing_seen and ext_now.is_on_ground:
+                obs.ext_state_on_ground_final = True
+        if any(is_disarming_text(t) for t in ad_texts):
+            obs.disarm_statustext_adapter = True
+        if ap_now is not None:
+            if ap_now.custom_mode == land_mode:
+                obs.land_mode_adapter = True
+            elif obs.land_mode_adapter:
+                adapter_land_exited = True
+            if obs.land_mode_adapter and not ap_now.armed and ap_now.custom_mode == land_mode:
+                obs.adapter_disarmed = not adapter_rearmed
+            elif obs.adapter_disarmed and ap_now.armed:
+                adapter_rearmed = True
+                obs.adapter_disarmed = False
+        _ingest_gps_land_esc_messages(
+            obs,
+            _drain_messages(master),
+            target_system=master.target_system,
+            land_custom_mode=land_mode,
+            t0=t_loss,
+        )
+        if obs.gcs_disarmed and obs.adapter_disarmed and obs.ext_state_on_ground_final:
+            if disarm_seen_t is None:
+                disarm_seen_t = time.monotonic()
+            elif time.monotonic() - disarm_seen_t >= 1.5:
+                break
+        time.sleep(TICK_S)
+
+    # Count signed COMMAND_LONG frames emitted since GPS loss began (must be exactly 1 LAND, 0 RTL).
+    land_cmds = 0
+    rtl_cmds = 0
+    with runner.lock:
+        sent_since_loss = list(transport.sent_log)[cmd_long_mark_log:]
+        post_loss_frames = (
+            [] if post_loss_mark is None else runner.id84_since(post_loss_mark, signing=sig_b)
+        )
+    for _ts, dgram in sent_since_loss:
+        try:
+            fr = decode_frame(dgram, signing=sig_b.derive_link(sig_b.link_id, initial_timestamp=0), commit_signature=False)
+        except MavlinkError:
+            continue
+        if fr.msgid == MSG_COMMAND_LONG and fr.signed:
+            if int(fr.fields["command"]) == MAV_CMD_NAV_LAND:
+                land_cmds += 1
+            elif int(fr.fields["command"]) == MAV_CMD_NAV_RETURN_TO_LAUNCH:
+                rtl_cmds += 1
+    obs.signed_land_command_count = land_cmds
+    obs.rtl_command_not_sent = rtl_cmds == 0
+    obs.post_loss_nonzero_setpoints = sum(
+        1 for _s, _d, f in post_loss_frames if not runner.all_zero(f)
+    )
+
+    # Phase 4: Live Manual RC Kill Priority Over Active LAND Escalation!
+    with runner.lock:
+        cmd_long_before_rc = transport.outbound_msg_counts.get(MSG_COMMAND_LONG, 0)
+    rc.kill = True
+    rc_latch_deadline = time.monotonic() + 3.0
+    while time.monotonic() < rc_latch_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            channels = transport.last_rc_channels
+            if channels is not None and channels[5] >= 1700:
+                obs.rc_kill_reported = True
+            if (
+                obs.rc_kill_reported
+                and adapter_a.manual_kill_latched()
+                and adapter_a.kill_reason() == "rc"
+            ):
+                break
+        time.sleep(0.05)
+    with runner.lock:
+        safe_rc = supervisor.step_adapter(adapter_a, Command(0.0, 0.5, 0.0), now=adapter_a.now())
+        cmd_long_after_rc = transport.outbound_msg_counts.get(MSG_COMMAND_LONG, 0)
+    rc.kill = False
+    obs.rc_kill_outranked_land_escalation = (
+        supervisor.land_requested
+        and safe_rc.kill_latched
+        and safe_rc.reasons == ("manual_kill_latched",)
+        and safe_rc.command == Command(0.0, 0.0, 0.0)
+    )
+    obs.rc_kill_no_extra_command_long = cmd_long_after_rc == cmd_long_before_rc
+
+    with runner.lock:
+        ap_final = adapter_a.autopilot_state()
+        ext_final = adapter_a.extended_sys_state()
+        obs.adapter_statustexts = [entry.text for entry in adapter_a.status_texts()]
+        obs.signed_frames_verified_final = adapter_a.frames_signed_verified
+        obs.signed_frames_sent_final = adapter_a.frames_signed_sent
+        obs.signature_errors_delta = adapter_a.signature_error_count - sig_errors_after_rot
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_after_rot
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count
+            + adapter_a.framing_error_count
+            + adapter_a.signature_error_count
+        )
+    obs.ext_state_on_ground_final = (
+        obs.ext_state_on_ground_final and ext_final is not None and ext_final.is_on_ground
+    )
+    obs.land_mode_stays_land = (
+        obs.land_mode_gcs and obs.land_mode_stays_land and not obs.land_mode_exited
+    )
+    obs.land_mode_gcs = obs.land_mode_gcs and obs.land_mode_stays_land
+    obs.land_mode_adapter = (
+        obs.land_mode_adapter
+        and not adapter_land_exited
+        and ap_final is not None
+        and ap_final.custom_mode == land_mode
+    )
+    obs.gcs_disarmed = (
+        obs.gcs_disarmed and not obs.armed_last and not obs.gcs_rearmed_after_disarm
+    )
+    obs.adapter_disarmed = (
+        obs.adapter_disarmed
+        and not adapter_rearmed
+        and ap_final is not None
+        and not ap_final.armed
+        and ap_final.custom_mode == land_mode
+    )
+
+    if obs.gps_loss_detected_s is not None:
+        report.timing("gps_land_esc_gps_loss_s", obs.gps_loss_detected_s)
+    if obs.signed_land_ack_s is not None:
+        report.timing("gps_land_esc_land_ack_s", obs.signed_land_ack_s)
+    if obs.land_mode_response_s is not None:
+        report.timing("gps_land_esc_land_mode_s", obs.land_mode_response_s)
+    if obs.disarm_time_s is not None:
+        report.timing("gps_land_esc_auto_disarm_s", obs.disarm_time_s)
+    report.metric("gps_land_esc_key_a_verified", obs.key_a_verified_frames)
+    report.metric("gps_land_esc_key_b_verified", obs.key_b_verified_frames)
+    report.metric("gps_land_esc_signed_home_distance_m", obs.signed_home_distance_m)
+    report.metric("gps_land_esc_clear_camera_weight", obs.clear_camera_weight)
+    report.metric("gps_land_esc_rain_wind_camera_weight", obs.rain_wind_camera_weight)
+    report.metric("gps_land_esc_follow_motion_m", round(obs.follow_motion_m, 3))
+    report.metric("gps_land_esc_max_tilt_deg", round(obs.max_tilt_observed_deg, 2))
+    report.metric("gps_land_esc_signed_land_cmds", obs.signed_land_command_count)
+    report.metric("gps_land_esc_post_loss_nonzero", obs.post_loss_nonzero_setpoints)
+    report.metric("gps_land_esc_min_global_rel_alt_m", round(obs.min_global_rel_alt_m, 3))
+    report.metric("gps_land_esc_final_global_rel_alt_m", round(obs.final_global_rel_alt_m, 3))
+    report.metric("gps_land_esc_sig_errors_delta", obs.signature_errors_delta)
+    report.metric("gps_land_esc_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("gps_land_esc_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("gps_land_esc_statustexts", obs.statustexts[-30:])
+    report.metric("gps_land_esc_adapter_statustexts", obs.adapter_statustexts[-30:])
+    report.require(
+        "gps_land_esc_response_complete", evaluate_gps_land_escalation_observation(report, obs)
+    )
+
+
 def finish_adapter_a(
     report: Report, poller: Poller, adapter: MavlinkAdapter, transport: AltitudeRefreshTransport
 ) -> None:
@@ -8097,6 +10045,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             "signed_rtl",
             "gnss_land",
             "link_recovery",
+            "avoidance",
+            "gps_land_escalation",
         ):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
@@ -8152,6 +10102,10 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.gnss_land_params(report)
         elif args.scenario == "link_recovery":
             runner.link_recovery_params(report)
+        elif args.scenario == "avoidance":
+            runner.avoidance_params(report)
+        elif args.scenario == "gps_land_escalation":
+            runner.gps_land_escalation_params(report)
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
             finish_adapter_a(report, poller_a, adapter_a, transport)
@@ -8225,6 +10179,31 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 adapter_a,
                 transport,
                 impaired,
+                master,
+                rc,
+                gcs_heartbeat=gcs_heartbeat,
+                framing_errors_before=framing_errors_at_fresh,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "avoidance":
+            run_avoidance_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "gps_land_escalation":
+            run_gps_land_escalation_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
                 master,
                 rc,
                 gcs_heartbeat=gcs_heartbeat,

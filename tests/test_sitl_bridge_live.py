@@ -37,6 +37,20 @@ failure. Separate opt-in tests cover:
   failsafe (`LOW -> RTL` + software `min_battery_voltage_v` gate, `CRT -> LAND` ->
   `EXTENDED_SYS_STATE` touchdown/auto-disarm), and transport-layer 2.6 s RF blackout
   stale fail-closed + latched recovery (`--scenario link_recovery`)
+- 18-message bridge proximity avoidance, downward rangefinder AGL & Report-Only fence
+  gate (`HOME_POSITION`, `DISTANCE_SENSOR`, `OBSTACLE_DISTANCE`): `MAV_CMD_REQUEST_MESSAGE`
+  home alignment, negative PreArm without proximity data -> positive checked arming after
+  `OBSTACLE_DISTANCE` health, 3D rangefinder climb/descent + `min_ground_clearance_m`
+  floor clamp, autopilot virtual-wall avoidance (`PRX1_TYPE=2`, `AVOID_ENABLE=2`) +
+  software `min_obstacle_distance_m` clamp, `FENCE_ACTION=0` Report-Only breach +
+  `SafetySupervisor(suppress_on_fence_breach=True)`, and RTL touchdown/auto-disarm
+  (`--scenario avoidance`)
+- disarmed MAVLink 2 key rotation (`key_a -> key_b`) revoking retired `key_a` on both
+  inbound telemetry and outbound autopilot commands, signed `HOME_POSITION`, live
+  camera-in-the-loop + `WeatherReport` attention + bystander outlier rejection, active
+  `SafetySupervisor(escalate_on_gps_loss=True)` single-shot signed `LAND` ahead of EKF
+  failsafe on `SIM_GPS_DISABLE=1`, touchdown/auto-disarm, and live manual RC kill
+  priority over active LAND escalation (`--scenario gps_land_escalation`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -847,3 +861,119 @@ LINK_RECOVERY_REQUIRED_CHECKS = (
 
 def test_live_sitl_link_recovery_gate() -> None:
     _run_failsafe_gate("link_recovery", LINK_RECOVERY_REQUIRED_CHECKS)
+
+
+AVOIDANCE_REQUIRED_CHECKS = (
+    "avoidance_params_applied",
+    "avoidance_param_arming_check",
+    "avoidance_param_prx1_type",
+    "avoidance_param_avoid_enable",
+    "avoidance_param_avoid_margin",
+    "avoidance_param_avoid_behave",
+    "avoidance_param_rngfnd1_type",
+    "avoidance_param_rngfnd1_min_cm",
+    "avoidance_param_rngfnd1_max_cm",
+    "avoidance_param_rngfnd1_orient",
+    "avoidance_param_fence_enable",
+    "avoidance_param_fence_type",
+    "avoidance_param_fence_action",
+    "avoidance_param_fence_radius",
+    "avoidance_param_sr1_ext_stat",
+    "avoidance_modes_available",
+    "avoidance_valid_arm_required",
+    "avoidance_pumper_error_none",
+    "avoidance_home_ack_accepted",
+    "avoidance_home_position_aligned",
+    "avoidance_interval_acks_accepted",
+    "avoidance_ground_landed_state",
+    "avoidance_initial_proximity_unhealthy",
+    "avoidance_negative_arm_rejected_no_prx",
+    "avoidance_proximity_healthy_after_stream",
+    "avoidance_checked_arm_accepted",
+    "avoidance_in_air_landed_state",
+    "avoidance_hover_rangefinder_aligned",
+    "avoidance_3d_climb_descent_rangefinder",
+    "avoidance_attitude_within_tilt_limit",
+    "avoidance_ground_clearance_probe",
+    "avoidance_autopilot_wall_braked",
+    "avoidance_software_obstacle_probe",
+    "avoidance_report_only_fence_breach_guided",
+    "avoidance_software_fence_breach_suppressed",
+    "avoidance_rtl_ack_accepted",
+    "avoidance_rtl_mode_entered",
+    "avoidance_rtl_fence_breach_cleared",
+    "avoidance_altitude_before_rtl_4m",
+    "avoidance_descended_to_touchdown",
+    "avoidance_ext_state_landing_seen",
+    "avoidance_ext_state_on_ground_final",
+    "avoidance_sim_hit_ground",
+    "avoidance_disarm_statustext_gcs",
+    "avoidance_disarm_statustext_adapter",
+    "avoidance_gcs_auto_disarmed",
+    "avoidance_adapter_auto_disarmed",
+    "avoidance_auto_disarm_time",
+    "avoidance_adapter_framing_errors_zero",
+    "avoidance_adapter_unknown_msgid_split",
+    "avoidance_response_complete",
+)
+
+
+def test_live_sitl_avoidance_gate() -> None:
+    _run_failsafe_gate("avoidance", AVOIDANCE_REQUIRED_CHECKS)
+
+
+GPS_LAND_ESCALATION_REQUIRED_CHECKS = (
+    "gps_land_esc_params_applied",
+    "gps_land_esc_param_arming_check",
+    "gps_land_esc_param_fence_enable",
+    "gps_land_esc_param_fs_ekf_action",
+    "gps_land_esc_param_fs_ekf_thresh",
+    "gps_land_esc_param_sr1_ext_stat",
+    "gps_land_esc_modes_available",
+    "gps_land_esc_key_a_ready",
+    "gps_land_esc_key_b_ready",
+    "gps_land_esc_valid_arm_required",
+    "gps_land_esc_sim_gps_disable_required",
+    "gps_land_esc_key_rotation_succeeded",
+    "gps_land_esc_retired_key_a_inbound_rejected",
+    "gps_land_esc_retired_key_a_cmd_rejected",
+    "gps_land_esc_signed_home_position",
+    "gps_land_esc_interval_ack_accepted",
+    "gps_land_esc_ground_landed_state",
+    "gps_land_esc_checked_arm_accepted",
+    "gps_land_esc_in_air_landed_state",
+    "gps_land_esc_adapter_sys_status_received",
+    "gps_land_esc_camera_weather_attention",
+    "gps_land_esc_bystander_camera_rejected",
+    "gps_land_esc_follow_motion_2m",
+    "gps_land_esc_follow_no_clamp_or_kill",
+    "gps_land_esc_attitude_within_tilt_limit",
+    "gps_land_esc_sim_gps_disable_set",
+    "gps_land_esc_gps_loss_detected",
+    "gps_land_esc_supervisor_land_latched",
+    "gps_land_esc_single_shot_signed_land_cmd",
+    "gps_land_esc_signed_land_ack",
+    "gps_land_esc_land_mode_before_ekf",
+    "gps_land_esc_post_loss_setpoints_zero",
+    "gps_land_esc_non_guided_suppressed",
+    "gps_land_esc_no_fence_breach",
+    "gps_land_esc_altitude_before_loss_4m",
+    "gps_land_esc_descended_to_touchdown",
+    "gps_land_esc_ext_state_landing_seen",
+    "gps_land_esc_ext_state_on_ground_final",
+    "gps_land_esc_sim_hit_ground",
+    "gps_land_esc_disarm_statustext_gcs",
+    "gps_land_esc_disarm_statustext_adapter",
+    "gps_land_esc_gcs_auto_disarmed",
+    "gps_land_esc_adapter_auto_disarmed",
+    "gps_land_esc_auto_disarm_time",
+    "gps_land_esc_rc_kill_outranks_escalation",
+    "gps_land_esc_signature_errors_exact",
+    "gps_land_esc_adapter_framing_errors_zero",
+    "gps_land_esc_adapter_unknown_msgid_split",
+    "gps_land_esc_response_complete",
+)
+
+
+def test_live_sitl_gps_land_escalation_gate() -> None:
+    _run_failsafe_gate("gps_land_escalation", GPS_LAND_ESCALATION_REQUIRED_CHECKS)

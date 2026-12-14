@@ -405,6 +405,10 @@ class SafetySupervisor:
         require_gps_3d_fix: bool = False,
         escalate_on_gps_loss: bool = False,
         min_battery_voltage_v: float | None = None,
+        suppress_on_fence_breach: bool = False,
+        min_obstacle_distance_m: float | None = None,
+        min_ground_clearance_m: float | None = None,
+        max_tilt_deg: float | None = None,
     ) -> None:
         self.envelope = envelope or SafetyEnvelope()
         self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
@@ -432,6 +436,20 @@ class SafetySupervisor:
             min_battery_voltage_v = _check_finite_positive(
                 min_battery_voltage_v, "min_battery_voltage_v"
             )
+        if not isinstance(suppress_on_fence_breach, bool):
+            raise ValueError("suppress_on_fence_breach must be a bool")
+        if min_obstacle_distance_m is not None:
+            min_obstacle_distance_m = _check_finite_positive(
+                min_obstacle_distance_m, "min_obstacle_distance_m"
+            )
+        if min_ground_clearance_m is not None:
+            min_ground_clearance_m = _check_finite_positive(
+                min_ground_clearance_m, "min_ground_clearance_m"
+            )
+        if max_tilt_deg is not None:
+            max_tilt_deg = _check_finite_positive(max_tilt_deg, "max_tilt_deg")
+            if max_tilt_deg > 90.0:
+                raise ValueError("max_tilt_deg must be in (0, 90]")
         self.escalate_return_home = escalate_return_home
         self.escalate_action = escalate_action
         self.suppress_non_guided = suppress_non_guided
@@ -439,6 +457,10 @@ class SafetySupervisor:
         self.require_gps_3d_fix = require_gps_3d_fix
         self.escalate_on_gps_loss = escalate_on_gps_loss
         self.min_battery_voltage_v = min_battery_voltage_v
+        self.suppress_on_fence_breach = suppress_on_fence_breach
+        self.min_obstacle_distance_m = min_obstacle_distance_m
+        self.min_ground_clearance_m = min_ground_clearance_m
+        self.max_tilt_deg = max_tilt_deg
         self._kill_latched = False
         self._kill_cause: str | None = None
         self._rtl_requested = False
@@ -512,6 +534,13 @@ class SafetySupervisor:
         gps_unhealthy: bool = False,
         battery_low: bool = False,
         battery_telemetry_stale: bool = False,
+        autopilot_fence_breached: bool = False,
+        fence_status_stale: bool = False,
+        forward_obstacle_m: float | None = None,
+        ground_clearance_m: float | None = None,
+        ground_clearance_stale: bool = False,
+        tilt_deg: float | None = None,
+        attitude_telemetry_stale: bool = False,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
 
@@ -523,10 +552,14 @@ class SafetySupervisor:
         When opt-in `escalate_return_home=True` is configured, `request_return_home=True`
         or `mode=Mode.RETURN_HOME_REQUESTED` latches mission escalation (RTL or LAND per
         `escalate_action`) and zeroes commands. Opt-in `require_gps_3d_fix=True` (with
-        optional `escalate_on_gps_loss=True` latching LAND) and `min_battery_voltage_v`
-        fail closed to zero commands on unhealthy telemetry. When opt-in
-        `suppress_non_guided=True` is configured, `autopilot_non_guided=True` suppresses
-        non-zero commands to zero. Manual kill always takes highest priority.
+        optional `escalate_on_gps_loss=True` latching LAND), `min_battery_voltage_v`,
+        `max_tilt_deg`, and `suppress_on_fence_breach=True` fail closed to zero commands
+        on unhealthy telemetry or active autopilot fence breach. Opt-in
+        `min_obstacle_distance_m` clamps forward approach while permitting backing away
+        and turning, and `min_ground_clearance_m` clamps downward descent while permitting
+        climb. When opt-in `suppress_non_guided=True` is configured,
+        `autopilot_non_guided=True` suppresses non-zero commands to zero. Manual kill
+        always takes highest priority.
         """
         if mode is not None and not isinstance(mode, Mode):
             raise ValueError("mode must be a Mode or None")
@@ -540,6 +573,23 @@ class SafetySupervisor:
             raise ValueError("battery_low must be a bool")
         if not isinstance(battery_telemetry_stale, bool):
             raise ValueError("battery_telemetry_stale must be a bool")
+        if not isinstance(autopilot_fence_breached, bool):
+            raise ValueError("autopilot_fence_breached must be a bool")
+        if not isinstance(fence_status_stale, bool):
+            raise ValueError("fence_status_stale must be a bool")
+        if not isinstance(ground_clearance_stale, bool):
+            raise ValueError("ground_clearance_stale must be a bool")
+        if not isinstance(attitude_telemetry_stale, bool):
+            raise ValueError("attitude_telemetry_stale must be a bool")
+        for opt_name, opt_val in (
+            ("forward_obstacle_m", forward_obstacle_m),
+            ("ground_clearance_m", ground_clearance_m),
+            ("tilt_deg", tilt_deg),
+        ):
+            if opt_val is not None and (
+                isinstance(opt_val, bool) or not isinstance(opt_val, (int, float))
+            ):
+                raise ValueError(f"{opt_name} must be a number or None")
         if manual_kill:
             self._latch_kill(kill_reason)
         if self._kill_latched:
@@ -584,7 +634,15 @@ class SafetySupervisor:
             pose.heading_deg,
             altitude_m,
         )
-        optional_limits = (dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
+        optional_limits = (
+            dt,
+            max_speed_mps,
+            max_climb_mps,
+            max_yaw_rate_dps,
+            forward_obstacle_m,
+            ground_clearance_m,
+            tilt_deg,
+        )
         if any(isinstance(v, bool) or not math.isfinite(v) for v in numeric_values) or any(
             v is not None and (isinstance(v, bool) or not math.isfinite(v))
             for v in optional_limits
@@ -612,6 +670,16 @@ class SafetySupervisor:
                 health_reasons.append("battery_telemetry_stale")
             elif battery_low:
                 health_reasons.append("battery_low")
+        if self.max_tilt_deg is not None:
+            if attitude_telemetry_stale or tilt_deg is None or tilt_deg < 0.0:
+                health_reasons.append("attitude_telemetry_stale")
+            elif tilt_deg > self.max_tilt_deg + _EDGE_TOL:
+                health_reasons.append("excessive_tilt")
+        if self.suppress_on_fence_breach:
+            if autopilot_fence_breached:
+                health_reasons.append("autopilot_fence_breach")
+            elif fence_status_stale:
+                health_reasons.append("fence_status_stale")
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
@@ -754,6 +822,28 @@ class SafetySupervisor:
                     forward = 0.0
                     reasons.append("geofence_exclusion")
 
+        # Forward obstacle proximity braking (blocks approach only; permits backing away & turning)
+        if (
+            self.min_obstacle_distance_m is not None
+            and forward_obstacle_m is not None
+            and forward > 0.0
+        ):
+            if forward_obstacle_m <= self.min_obstacle_distance_m + _EDGE_TOL:
+                forward = 0.0
+                reasons.append("obstacle_proximity")
+            elif step_aware_horiz:
+                step_scale = max_speed_mps * dt
+                clearance = forward_obstacle_m - self.min_obstacle_distance_m
+                if forward * step_scale > clearance + _EDGE_TOL:
+                    forward = 0.0 if clearance <= _EDGE_TOL else min(forward, clearance / step_scale)
+                    reasons.append("obstacle_proximity")
+            else:
+                min_probe = min(0.25, self.lookahead_m)
+                probe_dist = max(min_probe, forward * self.lookahead_m)
+                if forward_obstacle_m - probe_dist < self.min_obstacle_distance_m - _EDGE_TOL:
+                    forward = 0.0
+                    reasons.append("obstacle_proximity")
+
         # Altitude ceiling and floor (still permit recovery climb/descent back inside bounds)
         if dt is not None and max_climb_mps is not None:
             climb_scale = max_climb_mps * dt
@@ -779,6 +869,28 @@ class SafetySupervisor:
                 climb = 0.0
                 reasons.append("altitude_floor")
 
+        # Downward rangefinder AGL clearance floor (blocks descent only; permits climb)
+        if self.min_ground_clearance_m is not None and climb < 0.0:
+            if ground_clearance_stale or ground_clearance_m is None or ground_clearance_m < 0.0:
+                climb = 0.0
+                reasons.append("ground_clearance_stale")
+            elif dt is not None and max_climb_mps is not None:
+                climb_scale = max_climb_mps * dt
+                if ground_clearance_m <= self.min_ground_clearance_m + _EDGE_TOL:
+                    climb = 0.0
+                    reasons.append("ground_clearance_floor")
+                elif (
+                    ground_clearance_m + climb * climb_scale
+                    < self.min_ground_clearance_m - _EDGE_TOL
+                ):
+                    climb = -max(
+                        0.0, (ground_clearance_m - self.min_ground_clearance_m) / climb_scale
+                    )
+                    reasons.append("ground_clearance_floor")
+            elif ground_clearance_m <= self.min_ground_clearance_m + _EDGE_TOL:
+                climb = 0.0
+                reasons.append("ground_clearance_floor")
+
         return SafeCommand(
             command=Command(yaw=yaw, forward=forward, climb=climb),
             clamped=bool(reasons),
@@ -798,6 +910,7 @@ class SafetySupervisor:
         max_yaw_rate_dps: float | None = None,
         request_return_home: bool = False,
         mode: Mode | None = None,
+        forward_obstacle_m: float | None = None,
     ) -> SafeCommand:
         """Drain, read state, filter `command`, and forward the safe command.
 
@@ -814,9 +927,12 @@ class SafetySupervisor:
         `require_gps_3d_fix=True` is enabled, fails closed to zero commands
         whenever `gps_raw()` is missing, stale, or lacks a 3D fix, and with
         `escalate_on_gps_loss=True` latches single-shot `adapter.request_land()`
-        (outranking mission RTL). When opt-in `min_battery_voltage_v` is set,
-        fails closed whenever `sys_status()` is missing, stale, invalid, or
-        below threshold. When opt-in `suppress_non_guided=True` is enabled,
+        (outranking mission RTL). When opt-in `min_battery_voltage_v`,
+        `max_tilt_deg`, or `suppress_on_fence_breach=True` is set, fails closed
+        whenever the corresponding telemetry is missing/stale/invalid or violates
+        its limit. When opt-in `min_obstacle_distance_m` or
+        `min_ground_clearance_m` is set, clamps forward approach or downward
+        descent respectively. When opt-in `suppress_non_guided=True` is enabled,
         fails closed by suppressing non-zero commands whenever the adapter does
         not report a fresh autopilot `custom_mode == guided_custom_mode`.
         """
@@ -916,6 +1032,93 @@ class SafetySupervisor:
                 elif volts < self.min_battery_voltage_v:
                     battery_low = True
 
+        autopilot_fence_breached = False
+        fence_status_stale = False
+        if self.suppress_on_fence_breach:
+            fs_getter = getattr(adapter, "fence_status", None)
+            fs = fs_getter() if callable(fs_getter) else None
+            if fs is None:
+                fence_status_stale = True
+            else:
+                breach_val = getattr(fs, "breach_status", None)
+                fs_fresh_getter = getattr(adapter, "fence_status_fresh", None)
+                if callable(fs_fresh_getter):
+                    fs_fresh = (
+                        fs_fresh_getter(current) if current is not None else fs_fresh_getter()
+                    )
+                else:
+                    fs_fresh = True
+                if isinstance(breach_val, bool) or not isinstance(breach_val, int):
+                    fence_status_stale = True
+                elif breach_val != 0:
+                    autopilot_fence_breached = True
+                elif not fs_fresh:
+                    fence_status_stale = True
+
+        tilt_deg: float | None = None
+        attitude_telemetry_stale = False
+        if self.max_tilt_deg is not None:
+            att_getter = getattr(adapter, "attitude", None)
+            att = att_getter() if callable(att_getter) else None
+            if att is None:
+                attitude_telemetry_stale = True
+            else:
+                att_fresh_getter = getattr(adapter, "attitude_state_fresh", None)
+                if not callable(att_fresh_getter):
+                    att_fresh_getter = getattr(adapter, "attitude_fresh", None)
+                if callable(att_fresh_getter):
+                    att_fresh = (
+                        att_fresh_getter(current) if current is not None else att_fresh_getter()
+                    )
+                else:
+                    att_fresh = True
+                raw_tilt = getattr(att, "max_tilt_deg", None)
+                if (
+                    not att_fresh
+                    or raw_tilt is None
+                    or isinstance(raw_tilt, bool)
+                    or not isinstance(raw_tilt, (int, float))
+                    or not math.isfinite(raw_tilt)
+                    or raw_tilt < 0.0
+                ):
+                    attitude_telemetry_stale = True
+                else:
+                    tilt_deg = float(raw_tilt)
+
+        obs_dist = forward_obstacle_m
+        if self.min_obstacle_distance_m is not None and obs_dist is None:
+            obs_getter = getattr(adapter, "forward_obstacle_m", None)
+            if callable(obs_getter):
+                raw_obs = obs_getter(current) if current is not None else obs_getter()
+                if raw_obs is not None:
+                    if (
+                        isinstance(raw_obs, bool)
+                        or not isinstance(raw_obs, (int, float))
+                        or not math.isfinite(raw_obs)
+                        or raw_obs < 0.0
+                    ):
+                        obs_dist = 0.0
+                    else:
+                        obs_dist = float(raw_obs)
+
+        ground_clearance_m: float | None = None
+        ground_clearance_stale = False
+        if self.min_ground_clearance_m is not None:
+            rng_getter = getattr(adapter, "downward_range_m", None)
+            raw_rng = None
+            if callable(rng_getter):
+                raw_rng = rng_getter(current) if current is not None else rng_getter()
+            if (
+                raw_rng is None
+                or isinstance(raw_rng, bool)
+                or not isinstance(raw_rng, (int, float))
+                or not math.isfinite(raw_rng)
+                or raw_rng < 0.0
+            ):
+                ground_clearance_stale = True
+            else:
+                ground_clearance_m = float(raw_rng)
+
         safe = self.filter(
             command=command,
             pose=adapter.pose(),
@@ -932,6 +1135,13 @@ class SafetySupervisor:
             gps_unhealthy=gps_unhealthy,
             battery_low=battery_low,
             battery_telemetry_stale=battery_telemetry_stale,
+            autopilot_fence_breached=autopilot_fence_breached,
+            fence_status_stale=fence_status_stale,
+            forward_obstacle_m=obs_dist,
+            ground_clearance_m=ground_clearance_m,
+            ground_clearance_stale=ground_clearance_stale,
+            tilt_deg=tilt_deg,
+            attitude_telemetry_stale=attitude_telemetry_stale,
         )
         if self._land_requested and not safe.kill_latched:
             if not self._land_command_sent and not (
