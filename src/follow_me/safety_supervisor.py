@@ -537,6 +537,7 @@ class SafetySupervisor:
         autopilot_fence_breached: bool = False,
         fence_status_stale: bool = False,
         forward_obstacle_m: float | None = None,
+        obstacle_telemetry_stale: bool = False,
         ground_clearance_m: float | None = None,
         ground_clearance_stale: bool = False,
         tilt_deg: float | None = None,
@@ -577,6 +578,8 @@ class SafetySupervisor:
             raise ValueError("autopilot_fence_breached must be a bool")
         if not isinstance(fence_status_stale, bool):
             raise ValueError("fence_status_stale must be a bool")
+        if not isinstance(obstacle_telemetry_stale, bool):
+            raise ValueError("obstacle_telemetry_stale must be a bool")
         if not isinstance(ground_clearance_stale, bool):
             raise ValueError("ground_clearance_stale must be a bool")
         if not isinstance(attitude_telemetry_stale, bool):
@@ -823,26 +826,28 @@ class SafetySupervisor:
                     reasons.append("geofence_exclusion")
 
         # Forward obstacle proximity braking (blocks approach only; permits backing away & turning)
-        if (
-            self.min_obstacle_distance_m is not None
-            and forward_obstacle_m is not None
-            and forward > 0.0
-        ):
-            if forward_obstacle_m <= self.min_obstacle_distance_m + _EDGE_TOL:
+        if self.min_obstacle_distance_m is not None and forward > 0.0:
+            if obstacle_telemetry_stale:
                 forward = 0.0
-                reasons.append("obstacle_proximity")
-            elif step_aware_horiz:
-                step_scale = max_speed_mps * dt
-                clearance = forward_obstacle_m - self.min_obstacle_distance_m
-                if forward * step_scale > clearance + _EDGE_TOL:
-                    forward = 0.0 if clearance <= _EDGE_TOL else min(forward, clearance / step_scale)
-                    reasons.append("obstacle_proximity")
-            else:
-                min_probe = min(0.25, self.lookahead_m)
-                probe_dist = max(min_probe, forward * self.lookahead_m)
-                if forward_obstacle_m - probe_dist < self.min_obstacle_distance_m - _EDGE_TOL:
+                reasons.append("obstacle_telemetry_stale")
+            elif forward_obstacle_m is not None:
+                if forward_obstacle_m <= self.min_obstacle_distance_m + _EDGE_TOL:
                     forward = 0.0
                     reasons.append("obstacle_proximity")
+                elif step_aware_horiz:
+                    step_scale = max_speed_mps * dt
+                    clearance = forward_obstacle_m - self.min_obstacle_distance_m
+                    if forward * step_scale > clearance + _EDGE_TOL:
+                        forward = (
+                            0.0 if clearance <= _EDGE_TOL else min(forward, clearance / step_scale)
+                        )
+                        reasons.append("obstacle_proximity")
+                else:
+                    min_probe = min(0.25, self.lookahead_m)
+                    probe_dist = max(min_probe, forward * self.lookahead_m)
+                    if forward_obstacle_m - probe_dist < self.min_obstacle_distance_m - _EDGE_TOL:
+                        forward = 0.0
+                        reasons.append("obstacle_proximity")
 
         # Altitude ceiling and floor (still permit recovery climb/descent back inside bounds)
         if dt is not None and max_climb_mps is not None:
@@ -1052,7 +1057,7 @@ class SafetySupervisor:
                     fence_status_stale = True
                 elif breach_val != 0:
                     autopilot_fence_breached = True
-                elif not fs_fresh:
+                elif fs_fresh is not True:
                     fence_status_stale = True
 
         tilt_deg: float | None = None
@@ -1072,9 +1077,11 @@ class SafetySupervisor:
                     )
                 else:
                     att_fresh = True
-                raw_tilt = getattr(att, "max_tilt_deg", None)
+                raw_tilt = getattr(att, "total_tilt_deg", None)
+                if raw_tilt is None:
+                    raw_tilt = getattr(att, "max_tilt_deg", None)
                 if (
-                    not att_fresh
+                    att_fresh is not True
                     or raw_tilt is None
                     or isinstance(raw_tilt, bool)
                     or not isinstance(raw_tilt, (int, float))
@@ -1086,20 +1093,69 @@ class SafetySupervisor:
                     tilt_deg = float(raw_tilt)
 
         obs_dist = forward_obstacle_m
+        obstacle_telemetry_stale = False
         if self.min_obstacle_distance_m is not None and obs_dist is None:
-            obs_getter = getattr(adapter, "forward_obstacle_m", None)
-            if callable(obs_getter):
-                raw_obs = obs_getter(current) if current is not None else obs_getter()
-                if raw_obs is not None:
-                    if (
-                        isinstance(raw_obs, bool)
-                        or not isinstance(raw_obs, (int, float))
-                        or not math.isfinite(raw_obs)
-                        or raw_obs < 0.0
-                    ):
-                        obs_dist = 0.0
-                    else:
-                        obs_dist = float(raw_obs)
+            ds_getter = getattr(adapter, "distance_sensor", None)
+            ds = None
+            if callable(ds_getter):
+                try:
+                    ds = ds_getter(0)
+                except TypeError:
+                    ds = None
+            if ds is not None:
+                ds_fresh_getter = getattr(adapter, "distance_sensor_fresh", None)
+                if callable(ds_fresh_getter):
+                    ds_fresh = (
+                        ds_fresh_getter(0, current)
+                        if current is not None
+                        else ds_fresh_getter(0)
+                    )
+                else:
+                    ds_fresh = True
+                min_cm = getattr(ds, "min_distance_cm", None)
+                max_cm = getattr(ds, "max_distance_cm", None)
+                cur_cm = getattr(ds, "current_distance_cm", None)
+                if (
+                    ds_fresh is not True
+                    or isinstance(min_cm, bool)
+                    or isinstance(max_cm, bool)
+                    or isinstance(cur_cm, bool)
+                    or not isinstance(min_cm, int)
+                    or not isinstance(max_cm, int)
+                    or not isinstance(cur_cm, int)
+                    or max_cm <= 0
+                    or min_cm < 0
+                    or min_cm > max_cm
+                    or cur_cm < 0
+                    or cur_cm == 0xFFFF
+                ):
+                    obstacle_telemetry_stale = True
+                elif cur_cm < min_cm:
+                    # Obstacle inside the sensor's minimum range dead zone: fail closed.
+                    obs_dist = 0.0
+                elif cur_cm <= max_cm:
+                    obs_dist = cur_cm / 100.0
+                else:
+                    # Fresh out-of-range-high reading (< 0xFFFF): nearest unseen obstacle
+                    # is at least max_distance_cm away; passes when sensor range exceeds
+                    # min_obstacle_distance_m + step, and fails closed if range is too short.
+                    obs_dist = max_cm / 100.0
+            else:
+                obs_getter = getattr(adapter, "forward_obstacle_m", None)
+                raw_obs = None
+                if callable(obs_getter):
+                    raw_obs = obs_getter(current) if current is not None else obs_getter()
+                if raw_obs is None:
+                    obstacle_telemetry_stale = True
+                elif (
+                    isinstance(raw_obs, bool)
+                    or not isinstance(raw_obs, (int, float))
+                    or not math.isfinite(raw_obs)
+                    or raw_obs < 0.0
+                ):
+                    obs_dist = 0.0
+                else:
+                    obs_dist = float(raw_obs)
 
         ground_clearance_m: float | None = None
         ground_clearance_stale = False
@@ -1138,6 +1194,7 @@ class SafetySupervisor:
             autopilot_fence_breached=autopilot_fence_breached,
             fence_status_stale=fence_status_stale,
             forward_obstacle_m=obs_dist,
+            obstacle_telemetry_stale=obstacle_telemetry_stale,
             ground_clearance_m=ground_clearance_m,
             ground_clearance_stale=ground_clearance_stale,
             tilt_deg=tilt_deg,

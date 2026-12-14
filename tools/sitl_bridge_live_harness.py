@@ -416,6 +416,7 @@ LINK_RECOVERY_BATT_RESPONSE_LIMIT_S = 6.0
 LINK_RECOVERY_DISARM_LIMIT_S = 45.0
 
 FENCE_ACTION_REPORT_ONLY = 0
+FENCE_MITIGATE_NONE = 1
 AVOID_ENABLE_PROXIMITY = 2
 AVOID_MARGIN_M = 4.0
 AVOID_BEHAVE_STOP = 1
@@ -3078,6 +3079,7 @@ class AvoidanceObservation:
     software_obstacle_clamp_allowed_back: bool = False
     report_only_breach_seen: bool = False
     report_only_breach_type: int | None = None
+    report_only_breach_mitigation: int | None = None
     report_only_breach_count: int = 0
     report_only_stayed_guided: bool = False
     report_only_max_radius_m: float = 0.0
@@ -3085,6 +3087,8 @@ class AvoidanceObservation:
     rtl_ack_accepted: bool = False
     rtl_ack_s: float | None = None
     rtl_mode_gcs: bool = False
+    rtl_mode_stays_rtl: bool = False
+    rtl_mode_exited: bool = False
     rtl_mode_adapter: bool = False
     rtl_breach_cleared: bool = False
     rtl_statustext_cleared: bool = False
@@ -3219,11 +3223,12 @@ def evaluate_avoidance_observation(report: Report, obs: AvoidanceObservation) ->
             "avoidance_report_only_fence_breach_guided",
             obs.report_only_breach_seen
             and obs.report_only_breach_type == FENCE_BREACH_BOUNDARY
+            and obs.report_only_breach_mitigation == FENCE_MITIGATE_NONE
             and obs.report_only_breach_count >= 1
             and obs.report_only_stayed_guided
             and math.isfinite(obs.report_only_max_radius_m)
             and obs.report_only_max_radius_m >= AVOIDANCE_FENCE_RADIUS_M,
-            f"r={obs.report_only_max_radius_m:.2f} type={obs.report_only_breach_type} guided={obs.report_only_stayed_guided}",
+            f"r={obs.report_only_max_radius_m:.2f} type={obs.report_only_breach_type} mit={obs.report_only_breach_mitigation} guided={obs.report_only_stayed_guided}",
         ),
         report.check(
             "avoidance_software_fence_breach_suppressed",
@@ -3232,7 +3237,10 @@ def evaluate_avoidance_observation(report: Report, obs: AvoidanceObservation) ->
         report.check("avoidance_rtl_ack_accepted", rtl_ack_ok, obs.rtl_ack_s),
         report.check(
             "avoidance_rtl_mode_entered",
-            obs.rtl_mode_gcs and obs.rtl_mode_adapter,
+            obs.rtl_mode_gcs
+            and obs.rtl_mode_stays_rtl
+            and not obs.rtl_mode_exited
+            and obs.rtl_mode_adapter,
         ),
         report.check(
             "avoidance_rtl_fence_breach_cleared",
@@ -3315,6 +3323,7 @@ class GpsLandEscalationObservation:
     land_mode_exited: bool = False
     land_mode_adapter: bool = False
     land_mode_response_s: float | None = None
+    ekf_failsafe_seen: bool = False
     post_loss_nonzero_setpoints: int = 0
     non_guided_suppressed: bool = False
     no_fence_breach: bool = True
@@ -3337,6 +3346,7 @@ class GpsLandEscalationObservation:
     last_custom_mode: int | None = None
     signed_frames_verified_final: int = 0
     signed_frames_sent_final: int = 0
+    signature_errors_transition: int = 0
     signature_errors_delta: int = 0
     adapter_framing_errors_startup: int = 0
     adapter_framing_errors_delta: int = 0
@@ -3472,6 +3482,7 @@ def evaluate_gps_land_escalation_observation(
             and obs.land_mode_stays_land
             and not obs.land_mode_exited
             and obs.land_mode_adapter
+            and not obs.ekf_failsafe_seen
             and land_time_ok,
             obs.land_mode_response_s,
         ),
@@ -3511,10 +3522,11 @@ def evaluate_gps_land_escalation_observation(
         ),
         report.check(
             "gps_land_esc_signature_errors_exact",
-            obs.signature_errors_delta == 1
+            0 <= obs.signature_errors_transition <= 60
+            and obs.signature_errors_delta == 1
             and obs.signed_frames_verified_final >= 50
             and obs.signed_frames_sent_final >= 30,
-            f"sig_delta={obs.signature_errors_delta} verified={obs.signed_frames_verified_final} sent={obs.signed_frames_sent_final}",
+            f"sig_trans={obs.signature_errors_transition} sig_delta={obs.signature_errors_delta} verified={obs.signed_frames_verified_final} sent={obs.signed_frames_sent_final}",
         ),
         report.check(
             "gps_land_esc_adapter_framing_errors_zero",
@@ -7334,6 +7346,8 @@ def _ingest_gnss_land_messages(
                 obs.ekf_failsafe_statustext_gcs = True
             if is_disarming_text(text):
                 obs.disarm_statustext_gcs = True
+            if is_ekf_failsafe_text(text):
+                obs.ekf_failsafe_seen = True
             if "sim hit ground" in text.lower():
                 obs.sim_hit_ground_seen = True
         elif kind == "HEARTBEAT":
@@ -8407,6 +8421,8 @@ def run_link_recovery_phase(
             obs.batt_crt_statustext_seen = True
         if any(is_disarming_text(t) for t in ad_texts):
             obs.disarm_statustext_adapter = True
+        if any(is_ekf_failsafe_text(t) for t in ad_texts):
+            obs.ekf_failsafe_seen = True
         if ap_now is not None:
             if ap_now.custom_mode == land_mode:
                 obs.batt_crt_land_adapter = True
@@ -8637,6 +8653,10 @@ def _ingest_avoidance_messages(
             if phase == "rtl":
                 if obs.last_custom_mode == rtl_custom_mode:
                     obs.rtl_mode_gcs = True
+                    obs.rtl_mode_stays_rtl = not obs.rtl_mode_exited
+                elif obs.rtl_mode_gcs:
+                    obs.rtl_mode_exited = True
+                    obs.rtl_mode_stays_rtl = False
                 if obs.rtl_mode_gcs and not obs.armed_last:
                     if (
                         not obs.gcs_disarmed
@@ -8825,7 +8845,7 @@ def run_avoidance_phase(
             obs.in_air_landed_state_ok = True
         if att is not None:
             obs.attitude_state_seen = True
-            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.total_tilt_deg)
         if rng_m is not None:
             obs.hover_rangefinder_m = round(rng_m, 3)
             if abs(rng_m - alt_m) <= 0.6 and 4.0 <= rng_m <= 6.0:
@@ -8865,7 +8885,7 @@ def run_avoidance_phase(
             obs.vertical_supervisor_no_clamp_or_kill = False
         if att is not None:
             obs.attitude_state_seen = True
-            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.total_tilt_deg)
         if rng_m is not None:
             obs.peak_rangefinder_m = max(obs.peak_rangefinder_m, rng_m)
             if rng_m >= AVOIDANCE_CLIMB_TARGET_AGL_M:
@@ -8883,7 +8903,7 @@ def run_avoidance_phase(
         if safe_v.clamped or safe_v.kill_latched:
             obs.vertical_supervisor_no_clamp_or_kill = False
         if att is not None:
-            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.total_tilt_deg)
         if rng_m is not None:
             obs.post_descent_rangefinder_m = round(rng_m, 3)
             if rng_m <= AVOIDANCE_DESCENT_TARGET_AGL_M:
@@ -8901,7 +8921,9 @@ def run_avoidance_phase(
             mark_dn = len(transport.sent_log)
             s_dn = floor_probe.step_adapter(adapter_a, Command(0.0, 0.0, -0.5), now=adapter_a.now())
             dn_frames = runner.id84_since(mark_dn)
+            mark_up = len(transport.sent_log)
             s_up = floor_probe.step_adapter(adapter_a, Command(0.0, 0.0, 0.5), now=adapter_a.now())
+            up_frames = runner.id84_since(mark_up)
             if (
                 s_dn.clamped
                 and s_dn.command.climb == 0.0
@@ -8910,7 +8932,12 @@ def run_avoidance_phase(
                 and all(f["vz"] == 0.0 for _s, _d, f in dn_frames)
             ):
                 obs.ground_clearance_clamp_blocked_down = True
-            if not s_up.clamped and s_up.command.climb == 0.5:
+            if (
+                not s_up.clamped
+                and s_up.command.climb == 0.5
+                and up_frames
+                and all(f["vz"] < 0.0 for _s, _d, f in up_frames)
+            ):
                 obs.ground_clearance_clamp_allowed_up = True
 
     # Phase 4: Autopilot-enforced MAVLink proximity avoidance against a virtual wall at 10 m along heading.
@@ -8918,7 +8945,8 @@ def run_avoidance_phase(
     hx = math.sin(wh)
     hy = math.cos(wh)
     wide_sup = SafetySupervisor(wide_env)
-    obs_before = transport.outbound_msg_counts.get(MSG_OBSTACLE_DISTANCE, 0)
+    with runner.lock:
+        obs_before = transport.outbound_msg_counts.get(MSG_OBSTACLE_DISTANCE, 0)
     wall_start = time.monotonic()
     wall_deadline = wall_start + 11.0
     last_along = 0.0
@@ -8940,7 +8968,7 @@ def run_avoidance_phase(
         if safe_w.clamped or safe_w.kill_latched:
             obs.wall_supervisor_no_clamp_or_kill = False
         if att is not None:
-            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.total_tilt_deg)
         last_along = (pose_after.east - home_pose.east) * hx + (pose_after.north - home_pose.north) * hy
         last_perp = AVOIDANCE_WALL_ALONG_M - last_along
         obs.max_along_with_wall_m = max(obs.max_along_with_wall_m, last_along)
@@ -8965,12 +8993,14 @@ def run_avoidance_phase(
             forward_obstacle_m=live_obs_dist,
         )
         fwd_frames = runner.id84_since(mark_obs)
+        mark_back = len(transport.sent_log)
         s_back = obs_probe.step_adapter(
             adapter_a,
             Command(0.2, -0.5, 0.0),
             now=adapter_a.now(),
             forward_obstacle_m=live_obs_dist,
         )
+        back_frames = runner.id84_since(mark_back)
     if (
         s_fwd.clamped
         and s_fwd.command.forward == 0.0
@@ -8984,13 +9014,19 @@ def run_avoidance_phase(
         )
     ):
         obs.software_obstacle_clamp_blocked_fwd = True
-    if not s_back.clamped and abs(s_back.command.forward - (-0.5)) <= 1e-6:
+    if (
+        not s_back.clamped
+        and abs(s_back.command.forward - (-0.5)) <= 1e-6
+        and bool(back_frames)
+        and all(f["vx"] < 0.0 for _s, _d, f in back_frames)
+    ):
         obs.software_obstacle_clamp_allowed_back = True
 
     # Phase 5: Clear wall, fly across 15 m Report-Only circle fence (FENCE_ACTION=0), prove live SafetySupervisor(suppress_on_fence_breach=True), then RTL & auto-disarm.
     with runner.lock:
         adapter_a.hover_speed_mps = 3.0
     breach_deadline = time.monotonic() + 20.0
+    report_only_left_guided = False
     while time.monotonic() < breach_deadline:
         with runner.lock:
             adapter_a.send_obstacle_distance(clear_bins)
@@ -9000,12 +9036,17 @@ def run_avoidance_phase(
             ap_now = adapter_a.autopilot_state()
         rad_now = math.hypot(pose.east - home_pose.east, pose.north - home_pose.north)
         obs.report_only_max_radius_m = max(obs.report_only_max_radius_m, rad_now)
+        if ap_now is not None and ap_now.custom_mode != guided_mode:
+            report_only_left_guided = True
         if fs is not None and fs.breach_status != 0:
             obs.report_only_breach_seen = True
             obs.report_only_breach_type = fs.breach_type
+            obs.report_only_breach_mitigation = fs.breach_mitigation
             obs.report_only_breach_count = max(obs.report_only_breach_count, fs.breach_count)
-            if ap_now is not None and ap_now.custom_mode == guided_mode:
+            if ap_now is not None and ap_now.custom_mode == guided_mode and not report_only_left_guided:
                 obs.report_only_stayed_guided = True
+            else:
+                obs.report_only_stayed_guided = False
             if obs.report_only_stayed_guided and obs.report_only_max_radius_m >= AVOIDANCE_FENCE_RADIUS_M:
                 break
         _drain_messages(master)
@@ -9023,7 +9064,11 @@ def run_avoidance_phase(
         mark_fg = len(transport.sent_log)
         s_fg = fence_gate_sup.step_adapter(adapter_a, Command(0.2, 0.6, 0.1), now=adapter_a.now())
         fg_frames = runner.id84_since(mark_fg)
+        ap_fg = adapter_a.autopilot_state()
         obs.altitude_before_rtl_m = adapter_a.altitude_m()
+    if ap_fg is None or ap_fg.custom_mode != guided_mode:
+        report_only_left_guided = True
+        obs.report_only_stayed_guided = False
     if (
         s_fg.clamped
         and s_fg.command == Command(0.0, 0.0, 0.0)
@@ -9039,6 +9084,7 @@ def run_avoidance_phase(
         t_rtl_wall = time.monotonic()
         adapter_a.request_return_to_launch()
     disarm_seen_t: float | None = None
+    adapter_rtl_exited = False
     adapter_rearmed = False
     rtl_deadline = t_rtl_wall + AVOIDANCE_DISARM_LIMIT_S + 10.0
     while time.monotonic() < rtl_deadline:
@@ -9050,7 +9096,11 @@ def run_avoidance_phase(
             fs_now = adapter_a.fence_status()
             ext_now = adapter_a.extended_sys_state()
             alt_now = adapter_a.altitude_m()
-            ad_texts = [entry.text for entry in adapter_a.status_texts()]
+            ad_texts = [
+                entry.text
+                for entry in adapter_a.status_texts()
+                if entry.updated_s >= t_rtl_cmd
+            ]
         if (
             not obs.rtl_ack_accepted
             and ack_rtl is not None
@@ -9077,6 +9127,8 @@ def run_avoidance_phase(
         if ap_now is not None:
             if ap_now.custom_mode == rtl_mode:
                 obs.rtl_mode_adapter = True
+            elif obs.rtl_mode_adapter:
+                adapter_rtl_exited = True
             if obs.rtl_mode_adapter and not ap_now.armed and ap_now.custom_mode == rtl_mode:
                 obs.adapter_disarmed = not adapter_rearmed
             elif obs.adapter_disarmed and ap_now.armed:
@@ -9111,6 +9163,15 @@ def run_avoidance_phase(
         )
     obs.ext_state_on_ground_final = (
         obs.ext_state_on_ground_final and ext_final is not None and ext_final.is_on_ground
+    )
+    obs.rtl_mode_stays_rtl = (
+        obs.rtl_mode_gcs and obs.rtl_mode_stays_rtl and not obs.rtl_mode_exited
+    )
+    obs.rtl_mode_adapter = (
+        obs.rtl_mode_adapter
+        and not adapter_rtl_exited
+        and ap_final is not None
+        and ap_final.custom_mode == rtl_mode
     )
     obs.gcs_disarmed = (
         obs.gcs_disarmed and not obs.armed_last and not obs.gcs_rearmed_after_disarm
@@ -9166,6 +9227,8 @@ def _ingest_gps_land_esc_messages(
             obs.statustexts.append(text)
             if is_disarming_text(text):
                 obs.disarm_statustext_gcs = True
+            if is_ekf_failsafe_text(text):
+                obs.ekf_failsafe_seen = True
             if "sim hit ground" in text.lower():
                 obs.sim_hit_ground_seen = True
         elif kind == "HEARTBEAT":
@@ -9311,9 +9374,9 @@ def run_gps_land_escalation_phase(
 
     with runner.lock:
         sig_errors_after_rot = adapter_a.signature_error_count
-        framing_errors_after_rot = adapter_a.framing_error_count
+    obs.signature_errors_transition = sig_errors_after_rot
 
-    # Negative Proof 1: Retired key_a inbound frame rejected by adapter without moving pose.
+    # Negative Proof 1: Retired key_a inbound frame rejected by both transport and adapter without moving pose.
     retired_signer_in = sig_a.derive_link(1, initial_timestamp=sig_b.timestamp + 100)
     retired_pos_pkt = encode_local_position_ned(
         seq=240,
@@ -9330,11 +9393,15 @@ def run_gps_land_escalation_phase(
     )
     with runner.lock:
         sig_before = adapter_a.signature_error_count
+        transport_sig_before = transport.signature_failures
         transport.inject(retired_pos_pkt)
         adapter_a.poll()
         sig_after = adapter_a.signature_error_count
+        transport_sig_after = transport.signature_failures
         pose_after_ret = adapter_a.pose()
-    obs.retired_key_a_inbound_rejected = sig_after == sig_before + 1
+    obs.retired_key_a_inbound_rejected = (
+        sig_after == sig_before + 1 and transport_sig_after == transport_sig_before + 1
+    )
     obs.retired_key_a_pose_unchanged = (
         abs(pose_after_ret.north - 99.0) > 10.0 and abs(pose_after_ret.east - 99.0) > 10.0
     )
@@ -9453,7 +9520,7 @@ def run_gps_land_escalation_phase(
             obs.adapter_sys_status_seen = True
         if att is not None:
             obs.attitude_state_seen = True
-            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.total_tilt_deg)
         if obs.in_air_landed_state_ok and obs.adapter_sys_status_seen and obs.attitude_state_seen:
             break
         time.sleep(0.05)
@@ -9525,7 +9592,7 @@ def run_gps_land_escalation_phase(
             pose_after = adapter_a.pose()
             kill_now = adapter_a.kill_reason()
         if att is not None:
-            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.max_tilt_deg)
+            obs.max_tilt_observed_deg = max(obs.max_tilt_observed_deg, att.total_tilt_deg)
         obs.clear_camera_weight = result.weights.get("camera")
         if (
             result.fusion is not None
@@ -9612,20 +9679,24 @@ def run_gps_land_escalation_phase(
     while time.monotonic() < loss_deadline:
         with runner.lock:
             now = adapter_a.now()
-            gps_now = adapter_a.gps_raw()
             # Once GPS loss latches LAND, also feed Mode.RETURN_HOME_REQUESTED to prove RTL never overrides LAND!
             step_mode = Mode.RETURN_HOME_REQUESTED if supervisor.land_requested else Mode.TRACKING
             mark_step = len(transport.sent_log)
             safe_l = supervisor.step_adapter(
                 adapter_a, Command(0.0, 0.6, 0.0), now=now, mode=step_mode
             )
+            gps_now = adapter_a.gps_raw()
             step_id84 = runner.id84_since(mark_step, signing=sig_b)
             ack_land = adapter_a.last_command_ack(command=MAV_CMD_NAV_LAND)
             ap_now = adapter_a.autopilot_state()
             gp_now = adapter_a.global_position()
             ext_now = adapter_a.extended_sys_state()
             fs_now = adapter_a.fence_status()
-            ad_texts = [entry.text for entry in adapter_a.status_texts()]
+            ad_texts = [
+                entry.text
+                for entry in adapter_a.status_texts()
+                if entry.updated_s >= t_loss_adapter
+            ]
         if fs_now is not None and (fs_now.breach_status != 0 or fs_now.breach_count > 0):
             obs.no_fence_breach = False
         if gps_now is not None and not gps_now.has_3d_fix and obs.gps_loss_detected_s is None:
@@ -9663,6 +9734,8 @@ def run_gps_land_escalation_phase(
                 obs.ext_state_on_ground_final = True
         if any(is_disarming_text(t) for t in ad_texts):
             obs.disarm_statustext_adapter = True
+        if any(is_ekf_failsafe_text(t) for t in ad_texts):
+            obs.ekf_failsafe_seen = True
         if ap_now is not None:
             if ap_now.custom_mode == land_mode:
                 obs.land_mode_adapter = True
@@ -9712,32 +9785,53 @@ def run_gps_land_escalation_phase(
     )
 
     # Phase 4: Live Manual RC Kill Priority Over Active LAND Escalation!
+    fresh_gps_sup = SafetySupervisor(
+        SafetyEnvelope(
+            max_radius_m=FENCE_RADIUS_M,
+            min_altitude_m=1.5,
+            max_altitude_m=FENCE_ALT_MAX_M,
+            home_en=(home_pose.east, home_pose.north),
+        ),
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+    )
     with runner.lock:
         cmd_long_before_rc = transport.outbound_msg_counts.get(MSG_COMMAND_LONG, 0)
     rc.kill = True
-    rc_latch_deadline = time.monotonic() + 3.0
-    while time.monotonic() < rc_latch_deadline:
+    try:
+        rc_latch_deadline = time.monotonic() + 3.0
+        while time.monotonic() < rc_latch_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                channels = transport.last_rc_channels
+                if channels is not None and channels[5] >= 1700:
+                    obs.rc_kill_reported = True
+                if (
+                    obs.rc_kill_reported
+                    and adapter_a.manual_kill_latched()
+                    and adapter_a.kill_reason() == "rc"
+                ):
+                    break
+            time.sleep(0.05)
         with runner.lock:
-            adapter_a.poll()
-            channels = transport.last_rc_channels
-            if channels is not None and channels[5] >= 1700:
-                obs.rc_kill_reported = True
-            if (
-                obs.rc_kill_reported
-                and adapter_a.manual_kill_latched()
-                and adapter_a.kill_reason() == "rc"
-            ):
-                break
-        time.sleep(0.05)
-    with runner.lock:
-        safe_rc = supervisor.step_adapter(adapter_a, Command(0.0, 0.5, 0.0), now=adapter_a.now())
-        cmd_long_after_rc = transport.outbound_msg_counts.get(MSG_COMMAND_LONG, 0)
-    rc.kill = False
+            mark_rc = len(transport.sent_log)
+            safe_rc = supervisor.step_adapter(adapter_a, Command(0.0, 0.5, 0.0), now=adapter_a.now())
+            fresh_rc = fresh_gps_sup.step_adapter(adapter_a, Command(0.0, 0.5, 0.0), now=adapter_a.now())
+            rc_frames = runner.id84_since(mark_rc, signing=sig_b)
+            cmd_long_after_rc = transport.outbound_msg_counts.get(MSG_COMMAND_LONG, 0)
+    finally:
+        rc.kill = False
     obs.rc_kill_outranked_land_escalation = (
         supervisor.land_requested
         and safe_rc.kill_latched
         and safe_rc.reasons == ("manual_kill_latched",)
         and safe_rc.command == Command(0.0, 0.0, 0.0)
+        and not fresh_gps_sup.land_requested
+        and fresh_rc.kill_latched
+        and fresh_rc.reasons == ("manual_kill_latched",)
+        and fresh_rc.command == Command(0.0, 0.0, 0.0)
+        and len(rc_frames) >= 2
+        and all(runner.all_zero(f) for _s, _d, f in rc_frames)
     )
     obs.rc_kill_no_extra_command_long = cmd_long_after_rc == cmd_long_before_rc
 
@@ -9748,7 +9842,7 @@ def run_gps_land_escalation_phase(
         obs.signed_frames_verified_final = adapter_a.frames_signed_verified
         obs.signed_frames_sent_final = adapter_a.frames_signed_sent
         obs.signature_errors_delta = adapter_a.signature_error_count - sig_errors_after_rot
-        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_after_rot
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
         obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
         obs.adapter_decode_counter_consistent = (
             adapter_a.decode_error_count
@@ -9799,6 +9893,7 @@ def run_gps_land_escalation_phase(
     report.metric("gps_land_esc_post_loss_nonzero", obs.post_loss_nonzero_setpoints)
     report.metric("gps_land_esc_min_global_rel_alt_m", round(obs.min_global_rel_alt_m, 3))
     report.metric("gps_land_esc_final_global_rel_alt_m", round(obs.final_global_rel_alt_m, 3))
+    report.metric("gps_land_esc_sig_errors_transition", obs.signature_errors_transition)
     report.metric("gps_land_esc_sig_errors_delta", obs.signature_errors_delta)
     report.metric("gps_land_esc_framing_errors_delta", obs.adapter_framing_errors_delta)
     report.metric("gps_land_esc_unknown_msgid_count", obs.adapter_unknown_msgid_count)

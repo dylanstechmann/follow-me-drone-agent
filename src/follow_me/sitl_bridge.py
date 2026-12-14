@@ -747,7 +747,9 @@ def _coerce_fields(
                 )
             out.append(raw)
         elif arr_len is not None:
-            if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+            if not isinstance(value, Sequence) or isinstance(
+                value, (str, bytes, bytearray, memoryview)
+            ):
                 raise MavlinkError(
                     f"{definition.name}.{name} must be a sequence of {arr_len} numbers"
                 )
@@ -842,6 +844,21 @@ class AttitudeState:
         """Maximum absolute roll or pitch tilt angle in degrees."""
         return max(abs(self.roll_deg), abs(self.pitch_deg))
 
+    @property
+    def total_tilt_deg(self) -> float:
+        """True 3D body tilt angle from vertical in degrees (guarded against >180 deg wrap)."""
+        axis_max = self.max_tilt_deg
+        if axis_max >= 180.0:
+            return axis_max
+        cos_tilt = max(
+            -1.0,
+            min(
+                1.0,
+                math.cos(math.radians(self.roll_deg)) * math.cos(math.radians(self.pitch_deg)),
+            ),
+        )
+        return max(axis_max, math.degrees(math.acos(cos_tilt)))
+
 
 @dataclass(frozen=True)
 class StatusText:
@@ -913,12 +930,12 @@ class SysStatus:
         return self.voltage_battery_mv / 1000.0
 
     def sensor_healthy(self, sensor_bit: int) -> bool:
-        """True when `sensor_bit` is present, enabled, and healthy in SYS_STATUS bitmaps."""
+        """True when all bits in `sensor_bit` are present, enabled, and healthy in SYS_STATUS."""
         _check_int(sensor_bit, "sensor_bit", 1, 0xFFFFFFFF)
-        return bool(
-            (self.onboard_control_sensors_present & sensor_bit)
-            and (self.onboard_control_sensors_enabled & sensor_bit)
-            and (self.onboard_control_sensors_health & sensor_bit)
+        return (
+            (self.onboard_control_sensors_present & sensor_bit) == sensor_bit
+            and (self.onboard_control_sensors_enabled & sensor_bit) == sensor_bit
+            and (self.onboard_control_sensors_health & sensor_bit) == sensor_bit
         )
 
 
@@ -2864,10 +2881,12 @@ class MavlinkAdapter:
         if self._closed:
             raise MavlinkError("adapter is closed")
         if time_usec is None:
-            elapsed = self._clock() - self._boot_s
-            if not math.isfinite(elapsed):
+            now_s = self._now(None)
+            elapsed = now_s - self._boot_s
+            scaled = max(0.0, elapsed) * 1_000_000.0
+            if not math.isfinite(elapsed) or not math.isfinite(scaled):
                 raise MavlinkError("clock elapsed time must be finite")
-            stamp_us = int(max(0.0, elapsed) * 1_000_000.0) & 0xFFFFFFFFFFFFFFFF
+            stamp_us = int(scaled) & 0xFFFFFFFFFFFFFFFF
         else:
             stamp_us = time_usec
         signing = self._signing
@@ -2901,7 +2920,11 @@ class MavlinkAdapter:
                 raise MavlinkError(f"{name} must be finite")
             values.append(max(-1.0, min(1.0, float(value))))
         yaw, forward, climb = values
-        boot_ms = min(0xFFFFFFFF, max(0, int((self._clock() - self._boot_s) * 1000.0)))
+        now_s = self._now(None)
+        elapsed_ms = max(0.0, now_s - self._boot_s) * 1000.0
+        if not math.isfinite(elapsed_ms):
+            raise MavlinkError("clock elapsed time must be finite")
+        boot_ms = min(0xFFFFFFFF, max(0, int(elapsed_ms)))
         fields = (
             boot_ms,
             0.0,
@@ -3485,7 +3508,9 @@ def encode_distance_sensor(
     _check_int(orientation, "orientation", 0, 255)
     _check_int(covariance, "covariance", 0, 255)
     _check_int(signal_quality, "signal_quality", 0, 255)
-    if not isinstance(quaternion, Sequence) or isinstance(quaternion, (str, bytes, bytearray)):
+    if not isinstance(quaternion, Sequence) or isinstance(
+        quaternion, (str, bytes, bytearray, memoryview)
+    ):
         raise FrameError("quaternion must be a sequence of 4 finite numbers")
     return encode_message(
         MSG_DISTANCE_SENSOR,
@@ -3533,7 +3558,7 @@ def encode_home_position(
     _check_int(longitude, "longitude", -0x80000000, 0x7FFFFFFF)
     _check_int(altitude, "altitude", -0x80000000, 0x7FFFFFFF)
     _check_int(time_usec, "time_usec", 0, 0xFFFFFFFFFFFFFFFF)
-    if not isinstance(q, Sequence) or isinstance(q, (str, bytes, bytearray)):
+    if not isinstance(q, Sequence) or isinstance(q, (str, bytes, bytearray, memoryview)):
         raise FrameError("q must be a sequence of 4 finite numbers")
     return encode_message(
         MSG_HOME_POSITION,
@@ -3575,7 +3600,9 @@ def encode_obstacle_distance(
 ) -> bytes:
     """Encode OBSTACLE_DISTANCE (ID 330, 167-byte full MAVLink 2 common dialect layout)."""
     _check_int(time_usec, "time_usec", 0, 0xFFFFFFFFFFFFFFFF)
-    if not isinstance(distances, Sequence) or isinstance(distances, (str, bytes, bytearray)):
+    if not isinstance(distances, Sequence) or isinstance(
+        distances, (str, bytes, bytearray, memoryview)
+    ):
         raise FrameError(f"distances must be a sequence of {OBSTACLE_DISTANCE_BINS} integers")
     if len(distances) != OBSTACLE_DISTANCE_BINS:
         raise FrameError(

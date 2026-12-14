@@ -5722,6 +5722,114 @@ def test_wave5_home_position_nan_q_and_bytes_array_rejection() -> None:
     adapter.poll()
     assert adapter.home_position() == hp
 
+    # Partial-NaN HOME_POSITION (q=(1, NaN, 0, 0), x=NaN, y=2.0, z=3.0) maps only NaN fields to None.
+    payload_partial = struct.pack(
+        "<iiifff4ffffQ",
+        -353632610,
+        1491652299,
+        584090,
+        nan,
+        2.0,
+        3.0,
+        1.0,
+        nan,
+        0.0,
+        0.0,
+        nan,
+        1.0,
+        -1.0,
+        42,
+    )
+    transport.inbox.append(
+        frame_with(
+            bridge.MSG_HOME_POSITION,
+            payload_partial,
+            seq=2,
+            crc_extra=bridge.CRC_EXTRA[bridge.MSG_HOME_POSITION],
+        )
+    )
+    adapter.poll()
+    hp_part = adapter.home_position()
+    assert hp_part is not None
+    assert hp_part.x_m is None and hp_part.y_m == pytest.approx(2.0) and hp_part.z_m == pytest.approx(3.0)
+    assert hp_part.q is None
+    assert hp_part.approach_x_m is None and hp_part.approach_y_m == pytest.approx(1.0)
+
+
+def test_wave5_review_memoryview_clock_overflow_multibit_sensor_3d_tilt_and_zero_trim() -> None:
+    # 1. memoryview is rejected everywhere array_fields are validated.
+    with pytest.raises(bridge.FrameError, match="quaternion"):
+        bridge.encode_distance_sensor(seq=0, quaternion=memoryview(b"1234"))  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="q"):
+        bridge.encode_home_position(seq=0, q=memoryview(b"1234"))  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="distances"):
+        bridge.encode_obstacle_distance(seq=0, distances=memoryview(b"a" * 72))  # type: ignore[arg-type]
+    with pytest.raises(bridge.MavlinkError, match="quaternion"):
+        bridge.encode_message(
+            bridge.MSG_DISTANCE_SENSOR,
+            [0, 20, 500, 100, 0, 0, 0, 0, 0.0, 0.0, memoryview(b"1234"), 0],  # type: ignore[list-item]
+            seq=0,
+        )
+
+    # 2. Extreme zero-trimmed payloads (1, 5, 10, 13, 30 bytes) decode cleanly via zero-extension.
+    for msgid in (bridge.MSG_DISTANCE_SENSOR, bridge.MSG_HOME_POSITION, bridge.MSG_OBSTACLE_DISTANCE):
+        mdef = bridge._MESSAGES[msgid]
+        for plen in (1, 5, 10, 13, 30):
+            if plen > mdef.payload_len:
+                continue
+            payload = b"\x01" + b"\x00" * (plen - 1)
+            raw = frame_with(msgid, payload, seq=0, crc_extra=mdef.crc_extra)
+            dec = bridge.decode_frame(raw)
+            assert dec.msgid == msgid and len(dec.payload) == mdef.payload_len
+
+    # 3. SysStatus.sensor_healthy requires ALL bits in a multi-bit mask to be present, enabled, and healthy.
+    ss_partial = bridge.SysStatus(0b11, 0b11, 0b01, 0, 12600, -1, 100, 0, 0, 1.0)
+    assert ss_partial.sensor_healthy(0b01) is True
+    assert ss_partial.sensor_healthy(0b10) is False
+    assert ss_partial.sensor_healthy(0b11) is False
+    ss_all = bridge.SysStatus(0b11, 0b11, 0b11, 0, 12600, -1, 100, 0, 0, 1.0)
+    assert ss_all.sensor_healthy(0b11) is True
+
+    # 4. AttitudeState.total_tilt_deg captures combined roll+pitch 3D tilt and guards >=180 deg wrap.
+    att_diag = bridge.AttitudeState(
+        time_boot_ms=100,
+        roll_deg=30.0,
+        pitch_deg=30.0,
+        yaw_deg=0.0,
+        rollspeed_rps=0.0,
+        pitchspeed_rps=0.0,
+        yawspeed_rps=0.0,
+        updated_s=1.0,
+    )
+    assert att_diag.max_tilt_deg == pytest.approx(30.0)
+    assert att_diag.total_tilt_deg == pytest.approx(41.409622, abs=1e-4)
+    att_wrap = bridge.AttitudeState(
+        time_boot_ms=100,
+        roll_deg=360.0,
+        pitch_deg=0.0,
+        yaw_deg=0.0,
+        rollspeed_rps=0.0,
+        pitchspeed_rps=0.0,
+        yawspeed_rps=0.0,
+        updated_s=1.0,
+    )
+    assert att_wrap.total_tilt_deg == pytest.approx(360.0)
+
+    # 5. send_obstacle_distance and send fail closed with MavlinkError on huge-clock overflow or bool clock.
+    t_box: list[object] = [0.0]
+    ad = bridge.MavlinkAdapter(FakeTransport(), clock=lambda: t_box[0], heartbeat_interval_s=None)  # type: ignore[arg-type]
+    t_box[0] = 1e305
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send_obstacle_distance([bridge.OBSTACLE_DISTANCE_UNKNOWN_CM] * 72)
+    t_box[0] = 1e307
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send(Command(0.0, 0.5, 0.0))
+    t_box[0] = True
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send_obstacle_distance([bridge.OBSTACLE_DISTANCE_UNKNOWN_CM] * 72)
+    with pytest.raises(bridge.MavlinkError, match="finite"):
+        ad.send(Command(0.0, 0.5, 0.0))
+
 
 def test_wave5_harness_args_params_and_helpers() -> None:
     harness = load_harness()
@@ -5815,6 +5923,7 @@ def passing_avoidance_observation(harness):
         software_obstacle_clamp_allowed_back=True,
         report_only_breach_seen=True,
         report_only_breach_type=harness.FENCE_BREACH_BOUNDARY,
+        report_only_breach_mitigation=harness.FENCE_MITIGATE_NONE,
         report_only_breach_count=1,
         report_only_stayed_guided=True,
         report_only_max_radius_m=15.1,
@@ -5822,6 +5931,8 @@ def passing_avoidance_observation(harness):
         rtl_ack_accepted=True,
         rtl_ack_s=0.11,
         rtl_mode_gcs=True,
+        rtl_mode_stays_rtl=True,
+        rtl_mode_exited=False,
         rtl_mode_adapter=True,
         rtl_breach_cleared=True,
         rtl_statustext_cleared=True,
@@ -5892,12 +6003,16 @@ def test_wave5_harness_avoidance_evaluation_passes_complete_observation(tmp_path
         ("software_obstacle_clamp_allowed_back", False, "avoidance_software_obstacle_probe"),
         ("report_only_breach_seen", False, "avoidance_report_only_fence_breach_guided"),
         ("report_only_breach_type", 2, "avoidance_report_only_fence_breach_guided"),
+        ("report_only_breach_mitigation", 0, "avoidance_report_only_fence_breach_guided"),
+        ("report_only_breach_mitigation", 2, "avoidance_report_only_fence_breach_guided"),
         ("report_only_stayed_guided", False, "avoidance_report_only_fence_breach_guided"),
         ("report_only_max_radius_m", 12.0, "avoidance_report_only_fence_breach_guided"),
         ("software_fence_breach_suppressed", False, "avoidance_software_fence_breach_suppressed"),
         ("rtl_ack_accepted", False, "avoidance_rtl_ack_accepted"),
         ("rtl_ack_s", 5.0, "avoidance_rtl_ack_accepted"),
         ("rtl_mode_gcs", False, "avoidance_rtl_mode_entered"),
+        ("rtl_mode_stays_rtl", False, "avoidance_rtl_mode_entered"),
+        ("rtl_mode_exited", True, "avoidance_rtl_mode_entered"),
         ("rtl_mode_adapter", False, "avoidance_rtl_mode_entered"),
         ("rtl_breach_cleared", False, "avoidance_rtl_fence_breach_cleared"),
         ("rtl_statustext_cleared", False, "avoidance_rtl_fence_breach_cleared"),
@@ -5966,6 +6081,7 @@ def passing_gps_land_escalation_observation(harness):
         land_mode_exited=False,
         land_mode_adapter=True,
         land_mode_response_s=1.0,
+        ekf_failsafe_seen=False,
         post_loss_nonzero_setpoints=0,
         non_guided_suppressed=True,
         no_fence_breach=True,
@@ -5986,6 +6102,7 @@ def passing_gps_land_escalation_observation(harness):
         rc_kill_no_extra_command_long=True,
         signed_frames_verified_final=200,
         signed_frames_sent_final=60,
+        signature_errors_transition=12,
         signature_errors_delta=1,
         adapter_framing_errors_startup=3,
         adapter_framing_errors_delta=0,
@@ -6046,6 +6163,7 @@ def test_wave5_harness_gps_land_escalation_evaluation_passes_complete_observatio
         ("signed_land_ack_s", 5.0, "gps_land_esc_signed_land_ack"),
         ("land_mode_gcs", False, "gps_land_esc_land_mode_before_ekf"),
         ("land_mode_exited", True, "gps_land_esc_land_mode_before_ekf"),
+        ("ekf_failsafe_seen", True, "gps_land_esc_land_mode_before_ekf"),
         ("land_mode_response_s", 6.0, "gps_land_esc_land_mode_before_ekf"),
         ("post_loss_nonzero_setpoints", 1, "gps_land_esc_post_loss_setpoints_zero"),
         ("non_guided_suppressed", False, "gps_land_esc_non_guided_suppressed"),
@@ -6063,6 +6181,7 @@ def test_wave5_harness_gps_land_escalation_evaluation_passes_complete_observatio
         ("rc_kill_reported", False, "gps_land_esc_rc_kill_outranks_escalation"),
         ("rc_kill_outranked_land_escalation", False, "gps_land_esc_rc_kill_outranks_escalation"),
         ("rc_kill_no_extra_command_long", False, "gps_land_esc_rc_kill_outranks_escalation"),
+        ("signature_errors_transition", 61, "gps_land_esc_signature_errors_exact"),
         ("signature_errors_delta", 2, "gps_land_esc_signature_errors_exact"),
         ("signed_frames_verified_final", 10, "gps_land_esc_signature_errors_exact"),
         ("adapter_framing_errors_startup", -1, "gps_land_esc_adapter_framing_errors_zero"),
