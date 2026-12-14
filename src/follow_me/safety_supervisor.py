@@ -37,8 +37,17 @@ _EDGE_TOL: Final[float] = 1e-9
 _EPS: Final[float] = 1e-9
 
 
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _check_finite(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if not _is_finite_number(value):
         raise ValueError(f"{name} must be finite")
     return float(value)
 
@@ -64,6 +73,43 @@ def _accepts_kwarg(fn: object, name: str) -> bool:
         if param.kind is inspect.Parameter.VAR_KEYWORD:
             return True
     return False
+
+
+def _accepts_positional_arg(fn: object) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            return True
+    return False
+
+
+def _call_with_optional_now(fn: object, current: float | None) -> object:
+    if current is not None:
+        if _accepts_kwarg(fn, "now"):
+            return fn(now=current)
+        if _accepts_positional_arg(fn):
+            return fn(current)
+    return fn()
+
+
+def _read_last_command_ack(adapter: object, cmd_id: int) -> object | None:
+    ack_getter = getattr(adapter, "last_command_ack", None)
+    if not callable(ack_getter):
+        return None
+    try:
+        ack = ack_getter(command=cmd_id)
+    except TypeError:
+        ack = ack_getter()
+    if ack is not None and getattr(ack, "command", None) == cmd_id:
+        return ack
+    return None
 
 
 class AutopilotAdapter(Protocol):
@@ -532,6 +578,8 @@ class SafetySupervisor:
         self._escalation_attempts: int = 0
         self._escalation_first_attempt_s: float | None = None
         self._escalation_last_attempt_s: float | None = None
+        self._escalation_elapsed_s: float = 0.0
+        self._escalation_baseline_ack: object | None = None
         self._escalation_confirmed: bool = False
         self._escalation_last_ack_result: int | None = None
         self._last_step_s: float | None = None
@@ -581,6 +629,8 @@ class SafetySupervisor:
         self._escalation_attempts = 0
         self._escalation_first_attempt_s = None
         self._escalation_last_attempt_s = None
+        self._escalation_elapsed_s = 0.0
+        self._escalation_baseline_ack = None
         self._escalation_confirmed = False
         self._escalation_last_ack_result = None
 
@@ -1033,19 +1083,23 @@ class SafetySupervisor:
         fails closed by suppressing non-zero commands whenever the adapter does
         not report a fresh autopilot `custom_mode == guided_custom_mode`.
         """
-        current = now
-        if current is None:
+        if now is not None:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("now must be finite")
+            try:
+                now_f = float(now)
+            except OverflowError as exc:
+                raise ValueError("now must be finite") from exc
+            # Preserve the pre-existing non-finite float fallback contract
+            # (do not poison _last_step_s on NaN/inf readings).
+            current: float | None = now_f if math.isfinite(now_f) else None
+        else:
+            current = None
             clock = getattr(adapter, "now", None)
             if callable(clock):
-                current = clock()
-        if current is not None and (
-            isinstance(current, bool)
-            or not isinstance(current, (int, float))
-            or not math.isfinite(current)
-        ):
-            # Do not poison the baseline: a non-finite reading would otherwise
-            # make this and the next finite step skip prediction.
-            current = None
+                raw_clock = clock()
+                if _is_finite_number(raw_clock):
+                    current = float(raw_clock)
         poll = getattr(adapter, "poll", None)
         if callable(poll):
             if current is not None and _accepts_kwarg(poll, "now"):
@@ -1088,9 +1142,7 @@ class SafetySupervisor:
             else:
                 fresh_getter = getattr(adapter, "autopilot_state_fresh", None)
                 if callable(fresh_getter):
-                    ap_fresh = (
-                        fresh_getter(current) if current is not None else fresh_getter()
-                    )
+                    ap_fresh = _call_with_optional_now(fresh_getter, current)
                 else:
                     ap_fresh = True
                 if not ap_fresh or ap_state.custom_mode != self.guided_custom_mode:
@@ -1316,6 +1368,7 @@ class SafetySupervisor:
                 sender_name="request_land",
                 target_mode=self.land_custom_mode,
                 current=current,
+                step=step,
                 is_land=True,
             )
         elif (
@@ -1331,9 +1384,13 @@ class SafetySupervisor:
                 sender_name="request_land" if is_land else "request_return_to_launch",
                 target_mode=self.land_custom_mode if is_land else self.rtl_custom_mode,
                 current=current,
+                step=step,
                 is_land=is_land,
             )
-        adapter.send(safe.command)
+        if current is not None and _accepts_kwarg(adapter.send, "now"):
+            adapter.send(safe.command, now=current)
+        else:
+            adapter.send(safe.command)
         return safe
 
     def _check_escalation_confirmation(
@@ -1346,6 +1403,7 @@ class SafetySupervisor:
     ) -> tuple[bool, bool]:
         """Return `(confirmed, in_progress_fresh)` for the active escalation cycle."""
         first_s = self._escalation_first_attempt_s
+        baseline = self._escalation_baseline_ack
         in_progress_fresh = False
 
         ack = None
@@ -1356,32 +1414,34 @@ class SafetySupervisor:
             if pending is not None:
                 sent_s = getattr(pending, "sent_s", None)
                 if first_s is None or (
-                    not isinstance(sent_s, bool)
-                    and isinstance(sent_s, (int, float))
-                    and math.isfinite(sent_s)
-                    and float(sent_s) >= first_s
+                    _is_finite_number(sent_s) and float(sent_s) >= first_s
                 ):
                     used_pending = True
                     ack = getattr(pending, "ack", None)
         if not used_pending:
-            ack_getter = getattr(adapter, "last_command_ack", None)
-            if callable(ack_getter):
-                try:
-                    ack = ack_getter(command=cmd_id)
-                except TypeError:
-                    ack = ack_getter()
+            ack = _read_last_command_ack(adapter, cmd_id)
         if ack is not None:
             ack_cmd = getattr(ack, "command", None)
             ack_result = getattr(ack, "result", None)
             ack_time = getattr(ack, "updated_s", None)
-            ack_time_valid = (
-                not isinstance(ack_time, bool)
-                and isinstance(ack_time, (int, float))
-                and math.isfinite(ack_time)
-            )
-            fresh_for_cycle = first_s is None or (
-                ack_time_valid and float(ack_time) >= first_s
-            )
+            ack_time_valid = _is_finite_number(ack_time)
+            if first_s is not None:
+                fresh_for_cycle = ack_time_valid and float(ack_time) >= first_s
+            elif baseline is not None:
+                base_time = getattr(baseline, "updated_s", None)
+                base_time_valid = _is_finite_number(base_time)
+                is_same_or_older = (
+                    ack is baseline
+                    or ack == baseline
+                    or (
+                        ack_time_valid
+                        and base_time_valid
+                        and float(ack_time) <= float(base_time)
+                    )
+                )
+                fresh_for_cycle = not is_same_or_older
+            else:
+                fresh_for_cycle = True
             if (
                 ack_cmd == cmd_id
                 and not isinstance(ack_result, bool)
@@ -1406,22 +1466,20 @@ class SafetySupervisor:
             if ap_state is not None:
                 fresh_getter = getattr(adapter, "autopilot_state_fresh", None)
                 if callable(fresh_getter):
-                    ap_fresh = (
-                        fresh_getter(current) if current is not None else fresh_getter()
-                    )
+                    ap_fresh = _call_with_optional_now(fresh_getter, current)
                 else:
                     ap_fresh = True
                 ap_updated_s = getattr(ap_state, "updated_s", None)
                 ap_after_attempt = first_s is None or ap_updated_s is None or (
-                    not isinstance(ap_updated_s, bool)
-                    and isinstance(ap_updated_s, (int, float))
-                    and math.isfinite(ap_updated_s)
-                    and float(ap_updated_s) >= first_s
+                    _is_finite_number(ap_updated_s) and float(ap_updated_s) >= first_s
                 )
+                cm = getattr(ap_state, "custom_mode", None)
                 if (
                     ap_fresh is True
                     and ap_after_attempt
-                    and getattr(ap_state, "custom_mode", None) == target_mode
+                    and not isinstance(cm, bool)
+                    and isinstance(cm, int)
+                    and cm == target_mode
                 ):
                     return (True, False)
 
@@ -1435,6 +1493,7 @@ class SafetySupervisor:
         sender_name: str,
         target_mode: int | None,
         current: float | None,
+        step: float | None,
         is_land: bool,
     ) -> None:
         if self._escalation_active_cmd is not None and self._escalation_active_cmd != cmd_id:
@@ -1442,6 +1501,8 @@ class SafetySupervisor:
             self._escalation_attempts = 0
             self._escalation_first_attempt_s = None
             self._escalation_last_attempt_s = None
+            self._escalation_elapsed_s = 0.0
+            self._escalation_baseline_ack = None
             self._escalation_confirmed = False
             self._escalation_last_ack_result = None
         elif self._escalation_active_cmd is None:
@@ -1474,6 +1535,13 @@ class SafetySupervisor:
             sender = getattr(adapter, sender_name, None)
             if not callable(sender):
                 return
+            pending_getter = getattr(adapter, "pending_command", None)
+            pre_pending = pending_getter(cmd_id) if callable(pending_getter) else None
+            pre_ack = _read_last_command_ack(adapter, cmd_id)
+            if pre_ack is None and pre_pending is not None:
+                cand = getattr(pre_pending, "ack", None)
+                if cand is not None and getattr(cand, "command", None) == cmd_id:
+                    pre_ack = cand
             kwargs: dict[str, object] = {}
             if current is not None and _accepts_kwarg(sender, "now"):
                 kwargs["now"] = current
@@ -1488,9 +1556,18 @@ class SafetySupervisor:
                 and err_after > err_before
             )
             if not transport_failed:
+                attempt_s = current
+                if attempt_s is None and callable(pending_getter):
+                    post_pending = pending_getter(cmd_id)
+                    if post_pending is not None and post_pending != pre_pending:
+                        cand_s = getattr(post_pending, "sent_s", None)
+                        if _is_finite_number(cand_s):
+                            attempt_s = float(cand_s)
                 self._escalation_attempts = 1
-                self._escalation_first_attempt_s = current
-                self._escalation_last_attempt_s = current
+                self._escalation_first_attempt_s = attempt_s
+                self._escalation_last_attempt_s = attempt_s
+                self._escalation_elapsed_s = 0.0
+                self._escalation_baseline_ack = pre_ack if attempt_s is None else None
                 if is_land:
                     self._land_command_sent = True
                     if self._rtl_requested and self.escalate_action == "land":
@@ -1504,17 +1581,34 @@ class SafetySupervisor:
         if in_progress_fresh:
             return
         if self._escalation_attempts > 0:
-            if current is None or self._escalation_last_attempt_s is None:
-                return
-            if (
-                current - self._escalation_last_attempt_s + _EPS
-                < self.escalation_retry_interval_s
-            ):
-                return
+            if current is not None:
+                if self._escalation_last_attempt_s is None:
+                    self._escalation_last_attempt_s = current - self._escalation_elapsed_s
+                elapsed_since_attempt = current - self._escalation_last_attempt_s
+                if elapsed_since_attempt > self._escalation_elapsed_s:
+                    self._escalation_elapsed_s = elapsed_since_attempt
+                if elapsed_since_attempt + _EPS < self.escalation_retry_interval_s:
+                    return
+            else:
+                if step is not None and step > 0.0:
+                    self._escalation_elapsed_s += step
+                if self._escalation_elapsed_s + _EPS < self.escalation_retry_interval_s:
+                    return
 
         sender = getattr(adapter, sender_name, None)
         if not callable(sender):
             return
+        pending_getter = getattr(adapter, "pending_command", None)
+        pre_pending = (
+            pending_getter(cmd_id)
+            if self._escalation_attempts == 0 and callable(pending_getter)
+            else None
+        )
+        pre_ack = _read_last_command_ack(adapter, cmd_id) if self._escalation_attempts == 0 else None
+        if self._escalation_attempts == 0 and pre_ack is None and pre_pending is not None:
+            cand = getattr(pre_pending, "ack", None)
+            if cand is not None and getattr(cand, "command", None) == cmd_id:
+                pre_ack = cand
         attempt_index = self._escalation_attempts
         kwargs = {}
         if _accepts_kwarg(sender, "confirmation"):
@@ -1532,10 +1626,21 @@ class SafetySupervisor:
             and err_after > err_before
         )
         if not transport_failed:
+            attempt_s = current
+            if attempt_s is None and callable(pending_getter):
+                post_pending = pending_getter(cmd_id)
+                if post_pending is not None and (
+                    self._escalation_attempts > 0 or post_pending != pre_pending
+                ):
+                    cand_s = getattr(post_pending, "sent_s", None)
+                    if _is_finite_number(cand_s):
+                        attempt_s = float(cand_s)
             if self._escalation_attempts == 0:
-                self._escalation_first_attempt_s = current
+                self._escalation_first_attempt_s = attempt_s
+                self._escalation_baseline_ack = pre_ack if attempt_s is None else None
             self._escalation_attempts += 1
-            self._escalation_last_attempt_s = current
+            self._escalation_last_attempt_s = attempt_s
+            self._escalation_elapsed_s = 0.0
             if is_land:
                 self._land_command_sent = True
                 if self._rtl_requested and self.escalate_action == "land":

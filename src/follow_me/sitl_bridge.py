@@ -2160,7 +2160,10 @@ class MavlinkAdapter:
         raw = self._clock() if now is None else now
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             raise MavlinkError("now must be finite")
-        value = float(raw)
+        try:
+            value = float(raw)
+        except OverflowError as exc:
+            raise MavlinkError("now must be finite") from exc
         if not math.isfinite(value):
             raise MavlinkError("now must be finite")
         return value
@@ -2222,7 +2225,7 @@ class MavlinkAdapter:
         expired = [
             key
             for key, state in self._pending_statustexts.items()
-            if now - state.last_s > expiry_s
+            if now - state.last_s > expiry_s or now - state.first_s > expiry_s
         ]
         for key in expired:
             del self._pending_statustexts[key]
@@ -2274,7 +2277,11 @@ class MavlinkAdapter:
                 last_s=now,
             )
             self._pending_statustexts[key] = state
-        state.last_s = now
+        if state.final_seq is not None and chunk_seq > state.final_seq:
+            return
+        if chunk_seq in state.chunks:
+            return
+        state.last_s = max(state.last_s, now)
         if chunk_seq == 0:
             state.severity = severity
         state.chunks[chunk_seq] = chunk_bytes
@@ -2558,13 +2565,22 @@ class MavlinkAdapter:
             self._command_acks[ack.command] = ack
             pending = self._pending_commands.get(ack.command)
             if pending is not None and now >= pending.sent_s:
-                self._pending_commands[ack.command] = PendingCommand(
-                    command=pending.command,
-                    confirmation=pending.confirmation,
-                    sent_s=pending.sent_s,
-                    attempts=pending.attempts,
-                    ack=ack,
+                prev = pending.ack
+                should_update = prev is None or (
+                    now >= prev.updated_s
+                    and not (
+                        prev.result == MAV_RESULT_ACCEPTED
+                        and ack.result != MAV_RESULT_ACCEPTED
+                    )
                 )
+                if should_update:
+                    self._pending_commands[ack.command] = PendingCommand(
+                        command=pending.command,
+                        confirmation=pending.confirmation,
+                        sent_s=pending.sent_s,
+                        attempts=pending.attempts,
+                        ack=ack,
+                    )
         elif frame.msgid == MSG_FENCE_STATUS:
             if not self._is_autopilot_source(frame):
                 return

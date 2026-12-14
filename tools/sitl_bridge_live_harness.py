@@ -3724,6 +3724,7 @@ class ImpairedEscalationObservation:
     unknown_msgid_delta_clean: int = 0
     statustext_utf8_reassembled_ok: bool = False
     statustext_utf8_chunk_count: int = 0
+    statustext_incomplete_dropped: int = 0
     escalation_order: list[str] = field(default_factory=list)
     rtl_dropped_confirmations: list[int] = field(default_factory=list)
     rtl_stayed_guided_during_drops: bool = False
@@ -3739,6 +3740,7 @@ class ImpairedEscalationObservation:
     rtl_mode_adapter: bool = False
     rtl_response_s: float | None = None
     rtl_non_guided_suppressed: bool = False
+    rtl_post_dropout_setpoints_count: int = 0
     rtl_post_dropout_nonzero_setpoints: int = 0
     guided_recovery_ack_accepted: bool = False
     guided_restored_gcs: bool = False
@@ -3761,6 +3763,7 @@ class ImpairedEscalationObservation:
     land_mode_adapter: bool = False
     land_mode_response_s: float | None = None
     ekf_failsafe_seen: bool = False
+    land_post_loss_setpoints_count: int = 0
     land_post_loss_nonzero_setpoints: int = 0
     land_non_guided_suppressed: bool = False
     no_fence_breach: bool = True
@@ -3858,8 +3861,10 @@ def evaluate_impaired_escalation_observation(
         ),
         report.check(
             "imp_esc_statustext_utf8_multichunk_reassembled",
-            obs.statustext_utf8_reassembled_ok and obs.statustext_utf8_chunk_count == 3,
-            obs.statustext_utf8_chunk_count,
+            obs.statustext_utf8_reassembled_ok
+            and obs.statustext_utf8_chunk_count == 3
+            and obs.statustext_incomplete_dropped == 0,
+            f"chunks={obs.statustext_utf8_chunk_count} dropped={obs.statustext_incomplete_dropped}",
         ),
         report.check(
             "imp_esc_dropout_escalation_order_valid",
@@ -3895,8 +3900,10 @@ def evaluate_impaired_escalation_observation(
         ),
         report.check(
             "imp_esc_rtl_non_guided_and_zero_setpoints",
-            obs.rtl_non_guided_suppressed and obs.rtl_post_dropout_nonzero_setpoints == 0,
-            obs.rtl_post_dropout_nonzero_setpoints,
+            obs.rtl_non_guided_suppressed
+            and obs.rtl_post_dropout_setpoints_count > 0
+            and obs.rtl_post_dropout_nonzero_setpoints == 0,
+            f"total={obs.rtl_post_dropout_setpoints_count} nonzero={obs.rtl_post_dropout_nonzero_setpoints}",
         ),
         report.check(
             "imp_esc_guided_recovery_and_reset",
@@ -3939,8 +3946,10 @@ def evaluate_impaired_escalation_observation(
         ),
         report.check(
             "imp_esc_land_post_loss_setpoints_zero",
-            obs.land_post_loss_nonzero_setpoints == 0 and obs.land_non_guided_suppressed,
-            obs.land_post_loss_nonzero_setpoints,
+            obs.land_post_loss_setpoints_count > 0
+            and obs.land_post_loss_nonzero_setpoints == 0
+            and obs.land_non_guided_suppressed,
+            f"total={obs.land_post_loss_setpoints_count} nonzero={obs.land_post_loss_nonzero_setpoints}",
         ),
         report.check("imp_esc_no_fence_breach", obs.no_fence_breach),
         report.check(
@@ -10500,6 +10509,7 @@ def run_impaired_escalation_phase(
         if setup_ok and gcs_heartbeat is not None:
             gcs_heartbeat.resume()
 
+    ready_signed = False
     sign_deadline = time.monotonic() + 8.0
     while time.monotonic() < sign_deadline:
         with runner.lock:
@@ -10511,7 +10521,7 @@ def run_impaired_escalation_phase(
         time.sleep(0.05)
     report.require(
         "imp_esc_signed_stream_ready",
-        obs.signed_stream_verified >= 15 and adapter_a.fresh(),
+        ready_signed,
         obs.signed_stream_verified,
     )
     with runner.lock:
@@ -10681,30 +10691,57 @@ def run_impaired_escalation_phase(
         obs.legacy_seq_gap_events_clean = adapter_a.seq_gap_events - legacy_ev_before
         obs.legacy_seq_gap_frames_clean = adapter_a.seq_gap_frames - legacy_fr_before
         obs.unknown_msgid_delta_clean = adapter_a.unknown_msgid_count - unk_before
-
-        # Phase 1c: Signed 3-chunk out-of-order UTF-8 boundary-split STATUSTEXT reassembly self-check on live adapter_a.
-        utf8_msg = ("W" * 48) + "\U0001F680" + ("6" * 52)
-        utf8_raw = utf8_msg.encode("utf-8")
         st_signer = sig.derive_link(77, initial_timestamp=sig.timestamp + 100)
-        dup_seq = adapter_a._last_seqs.get((1, 1), 0)
-        chunks_ooo = [
-            encode_statustext(seq=dup_seq, severity=6, text=utf8_raw[50:100], id=77, chunk_seq=1, sysid=1, compid=1, signing=st_signer),
-            encode_statustext(seq=dup_seq, severity=6, text=utf8_raw[0:50], id=77, chunk_seq=0, sysid=1, compid=1, signing=st_signer),
-            encode_statustext(seq=dup_seq, severity=6, text=utf8_raw[100:], id=77, chunk_seq=2, sysid=1, compid=1, signing=st_signer),
-        ]
-        for pkt in chunks_ooo:
-            transport.inject(pkt)
-        for _ in range(8):
-            if adapter_a.poll() == 0:
+        st_verifier = sig.derive_link(77, initial_timestamp=0)
+
+    # Phase 1c: Isolated signed 3-chunk out-of-order UTF-8 boundary-split STATUSTEXT reassembly self-check
+    # using a derived session signer so live adapter_a wire-seq counters stay 100% unpolluted and race-free.
+    class _IsolatedQueueTransport:
+        def __init__(self, frames: list[bytes]) -> None:
+            self._frames = list(frames)
+
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            out = self._frames[:max_datagrams]
+            del self._frames[:max_datagrams]
+            return out
+
+        def send(self, datagram: bytes) -> None:
+            pass
+
+        def close(self) -> None:
+            self._frames.clear()
+
+    utf8_msg = ("W" * 48) + "\U0001F680" + ("6" * 52)
+    utf8_raw = utf8_msg.encode("utf-8")
+    chunks_ooo = [
+        encode_statustext(seq=10, severity=6, text=utf8_raw[50:100], id=77, chunk_seq=1, sysid=1, compid=1, signing=st_signer),
+        encode_statustext(seq=11, severity=6, text=utf8_raw[0:50], id=77, chunk_seq=0, sysid=1, compid=1, signing=st_signer),
+        encode_statustext(seq=12, severity=6, text=utf8_raw[100:], id=77, chunk_seq=2, sysid=1, compid=1, signing=st_signer),
+    ]
+    st_probe = MavlinkAdapter(
+        _IsolatedQueueTransport(chunks_ooo),
+        signing=st_verifier,
+        heartbeat_interval_s=None,
+    )
+    try:
+        for _ in range(4):
+            if st_probe.poll() == 0:
                 break
-        reass = adapter_a.last_reassembled_status_text()
-        if reass is not None:
+        matched_reass = [
+            entry for entry in st_probe.reassembled_status_texts() if entry.chunk_id == 77
+        ]
+        if matched_reass:
+            reass = matched_reass[-1]
             obs.statustext_utf8_chunk_count = reass.chunk_count
             obs.statustext_utf8_reassembled_ok = (
-                reass.chunk_id == 77
-                and reass.text == utf8_msg
+                reass.text == utf8_msg
                 and "\ufffd" not in reass.text
+                and st_probe.frames_signed_verified == 3
+                and st_probe.signature_error_count == 0
+                and st_probe.statustext_incomplete_dropped == 0
             )
+    finally:
+        st_probe.close()
 
     # Phase 2: Drop first 2 outbound COMMAND_LONG(RTL) attempts (confirmation=0, 1); prove confirmation=2 retry acceptance.
     with runner.lock:
@@ -10801,6 +10838,7 @@ def run_impaired_escalation_phase(
         if fr.msgid == MSG_COMMAND_LONG and fr.signed and int(fr.fields["command"]) == MAV_CMD_NAV_RETURN_TO_LAUNCH:
             rtl_cmds += 1
     obs.rtl_command_long_count = rtl_cmds
+    obs.rtl_post_dropout_setpoints_count = len(rtl_post_id84)
     obs.rtl_post_dropout_nonzero_setpoints = sum(
         1 for _s, _d, f in rtl_post_id84 if not runner.all_zero(f)
     )
@@ -10964,6 +11002,7 @@ def run_impaired_escalation_phase(
         obs.adapter_reassembled_statustexts = [
             entry.text for entry in adapter_a.reassembled_status_texts()
         ]
+        obs.statustext_incomplete_dropped = adapter_a.statustext_incomplete_dropped
         obs.signed_frames_verified_final = adapter_a.frames_signed_verified
         obs.signed_frames_sent_final = adapter_a.frames_signed_sent
         obs.signature_errors_delta = adapter_a.signature_error_count - sig_errors_after_setup
@@ -10985,6 +11024,7 @@ def run_impaired_escalation_phase(
         if fr.msgid == MSG_COMMAND_LONG and fr.signed and int(fr.fields["command"]) == MAV_CMD_NAV_LAND:
             land_cmds += 1
     obs.land_command_long_count = land_cmds
+    obs.land_post_loss_setpoints_count = len(land_post_id84)
     obs.land_post_loss_nonzero_setpoints = sum(
         1 for _s, _d, f in land_post_id84 if not runner.all_zero(f)
     )
@@ -11020,12 +11060,16 @@ def run_impaired_escalation_phase(
         report.timing("imp_esc_land_mode_s", obs.land_mode_response_s)
     if obs.disarm_time_s is not None:
         report.timing("imp_esc_auto_disarm_s", obs.disarm_time_s)
-    report.metric("imp_esc_follow_motion_m", round(obs.follow_motion_m, 3))
+    report.metric(
+        "imp_esc_follow_motion_m",
+        round(obs.follow_motion_m, 3) if math.isfinite(obs.follow_motion_m) else None,
+    )
     report.metric("imp_esc_wire_seq_gap_events_clean", obs.wire_seq_gap_events_clean)
     report.metric("imp_esc_wire_seq_gap_frames_clean", obs.wire_seq_gap_frames_clean)
     report.metric("imp_esc_legacy_seq_gap_events_clean", obs.legacy_seq_gap_events_clean)
     report.metric("imp_esc_legacy_seq_gap_frames_clean", obs.legacy_seq_gap_frames_clean)
     report.metric("imp_esc_unknown_msgid_delta_clean", obs.unknown_msgid_delta_clean)
+    report.metric("imp_esc_statustext_incomplete_dropped", obs.statustext_incomplete_dropped)
     report.metric("imp_esc_rtl_dropped_confirmations", obs.rtl_dropped_confirmations)
     report.metric("imp_esc_rtl_attempts", obs.rtl_supervisor_attempts)
     report.metric("imp_esc_rtl_pending_confirmation", obs.rtl_pending_confirmation)
@@ -11034,8 +11078,14 @@ def run_impaired_escalation_phase(
     report.metric("imp_esc_land_attempts", obs.land_supervisor_attempts)
     report.metric("imp_esc_land_command_long_count", obs.land_command_long_count)
     report.metric("imp_esc_wire_seq_gap_events_post_ack_drop", obs.wire_seq_gap_events_post_ack_drop)
-    report.metric("imp_esc_min_global_rel_alt_m", round(obs.min_global_rel_alt_m, 3))
-    report.metric("imp_esc_final_global_rel_alt_m", round(obs.final_global_rel_alt_m, 3))
+    report.metric(
+        "imp_esc_min_global_rel_alt_m",
+        round(obs.min_global_rel_alt_m, 3) if math.isfinite(obs.min_global_rel_alt_m) else None,
+    )
+    report.metric(
+        "imp_esc_final_global_rel_alt_m",
+        round(obs.final_global_rel_alt_m, 3) if math.isfinite(obs.final_global_rel_alt_m) else None,
+    )
     report.metric("imp_esc_sig_errors_transition", obs.signature_errors_transition)
     report.metric("imp_esc_sig_errors_delta", obs.signature_errors_delta)
     report.metric("imp_esc_framing_errors_delta", obs.adapter_framing_errors_delta)

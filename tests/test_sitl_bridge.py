@@ -6395,6 +6395,180 @@ def test_pending_command_tracking_and_ack_correlation() -> None:
     assert oserr_ad.pending_commands() == {}
 
 
+def test_pending_command_ack_does_not_clobber_accepted_or_newer_ack() -> None:
+    transport = FakeTransport()
+    clock = Clock(10.0)
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=clock, heartbeat_interval_s=None, system_id=1, component_id=190
+    )
+    adapter.request_return_to_launch(confirmation=0, now=10.0)
+
+    # ACCEPTED arrives at t=10.5.
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=0,
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_ACCEPTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=10.5) == 1
+    pend = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pend is not None and pend.ack is not None
+    assert pend.ack.result == bridge.MAV_RESULT_ACCEPTED
+    assert pend.ack.updated_s == 10.5
+
+    # Delayed/reordered IN_PROGRESS and TEMPORARILY_REJECTED must NOT downgrade ACCEPTED.
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=1,
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_IN_PROGRESS,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=10.6) == 1
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=2,
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_TEMPORARILY_REJECTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=10.7) == 1
+    pend_after = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pend_after is not None and pend_after.ack is not None
+    assert pend_after.ack.result == bridge.MAV_RESULT_ACCEPTED
+    assert pend_after.ack.updated_s == 10.5
+
+    # Older timestamp (clock rollback) must NOT overwrite a newer non-accepted ACK either.
+    adapter.request_land(confirmation=0, now=20.0)
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=3,
+            command=bridge.MAV_CMD_NAV_LAND,
+            result=bridge.MAV_RESULT_IN_PROGRESS,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=20.5) == 1
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=4,
+            command=bridge.MAV_CMD_NAV_LAND,
+            result=bridge.MAV_RESULT_TEMPORARILY_REJECTED,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=20.3) == 1
+    pend_land = adapter.pending_command(bridge.MAV_CMD_NAV_LAND)
+    assert pend_land is not None and pend_land.ack is not None
+    assert pend_land.ack.result == bridge.MAV_RESULT_IN_PROGRESS
+    assert pend_land.ack.updated_s == 20.5
+
+    # Transmitting a fresh COMMAND_LONG clears the previous accepted ACK cleanly.
+    adapter.request_return_to_launch(confirmation=1, now=25.0)
+    pend_reset = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pend_reset is not None and pend_reset.ack is None
+    transport.inbox.append(
+        bridge.encode_command_ack(
+            seq=5,
+            command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            result=bridge.MAV_RESULT_IN_PROGRESS,
+            target_system=1,
+            target_component=190,
+        )
+    )
+    assert adapter.poll(now=25.2) == 1
+    pend_new = adapter.pending_command(bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    assert pend_new is not None and pend_new.ack is not None
+    assert pend_new.ack.result == bridge.MAV_RESULT_IN_PROGRESS
+
+
+def test_now_rejects_huge_int_overflow() -> None:
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(10.0), heartbeat_interval_s=None)
+    huge = 10**400
+    with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+        adapter.poll(now=huge)
+    with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+        adapter.fresh(now=huge)
+    with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+        adapter.send(Command(0.0, 0.0, 0.0), now=huge)
+    with pytest.raises(bridge.MavlinkError, match="now must be finite"):
+        adapter.request_return_to_launch(now=huge)
+
+
+def test_statustext_pending_expiry_rollback_and_stray_duplicate_chunks() -> None:
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=Clock(10.0), heartbeat_interval_s=None)
+
+    # 1. Slow-drip duplicate chunk_seq=0 cannot keep an incomplete assembly alive past first_s + expiry_s.
+    seq = 0
+    for ts in (10.0, 14.0, 18.0):
+        transport.inbox.append(
+            bridge.encode_statustext(seq=seq, severity=6, text=b"A" * 50, id=31, chunk_seq=0)
+        )
+        seq += 1
+        assert adapter.poll(now=ts) == 1
+    assert (1, 1, 31) in adapter._pending_statustexts
+    assert adapter.statustext_incomplete_dropped == 0
+    # At t=21.0 (now - first_s = 11.0 > expiry_s = 10.0), even though now - last_s == 3.0, it must expire!
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq, severity=6, text="ping", id=0, chunk_seq=0)
+    )
+    seq += 1
+    assert adapter.poll(now=21.0) == 1
+    assert (1, 1, 31) not in adapter._pending_statustexts
+    assert adapter.statustext_incomplete_dropped == 1
+
+    # 2. Clock rollback must not move state.last_s backward.
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq, severity=6, text=b"B" * 50, id=32, chunk_seq=0)
+    )
+    seq += 1
+    assert adapter.poll(now=30.0) == 1
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq, severity=6, text=b"C" * 50, id=32, chunk_seq=1)
+    )
+    seq += 1
+    assert adapter.poll(now=28.0) == 1
+    assert adapter._pending_statustexts[(1, 1, 32)].last_s == 30.0
+
+    # 3. Stray chunk past final_seq and duplicate chunk_seq overwriting a NUL-terminated final chunk are ignored.
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq, severity=5, text=b"TAIL", id=33, chunk_seq=1)
+    )
+    seq += 1
+    assert adapter.poll(now=31.0) == 1
+    # Stray chunk_seq=2 > final_seq=1 must be ignored.
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq, severity=5, text=b"STRAY", id=33, chunk_seq=2)
+    )
+    seq += 1
+    # Duplicate chunk_seq=1 without NUL must NOT overwrite the terminated chunk_seq=1.
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq, severity=5, text=b"Z" * 50, id=33, chunk_seq=1)
+    )
+    seq += 1
+    # Now deliver chunk_seq=0 -> must emit original 2-chunk message with "TAIL", NOT "Z"*50 or "STRAY".
+    transport.inbox.append(
+        bridge.encode_statustext(seq=seq, severity=4, text=b"H" * 50, id=33, chunk_seq=0)
+    )
+    seq += 1
+    assert adapter.poll(now=31.1) == 3
+    reass = adapter.last_reassembled_status_text()
+    assert reass == bridge.ReassembledStatusText(
+        severity=4, text=("H" * 50) + "TAIL", chunk_id=33, chunk_count=2, updated_s=31.1
+    )
+
+
 def test_statustext_utf8_boundary_split_and_bounded_eviction() -> None:
     transport = FakeTransport()
     clock = Clock(10.0)
@@ -6725,6 +6899,7 @@ def passing_impaired_escalation_observation(harness):
         rtl_mode_adapter=True,
         rtl_response_s=1.2,
         rtl_non_guided_suppressed=True,
+        rtl_post_dropout_setpoints_count=12,
         rtl_post_dropout_nonzero_setpoints=0,
         guided_recovery_ack_accepted=True,
         guided_restored_gcs=True,
@@ -6747,8 +6922,10 @@ def passing_impaired_escalation_observation(harness):
         land_mode_adapter=True,
         land_mode_response_s=1.1,
         ekf_failsafe_seen=False,
+        land_post_loss_setpoints_count=25,
         land_post_loss_nonzero_setpoints=0,
         land_non_guided_suppressed=True,
+        statustext_incomplete_dropped=0,
         no_fence_breach=True,
         altitude_before_land_m=4.9,
         min_global_rel_alt_m=0.0,
@@ -6805,6 +6982,7 @@ def test_wave6_harness_impaired_escalation_evaluation_passes_complete_observatio
         ("legacy_seq_gap_events_clean", 0, "imp_esc_wire_seq_zero_gap_under_clean_link"),
         ("statustext_utf8_reassembled_ok", False, "imp_esc_statustext_utf8_multichunk_reassembled"),
         ("statustext_utf8_chunk_count", 2, "imp_esc_statustext_utf8_multichunk_reassembled"),
+        ("statustext_incomplete_dropped", 1, "imp_esc_statustext_utf8_multichunk_reassembled"),
         ("escalation_order", ["tracking", "hold"], "imp_esc_dropout_escalation_order_valid"),
         ("rtl_dropped_confirmations", [0], "imp_esc_rtl_first_two_attempts_dropped"),
         ("rtl_stayed_guided_during_drops", False, "imp_esc_rtl_first_two_attempts_dropped"),
@@ -6814,6 +6992,7 @@ def test_wave6_harness_impaired_escalation_evaluation_passes_complete_observatio
         ("rtl_command_long_count", 4, "imp_esc_rtl_no_extra_commands_after_confirm"),
         ("rtl_mode_gcs", False, "imp_esc_rtl_mode_entered"),
         ("rtl_response_s", 0.2, "imp_esc_rtl_mode_entered"),
+        ("rtl_post_dropout_setpoints_count", 0, "imp_esc_rtl_non_guided_and_zero_setpoints"),
         ("rtl_post_dropout_nonzero_setpoints", 1, "imp_esc_rtl_non_guided_and_zero_setpoints"),
         ("guided_recovery_ack_accepted", False, "imp_esc_guided_recovery_and_reset"),
         ("supervisor_reset_clean", False, "imp_esc_guided_recovery_and_reset"),
@@ -6828,6 +7007,7 @@ def test_wave6_harness_impaired_escalation_evaluation_passes_complete_observatio
         ("land_command_long_count", 2, "imp_esc_land_confirmed_via_mode_transition"),
         ("ekf_failsafe_seen", True, "imp_esc_land_mode_before_ekf"),
         ("land_mode_exited", True, "imp_esc_land_mode_before_ekf"),
+        ("land_post_loss_setpoints_count", 0, "imp_esc_land_post_loss_setpoints_zero"),
         ("land_post_loss_nonzero_setpoints", 1, "imp_esc_land_post_loss_setpoints_zero"),
         ("no_fence_breach", False, "imp_esc_no_fence_breach"),
         ("altitude_before_land_m", 3.5, "imp_esc_altitude_before_land_4m"),

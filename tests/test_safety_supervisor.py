@@ -2017,3 +2017,324 @@ def test_step_adapter_forwards_explicit_now_to_kill_checks() -> None:
     )
     assert s_fake.kill_latched is False
     assert s_fake.command.forward == pytest.approx(0.4)
+
+
+def test_step_adapter_rejects_invalid_explicit_now_and_huge_int_overflow() -> None:
+    sup = SafetySupervisor()
+    fake = FakeAutopilot(Pose(0.0, 0.0, 0.0), 5.0)
+    for bad_now in (True, False, "10.0", 10**400):
+        with pytest.raises(ValueError, match="now must be finite"):
+            sup.step_adapter(fake, Command(0.0, 0.2, 0.0), now=bad_now)  # type: ignore[arg-type]
+
+    # Non-finite float now= preserves the pre-existing baseline no-poison contract without raising.
+    res_nan = sup.step_adapter(fake, Command(0.0, 0.2, 0.0), now=float("nan"))
+    assert res_nan.kill_latched is False
+    assert sup._last_step_s is None
+
+    with pytest.raises(ValueError, match="escalation_retry_interval_s must be finite"):
+        SafetySupervisor(
+            escalation_retry_interval_s=10**400,  # type: ignore[arg-type]
+            escalation_max_attempts=2,
+        )
+
+    # Faulty adapter.now() returning 10**400 silently falls back without raising OverflowError.
+    class _OverflowClockFake(FakeAutopilot):
+        def now(self) -> int:
+            return 10**400
+
+    res = sup.step_adapter(_OverflowClockFake(Pose(0.0, 0.0, 0.0), 5.0), Command(0.0, 0.3, 0.0))
+    assert res.kill_latched is False
+    assert res.command.forward == pytest.approx(0.3)
+
+
+def test_escalation_dt_driven_retries_on_clockless_adapter() -> None:
+    from follow_me.sitl_bridge import CommandAck, MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_RESULT_ACCEPTED
+
+    class _ClocklessRetryFake(FakeAutopilot):
+        def __init__(self, initial_ack: CommandAck | None = None) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.confirmations: list[int] = []
+            self.ack: CommandAck | None = initial_ack
+
+        def request_return_to_launch(self, *, confirmation: int = 0) -> None:
+            self.confirmations.append(confirmation)
+
+        def last_command_ack(self, command: int | None = None) -> CommandAck | None:
+            if command is None or (self.ack is not None and self.ack.command == command):
+                return self.ack
+            return None
+
+    # Pre-existing stale ACK cached before attempt 0 must NEVER falsely confirm a clockless cycle!
+    stale_ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=5.0,
+    )
+    fake = _ClocklessRetryFake(initial_ack=stale_ack)
+    sup = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=3,
+    )
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0]
+    assert sup.escalation_attempts == 1
+    assert sup.escalation_confirmed is False
+
+    # Tick 1: elapsed 0.25 < 0.5 -> still 1 attempt, stale ACK still rejected!
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0]
+    assert sup.escalation_confirmed is False
+
+    # Tick 2: elapsed 0.50 >= 0.5 -> retries cleanly at confirmation=1!
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1]
+    assert sup.escalation_attempts == 2
+    assert sup.escalation_confirmed is False
+
+    # Tick 3 & 4: elapsed 0.25 -> 0.50 -> retries cleanly at confirmation=2!
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1]
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1, 2]
+    assert sup.escalation_attempts == 3
+    assert sup.escalation_exhausted is True
+
+    # Further dt ticks do not exceed max_attempts=3.
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.5, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake.confirmations == [0, 1, 2]
+
+    # A fresh ACK (newer timestamp) DOES confirm cleanly.
+    fake.ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=12.0,
+    )
+    sup.step_adapter(fake, Command(0.0, 0.5, 0.0), dt=0.25, mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup.escalation_confirmed is True
+    assert sup.escalation_exhausted is False
+
+
+def test_escalation_nan_clock_glitch_on_attempt_zero_no_stale_bypass_no_deadlock() -> None:
+    from follow_me.sitl_bridge import CommandAck, MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_RESULT_ACCEPTED
+
+    class _GlitchClockFake(FakeAutopilot):
+        def __init__(self, times: list[float], initial_ack: CommandAck | None = None) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self._times = list(times)
+            self.confirmations: list[int] = []
+            self.ack: CommandAck | None = initial_ack
+
+        def now(self) -> float:
+            return self._times.pop(0)
+
+        def request_return_to_launch(self, *, confirmation: int = 0) -> None:
+            self.confirmations.append(confirmation)
+
+        def last_command_ack(self, command: int | None = None) -> CommandAck | None:
+            if command is None or (self.ack is not None and self.ack.command == command):
+                return self.ack
+            return None
+
+    # Case A: NaN clock glitch on attempt 0 WITH pre-existing stale ACK -> MUST NOT false-confirm AND MUST NOT deadlock.
+    stale_ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=5.0,
+    )
+    fake_a = _GlitchClockFake([float("nan"), 20.1, 20.3, 20.6, 20.7], initial_ack=stale_ack)
+    sup_a = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=4,
+    )
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0]
+    assert sup_a.escalation_confirmed is False
+
+    # t=20.1: stale t=5.0 ACK rejected, retry timer anchored at 20.1.
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0]
+    assert sup_a.escalation_confirmed is False
+
+    # t=20.3: < 0.5s since 20.1 anchor -> waits.
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0]
+
+    # t=20.6: >= 0.5s since 20.1 anchor -> retries at confirmation=1 (no deadlock!).
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_a.confirmations == [0, 1]
+    assert sup_a.escalation_attempts == 2
+    assert sup_a.escalation_confirmed is False
+
+    # t=20.7: fresh ACK confirms cleanly!
+    fake_a.ack = CommandAck(
+        command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        result=MAV_RESULT_ACCEPTED,
+        progress=0,
+        result_param2=0,
+        target_system=1,
+        target_component=190,
+        updated_s=20.7,
+    )
+    sup_a.step_adapter(fake_a, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup_a.escalation_confirmed is True
+    assert fake_a.confirmations == [0, 1]
+
+    # Case B: NaN clock glitch on attempt 0 WITHOUT any stale ACK -> MUST NOT deadlock.
+    fake_b = _GlitchClockFake([float("nan"), 30.1, 30.6], initial_ack=None)
+    sup_b = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=4,
+    )
+    sup_b.step_adapter(fake_b, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_b.confirmations == [0]
+    sup_b.step_adapter(fake_b, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_b.confirmations == [0]
+    sup_b.step_adapter(fake_b, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_b.confirmations == [0, 1]
+    assert sup_b.escalation_attempts == 2
+
+
+    # Case C: Explicit now=float("nan") on attempt 0 with stale ACK also blocks stale bypass and avoids deadlock.
+    fake_c = _GlitchClockFake([99.0], initial_ack=stale_ack)
+    sup_c = SafetySupervisor(
+        escalate_return_home=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=4,
+    )
+    sup_c.step_adapter(fake_c, Command(0.0, 0.5, 0.0), now=float("nan"), mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_c.confirmations == [0]
+    assert sup_c._last_step_s is None
+    assert sup_c.escalation_confirmed is False
+    sup_c.step_adapter(fake_c, Command(0.0, 0.5, 0.0), now=40.1, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_c.confirmations == [0]
+    assert sup_c.escalation_confirmed is False
+    sup_c.step_adapter(fake_c, Command(0.0, 0.5, 0.0), now=40.6, mode=Mode.RETURN_HOME_REQUESTED)
+    assert fake_c.confirmations == [0, 1]
+    assert sup_c.escalation_attempts == 2
+
+
+def test_step_adapter_forwards_now_to_send_and_handles_fresh_signatures() -> None:
+    from follow_me.sitl_bridge import AutopilotState
+
+    # 1. Explicit now= is forwarded to adapter.send(cmd, now=current) even if adapter._clock() is NaN!
+    bridge, clk, _, ad, _, push_fresh, _ = _make_bridge_harness(100.0)
+    push_fresh(custom_mode=4)
+    ad.poll(now=100.0)
+    clk.t = float("nan")
+    sup = SafetySupervisor()
+    res = sup.step_adapter(ad, Command(0.0, 0.4, 0.0), now=100.5)
+    assert res.kill_latched is False
+    assert res.command.forward == pytest.approx(0.4)
+
+    # 2. Custom adapters with 0-arg, kw-only (*, now=None), and positional-only (t, /) autopilot_state_fresh all work!
+    class _ZeroArgFreshFake(FakeAutopilot):
+        def __init__(self, cm: int) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.cm = cm
+            self.updated_s = 10.0
+            self.rtl_calls = 0
+
+        def autopilot_state(self) -> AutopilotState:
+            return AutopilotState(
+                armed=True, custom_mode=self.cm, system_status=4, base_mode=0x80, updated_s=self.updated_s
+            )
+
+        def autopilot_state_fresh(self) -> bool:
+            return True
+
+        def request_return_to_launch(self) -> None:
+            self.rtl_calls += 1
+
+    class _KwOnlyFreshFake(_ZeroArgFreshFake):
+        def __init__(self, cm: int) -> None:
+            super().__init__(cm)
+            self.seen_now: list[float | None] = []
+
+        def autopilot_state_fresh(self, *, now: float | None = None) -> bool:
+            self.seen_now.append(now)
+            return True
+
+    class _PosOnlyFreshFake(_ZeroArgFreshFake):
+        def __init__(self, cm: int) -> None:
+            super().__init__(cm)
+            self.seen_t: list[float | None] = []
+
+        def autopilot_state_fresh(self, t: float | None = None, /) -> bool:
+            self.seen_t.append(t)
+            return True
+
+    for fake_cls in (_ZeroArgFreshFake, _KwOnlyFreshFake, _PosOnlyFreshFake):
+        fake = fake_cls(4)
+        sup_f = SafetySupervisor(
+            escalate_return_home=True,
+            suppress_non_guided=True,
+            guided_custom_mode=4,
+            escalation_retry_interval_s=0.5,
+            escalation_max_attempts=3,
+            rtl_custom_mode=6,
+        )
+        s0 = sup_f.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.0, mode=Mode.TRACKING)
+        assert s0.command.forward == pytest.approx(0.5)
+        sup_f.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.2, mode=Mode.RETURN_HOME_REQUESTED)
+        assert fake.rtl_calls == 1
+        fake.cm = 6
+        fake.updated_s = 10.3
+        sup_f.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.3, mode=Mode.RETURN_HOME_REQUESTED)
+        assert sup_f.escalation_confirmed is True
+        if isinstance(fake, _KwOnlyFreshFake):
+            assert 10.3 in fake.seen_now
+        if isinstance(fake, _PosOnlyFreshFake):
+            assert 10.3 in fake.seen_t
+
+
+def test_escalation_mode_confirmation_rejects_bool_custom_mode() -> None:
+    from follow_me.sitl_bridge import AutopilotState
+
+    class _BoolModeFake(FakeAutopilot):
+        def __init__(self, mode_val: object) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), 5.0)
+            self.mode_val = mode_val
+            self.rtl_calls = 0
+
+        def autopilot_state(self) -> AutopilotState:
+            return AutopilotState(
+                armed=True,
+                custom_mode=self.mode_val,  # type: ignore[arg-type]
+                system_status=4,
+                base_mode=0x80,
+                updated_s=10.5,
+            )
+
+        def autopilot_state_fresh(self, now: float | None = None) -> bool:
+            return True
+
+        def request_return_to_launch(self, *, confirmation: int = 0) -> None:
+            self.rtl_calls += 1
+
+    for bool_val, target in ((False, 0), (True, 1)):
+        fake = _BoolModeFake(bool_val)
+        sup = SafetySupervisor(
+            escalate_return_home=True,
+            escalation_retry_interval_s=0.5,
+            escalation_max_attempts=3,
+            rtl_custom_mode=target,
+        )
+        sup.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.0, mode=Mode.RETURN_HOME_REQUESTED)
+        sup.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.2, mode=Mode.RETURN_HOME_REQUESTED)
+        assert sup.escalation_confirmed is False
+        assert fake.rtl_calls == 1
