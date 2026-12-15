@@ -37,7 +37,7 @@ python3 -m http.server -d _site 8000                 # preview at http://localho
 ```
 
 - The pages, styles and scripts live in `site/`. They are plain HTML, CSS and JavaScript modules with no build step. Several pages use libraries. The scenario page and parts page use three.js 0.186.1 (MIT) for their 3D views; the parts page also uses openscad-wasm-prebuilt 1.2.0, an unmodified WebAssembly build of OpenSCAD 2025.01.19 (GPL-2.0-or-later), for rendering. The replay and scenario pages use Pyodide 314.0.7 (MPL-2.0, with CPython 3.14's standard library under the PSF licence), unmodified, to run the package's Python for recordings and custom scenarios.
-- `follow_me.website` copies `site/` and the `.scad` files, writes `data/costs.json`, `data/replay-example.json`, `data/sim-example.json`, `data/sim-example-camera.json`, `data/sim-example-before.json`, `data/scenario-follow_ride.json` and the five other stable scenario traces, `data/scenario-catalog.json`, `data/parts.json` and `data/build.json` (the commit, the build time and whether Pyodide is included), copies the example log and the fifteen modules the browser runs (`PY_MODULES`, under `py/follow_me/` with a manifest), and fills the README sections into `index.html`. It uses only the standard library.
+- `follow_me.website` copies `site/` and the `.scad` files, writes `data/costs.json`, `data/replay-example.json`, `data/sim-example.json`, `data/sim-example-camera.json`, `data/sim-example-before.json`, `data/scenario-follow_ride.json` and the five other stable scenario traces, `data/scenario-catalog.json`, `data/parts.json` and `data/build.json` (the commit, the build time and whether Pyodide is included), copies the example log and the sixteen modules the browser runs (`PY_MODULES`, under `py/follow_me/` with a manifest), and fills the README sections into `index.html`. It uses only the standard library.
 - `--vendor` downloads the pinned browser libraries and detector model from their pinned sources, pinned to exact versions and checked against the registry's sha512 hashes, caches them under `~/.cache/follow-me-site`, and copies only the files the page needs into `assets/vendor/`. No library code is kept in git, and the published site makes no requests to other servers. `--render-parts` (which implies `--vendor`) then runs `tools/render_parts.mjs` with Node.js to render each part's default STL with that same OpenSCAD build. Without these flags the parts page still lists the parts and offers the `.scad` downloads, but has no 3D view, and the replay page points to the command line for recordings. All six scenario presets remain playable with a top-down SVG fallback; custom scenario settings need the vendored Pyodide runtime.
 - The workflow in [.github/workflows/site.yml](../.github/workflows/site.yml) runs the tests and builds the site, with the libraries and the rendered parts, on every push and pull request. On `main` it publishes the site to GitHub Pages. The data is regenerated at every build, so the published site cannot fall behind the repo, and nothing generated is committed.
 - **Pages** was turned on on 2026-10-26, with the owner's agreement, with source "GitHub Actions" (Settings, Pages). Turning it off unpublishes the site, and the deploy step then fails while the tests still run. The upload action skips hidden files, so `.nojekyll` is not published; it is not needed, because Pages does not run Jekyll on Actions deploys.
@@ -66,8 +66,19 @@ python3 -m http.server -d _site 8000                 # preview at http://localho
 2. If it needs data, add a function in `src/follow_me/website.py` that writes it under `data/`, computed by the tested modules rather than in JavaScript.
 3. Add the page to `PAGES` in `tests/test_website.py`, build, preview, and look at it at phone width and in both themes before committing.
 
+The replay page also has a collapsed **Simulation options (GPX recordings only)** section, off by default,
+that applies to the next GPX recording opened: follow the filtered position, a simulated camera with an
+optional gate distance (the gate box stays disabled until the camera is checked), and synthetic BLE and/or
+ToF range checks. The readings are computed from the simulation's true distance, so the page says they are
+synthetic and that nothing has flown. A trace made with them shows setting pills and, per tick, a
+"Range-only check" block; the check only inflates uncertainty and never steers. A bad gate is reported in the
+page's note before the worker is messaged, and "Forget opened files" resets every option. The options go to
+`run_gpx()` through the worker as a whitelisted object; `PY_MODULES` is unchanged.
+
 Local replay imports validate the entire file selection and check required trace
 structure before replacing the current replay, including simulation summaries
 (ordered follow band, finite per-mode seconds and follow share) and per-tick
-simulated worlds. These checks concern offline viewer input handling in the
+simulated worlds, plus a `settings` object and each tick's `range_check` (boolean
+`consistent`, finite or null `z_score`, positive finite `variance_scale`, string
+`checked_sources`). These checks concern offline viewer input handling in the
 local replay viewer.

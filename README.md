@@ -8,7 +8,7 @@ A personal hobby and learning project: a drone that follows a skater (pennyboard
 - **Why this exists and where it is going:** [docs/vision.md](docs/vision.md).
 - **What was decided, and what was corrected:** [docs/decisions.md](docs/decisions.md).
 - **What was discussed and done, in order:** [docs/history.md](docs/history.md).
-- **The website:** https://dylanstechmann.github.io/follow-me-drone-agent/, a replay viewer, an interactive synthetic 3D scenario sandbox, a cost explorer and printable parts in 3D, built from this repo's data and published by GitHub Actions ([docs/website.md](docs/website.md)).
+- **The website:** https://dylanstechmann.github.io/follow-me-drone-agent/, a replay viewer (with opt-in, synthetic-only simulation options for GPX recordings), an interactive synthetic 3D scenario sandbox, a cost explorer and printable parts in 3D, built from this repo's data and published by GitHub Actions ([docs/website.md](docs/website.md)).
 
 ## Direction
 
