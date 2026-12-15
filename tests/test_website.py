@@ -366,3 +366,28 @@ def test_main_rejects_unknown_flags(capsys):
     assert main(["website", "--deploy"]) == 2
     assert "usage" in capsys.readouterr().err
 
+
+
+def test_replay_page_offers_collapsed_off_by_default_simulation_options(site):
+    page = (site / "replay.html").read_text(encoding="utf-8")
+    details = re.search(r'<details id="sim-options"[^>]*>', page)
+    assert details and " open" not in details.group(0)
+    for control in ("opt-follow-filtered", "opt-camera", "opt-camera-gate", "opt-ble", "opt-tof"):
+        assert f'id="{control}"' in page and f'<label for="{control}"' in page
+        assert f'id="{control}" checked' not in page
+    assert re.search(r'id="opt-camera-gate"[^>]*\bdisabled\b', page)
+    assert "Synthetic only" in page and "No hardware; nothing has flown." in page
+    # The picker still lists only the example; the built-in simulations are added by replay.js.
+    assert len(re.findall(r'<select id="log-select">\s*<option', page)) == 1
+    for text in ("hobby and learning project", "written by AI coding agents",
+                 "No review of the code by the owner is recorded", 'href="scenario.html"'):
+        assert text in page
+    assert "innerHTML" not in (site / "assets" / "replay.js").read_text(encoding="utf-8")
+
+
+def test_replay_worker_keeps_its_default_call_and_running_status(site):
+    source = (site / "assets" / "replay-worker.js").read_text(encoding="utf-8")
+    assert 'self.postMessage({ id, status: "running" });' in source
+    assert "out = json.dumps(run_gpx(gpx_text, second=gpx_second or None))" in source
+    assert "del gpx_text, gpx_second, gpx_options" in source
+    assert source.count("gpx_options") >= 3

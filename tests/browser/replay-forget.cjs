@@ -111,12 +111,42 @@ const server = createServer(async (req, res) => {
       await page.locator("#forget-files").click();
       await assertForgotten();
     };
+    const optionState = () => page.evaluate(() => ({
+      open: document.querySelector("#sim-options").open,
+      follow: document.querySelector("#opt-follow-filtered").checked,
+      camera: document.querySelector("#opt-camera").checked,
+      gate: document.querySelector("#opt-camera-gate").value,
+      gateDisabled: document.querySelector("#opt-camera-gate").disabled,
+      ble: document.querySelector("#opt-ble").checked,
+      tof: document.querySelector("#opt-tof").checked,
+    }));
+    const defaultOptions = {
+      open: false, follow: false, camera: false, gate: "", gateDisabled: true, ble: false, tof: false,
+    };
     const upload = async (selector, name, data, mimeType) => page.locator(selector).setInputFiles({
       name, mimeType, buffer: Buffer.from(data),
     });
 
     await page.goto(`${base}/replay.html`);
     await ready();
+    assert.deepEqual(await optionState(), defaultOptions, "Simulation options must start collapsed and off");
+    await page.locator("#sim-options > summary").click();
+    assert.equal(await page.locator("#opt-camera-gate").isDisabled(), true);
+    await page.locator("#opt-camera").check();
+    assert.equal(await page.locator("#opt-camera-gate").isDisabled(), false);
+    await page.locator("#opt-camera").uncheck();
+    assert.equal(await page.locator("#opt-camera-gate").isDisabled(), true);
+    await page.locator("#opt-camera").check();
+    await page.locator("#opt-camera-gate").fill("0");
+    const eventsBeforeBadGate = workerEvents.length;
+    await upload("#gpx-input", `${marker}-gate.gpx`, gpx, "application/gpx+xml");
+    await page.waitForFunction(() => document.querySelector("#log-note").classList.contains("error"));
+    assert.match(await page.locator("#log-note").textContent(), /camera gate/i);
+    assert.equal(workerEvents.length, eventsBeforeBadGate, "A bad gate must be refused before the worker is messaged");
+    await page.locator("#forget-files").click();
+    await ready();
+    assert.deepEqual(await optionState(), defaultOptions, "Forget must reset the options");
+    assert.equal(await options.count(), 4);
     const trace = JSON.parse(await readFile(resolve(root, "data/replay-example.json"), "utf8"));
     trace.note = marker;
     trace.ticks = trace.ticks.slice(0, 2);
@@ -154,6 +184,9 @@ const server = createServer(async (req, res) => {
 
     const build = JSON.parse(await readFile(resolve(root, "data/build.json"), "utf8"));
     assert.equal(build.python, true, "The offline fixture build must include Pyodide");
+    await page.locator("#sim-options > summary").click();
+    await page.locator("#opt-follow-filtered").check();
+    await page.locator("#opt-ble").check();
     await upload("#gpx-input", `${marker}.gpx`, gpx, "application/gpx+xml");
     await page.waitForFunction(() => document.querySelector("#log-note").textContent.includes("Starting Python"));
     // The binding, rather than page globals, survives any accidental reload.
@@ -163,6 +196,7 @@ const server = createServer(async (req, res) => {
     assert.equal(workerEvents.includes("finished"), false, "Forget must happen before parsing completes");
     await page.locator("#forget-files").click();
     await assertForgotten();
+    assert.deepEqual(await optionState(), defaultOptions, "Forget with a live worker must reset the options without a reload");
     const deadline = Date.now() + 120000;
     while (!workerEvents.includes("finished") && !workerEvents.some((event) => event.startsWith("error:"))) {
       if (Date.now() > deadline) throw new Error("GPX worker did not finish after Forget");
@@ -171,6 +205,27 @@ const server = createServer(async (req, res) => {
     assert.deepEqual(workerEvents.filter((event) => event.startsWith("error:")), []);
     assert.ok(workerEvents.includes("finished"), "Forget must not reload and terminate the parsing worker");
     await assertForgotten();
+
+    // Options reach the real worker: a synthetic BLE check with filtered follow shows its panel and pills.
+    const finishedBefore = workerEvents.filter((event) => event === "finished").length;
+    await page.locator("#sim-options > summary").click();
+    await page.locator("#opt-follow-filtered").check();
+    await page.locator("#opt-camera").check();
+    await page.locator("#opt-camera-gate").fill("6");
+    await page.locator("#opt-ble").check();
+    await page.locator("#opt-tof").check();
+    await upload("#gpx-input", `${marker}-range.gpx`, gpx, "application/gpx+xml");
+    await page.waitForFunction((n) => document.querySelectorAll("#log-select option").length === 5, null, { timeout: 120000 });
+    assert.equal(workerEvents.filter((event) => event === "finished").length, finishedBefore + 1);
+    await page.waitForFunction(() => document.querySelector("#tick-panel .range-check"), null, { timeout: 5000 });
+    assert.match(await page.locator("#tick-panel .range-check h3").textContent(), /Range-only check/);
+    const pills = await page.locator("#tick-panel .settings-badges .badge").allTextContents();
+    for (const pill of ["Filtered follow", "Camera gate ≤ 6.0 m", "Simulated camera", "Synthetic BLE + ToF"]) {
+      assert.ok(pills.includes(pill), `missing settings pill: ${pill} in ${pills}`);
+    }
+    await page.locator("#forget-files").click();
+    await assertForgotten();
+    assert.deepEqual(await optionState(), defaultOptions, "Forget after a finished run must reset the options");
     assert.deepEqual(bad, []);
     assert.deepEqual(pageErrors, []);
     const receipt = {
@@ -183,6 +238,9 @@ const server = createServer(async (req, res) => {
       pythonWorkerRunningBeforeForget: true,
       pythonWorkerFinishedAfterForget: true,
       importedTraceRemainedAbsent: true,
+      simulationOptionsDefaultOffAndResetByForget: true,
+      badGateRefusedBeforeWorker: true,
+      rangeCheckPanelAndSettingsPillsRendered: true,
       observedRequests: requests.length,
       methods: [...new Set(requests.map((entry) => entry[0]))],
       observedStaticPaths: [...new Set(requests.map((entry) => entry[1]))].sort(),

@@ -4,7 +4,7 @@
 // recording is simulated by that same Python, run in this tab by replay-worker.js.
 import { clear, fetchJSON, fixed, h, ImportRace, initPage, makeTooltip, MODES, modeInfo, niceMax, percent, signed, sourceInfo, svg } from "./common.js";
 
-import { replayFileKind, traceProblem } from "./replay-files.js";
+import { buildSimOptions, replayFileKind, traceProblem } from "./replay-files.js";
 const SIM_CMD = "PYTHONPATH=src python3 -m follow_me.recording --json RECORDING.gpx > recording.trace.json";
 const W = 640; // plot viewBox width
 
@@ -25,6 +25,12 @@ const els = {
   file: $("file-input"),
   forget: $("forget-files"),
   gpx: $("gpx-input"),
+  simOptions: $("sim-options"),
+  optFollow: $("opt-follow-filtered"),
+  optCamera: $("opt-camera"),
+  optGate: $("opt-camera-gate"),
+  optBle: $("opt-ble"),
+  optTof: $("opt-tof"),
   follow: $("follow"),
   kpis: $("follow-kpis"),
   distance: $("distance-chart"),
@@ -142,11 +148,41 @@ function readText(file) {
   });
 }
 
+function readSimOptions() {
+  // A number box holding text that is not a number reads as empty, so report it as bad.
+  const gate = els.optGate.validity.badInput ? "not a number" : els.optGate.value;
+  return buildSimOptions({
+    followFiltered: els.optFollow.checked,
+    camera: els.optCamera.checked,
+    cameraGateText: gate,
+    ble: els.optBle.checked,
+    tof: els.optTof.checked,
+  });
+}
+
+function syncGateInput() {
+  const on = els.optCamera.checked;
+  els.optGate.disabled = !on;
+  if (!on) els.optGate.value = "";
+}
+
+function resetSimOptions() {
+  for (const box of [els.optFollow, els.optCamera, els.optBle, els.optTof]) box.checked = false;
+  els.optGate.value = "";
+  els.optGate.disabled = true;
+  els.simOptions.open = false;
+}
+
 async function openRecording(files) {
   const generation = importRace.begin();
   els.forget.hidden = false;
   if (!state.python) {
     showMessage(`This build of the site has no Python runtime. The command line gives the same trace: ${SIM_CMD}`, true);
+    return;
+  }
+  const { options, error: optionError } = readSimOptions();
+  if (optionError) {
+    showMessage(optionError, true);
     return;
   }
   const file = files[0];
@@ -189,13 +225,14 @@ async function openRecording(files) {
     addTrace(`gpx:${name}:${traces.size}`, `Your recording: ${files.length === 2 ? `${file.name} and one more` : file.name}`, data, recordingNote(name, data.recording));
   };
   w.addEventListener("message", onMessage);
-  w.postMessage({ id, text: texts[0], second: texts[1] || null });
+  w.postMessage({ id, text: texts[0], second: texts[1] || null, ...(options ? { options } : {}) });
 }
 
 function forgetFiles() {
   const workerActive = activeWorkerGeneration !== 0;
   importRace.forget();
   activeWorkerGeneration = 0;
+  resetSimOptions();
   if (!workerActive) {
     els.file.value = "";
     els.gpx.value = "";
@@ -522,6 +559,35 @@ function commandRows(command) {
   });
 }
 
+// Pills for the opt-in simulation settings a trace was made with. Imported traces are
+// untrusted, so only booleans and finite numbers are read, and text goes in as text.
+function settingBadges(settings) {
+  const out = [];
+  if (!settings) return out;
+  if (settings.follow_filtered === true) out.push("Filtered follow");
+  const gate = settings.close_approach_camera_gate_m;
+  if (Number.isFinite(gate) && gate > 0) out.push(`Camera gate ≤ ${fixed(gate, 1)} m`);
+  if (settings.camera != null && settings.camera.simulated === true) out.push("Simulated camera");
+  const range = settings.range_sensor;
+  if (range && (range.ble === true || range.tof === true)) {
+    out.push(range.ble === true && range.tof === true ? "Synthetic BLE + ToF"
+      : range.ble === true ? "Synthetic BLE" : "Synthetic ToF");
+  }
+  return out;
+}
+
+function rangeCheckBlock(check) {
+  const sources = check.checked_sources.map((name) => sourceInfo(name).label).join(", ") || "none";
+  return h("div", { class: "panel-block range-check" },
+    h("h3", {}, "Range-only check"),
+    h("p", { class: "small" },
+      `Consistent: ${check.consistent ? "yes" : "no — variance inflated"}. ` +
+      `z-score: ${check.z_score === null ? "n/a" : fixed(check.z_score, 2)}. ` +
+      `Variance scale: ×${fixed(check.variance_scale, 2)}. Checked sources: ${sources}.`),
+    h("p", { class: "small muted" }, "Synthetic readings. Inflates uncertainty only; never steers or votes on bearing."),
+  );
+}
+
 function renderPanel(tick) {
   const info = modeInfo(tick.mode);
   const gate = (state.trace.settings && state.trace.settings.gate) || 9;
@@ -547,7 +613,12 @@ function renderPanel(tick) {
       h("span", { class: "chip" }, h("span", { class: "dot", style: { background: info.color } }), `${info.icon} ${info.label}`),
       h("span", { class: "small muted" }, `gain ${fixed(tick.gain, 1)} · tick ${state.index + 1} of ${n}`),
     ),
+    ...(settingBadges(state.trace.settings).length
+      ? [h("div", { class: "settings-badges", "aria-label": "Simulation options in this trace" },
+          settingBadges(state.trace.settings).map((text) => h("span", { class: "badge" }, text)))]
+      : []),
     h("div", { class: "panel-block" }, h("h3", {}, "Fused estimate"), h("p", { class: "small" }, estimate)),
+    ...(tick.range_check != null ? [rangeCheckBlock(tick.range_check)] : []),
     // The DOM's append would print a null, so add the block only when there is motion.
     ...(tick.motion ? [h("div", { class: "panel-block" }, h("h3", {}, "Rider's motion"), h("p", { class: "small" },
       `${fixed(Math.hypot(tick.motion.forward, tick.motion.left), 1)} m/s over the ground (± ${fixed(tick.motion.sigma, 1)}), ` +
@@ -667,6 +738,15 @@ function tile(label, value, sub) {
   return h("div", { class: "card tile" }, h("p", { class: "label" }, label), h("p", { class: "value" }, value), h("p", { class: "sub" }, sub));
 }
 
+function rangeKpi(ticks) {
+  // Only traces made with the synthetic range check carry it, so default traces get no tile.
+  const checked = ticks.filter((t) => t.range_check != null);
+  if (!checked.length) return [];
+  const bad = checked.filter((t) => !t.range_check.consistent).length;
+  return [tile("Range check inconsistent", `${bad} of ${checked.length} ticks`,
+    "Synthetic readings that disagreed with the estimate. Inflates uncertainty only.")];
+}
+
 function drawFollow() {
   const sim = isSimulation(state.trace);
   els.follow.hidden = !sim;
@@ -688,6 +768,7 @@ function drawFollow() {
       : tile("Time closer than the band", percent(s.too_close_share), `Under ${fixed(near, 2)} m from the rider, the band's near edge.`),
     tile("Time below full tracking", percent(total ? lost / total : 0), detail || "Tracking the whole time."),
     tile("Return-home requested", s.return_home_requested ? "Yes" : "No", "Recorded, not flown."),
+    ...rangeKpi(state.trace.ticks),
   );
   state.follow = { width: els.follow.getBoundingClientRect().width, distance: drawDistance(), world: drawWorld() };
 }
@@ -945,6 +1026,8 @@ function wire() {
 
   // Let the local worker finish, but invalidate its callback before restoring built-ins.
   els.forget.addEventListener("click", forgetFiles);
+  els.optCamera.addEventListener("change", syncGateInput);
+  syncGateInput();
   els.file.addEventListener("change", () => {
     if (els.file.files && els.file.files.length) openAny([...els.file.files]);
     els.file.value = "";
