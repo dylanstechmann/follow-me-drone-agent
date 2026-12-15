@@ -64,6 +64,38 @@ function simulationProblem(data) {
   return null;
 }
 
+function rangeCheckProblem(check) {
+  return plainObject(check) &&
+    typeof check.consistent === "boolean" &&
+    (check.z_score === null || Number.isFinite(check.z_score)) &&
+    Number.isFinite(check.variance_scale) && check.variance_scale > 0 &&
+    Array.isArray(check.checked_sources) && check.checked_sources.every((s) => typeof s === "string")
+    ? null
+    : "an invalid range check";
+}
+
+const GATE_TEXT = /^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+// Turn the Simulation options controls into run_gpx keyword options (or say why not).
+// The gate only counts while the simulated camera is on, and it must be a number above zero.
+export function buildSimOptions({ followFiltered, camera, cameraGateText, ble, tof } = {}) {
+  const options = {};
+  if (followFiltered) options.follow_filtered = true;
+  if (camera) {
+    options.camera = true;
+    const text = String(cameraGateText ?? "").trim();
+    if (text) {
+      const gate = GATE_TEXT.test(text) ? Number(text) : NaN;
+      if (!Number.isFinite(gate) || gate <= 0) {
+        return { options: null, error: "The camera gate distance must be a number of meters above zero, or empty for no gate." };
+      }
+      options.close_approach_camera_gate_m = gate;
+    }
+  }
+  if (ble || tof) options.range_sensor = { ble: Boolean(ble), tof: Boolean(tof) };
+  return { options: Object.keys(options).length ? options : null, error: null };
+}
+
 export function traceProblem(data) {
   if (!data || typeof data !== "object") return "This file is not a replay trace.";
   if (data.format !== TRACE_FORMAT) {
@@ -71,6 +103,7 @@ export function traceProblem(data) {
     return `This file is not a replay trace (expected format ${TRACE_FORMAT}).`;
   }
   if (!Array.isArray(data.ticks) || data.ticks.length === 0) return "This trace has no ticks.";
+  if (data.settings != null && !plainObject(data.settings)) return "This trace's settings must be an object.";
   for (const [index, tick] of data.ticks.entries()) {
     const at = `Tick ${index + 1}`;
     if (!Number.isFinite(tick?.t) || !Array.isArray(tick.readings) || typeof tick.mode !== "string") {
@@ -89,6 +122,10 @@ export function traceProblem(data) {
     }
     if (tick.attention != null && (typeof tick.attention !== "object" || Array.isArray(tick.attention))) {
       return `${at} needs attention values keyed by source.`;
+    }
+    if (tick.range_check != null) {
+      const problem = rangeCheckProblem(tick.range_check);
+      if (problem) return `${at} has ${problem}.`;
     }
   }
   if (data.kind === "simulation") return simulationProblem(data);

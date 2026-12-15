@@ -5,6 +5,9 @@ import { errorText, loadPython } from "./python.js";
 
 let ready = null;
 
+const OPTION_KEYS = new Set(["follow_filtered", "close_approach_camera_gate_m", "camera", "range_sensor"]);
+const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
 async function start() {
   const pyodide = await loadPython();
   pyodide.runPython("import follow_me.recording");
@@ -12,16 +15,27 @@ async function start() {
 }
 
 self.addEventListener("message", async (event) => {
-  const { id, text, second } = event.data;
+  const { id, text, second, options } = event.data;
+  // Options are opt-in run_gpx keywords from the page; Python checks them again as untrusted input.
+  const hasOptions = options != null && !(isPlainObject(options) && Object.keys(options).length === 0);
+  if (hasOptions && !(isPlainObject(options) && Object.keys(options).every((key) => OPTION_KEYS.has(key)))) {
+    self.postMessage({ id, error: "Simulation options must be an object of known options." });
+    return;
+  }
   try {
     ready = ready || start();
     const pyodide = await ready;
     self.postMessage({ id, status: "running" });
     pyodide.globals.set("gpx_text", text);
     pyodide.globals.set("gpx_second", second || "");
-    const trace = pyodide.runPython(
-      "import json\nfrom follow_me.recording import run_gpx\ntry:\n    out = json.dumps(run_gpx(gpx_text, second=gpx_second or None))\nfinally:\n    del gpx_text, gpx_second\nout",
-    );
+    let code =
+      "import json\nfrom follow_me.recording import run_gpx\ntry:\n    out = json.dumps(run_gpx(gpx_text, second=gpx_second or None))\nfinally:\n    del gpx_text, gpx_second\nout";
+    if (hasOptions) {
+      pyodide.globals.set("gpx_options", JSON.stringify(options));
+      code =
+        "import json\nfrom follow_me.recording import run_gpx\ntry:\n    out = json.dumps(run_gpx(gpx_text, second=gpx_second or None, **json.loads(gpx_options)))\nfinally:\n    del gpx_text, gpx_second, gpx_options\nout";
+    }
+    const trace = pyodide.runPython(code);
     self.postMessage({ id, trace });
   } catch (error) {
     // A Python error carries its type; anything else means Pyodide did not load, so retry next time.
