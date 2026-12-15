@@ -5,8 +5,10 @@ import functools
 import importlib.util
 import json
 import math
+import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -7034,3 +7036,580 @@ def test_wave6_harness_impaired_escalation_evaluation_fails_closed(
     report = harness.Report()
     harness.evaluate_impaired_escalation_observation(report, obs)
     assert report.checks[check] is False
+
+
+# ---------------------------------------------------------------------------
+# Wave 7: Multi-Version ArduPilot SITL Parity (Copter-4.6.3 & Copter-4.5.7)
+# ---------------------------------------------------------------------------
+
+
+def test_wave7_sitl_profiles_registry_and_legacy_constants() -> None:
+    harness = load_harness()
+    assert harness.DEFAULT_PROFILE == "copter-4.6.3"
+    assert set(harness.SITL_PROFILES) == {"copter-4.6.3", "copter-4.5.7"}
+
+    p46 = harness.SITL_PROFILES["copter-4.6.3"]
+    assert p46.name == "copter-4.6.3"
+    assert p46.tag == "Copter-4.6.3"
+    assert p46.commit == "92b0cd788ec29406f26c6f9c31d5ceedbd1cc538"
+    assert p46.sha256 == "373f7ab8f3b5e843aebbe6a925b7a1c74e76785d20ab293c32df2023d45d778f"
+    assert p46.default_root == "/tmp/ardupilot-sitl"
+
+    # Legacy module-level constants remain bound to default Copter-4.6.3 pin.
+    assert harness.PINNED_TAG == p46.tag
+    assert harness.PINNED_COMMIT == p46.commit
+    assert harness.PINNED_SHA256 == p46.sha256
+    assert harness.DEFAULT_ROOT == p46.default_root
+
+    p45 = harness.SITL_PROFILES["copter-4.5.7"]
+    assert p45.name == "copter-4.5.7"
+    assert p45.tag == "Copter-4.5.7"
+    assert p45.commit == "2a3dc4b7bf2507120f7378a7b2fde73185e0c325"
+    assert p45.sha256 == "22ebd264c5e1f565f4d7d88699be85c060e70248f21baf4c570d01ec46187b4a"
+    assert p45.default_root == "/tmp/ardupilot-sitl-45"
+    assert p45.sha256 != p46.sha256
+
+    # setup_sitl_live.sh pins stay in sync with harness SITL_PROFILES.
+    setup_text = (
+        Path(__file__).resolve().parents[1] / "tools" / "setup_sitl_live.sh"
+    ).read_text(encoding="utf-8")
+    for profile in harness.SITL_PROFILES.values():
+        assert f'TAG="{profile.tag}"' in setup_text
+        assert f'COMMIT="{profile.commit}"' in setup_text
+        assert f'SHA256="{profile.sha256}"' in setup_text
+        assert f'DEFAULT_ROOT="{profile.default_root}"' in setup_text
+
+
+def test_wave7_resolve_profile_and_parse_args_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = load_harness()
+    monkeypatch.delenv("FOLLOW_ME_SITL_PROFILE", raising=False)
+
+    # Default profile when neither flag nor env is set.
+    assert harness.resolve_profile().name == "copter-4.6.3"
+    args_default = harness.parse_args([])
+    assert args_default.profile == "copter-4.6.3"
+
+    # Env var selects copter-4.5.7 when CLI flag is omitted.
+    monkeypatch.setenv("FOLLOW_ME_SITL_PROFILE", "copter-4.5.7")
+    assert harness.resolve_profile().name == "copter-4.5.7"
+    assert harness.parse_args([]).profile == "copter-4.5.7"
+
+    # Explicit CLI --profile overrides FOLLOW_ME_SITL_PROFILE.
+    assert harness.resolve_profile("copter-4.6.3").name == "copter-4.6.3"
+    assert harness.parse_args(["--profile", "copter-4.6.3"]).profile == "copter-4.6.3"
+
+    # Empty env var falls back to default, while explicit empty CLI arg fails closed.
+    monkeypatch.setenv("FOLLOW_ME_SITL_PROFILE", "")
+    assert harness.resolve_profile().name == "copter-4.6.3"
+    assert harness.parse_args([]).profile == "copter-4.6.3"
+    with pytest.raises(ValueError, match="unknown SITL profile"):
+        harness.resolve_profile("")
+    with pytest.raises(SystemExit) as exc_empty:
+        harness.parse_args(["--profile", ""])
+    assert exc_empty.value.code == 2
+
+    # Invalid env var fails closed when no CLI override is provided, but CLI override wins.
+    monkeypatch.setenv("FOLLOW_ME_SITL_PROFILE", "copter-9.9.9")
+    with pytest.raises(ValueError, match="unknown SITL profile"):
+        harness.resolve_profile()
+    with pytest.raises(SystemExit) as exc_env:
+        harness.parse_args([])
+    assert exc_env.value.code == 2
+    assert harness.parse_args(["--profile", "copter-4.5.7"]).profile == "copter-4.5.7"
+
+    # Unknown CLI profile fails closed with exit code 2.
+    monkeypatch.delenv("FOLLOW_ME_SITL_PROFILE", raising=False)
+    with pytest.raises(SystemExit) as exc_cli:
+        harness.parse_args(["--profile", "px4-1.15"])
+    assert exc_cli.value.code == 2
+
+
+def test_wave7_resolve_sitl_paths_and_report_records_profile(tmp_path: Path) -> None:
+    harness = load_harness()
+    p46 = harness.SITL_PROFILES["copter-4.6.3"]
+    p45 = harness.SITL_PROFILES["copter-4.5.7"]
+
+    root46, venv46, ap46, bin46 = harness.resolve_sitl_paths(p46, env={})
+    assert root46 == Path("/tmp/ardupilot-sitl")
+    assert venv46 == Path("/tmp/sitl-venv")
+    assert ap46 == Path("/tmp/ardupilot-sitl/ardupilot")
+    assert bin46 == Path("/tmp/ardupilot-sitl/ardupilot/build/sitl/bin/arducopter")
+
+    root45, venv45, ap45, bin45 = harness.resolve_sitl_paths(p45, env={})
+    assert root45 == Path("/tmp/ardupilot-sitl-45")
+    assert venv45 == Path("/tmp/sitl-venv")
+    assert ap45 == Path("/tmp/ardupilot-sitl-45/ardupilot")
+    assert bin45 == Path("/tmp/ardupilot-sitl-45/ardupilot/build/sitl/bin/arducopter")
+
+    # Backward-compatible overrides via FOLLOW_ME_SITL_ROOT and ARDUPILOT_ROOT.
+    custom_root = str(tmp_path / "custom-root")
+    custom_ap = str(tmp_path / "custom-ap")
+    root_ov, _, ap_ov, bin_ov = harness.resolve_sitl_paths(
+        p45,
+        env={"FOLLOW_ME_SITL_ROOT": custom_root},
+    )
+    assert root_ov == Path(custom_root)
+    assert ap_ov == Path(custom_root) / "ardupilot"
+    assert bin_ov == Path(custom_root) / "ardupilot/build/sitl/bin/arducopter"
+
+    _, _, ap_ov2, bin_ov2 = harness.resolve_sitl_paths(
+        p45,
+        env={"FOLLOW_ME_SITL_ROOT": custom_root, "ARDUPILOT_ROOT": custom_ap},
+    )
+    assert ap_ov2 == Path(custom_ap)
+    assert bin_ov2 == Path(custom_ap) / "build/sitl/bin/arducopter"
+
+    # Report payload records profile alongside scenario.
+    out_report = tmp_path / "wave7-report.json"
+    args = harness.parse_args(
+        ["--profile", "copter-4.5.7", "--scenario", "polygon", "--report", str(out_report)]
+    )
+    report = harness.new_report(args)
+    assert report.profile == "copter-4.5.7"
+    assert report.scenario == "polygon"
+    report.check("dummy", True)
+    report.write()
+    payload = json.loads(out_report.read_text(encoding="utf-8"))
+    assert payload["profile"] == "copter-4.5.7"
+    assert payload["scenario"] == "polygon"
+    assert payload["pass"] is True
+
+
+def test_wave7_preflight_pin_verification_fails_closed_on_profile_mismatch() -> None:
+    harness = load_harness()
+    p46 = harness.SITL_PROFILES["copter-4.6.3"]
+    p45 = harness.SITL_PROFILES["copter-4.5.7"]
+
+    # Matching profile pins pass cleanly with zero non_fatal warnings.
+    for profile in (p46, p45):
+        report = harness.Report()
+        harness.verify_profile_pins(
+            report,
+            profile,
+            head=profile.commit,
+            tag=profile.tag,
+            digest=profile.sha256,
+            allow_other=False,
+        )
+        assert report.checks["preflight_source_pin"] is True
+        assert report.checks["preflight_binary_hash_match"] is True
+        assert report.non_fatal == set()
+        assert report.preflight["profile"] == profile.name
+        assert report.preflight["source_commit_expected"] == profile.commit
+        assert report.preflight["source_tag_expected"] == profile.tag
+        assert report.preflight["binary_sha256_expected"] == profile.sha256
+
+    # Cross-profile source mismatch (4.6.3 checkout against 4.5.7 profile) fails closed.
+    report_src_bad = harness.Report()
+    with pytest.raises(harness.HarnessFailure, match="preflight_source_pin_fatal"):
+        harness.verify_profile_pins(
+            report_src_bad,
+            p45,
+            head=p46.commit,
+            tag=p46.tag,
+            digest=p45.sha256,
+            allow_other=False,
+        )
+    assert report_src_bad.checks["preflight_source_pin"] is False
+    assert report_src_bad.checks["preflight_source_pin_fatal"] is False
+
+    # Commit-match + tag-mismatch fails closed (exact tag pin is required alongside commit).
+    report_tag_bad = harness.Report()
+    with pytest.raises(harness.HarnessFailure, match="preflight_source_pin_fatal"):
+        harness.verify_profile_pins(
+            report_tag_bad,
+            p45,
+            head=p45.commit,
+            tag=p46.tag,
+            digest=p45.sha256,
+            allow_other=False,
+        )
+    assert report_tag_bad.checks["preflight_source_pin"] is False
+    assert report_tag_bad.checks["preflight_source_pin_fatal"] is False
+
+    # Cross-profile binary digest mismatch fails closed even when source matches.
+    report_bin_bad = harness.Report()
+    with pytest.raises(harness.HarnessFailure, match="preflight_binary_hash_fatal"):
+        harness.verify_profile_pins(
+            report_bin_bad,
+            p45,
+            head=p45.commit,
+            tag=p45.tag,
+            digest=p46.sha256,
+            allow_other=False,
+        )
+    assert report_bin_bad.checks["preflight_source_pin"] is True
+    assert report_bin_bad.checks["preflight_binary_hash_match"] is False
+    assert report_bin_bad.checks["preflight_binary_hash_fatal"] is False
+
+    # allow_other downgrades mismatches to non_fatal warnings without raising.
+    report_allow = harness.Report()
+    harness.verify_profile_pins(
+        report_allow,
+        p45,
+        head=p46.commit,
+        tag=p46.tag,
+        digest=p46.sha256,
+        allow_other=True,
+    )
+    assert report_allow.checks["preflight_source_pin"] is False
+    assert report_allow.checks["preflight_binary_hash_match"] is False
+    assert report_allow.non_fatal == {"preflight_source_pin", "preflight_binary_hash_match"}
+
+
+def test_wave7_setup_sitl_live_sh_profile_cli_validation(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "tools" / "setup_sitl_live.sh"
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "FOLLOW_ME_SITL_ROOT": str(tmp_path / "missing-root"),
+        "FOLLOW_ME_SITL_VENV": str(tmp_path / "missing-venv"),
+    }
+
+    # Unknown --profile exits 2 cleanly.
+    res_unknown = subprocess.run(
+        ["bash", str(script), "--check", "--profile", "copter-9.9.9"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_unknown.returncode == 2
+    assert "unknown profile" in res_unknown.stderr.lower()
+
+    # Unknown FOLLOW_ME_SITL_PROFILE exits 2 cleanly.
+    res_env_unknown = subprocess.run(
+        ["bash", str(script), "--check"],
+        env={**base_env, "FOLLOW_ME_SITL_PROFILE": "px4-1.15"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_env_unknown.returncode == 2
+    assert "unknown profile" in res_env_unknown.stderr.lower()
+
+    # Missing, empty, or flag-like values after --profile exit 2 cleanly
+    # (never swallowing a subsequent --check flag).
+    for bad_argv in (
+        ["--check", "--profile"],
+        ["--check", "--profile="],
+        ["--profile", "--check"],
+        ["--profile", "--check", "--profile", "copter-4.5.7"],
+    ):
+        res_bad = subprocess.run(
+            ["bash", str(script), *bad_argv],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode == 2, (bad_argv, res_bad.returncode, res_bad.stderr)
+        assert "non-empty profile name" in res_bad.stderr.lower()
+
+    # Empty FOLLOW_ME_SITL_PROFILE falls back cleanly to default profile (copter-4.6.3),
+    # failing at missing source clone (exit 1) rather than CLI error (exit 2).
+    res_empty_env = subprocess.run(
+        ["bash", str(script), "--check"],
+        env={**base_env, "FOLLOW_ME_SITL_PROFILE": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_empty_env.returncode == 1
+    assert "missing source clone" in res_empty_env.stderr.lower()
+
+    # Valid --profile copter-4.5.7 and --profile=copter-4.5.7 pass CLI validation and
+    # fail at missing clone (exit 1), even when env has an invalid profile (CLI overrides).
+    for argv in (
+        ["--check", "--profile", "copter-4.5.7"],
+        ["--check", "--profile=copter-4.5.7"],
+        ["--check", "--profile", "copter-4.6.3"],
+    ):
+        res_valid = subprocess.run(
+            ["bash", str(script), *argv],
+            env={**base_env, "FOLLOW_ME_SITL_PROFILE": "bogus"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_valid.returncode == 1
+        assert "missing source clone" in res_valid.stderr.lower()
+
+    # Cross-profile mismatch with a fake git clone + fake venv + fake binary:
+    # strict --check fails closed (exit 1), --allow-other warns and exits 0.
+    fake_root = tmp_path / "fake-sitl"
+    fake_src = fake_root / "ardupilot"
+    fake_bin = fake_src / "build" / "sitl" / "bin" / "arducopter"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(fake_src)], check=True)
+    subprocess.run(["git", "-C", str(fake_src), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(fake_src), "config", "user.name", "Test"], check=True)
+    (fake_src / "README").write_text("fake\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(fake_src), "add", "README"], check=True)
+    subprocess.run(["git", "-C", str(fake_src), "commit", "-q", "-m", "init"], check=True)
+
+    fake_venv = tmp_path / "fake-venv"
+    fake_py = fake_venv / "bin" / "python"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+
+    mismatch_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "FOLLOW_ME_SITL_ROOT": str(fake_root),
+        "FOLLOW_ME_SITL_VENV": str(fake_venv),
+    }
+    for prof in ("copter-4.6.3", "copter-4.5.7"):
+        res_strict = subprocess.run(
+            ["bash", str(script), "--check", "--profile", prof],
+            env=mismatch_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_strict.returncode == 1
+        assert "differs" in res_strict.stderr or "!=" in res_strict.stderr
+
+        res_allow = subprocess.run(
+            ["bash", str(script), "--check", "--allow-other", "--profile", prof],
+            env=mismatch_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_allow.returncode == 0
+        assert "2 warning(s)" in res_allow.stdout
+        assert f"({prof})" in res_allow.stdout
+
+
+def test_wave7_live_wrapper_child_env_respects_profile_default_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live_path = Path(__file__).resolve().parents[1] / "tests" / "test_sitl_bridge_live.py"
+    spec = importlib.util.spec_from_file_location("test_sitl_bridge_live_wave7_probe", live_path)
+    assert spec is not None and spec.loader is not None
+    live_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live_mod)
+
+    monkeypatch.delenv("FOLLOW_ME_SITL_ROOT", raising=False)
+    monkeypatch.delenv("FOLLOW_ME_SITL_PROFILE", raising=False)
+    env_default = live_mod._child_env()
+    assert env_default.get("FOLLOW_ME_SITL_ROOT") in (None, "/tmp/ardupilot-sitl")
+
+    monkeypatch.setenv("FOLLOW_ME_SITL_PROFILE", "copter-4.5.7")
+    env_45 = live_mod._child_env()
+    assert env_45["FOLLOW_ME_SITL_PROFILE"] == "copter-4.5.7"
+    assert env_45.get("FOLLOW_ME_SITL_ROOT") != "/tmp/ardupilot-sitl"
+
+    monkeypatch.setenv("FOLLOW_ME_SITL_ROOT", "/tmp/custom-sitl-root")
+    env_override = live_mod._child_env()
+    assert env_override["FOLLOW_ME_SITL_ROOT"] == "/tmp/custom-sitl-root"
+
+
+def test_wave7_profile_fence_statustext_capabilities() -> None:
+    harness = load_harness()
+    p46 = harness.SITL_PROFILES["copter-4.6.3"]
+    p45 = harness.SITL_PROFILES["copter-4.5.7"]
+    assert p46.fence_breach_type_in_statustext is True
+    assert p46.fence_clear_statustext is True
+    assert p45.fence_breach_type_in_statustext is False
+    assert p45.fence_clear_statustext is False
+
+
+def test_wave7_altitude_evaluator_46_strict_vs_45_generic_statustext() -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_altitude_fence_observation(harness))
+    obs.statustexts = ["Fence Breached"]
+
+    # Default / Copter-4.6.3 remains strict on type-specific "max alt" wording.
+    rep46 = harness.Report()
+    assert harness.evaluate_altitude_fence_observation(rep46, obs, 12.0) is False
+    assert rep46.checks["altitude_fence_statustext_maxalt"] is False
+
+    # Copter-4.5.7 accepts generic "Fence Breached" only when FENCE_STATUS breach_type == MAXALT.
+    rep45 = harness.Report()
+    assert (
+        harness.evaluate_altitude_fence_observation(
+            rep45, obs, 12.0, fence_breach_type_in_statustext=False
+        )
+        is True
+    )
+    assert rep45.checks["altitude_fence_statustext_maxalt"] is True
+
+    # Fail closed on Copter-4.5.7 if no breach STATUSTEXT or wrong FENCE_STATUS breach_type.
+    obs_no_text = copy.copy(obs)
+    obs_no_text.statustexts = []
+    rep_no_text = harness.Report()
+    assert (
+        harness.evaluate_altitude_fence_observation(
+            rep_no_text, obs_no_text, 12.0, fence_breach_type_in_statustext=False
+        )
+        is False
+    )
+    assert rep_no_text.checks["altitude_fence_statustext_maxalt"] is False
+
+    obs_wrong_type = copy.copy(obs)
+    obs_wrong_type.breach_type = harness.FENCE_BREACH_BOUNDARY
+    rep_wrong_type = harness.Report()
+    assert (
+        harness.evaluate_altitude_fence_observation(
+            rep_wrong_type, obs_wrong_type, 12.0, fence_breach_type_in_statustext=False
+        )
+        is False
+    )
+    assert rep_wrong_type.checks["altitude_fence_statustext_maxalt"] is False
+
+
+def test_wave7_polygon_and_exclusion_evaluators_46_strict_vs_45_fence_semantics() -> None:
+    harness = load_harness()
+
+    # Polygon: Copter-4.5.7 emits "Fence Breached" without "Fence breach cleared".
+    poly = copy.copy(passing_polygon_observation(harness))
+    poly.statustexts = ["Arming motors", "Fence Breached"]
+
+    rep_poly_46 = harness.Report()
+    assert harness.evaluate_polygon_fence_observation(rep_poly_46, poly) is False
+    assert rep_poly_46.checks["polygon_statustext_breach"] is False
+    assert rep_poly_46.checks["polygon_statustext_cleared"] is False
+
+    rep_poly_45 = harness.Report()
+    assert (
+        harness.evaluate_polygon_fence_observation(
+            rep_poly_45,
+            poly,
+            fence_breach_type_in_statustext=False,
+            fence_clear_statustext=False,
+        )
+        is True
+    )
+    assert rep_poly_45.checks["polygon_statustext_breach"] is True
+    assert rep_poly_45.checks["polygon_statustext_cleared"] is True
+
+    # Polygon fail-closed on 4.5.7 if structured breach clear or final geometry is false.
+    poly_unclear = copy.copy(poly)
+    poly_unclear.adapter_breach_cleared = False
+    rep_poly_unclear = harness.Report()
+    assert (
+        harness.evaluate_polygon_fence_observation(
+            rep_poly_unclear,
+            poly_unclear,
+            fence_breach_type_in_statustext=False,
+            fence_clear_statustext=False,
+        )
+        is False
+    )
+    assert rep_poly_unclear.checks["polygon_statustext_cleared"] is False
+
+    # Exclusion: Copter-4.5.7 emits "Fence Breached" on both GCS & serial1 adapter, no clear text.
+    excl = copy.copy(passing_exclusion_observation(harness))
+    excl.statustexts = ["Arming motors", "Fence Breached"]
+    excl.adapter_statustexts = ["Arming motors", "Fence Breached"]
+
+    rep_excl_46 = harness.Report()
+    assert harness.evaluate_exclusion_fence_observation(rep_excl_46, excl) is False
+    assert rep_excl_46.checks["exclusion_statustext_breach"] is False
+    assert rep_excl_46.checks["exclusion_adapter_statustext_breach"] is False
+    assert rep_excl_46.checks["exclusion_statustext_cleared"] is False
+    assert rep_excl_46.checks["exclusion_adapter_statustext_cleared"] is False
+
+    rep_excl_45 = harness.Report()
+    assert (
+        harness.evaluate_exclusion_fence_observation(
+            rep_excl_45,
+            excl,
+            fence_breach_type_in_statustext=False,
+            fence_clear_statustext=False,
+        )
+        is True
+    )
+    assert rep_excl_45.checks["exclusion_statustext_breach"] is True
+    assert rep_excl_45.checks["exclusion_adapter_statustext_breach"] is True
+    assert rep_excl_45.checks["exclusion_statustext_cleared"] is True
+    assert rep_excl_45.checks["exclusion_adapter_statustext_cleared"] is True
+
+    # Exclusion fail-closed on 4.5.7 if adapter never received "Fence Breached" or stays outside.
+    excl_no_ad = copy.copy(excl)
+    excl_no_ad.adapter_statustexts = ["Arming motors"]
+    rep_excl_no_ad = harness.Report()
+    assert (
+        harness.evaluate_exclusion_fence_observation(
+            rep_excl_no_ad,
+            excl_no_ad,
+            fence_breach_type_in_statustext=False,
+            fence_clear_statustext=False,
+        )
+        is False
+    )
+    assert rep_excl_no_ad.checks["exclusion_adapter_statustext_breach"] is False
+
+    excl_bad_geom = copy.copy(excl)
+    excl_bad_geom.final_outside_exclusion = False
+    rep_excl_bad_geom = harness.Report()
+    assert (
+        harness.evaluate_exclusion_fence_observation(
+            rep_excl_bad_geom,
+            excl_bad_geom,
+            fence_breach_type_in_statustext=False,
+            fence_clear_statustext=False,
+        )
+        is False
+    )
+    assert rep_excl_bad_geom.checks["exclusion_statustext_cleared"] is False
+    assert rep_excl_bad_geom.checks["exclusion_adapter_statustext_cleared"] is False
+
+
+def test_wave7_link_recovery_and_avoidance_evaluators_46_strict_vs_45_clear_semantics() -> None:
+    harness = load_harness()
+
+    # Link recovery: Copter-4.5.7 clears via FENCE_STATUS + inside-radius without clear STATUSTEXT.
+    lr = copy.copy(passing_link_recovery_observation(harness))
+    lr.recovery_statustext_cleared = False
+
+    rep_lr_46 = harness.Report()
+    assert harness.evaluate_link_recovery_observation(rep_lr_46, lr) is False
+    assert rep_lr_46.checks["link_recovery_fence_breach_cleared"] is False
+
+    rep_lr_45 = harness.Report()
+    assert (
+        harness.evaluate_link_recovery_observation(
+            rep_lr_45, lr, fence_clear_statustext=False
+        )
+        is True
+    )
+    assert rep_lr_45.checks["link_recovery_fence_breach_cleared"] is True
+
+    lr_bad = copy.copy(lr)
+    lr_bad.recovery_breach_cleared = False
+    rep_lr_bad = harness.Report()
+    assert (
+        harness.evaluate_link_recovery_observation(
+            rep_lr_bad, lr_bad, fence_clear_statustext=False
+        )
+        is False
+    )
+    assert rep_lr_bad.checks["link_recovery_fence_breach_cleared"] is False
+
+    # Avoidance: Copter-4.5.7 clears via FENCE_STATUS breach_status==0 without clear STATUSTEXT.
+    av = copy.copy(passing_avoidance_observation(harness))
+    av.rtl_statustext_cleared = False
+
+    rep_av_46 = harness.Report()
+    assert harness.evaluate_avoidance_observation(rep_av_46, av) is False
+    assert rep_av_46.checks["avoidance_rtl_fence_breach_cleared"] is False
+
+    rep_av_45 = harness.Report()
+    assert (
+        harness.evaluate_avoidance_observation(rep_av_45, av, fence_clear_statustext=False)
+        is True
+    )
+    assert rep_av_45.checks["avoidance_rtl_fence_breach_cleared"] is True
+
+    av_bad = copy.copy(av)
+    av_bad.rtl_breach_cleared = False
+    rep_av_bad = harness.Report()
+    assert (
+        harness.evaluate_avoidance_observation(rep_av_bad, av_bad, fence_clear_statustext=False)
+        is False
+    )
+    assert rep_av_bad.checks["avoidance_rtl_fence_breach_cleared"] is False

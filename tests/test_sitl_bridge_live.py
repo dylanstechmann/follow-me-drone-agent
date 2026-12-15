@@ -1,5 +1,8 @@
 """Opt-in live ArduPilot SITL gate. Skipped unless FOLLOW_ME_SITL=1 on POSIX.
 
+Selects pinned ArduPilot release line via `FOLLOW_ME_SITL_PROFILE` (`copter-4.6.3`
+default under `/tmp/ardupilot-sitl`, or `copter-4.5.7` under `/tmp/ardupilot-sitl-45`).
+
 The test itself never imports pymavlink. It runs the live harness under the pinned
 SITL virtual environment, with the repository src on PYTHONPATH, a 480 s timeout and
 its own process group, then dumps the JSON report plus both SITL output logs on
@@ -85,11 +88,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _expected_profile() -> str:
+    return os.environ.get("FOLLOW_ME_SITL_PROFILE") or "copter-4.6.3"
+
+
 def _child_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "src")
-    env.setdefault("FOLLOW_ME_SITL_ROOT", "/tmp/ardupilot-sitl")
     env.setdefault("FOLLOW_ME_SITL_VENV", "/tmp/sitl-venv")
+    if not env.get("FOLLOW_ME_SITL_PROFILE"):
+        env.setdefault("FOLLOW_ME_SITL_ROOT", "/tmp/ardupilot-sitl")
     return env
 
 
@@ -170,6 +178,7 @@ def test_live_sitl_gate() -> None:
     print(f"live SITL report: {report_path}")
     print(json.dumps(report.get("checks", {}), indent=2, sort_keys=True))
     print(json.dumps(report.get("metrics", {}), indent=2, sort_keys=True))
+    assert report.get("profile") == _expected_profile(), report.get("profile")
     assert report.get("pass") is True, _dump(stdout, stderr, "report did not pass")
 
 
@@ -219,6 +228,7 @@ def test_live_sitl_fence_gate() -> None:
     print(f"live SITL fence report: {report_path}")
     print(json.dumps(report.get("checks", {}), indent=2, sort_keys=True))
     print(json.dumps(report.get("metrics", {}), indent=2, sort_keys=True))
+    assert report.get("profile") == _expected_profile(), report.get("profile")
     assert report.get("scenario") == "fence", report.get("scenario")
     assert report.get("pass") is True, _dump(stdout, stderr, "fence report did not pass")
     checks = report.get("checks", {})
@@ -275,6 +285,7 @@ def test_live_sitl_altitude_fence_gate() -> None:
     print(f"live SITL altitude report: {report_path}")
     print(json.dumps(report.get("checks", {}), indent=2, sort_keys=True))
     print(json.dumps(report.get("metrics", {}), indent=2, sort_keys=True))
+    assert report.get("profile") == _expected_profile(), report.get("profile")
     assert report.get("scenario") == "altitude", report.get("scenario")
     assert report.get("pass") is True, _dump(stdout, stderr, "altitude report did not pass")
     checks = report.get("checks", {})
@@ -314,6 +325,7 @@ def test_live_sitl_harness_sigterm_cleans_up() -> None:
     report_path = _marker(combined, "REPORT_PATH")
     assert report_path is not None and report_path.is_file(), _dump(stdout, stderr, "no report after SIGTERM")
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report.get("profile") == _expected_profile(), report.get("profile")
     checks = report.get("checks", {})
     assert report.get("fatal") and "SIGTERM" in report["fatal"], report.get("fatal")
     assert checks.get("sitl_terminated") is True, _dump(stdout, stderr, "SITL was not terminated")
@@ -355,6 +367,7 @@ def test_live_sitl_harness_early_sigterm_writes_report() -> None:
         report_path = Path(f"/tmp/follow-me-sitl-report-{proc.pid}.json")
     assert report_path.is_file(), _dump(stdout, stderr, "no report after early SIGTERM")
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report.get("profile") == _expected_profile(), report.get("profile")
     assert report.get("fatal") and "SIGTERM" in report["fatal"], report.get("fatal")
 
 
@@ -455,6 +468,7 @@ def _run_failsafe_gate(scenario: str, required: tuple[str, ...]) -> None:
     print(f"live SITL {scenario} report: {report_path}")
     print(json.dumps(report.get("checks", {}), indent=2, sort_keys=True))
     print(json.dumps(report.get("metrics", {}), indent=2, sort_keys=True))
+    assert report.get("profile") == _expected_profile(), report.get("profile")
     assert report.get("scenario") == scenario, report.get("scenario")
     assert report.get("pass") is True, _dump(stdout, stderr, f"{scenario} report did not pass")
     checks = report.get("checks", {})
