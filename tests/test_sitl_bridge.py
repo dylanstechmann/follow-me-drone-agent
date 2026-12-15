@@ -7213,6 +7213,20 @@ def test_wave7_preflight_pin_verification_fails_closed_on_profile_mismatch() -> 
     assert report_src_bad.checks["preflight_source_pin"] is False
     assert report_src_bad.checks["preflight_source_pin_fatal"] is False
 
+    # Commit-match + tag-mismatch fails closed (exact tag pin is required alongside commit).
+    report_tag_bad = harness.Report()
+    with pytest.raises(harness.HarnessFailure, match="preflight_source_pin_fatal"):
+        harness.verify_profile_pins(
+            report_tag_bad,
+            p45,
+            head=p45.commit,
+            tag=p46.tag,
+            digest=p45.sha256,
+            allow_other=False,
+        )
+    assert report_tag_bad.checks["preflight_source_pin"] is False
+    assert report_tag_bad.checks["preflight_source_pin_fatal"] is False
+
     # Cross-profile binary digest mismatch fails closed even when source matches.
     report_bin_bad = harness.Report()
     with pytest.raises(harness.HarnessFailure, match="preflight_binary_hash_fatal"):
@@ -7273,15 +7287,35 @@ def test_wave7_setup_sitl_live_sh_profile_cli_validation(tmp_path: Path) -> None
     assert res_env_unknown.returncode == 2
     assert "unknown profile" in res_env_unknown.stderr.lower()
 
-    # Missing value after --profile exits 2 cleanly.
-    res_missing_arg = subprocess.run(
-        ["bash", str(script), "--check", "--profile"],
-        env=base_env,
+    # Missing, empty, or flag-like values after --profile exit 2 cleanly
+    # (never swallowing a subsequent --check flag).
+    for bad_argv in (
+        ["--check", "--profile"],
+        ["--check", "--profile="],
+        ["--profile", "--check"],
+        ["--profile", "--check", "--profile", "copter-4.5.7"],
+    ):
+        res_bad = subprocess.run(
+            ["bash", str(script), *bad_argv],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode == 2, (bad_argv, res_bad.returncode, res_bad.stderr)
+        assert "non-empty profile name" in res_bad.stderr.lower()
+
+    # Empty FOLLOW_ME_SITL_PROFILE falls back cleanly to default profile (copter-4.6.3),
+    # failing at missing source clone (exit 1) rather than CLI error (exit 2).
+    res_empty_env = subprocess.run(
+        ["bash", str(script), "--check"],
+        env={**base_env, "FOLLOW_ME_SITL_PROFILE": ""},
         capture_output=True,
         text=True,
         check=False,
     )
-    assert res_missing_arg.returncode == 2
+    assert res_empty_env.returncode == 1
+    assert "missing source clone" in res_empty_env.stderr.lower()
 
     # Valid --profile copter-4.5.7 and --profile=copter-4.5.7 pass CLI validation and
     # fail at missing clone (exit 1), even when env has an invalid profile (CLI overrides).

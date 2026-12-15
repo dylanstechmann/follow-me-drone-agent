@@ -39,7 +39,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --profile)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
         echo "error: --profile requires a non-empty profile name" >&2
         exit 2
       fi
