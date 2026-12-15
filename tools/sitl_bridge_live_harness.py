@@ -2,8 +2,10 @@
 """Opt-in live ArduPilot SITL gate for the pure-stdlib MAVLink bridge.
 
 The only tool/runtime Python module that requires pymavlink; the offline regression test imports
-it only optionally and stubs it when absent. It launches the pinned
-ArduPilot Copter SITL binary in a fresh /tmp work directory, connects a pymavlink GCS
+it only optionally and stubs it when absent. It launches a pinned
+ArduPilot Copter SITL binary (`--profile copter-4.6.3` default or
+`--profile copter-4.5.7`, also selectable via `FOLLOW_ME_SITL_PROFILE`) in a
+fresh /tmp work directory, connects a pymavlink GCS
 on serial0, and drives the real council -> SafetySupervisor -> MavlinkAdapter pipeline
 over serial1. It checks heartbeat/frame/EKF/GUIDED/arm/takeoff, forward motion, an RC
 kill and release, adapter-B staleness via SIGSTOP/SIGCONT, recovery, and clean close,
@@ -74,13 +76,13 @@ cryptographically signed MAVLink 2 links with multi-sensor follow:
   via `MavlinkAdapter.setup_signing()` (`allow_unsigned=False`), verifies
   bidirectional signed telemetry/commands, proves fail-closed rejection of
   injected unsigned, tampered/future-timestamp (zero replay-window poisoning),
-  and replayed frames, proves `Copter-4.6.3` rejects unsigned `COMMAND_LONG(RTL)`
-  on serial1 and rejects armed `SETUP_SIGNING` via signed serial1 `STATUSTEXT`,
-  flies live multi-sensor signed follow (`phone_gnss` + `tag_gnss` + `range_only`
-  BLE/ToF consistency + `close_approach_camera_gate_m`), and completes signed
-  dropout escalation through `COMMAND_LONG(RTL)`, signed `COMMAND_ACK`,
-  non-GUIDED suppression, `SIM Hit ground`, signed `"Disarming motors"`
-  `STATUSTEXT`, and persistent auto-disarm.
+  and replayed frames, proves the pinned Copter binary rejects unsigned
+  `COMMAND_LONG(RTL)` on serial1 and rejects armed `SETUP_SIGNING` via signed
+  serial1 `STATUSTEXT`, flies live multi-sensor signed follow (`phone_gnss` +
+  `tag_gnss` + `range_only` BLE/ToF consistency + `close_approach_camera_gate_m`),
+  and completes signed dropout escalation through `COMMAND_LONG(RTL)`, signed
+  `COMMAND_ACK`, non-GUIDED suppression, `SIM Hit ground`, signed `"Disarming
+  motors"` `STATUSTEXT`, and persistent auto-disarm.
 
 Two further additive scenarios cover global GNSS/place-profile live follow with
 EKF-LAND failsafe and RF link-degradation resilience with BRAKE fence recovery:
@@ -168,7 +170,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -258,11 +260,47 @@ from follow_me.sitl_bridge import (  # noqa: E402
     encode_statustext,
 )
 
-PINNED_TAG = "Copter-4.6.3"
-PINNED_COMMIT = "92b0cd788ec29406f26c6f9c31d5ceedbd1cc538"
-PINNED_SHA256 = "373f7ab8f3b5e843aebbe6a925b7a1c74e76785d20ab293c32df2023d45d778f"
+@dataclass(frozen=True)
+class SitlProfile:
+    name: str
+    tag: str
+    commit: str
+    sha256: str
+    default_root: str
+    # ArduPilot Copter 4.6+ emits type-specific breach text ("Max alt/Circle/Polygon fence breached")
+    # and a "Fence breach cleared" STATUSTEXT in ArduCopter/fence.cpp; Copter 4.5.x emits generic
+    # "Fence Breached" and reports breach clearing via FENCE_STATUS.breach_status == 0 + DataFlash log.
+    fence_breach_type_in_statustext: bool = True
+    fence_clear_statustext: bool = True
+
+
+DEFAULT_PROFILE = "copter-4.6.3"
+SITL_PROFILES: dict[str, SitlProfile] = {
+    "copter-4.6.3": SitlProfile(
+        name="copter-4.6.3",
+        tag="Copter-4.6.3",
+        commit="92b0cd788ec29406f26c6f9c31d5ceedbd1cc538",
+        sha256="373f7ab8f3b5e843aebbe6a925b7a1c74e76785d20ab293c32df2023d45d778f",
+        default_root="/tmp/ardupilot-sitl",
+        fence_breach_type_in_statustext=True,
+        fence_clear_statustext=True,
+    ),
+    "copter-4.5.7": SitlProfile(
+        name="copter-4.5.7",
+        tag="Copter-4.5.7",
+        commit="2a3dc4b7bf2507120f7378a7b2fde73185e0c325",
+        sha256="22ebd264c5e1f565f4d7d88699be85c060e70248f21baf4c570d01ec46187b4a",
+        default_root="/tmp/ardupilot-sitl-45",
+        fence_breach_type_in_statustext=False,
+        fence_clear_statustext=False,
+    ),
+}
+
+PINNED_TAG = SITL_PROFILES[DEFAULT_PROFILE].tag
+PINNED_COMMIT = SITL_PROFILES[DEFAULT_PROFILE].commit
+PINNED_SHA256 = SITL_PROFILES[DEFAULT_PROFILE].sha256
 PINNED_PYMAVLINK = "2.4.50"
-DEFAULT_ROOT = "/tmp/ardupilot-sitl"
+DEFAULT_ROOT = SITL_PROFILES[DEFAULT_PROFILE].default_root
 DEFAULT_VENV = "/tmp/sitl-venv"
 HOME = "-35.363261,149.165230,584,353"
 HOME_LAT = float(HOME.split(",")[0])
@@ -1086,11 +1124,60 @@ def param_lines(scenario: str) -> tuple[str, ...]:
     return base + FENCE_COMMON_PARAM_LINES + FENCE_SCENARIO_PARAM_LINES[scenario]
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def resolve_profile(
+    profile_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> SitlProfile:
+    """Resolve a pinned SITL profile from explicit CLI override or FOLLOW_ME_SITL_PROFILE."""
+    if profile_name is not None:
+        chosen = profile_name
+    else:
+        env_map = os.environ if env is None else env
+        env_val = env_map.get("FOLLOW_ME_SITL_PROFILE")
+        chosen = env_val if env_val else DEFAULT_PROFILE
+    profile = SITL_PROFILES.get(chosen)
+    if profile is None:
+        expected = ", ".join(SITL_PROFILES)
+        raise ValueError(f"unknown SITL profile: {chosen!r} (expected one of: {expected})")
+    return profile
+
+
+def resolve_sitl_paths(
+    profile: SitlProfile,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, Path, Path, Path]:
+    """Resolve (root, venv, ardupilot_root, binary) for the selected profile with env overrides."""
+    env_map = os.environ if env is None else env
+    root = Path(env_map.get("FOLLOW_ME_SITL_ROOT") or profile.default_root)
+    venv = Path(env_map.get("FOLLOW_ME_SITL_VENV") or DEFAULT_VENV)
+    ardupilot_root = Path(env_map.get("ARDUPILOT_ROOT") or str(root / "ardupilot"))
+    binary = ardupilot_root / "build" / "sitl" / "bin" / "arducopter"
+    return root, venv, ardupilot_root, binary
+
+
+def parse_args(
+    argv: list[str],
+    env: Mapping[str, str] | None = None,
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", help="report path (default: <temp>/report.json)")
     parser.add_argument("--scenario", choices=SCENARIOS, default="default")
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help=(
+            "pinned ArduPilot SITL profile "
+            f"(choices: {', '.join(SITL_PROFILES)}; overrides FOLLOW_ME_SITL_PROFILE; "
+            f"default: {DEFAULT_PROFILE})"
+        ),
+    )
+    args = parser.parse_args(argv)
+    try:
+        profile = resolve_profile(args.profile, env=env)
+    except ValueError as exc:
+        parser.error(str(exc))
+    args.profile = profile.name
+    return args
 
 
 def fence_status_fields(msg: object) -> dict[str, int]:
@@ -1493,9 +1580,21 @@ class AltitudeFenceObservation:
 
 
 def evaluate_altitude_fence_observation(
-    report: Report, obs: AltitudeFenceObservation, cap_m: float
+    report: Report,
+    obs: AltitudeFenceObservation,
+    cap_m: float,
+    *,
+    fence_breach_type_in_statustext: bool = True,
 ) -> bool:
     """Apply the altitude-fence checks; every one must hold for the scenario to pass."""
+    maxalt_text_ok = (
+        any(is_maxalt_breach_text(text) for text in obs.statustexts)
+        if fence_breach_type_in_statustext
+        else (
+            any(is_fence_breach_text(text) for text in obs.statustexts)
+            and obs.breach_type == FENCE_BREACH_MAXALT
+        )
+    )
     results = [
         report.check("altitude_fence_status_stream_clear_before_breach", obs.initial_status_seen),
         report.check("altitude_fence_breach_status", obs.breach_status_seen),
@@ -1508,7 +1607,7 @@ def evaluate_altitude_fence_observation(
         ),
         report.check(
             "altitude_fence_statustext_maxalt",
-            any(is_maxalt_breach_text(text) for text in obs.statustexts),
+            maxalt_text_ok,
         ),
         report.check("altitude_fence_mode_rtl", obs.mode_rtl),
         report.check("altitude_fence_mode_stays_rtl", obs.mode_rtl_last),
@@ -1839,12 +1938,29 @@ class PolygonFenceObservation:
 
 
 def evaluate_polygon_fence_observation(
-    report: Report, obs: PolygonFenceObservation
+    report: Report,
+    obs: PolygonFenceObservation,
+    *,
+    fence_breach_type_in_statustext: bool = True,
+    fence_clear_statustext: bool = True,
 ) -> bool:
     """Apply the polygon-inclusion-fence checks fail-closed."""
     framing_ok = (
         0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
         and obs.adapter_framing_errors_delta == 0
+    )
+    breach_text_ok = (
+        any(is_polygon_breach_text(text) for text in obs.statustexts)
+        if fence_breach_type_in_statustext
+        else (
+            any(is_fence_breach_text(text) for text in obs.statustexts)
+            and obs.adapter_breach_type == FENCE_BREACH_BOUNDARY
+        )
+    )
+    clear_text_ok = (
+        any(is_fence_cleared_text(text) for text in obs.statustexts)
+        if fence_clear_statustext
+        else (obs.adapter_breach_cleared and obs.final_inside_polygon)
     )
     results = [
         report.check("polygon_upload_accepted", obs.upload_accepted, obs.upload_ack_type),
@@ -1881,7 +1997,7 @@ def evaluate_polygon_fence_observation(
         report.check("polygon_pose_crossed_boundary", obs.pose_outside_polygon_seen),
         report.check(
             "polygon_statustext_breach",
-            any(is_polygon_breach_text(text) for text in obs.statustexts),
+            breach_text_ok,
         ),
         report.check("polygon_mode_rtl", obs.mode_rtl),
         report.check(
@@ -1908,7 +2024,7 @@ def evaluate_polygon_fence_observation(
         report.check("polygon_adapter_breach_cleared", obs.adapter_breach_cleared),
         report.check(
             "polygon_statustext_cleared",
-            any(is_fence_cleared_text(text) for text in obs.statustexts),
+            clear_text_ok,
         ),
         report.check("polygon_final_inside_polygon", obs.final_inside_polygon),
         report.check(
@@ -2206,12 +2322,47 @@ class ExclusionFenceObservation:
 
 
 def evaluate_exclusion_fence_observation(
-    report: Report, obs: ExclusionFenceObservation
+    report: Report,
+    obs: ExclusionFenceObservation,
+    *,
+    fence_breach_type_in_statustext: bool = True,
+    fence_clear_statustext: bool = True,
 ) -> bool:
     """Apply the multi-polygon inclusion + exclusion fence checks fail-closed."""
     framing_ok = (
         0 <= obs.adapter_framing_errors_startup <= MAX_STARTUP_FRAMING_ERRORS
         and obs.adapter_framing_errors_delta == 0
+    )
+    breach_text_ok = (
+        any(is_polygon_breach_text(text) for text in obs.statustexts)
+        if fence_breach_type_in_statustext
+        else (
+            any(is_fence_breach_text(text) for text in obs.statustexts)
+            and obs.adapter_breach_type == FENCE_BREACH_BOUNDARY
+        )
+    )
+    adapter_breach_text_ok = (
+        any(is_polygon_breach_text(text) for text in obs.adapter_statustexts)
+        if fence_breach_type_in_statustext
+        else (
+            any(is_fence_breach_text(text) for text in obs.adapter_statustexts)
+            and obs.adapter_breach_type == FENCE_BREACH_BOUNDARY
+        )
+    )
+    geom_cleared = (
+        obs.adapter_breach_cleared
+        and obs.final_outside_exclusion
+        and obs.final_inside_inclusion
+    )
+    clear_text_ok = (
+        any(is_fence_cleared_text(text) for text in obs.statustexts)
+        if fence_clear_statustext
+        else geom_cleared
+    )
+    adapter_clear_text_ok = (
+        any(is_fence_cleared_text(text) for text in obs.adapter_statustexts)
+        if fence_clear_statustext
+        else geom_cleared
     )
     results = [
         report.check("exclusion_upload_accepted", obs.upload_accepted, obs.upload_ack_type),
@@ -2260,11 +2411,11 @@ def evaluate_exclusion_fence_observation(
         ),
         report.check(
             "exclusion_statustext_breach",
-            any(is_polygon_breach_text(text) for text in obs.statustexts),
+            breach_text_ok,
         ),
         report.check(
             "exclusion_adapter_statustext_breach",
-            any(is_polygon_breach_text(text) for text in obs.adapter_statustexts),
+            adapter_breach_text_ok,
         ),
         report.check("exclusion_mode_rtl", obs.mode_rtl),
         report.check(
@@ -2291,11 +2442,11 @@ def evaluate_exclusion_fence_observation(
         report.check("exclusion_adapter_breach_cleared", obs.adapter_breach_cleared),
         report.check(
             "exclusion_statustext_cleared",
-            any(is_fence_cleared_text(text) for text in obs.statustexts),
+            clear_text_ok,
         ),
         report.check(
             "exclusion_adapter_statustext_cleared",
-            any(is_fence_cleared_text(text) for text in obs.adapter_statustexts),
+            adapter_clear_text_ok,
         ),
         report.check(
             "exclusion_final_outside_exclusion_inside_inclusion",
@@ -2883,7 +3034,12 @@ class LinkRecoveryObservation:
     armed_last: bool = True
 
 
-def evaluate_link_recovery_observation(report: Report, obs: LinkRecoveryObservation) -> bool:
+def evaluate_link_recovery_observation(
+    report: Report,
+    obs: LinkRecoveryObservation,
+    *,
+    fence_clear_statustext: bool = True,
+) -> bool:
     """Apply fail-closed checks for `--scenario link_recovery`."""
     recovery_ack_ok = (
         obs.recovery_mode_ack_accepted
@@ -3000,7 +3156,7 @@ def evaluate_link_recovery_observation(report: Report, obs: LinkRecoveryObservat
         report.check(
             "link_recovery_fence_breach_cleared",
             obs.recovery_breach_cleared
-            and obs.recovery_statustext_cleared
+            and (obs.recovery_statustext_cleared if fence_clear_statustext else True)
             and obs.recovery_final_inside_radius,
         ),
         report.check(
@@ -3156,7 +3312,12 @@ class AvoidanceObservation:
     adapter_statustexts: list[str] = field(default_factory=list)
 
 
-def evaluate_avoidance_observation(report: Report, obs: AvoidanceObservation) -> bool:
+def evaluate_avoidance_observation(
+    report: Report,
+    obs: AvoidanceObservation,
+    *,
+    fence_clear_statustext: bool = True,
+) -> bool:
     """Check proximity avoidance, rangefinder AGL, report-only fence suppression, and touchdown fail-closed."""
     climb_ok = (
         math.isfinite(obs.peak_rangefinder_m)
@@ -3286,7 +3447,8 @@ def evaluate_avoidance_observation(report: Report, obs: AvoidanceObservation) ->
         ),
         report.check(
             "avoidance_rtl_fence_breach_cleared",
-            obs.rtl_breach_cleared and obs.rtl_statustext_cleared,
+            obs.rtl_breach_cleared
+            and (obs.rtl_statustext_cleared if fence_clear_statustext else True),
         ),
         report.check(
             "avoidance_altitude_before_rtl_4m",
@@ -4052,6 +4214,7 @@ class Report:
         self.fatal: str | None = None
         self.non_fatal: set[str] = set()
         self.scenario = "default"
+        self.profile = DEFAULT_PROFILE
 
     def check(self, name: str, ok: bool, detail: str | None = None) -> bool:
         self.checks[name] = bool(ok)
@@ -4083,6 +4246,7 @@ class Report:
         payload = {
             "harness": "follow-me-drone-agent/tools/sitl_bridge_live_harness.py",
             "schema": 1,
+            "profile": self.profile,
             "scenario": self.scenario,
             "pass": self.pass_,
             "started_at": self.started_at,
@@ -5395,8 +5559,15 @@ def run_altitude_phase(runner: Runner, report: Report, adapter_a: MavlinkAdapter
     report.metric("altitude_fence_clear_event", obs.clear_event)
     report.metric("altitude_fence_supervisor_clamped", obs.supervisor_clamped)
     report.metric("altitude_fence_supervisor_climb_at_breach", obs.supervisor_climb_at_breach)
+    active_profile = resolve_profile(report.profile)
     report.require(
-        "altitude_fence_response_complete", evaluate_altitude_fence_observation(report, obs, cap)
+        "altitude_fence_response_complete",
+        evaluate_altitude_fence_observation(
+            report,
+            obs,
+            cap,
+            fence_breach_type_in_statustext=active_profile.fence_breach_type_in_statustext,
+        ),
     )
 
 
@@ -6084,6 +6255,7 @@ def run_polygon_phase(
 
     peak = max_distance_m
     return_t = time.monotonic()
+    active_profile = resolve_profile(report.profile)
     return_deadline = return_t + 30.0
     while time.monotonic() < return_deadline:
         tick_and_record(Command(0.0, 1.0, 0.0))
@@ -6104,8 +6276,9 @@ def run_polygon_phase(
             de, dn, POLYGON_VERTICES_EN
         ):
             obs.adapter_breach_cleared = True
-        if obs.return_decrease_m >= 2.0 and obs.adapter_breach_cleared and any(
-            is_fence_cleared_text(t) for t in obs.statustexts
+        if obs.return_decrease_m >= 2.0 and obs.adapter_breach_cleared and (
+            not active_profile.fence_clear_statustext
+            or any(is_fence_cleared_text(t) for t in obs.statustexts)
         ):
             break
         time.sleep(TICK_S)
@@ -6113,7 +6286,11 @@ def run_polygon_phase(
 
     clear_deadline = time.monotonic() + 20.0
     while time.monotonic() < clear_deadline and not (
-        obs.adapter_breach_cleared and any(is_fence_cleared_text(t) for t in obs.statustexts)
+        obs.adapter_breach_cleared
+        and (
+            not active_profile.fence_clear_statustext
+            or any(is_fence_cleared_text(t) for t in obs.statustexts)
+        )
     ):
         tick_and_record(Command(0.0, 1.0, 0.0))
         de, dn = rel_en()
@@ -6172,7 +6349,13 @@ def run_polygon_phase(
     report.metric("polygon_statustexts", obs.statustexts[:30])
     report.metric("polygon_last_custom_mode", obs.last_custom_mode)
     report.require(
-        "polygon_response_complete", evaluate_polygon_fence_observation(report, obs)
+        "polygon_response_complete",
+        evaluate_polygon_fence_observation(
+            report,
+            obs,
+            fence_breach_type_in_statustext=active_profile.fence_breach_type_in_statustext,
+            fence_clear_statustext=active_profile.fence_clear_statustext,
+        ),
     )
 
 
@@ -6899,6 +7082,7 @@ def run_exclusion_phase(
 
     peak = max_distance_m
     return_t = time.monotonic()
+    active_profile = resolve_profile(report.profile)
     return_deadline = return_t + 30.0
     while time.monotonic() < return_deadline:
         tick_and_record(Command(0.0, 1.0, 0.0))
@@ -6924,8 +7108,13 @@ def run_exclusion_phase(
         if (
             obs.return_decrease_m >= 2.0
             and obs.adapter_breach_cleared
-            and any(is_fence_cleared_text(t) for t in obs.statustexts)
-            and any(is_fence_cleared_text(t) for t in ad_texts)
+            and (
+                not active_profile.fence_clear_statustext
+                or (
+                    any(is_fence_cleared_text(t) for t in obs.statustexts)
+                    and any(is_fence_cleared_text(t) for t in ad_texts)
+                )
+            )
         ):
             break
         time.sleep(TICK_S)
@@ -6935,10 +7124,12 @@ def run_exclusion_phase(
     while time.monotonic() < clear_deadline:
         with runner.lock:
             ad_texts = [entry.text for entry in adapter_a.status_texts()]
-        if (
-            obs.adapter_breach_cleared
-            and any(is_fence_cleared_text(t) for t in obs.statustexts)
-            and any(is_fence_cleared_text(t) for t in ad_texts)
+        if obs.adapter_breach_cleared and (
+            not active_profile.fence_clear_statustext
+            or (
+                any(is_fence_cleared_text(t) for t in obs.statustexts)
+                and any(is_fence_cleared_text(t) for t in ad_texts)
+            )
         ):
             break
         tick_and_record(Command(0.0, 1.0, 0.0))
@@ -7011,7 +7202,13 @@ def run_exclusion_phase(
     report.metric("exclusion_adapter_statustexts", obs.adapter_statustexts[:30])
     report.metric("exclusion_last_custom_mode", obs.last_custom_mode)
     report.require(
-        "exclusion_response_complete", evaluate_exclusion_fence_observation(report, obs)
+        "exclusion_response_complete",
+        evaluate_exclusion_fence_observation(
+            report,
+            obs,
+            fence_breach_type_in_statustext=active_profile.fence_breach_type_in_statustext,
+            fence_clear_statustext=active_profile.fence_clear_statustext,
+        ),
     )
 
 
@@ -8344,6 +8541,7 @@ def run_link_recovery_phase(
     framing_errors_before: int,
 ) -> None:
     """Prove signed RF impairment, BRAKE fence + GUIDED recovery, 2-tier battery RTL->LAND, and RF blackout staleness."""
+    active_profile = resolve_profile(report.profile)
     obs = LinkRecoveryObservation()
     obs.adapter_framing_errors_startup = framing_errors_before
     report.metric("link_recovery_framing_errors_startup", framing_errors_before)
@@ -8725,7 +8923,10 @@ def run_link_recovery_phase(
             and obs.recovery_guided_gcs
             and obs.recovery_guided_adapter
             and obs.recovery_breach_cleared
-            and obs.recovery_statustext_cleared
+            and (
+                not active_profile.fence_clear_statustext
+                or obs.recovery_statustext_cleared
+            )
         ):
             break
         time.sleep(TICK_S)
@@ -9041,7 +9242,12 @@ def run_link_recovery_phase(
     report.metric("link_recovery_statustexts", obs.statustexts[-30:])
     report.metric("link_recovery_adapter_statustexts", obs.adapter_statustexts[-30:])
     report.require(
-        "link_recovery_response_complete", evaluate_link_recovery_observation(report, obs)
+        "link_recovery_response_complete",
+        evaluate_link_recovery_observation(
+            report,
+            obs,
+            fence_clear_statustext=active_profile.fence_clear_statustext,
+        ),
     )
 
 
@@ -9670,7 +9876,15 @@ def run_avoidance_phase(
     report.metric("avoidance_unknown_msgid_count", obs.adapter_unknown_msgid_count)
     report.metric("avoidance_statustexts", obs.statustexts[-30:])
     report.metric("avoidance_adapter_statustexts", obs.adapter_statustexts[-30:])
-    report.require("avoidance_response_complete", evaluate_avoidance_observation(report, obs))
+    active_profile = resolve_profile(report.profile)
+    report.require(
+        "avoidance_response_complete",
+        evaluate_avoidance_observation(
+            report,
+            obs,
+            fence_clear_statustext=active_profile.fence_clear_statustext,
+        ),
+    )
 
 
 def _ingest_gps_land_esc_messages(
@@ -11128,7 +11342,51 @@ def finish_adapter_a(
     report.metric("outbound_decode_failures", transport.outbound_decode_failures)
 
 
+def verify_profile_pins(
+    report: Report,
+    profile: SitlProfile,
+    *,
+    head: str,
+    tag: str,
+    digest: str,
+    allow_other: bool,
+) -> None:
+    """Verify source commit/tag and binary SHA-256 against the active SITL profile."""
+    report.preflight["profile"] = profile.name
+    report.preflight["source_commit"] = head
+    report.preflight["source_tag"] = tag
+    report.preflight["source_commit_expected"] = profile.commit
+    report.preflight["source_tag_expected"] = profile.tag
+    report.preflight["fence_breach_type_in_statustext"] = profile.fence_breach_type_in_statustext
+    report.preflight["fence_clear_statustext"] = profile.fence_clear_statustext
+    source_ok = head == profile.commit and tag == profile.tag
+    report.check(
+        "preflight_source_pin",
+        source_ok,
+        f"{head or 'none'} / {tag or 'none'} != {profile.commit} / {profile.tag}",
+    )
+    if not source_ok:
+        if allow_other:
+            report.non_fatal.add("preflight_source_pin")
+            report.note("source pin mismatch allowed by FOLLOW_ME_SITL_ALLOW_OTHER=1")
+        else:
+            report.require("preflight_source_pin_fatal", False, "source commit/tag mismatch")
+
+    report.preflight["binary_sha256"] = digest
+    report.preflight["binary_sha256_expected"] = profile.sha256
+    hash_ok = digest == profile.sha256
+    report.check("preflight_binary_hash_match", hash_ok, digest or "missing")
+    if not hash_ok:
+        if allow_other:
+            report.non_fatal.add("preflight_binary_hash_match")
+            report.note("binary hash mismatch allowed by FOLLOW_ME_SITL_ALLOW_OTHER=1")
+        else:
+            report.require("preflight_binary_hash_fatal", False, "binary SHA-256 mismatch")
+
+
 def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
+    profile = resolve_profile(getattr(args, "profile", None))
+    report.profile = profile.name
     report.scenario = args.scenario
     report.report_path.parent.mkdir(parents=True, exist_ok=True)
     report.paths["report"] = str(report.report_path)
@@ -11141,27 +11399,32 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
     print(f"SITL_STDOUT={report.paths['sitl_stdout']}", flush=True)
     print(f"SITL_STDERR={report.paths['sitl_stderr']}", flush=True)
 
-    root = Path(os.environ.get("FOLLOW_ME_SITL_ROOT", DEFAULT_ROOT))
-    venv = Path(os.environ.get("FOLLOW_ME_SITL_VENV", DEFAULT_VENV))
-    ardupilot_root = Path(os.environ.get("ARDUPILOT_ROOT", str(root / "ardupilot")))
-    binary = ardupilot_root / "build" / "sitl" / "bin" / "arducopter"
+    allow_other = ALLOW_OTHER or os.environ.get("FOLLOW_ME_SITL_ALLOW_OTHER") == "1"
+    _root, venv, ardupilot_root, binary = resolve_sitl_paths(profile)
     report.preflight.update(
         {
+            "profile": profile.name,
             "ardupilot_root": str(ardupilot_root),
             "binary": str(binary),
             "venv": str(venv),
             "python": sys.executable,
             "pymavlink": getattr(pymavlink, "__version__", "unknown"),
             "pymavlink_expected": PINNED_PYMAVLINK,
+            "source_commit_expected": profile.commit,
+            "source_tag_expected": profile.tag,
+            "binary_sha256_expected": profile.sha256,
+            "fence_breach_type_in_statustext": profile.fence_breach_type_in_statustext,
+            "fence_clear_statustext": profile.fence_clear_statustext,
             "adapter_component_id": adapter_arguments()["component_id"],
             "synthetic_compid": SYNTHETIC_ALTITUDE_COMPID,
             "platform": platform.platform(),
-            "allow_other_source": ALLOW_OTHER,
+            "allow_other_source": allow_other,
             "pgrep": shutil.which("pgrep") or "",
         }
     )
     report.env = {
         "FOLLOW_ME_SITL": os.environ.get("FOLLOW_ME_SITL"),
+        "FOLLOW_ME_SITL_PROFILE": os.environ.get("FOLLOW_ME_SITL_PROFILE"),
         "FOLLOW_ME_SITL_ROOT": os.environ.get("FOLLOW_ME_SITL_ROOT"),
         "FOLLOW_ME_SITL_VENV": os.environ.get("FOLLOW_ME_SITL_VENV"),
         "ARDUPILOT_ROOT": os.environ.get("ARDUPILOT_ROOT"),
@@ -11193,32 +11456,15 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         ).stdout.strip()
     else:
         head, tag = "", ""
-    report.preflight["source_commit"] = head
-    report.preflight["source_tag"] = tag
-    source_ok = head == PINNED_COMMIT and tag == PINNED_TAG
-    report.check(
-        "preflight_source_pin",
-        source_ok,
-        f"{head or 'none'} / {tag or 'none'} != {PINNED_COMMIT} / {PINNED_TAG}",
-    )
-    if not source_ok:
-        if ALLOW_OTHER:
-            report.non_fatal.add("preflight_source_pin")
-            report.note("source pin mismatch allowed by FOLLOW_ME_SITL_ALLOW_OTHER=1")
-        else:
-            report.require("preflight_source_pin_fatal", False, "source commit/tag mismatch")
-
     digest = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else ""
-    report.preflight["binary_sha256"] = digest
-    report.preflight["binary_sha256_expected"] = PINNED_SHA256
-    hash_ok = digest == PINNED_SHA256
-    report.check("preflight_binary_hash_match", hash_ok, digest or "missing")
-    if not hash_ok:
-        if ALLOW_OTHER:
-            report.non_fatal.add("preflight_binary_hash_match")
-            report.note("binary hash mismatch allowed by FOLLOW_ME_SITL_ALLOW_OTHER=1")
-        else:
-            report.require("preflight_binary_hash_fatal", False, "binary SHA-256 mismatch")
+    verify_profile_pins(
+        report,
+        profile,
+        head=head,
+        tag=tag,
+        digest=digest,
+        allow_other=allow_other,
+    )
     report.preflight["binary_size"] = binary.stat().st_size if binary.is_file() else 0
 
     (temp / "harness.parm").write_text("\n".join(param_lines(args.scenario)) + "\n", encoding="utf-8")
@@ -11940,6 +12186,7 @@ def _send_raises(adapter: MavlinkAdapter) -> bool:
 def new_report(args: argparse.Namespace) -> Report:
     """Build the report before any temp directory exists so early failures keep their scenario."""
     report = Report()
+    report.profile = getattr(args, "profile", DEFAULT_PROFILE)
     report.scenario = args.scenario
     report.report_path = (
         Path(args.report).resolve()

@@ -189,7 +189,9 @@ def test_pages_carry_the_honest_framing(site):
     index_text = (site / "index.html").read_text(encoding="utf-8")
     assert "Nothing has flown" in index_text
     assert "not been run on a drone or in a flight simulator" not in index_text
-    assert "Pinned ArduPilot SITL only" in index_text
+    assert "Pinned ArduPilot SITL only (Copter-4.6.3 &amp; Copter-4.5.7)" in index_text
+    assert "<code>Copter-4.6.3</code>" in index_text
+    assert "<code>Copter-4.5.7</code>" in index_text
     assert "flight-ready" in index_text
     assert 'id="sitl-safety-matrix"' in index_text
     for scenario in (

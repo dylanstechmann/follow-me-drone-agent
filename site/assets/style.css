@@ -354,7 +354,7 @@ svg text { fill: var(--ink-2); font-size: 12px; font-family: inherit; }
 .gates .name { font-weight: 600; color: var(--ink); }
 @media (max-width: 560px) {
   .gates li { grid-template-columns: 34px minmax(0, 1fr); }
-  .gates .chip { grid-column: 2; justify-self: start; }
+  .gates .chip { grid-column: 2; justify-self: start; max-width: 100%; white-space: normal; border-radius: 14px; }
 }
 .explore a.card { display: block; text-decoration: none; color: inherit; }
 .explore a.card:hover { border-color: var(--accent); }
