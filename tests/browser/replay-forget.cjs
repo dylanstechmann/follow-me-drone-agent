@@ -114,7 +114,7 @@ const server = createServer(async (req, res) => {
       assert.equal(await page.evaluate((text) => document.body.innerText.includes(text), marker), false);
     };
     const forget = async () => {
-      await page.locator("#forget-files").click();
+      await Promise.all([page.waitForEvent("load"), page.locator("#forget-files").click()]);
       await assertForgotten();
     };
     const optionState = () => page.evaluate(() => ({
@@ -155,8 +155,7 @@ const server = createServer(async (req, res) => {
       "A bad gate must be refused before Worker.prototype.postMessage is called",
     );
     assert.equal(workerEvents.length, eventsBeforeBadGate, "A bad gate must be refused before the worker is messaged");
-    await page.locator("#forget-files").click();
-    await ready();
+    await forget();
     assert.deepEqual(await optionState(), defaultOptions, "Forget must reset the options");
     assert.equal(await options.count(), 4);
     const trace = JSON.parse(await readFile(resolve(root, "data/replay-example.json"), "utf8"));
@@ -202,6 +201,14 @@ const server = createServer(async (req, res) => {
     await page.locator("#opt-follow-filtered").check();
     await page.locator("#opt-camera").check();
     await page.locator("#opt-camera-gate").fill("5");
+    assert.deepEqual(
+      await page.evaluate(() => {
+        const v = document.querySelector("#opt-camera-gate").validity;
+        return { valid: v.valid, stepMismatch: v.stepMismatch };
+      }),
+      { valid: true, stepMismatch: false },
+      'Gate input "5" must satisfy HTML5 step validity',
+    );
     await page.locator("#opt-ble").check();
     await page.locator("#opt-tof").check();
     const postsBeforeLiveWorker = await page.evaluate(() => window.__workerPostCount);
@@ -241,6 +248,14 @@ const server = createServer(async (req, res) => {
     await page.locator("#opt-follow-filtered").check();
     await page.locator("#opt-camera").check();
     await page.locator("#opt-camera-gate").fill("6.04");
+    assert.deepEqual(
+      await page.evaluate(() => {
+        const v = document.querySelector("#opt-camera-gate").validity;
+        return { valid: v.valid, stepMismatch: v.stepMismatch };
+      }),
+      { valid: true, stepMismatch: false },
+      'Gate input "6.04" must satisfy HTML5 step validity',
+    );
     await page.locator("#opt-ble").check();
     await page.locator("#opt-tof").check();
     await upload("#gpx-input", `${marker}-range.gpx`, gpx, "application/gpx+xml");
@@ -253,8 +268,7 @@ const server = createServer(async (req, res) => {
     for (const pill of ["Filtered follow", "Camera gate ≤ 6.04 m", "Simulated camera", "Synthetic BLE + ToF"]) {
       assert.ok(pills.includes(pill), `missing settings pill: ${pill} in ${pills}`);
     }
-    await page.locator("#forget-files").click();
-    await assertForgotten();
+    await forget();
     assert.deepEqual(await optionState(), defaultOptions, "Forget after a finished run must reset the options");
     assert.deepEqual(bad, []);
     assert.deepEqual(pageErrors, []);

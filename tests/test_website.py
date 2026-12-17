@@ -386,6 +386,7 @@ def test_replay_page_offers_collapsed_off_by_default_simulation_options(site):
         assert f'id="{control}"' in page and f'<label for="{control}"' in page
         assert f'id="{control}" checked' not in page
     assert re.search(r'id="opt-camera-gate"[^>]*\bdisabled\b', page)
+    assert re.search(r'id="opt-camera-gate"[^>]*\bmin="0\.01"[^>]*\bstep="0\.01"', page)
     assert re.search(r'id="opt-camera-gate"[^>]*\baria-describedby="opt-camera-gate-note"', page)
     assert 'id="opt-camera-gate-note"' in page
     assert 'id="sim-options-python-note"' in page

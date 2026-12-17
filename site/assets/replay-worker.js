@@ -3,8 +3,6 @@
 // worker only fetches Pyodide and the package's .py files from this site.
 import { errorText, loadPython } from "./python.js";
 
-let ready = null;
-
 const OPTION_KEYS = new Set(["follow_filtered", "close_approach_camera_gate_m", "camera", "range_sensor"]);
 const RANGE_SENSOR_KEYS = new Set(["ble", "tof", "ble_noise_db", "tof_noise_m", "seed"]);
 const MAX_RANGE_NOISE = 100;
@@ -37,23 +35,42 @@ function validateRangeSensor(sensor) {
   if (!isPlainObject(sensor) || !Object.keys(sensor).every((key) => RANGE_SENSOR_KEYS.has(key))) {
     throw new Error("Simulation options range_sensor must be an object of known options.");
   }
+  const cleanSensor = {};
   for (const flag of ["ble", "tof"]) {
-    if (Object.hasOwn(sensor, flag) && typeof sensor[flag] !== "boolean") {
-      throw new Error(`Simulation options range_sensor.${flag} must be a boolean.`);
+    if (Object.hasOwn(sensor, flag)) {
+      const val = sensor[flag];
+      if (typeof val !== "boolean") {
+        throw new Error(`Simulation options range_sensor.${flag} must be a boolean.`);
+      }
+      cleanSensor[flag] = val;
     }
+  }
+  const ble = Object.hasOwn(cleanSensor, "ble") ? cleanSensor.ble : false;
+  const tof = Object.hasOwn(cleanSensor, "tof") ? cleanSensor.tof : false;
+  if (!(ble || tof)) {
+    throw new Error("Simulation options range_sensor must enable ble, tof, or both.");
   }
   for (const noise of ["ble_noise_db", "tof_noise_m"]) {
-    if (Object.hasOwn(sensor, noise) && (!isFiniteNumber(sensor[noise]) || sensor[noise] < 0 || sensor[noise] > MAX_RANGE_NOISE)) {
-      throw new Error(`Simulation options range_sensor.${noise} must be a finite number between 0 and ${MAX_RANGE_NOISE}.`);
+    if (Object.hasOwn(sensor, noise)) {
+      const val = sensor[noise];
+      if (!isFiniteNumber(val) || val < 0 || val > MAX_RANGE_NOISE) {
+        throw new Error(`Simulation options range_sensor.${noise} must be a finite number between 0 and ${MAX_RANGE_NOISE}.`);
+      }
+      cleanSensor[noise] = val;
     }
   }
-  if (Object.hasOwn(sensor, "seed") && !Number.isInteger(sensor.seed)) {
-    throw new Error("Simulation options range_sensor.seed must be an integer.");
+  if (Object.hasOwn(sensor, "seed")) {
+    const seed = sensor.seed;
+    if (!Number.isSafeInteger(seed)) {
+      throw new Error("Simulation options range_sensor.seed must be a safe integer.");
+    }
+    cleanSensor.seed = seed;
   }
+  return cleanSensor;
 }
 
-// Validate whitelisted option keys/types and serialize with a strict finite-number replacer.
-// Returns null when no options are set so the default run_gpx() call stays unchanged.
+// Validate whitelisted option keys/types into fresh plain objects and serialize with a strict
+// finite-number replacer. Returns null when no options are set so the default call stays unchanged.
 export function serializeWorkerOptions(options) {
   if (options == null) return null;
   if (!isPlainObject(options)) {
@@ -64,9 +81,14 @@ export function serializeWorkerOptions(options) {
   if (!keys.every((key) => OPTION_KEYS.has(key))) {
     throw new Error("Simulation options must be an object of known options.");
   }
+  const clean = {};
   for (const flag of ["follow_filtered", "camera"]) {
-    if (Object.hasOwn(options, flag) && typeof options[flag] !== "boolean") {
-      throw new Error(`Simulation options ${flag} must be a boolean.`);
+    if (Object.hasOwn(options, flag)) {
+      const val = options[flag];
+      if (typeof val !== "boolean") {
+        throw new Error(`Simulation options ${flag} must be a boolean.`);
+      }
+      clean[flag] = val;
     }
   }
   if (Object.hasOwn(options, "close_approach_camera_gate_m")) {
@@ -74,11 +96,12 @@ export function serializeWorkerOptions(options) {
     if (!isFiniteNumber(gate) || gate <= 0) {
       throw new Error("Simulation options close_approach_camera_gate_m must be a finite number above zero.");
     }
+    clean.close_approach_camera_gate_m = gate;
   }
   if (Object.hasOwn(options, "range_sensor")) {
-    validateRangeSensor(options.range_sensor);
+    clean.range_sensor = validateRangeSensor(options.range_sensor);
   }
-  return stringifyStrictJson(options);
+  return stringifyStrictJson(clean);
 }
 
 export function clearPyodideGlobals(globals, names) {
@@ -97,13 +120,27 @@ async function start() {
   return pyodide;
 }
 
-async function getPyodide() {
-  ready = ready || start();
-  return ready;
+// Reset cached startup on any boot failure (including PythonError during import),
+// while preserving a healthy loaded runtime across subsequent per-message errors.
+export function createPyodideLoader(boot = start) {
+  let ready = null;
+  return function load() {
+    if (!ready) {
+      ready = Promise.resolve().then(boot).catch((error) => {
+        ready = null;
+        throw error;
+      });
+    }
+    return ready;
+  };
 }
 
+const getPyodide = createPyodideLoader(start);
+
 export async function handleWorkerMessage(event, load = getPyodide) {
-  const { id, text, second, options } = event.data;
+  const data = event && event.data && typeof event.data === "object" ? event.data : null;
+  if (!data) return;
+  const { id, text, second, options } = data;
   // Options are opt-in run_gpx keywords from the page; Python checks them again as untrusted input.
   let optionsJson;
   try {
@@ -130,8 +167,6 @@ export async function handleWorkerMessage(event, load = getPyodide) {
     }
     self.postMessage({ id, trace });
   } catch (error) {
-    // A Python error carries its type; anything else means Pyodide did not load, so retry next time.
-    if (!(error && error.type)) ready = null;
     self.postMessage({ id, error: errorText(error) });
   }
 }
