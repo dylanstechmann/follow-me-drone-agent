@@ -5,10 +5,15 @@ export const SOURCES = {
   camera: { label: "Camera", color: "var(--s-camera)" },
   phone_gnss: { label: "Phone GNSS", color: "var(--s-phone)" },
   tag_gnss: { label: "Tag GNSS", color: "var(--s-tag)" },
+  companion_ble: { label: "Companion BLE", color: "var(--s-other)" },
+  tof: { label: "ToF", color: "var(--s-other)" },
 };
 
 export function sourceInfo(name) {
-  return SOURCES[name] || { label: name.replace(/_/g, " "), color: "var(--s-other)", other: true };
+  const key = String(name);
+  if (Object.hasOwn(SOURCES, key)) return SOURCES[key];
+  const label = key.replace(/_/g, " ").trim() || key;
+  return { label, color: "var(--s-other)", other: true };
 }
 
 // The fallback ladder, in order. Status colours carry severity, and every use
@@ -22,7 +27,8 @@ export const MODES = {
 };
 
 export function modeInfo(mode) {
-  return MODES[mode] || { label: String(mode), icon: "?", color: "var(--muted)" };
+  const key = String(mode);
+  return Object.hasOwn(MODES, key) ? MODES[key] : { label: key, icon: "?", color: "var(--muted)" };
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";

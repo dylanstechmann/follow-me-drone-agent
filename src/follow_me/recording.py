@@ -32,8 +32,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from follow_me.council import Council
 from follow_me.geo import enu_offset_m
-from follow_me.sim import RiderFix, trace_track
+from follow_me.sim import Camera, RangeSensor, RiderFix, trace_track
 
 MAX_CHARS = 50_000_000
 MAX_SPAN_M = 200_000.0  # beyond this the flat-earth offsets are not trusted
@@ -240,20 +241,92 @@ def _recording_info(rec: Recording) -> dict:
     }
 
 
-def run_gpx(text: str, dt: float = 0.5, second: str | None = None) -> dict:
+_RANGE_SENSOR_KEYS = frozenset({"ble", "tof", "ble_noise_db", "tof_noise_m", "seed"})
+MAX_RANGE_NOISE = 100.0
+
+
+def _plain_number(value: object) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _parse_range_sensor_options(raw: object) -> RangeSensor:
+    """Turn an untrusted options object (from the browser) into a RangeSensor, or refuse it."""
+    if type(raw) is not dict:
+        raise ValueError("range_sensor options must be an object")
+    if any(type(k) is not str for k in raw):
+        raise ValueError("range_sensor option keys must be strings")
+    unknown = sorted(set(raw) - _RANGE_SENSOR_KEYS)
+    if unknown:
+        raise ValueError(f"unknown range_sensor option(s): {', '.join(unknown)}")
+    ble, tof = raw.get("ble", False), raw.get("tof", False)
+    if not isinstance(ble, bool) or not isinstance(tof, bool):
+        raise ValueError("range_sensor ble and tof must be booleans")
+    if not (ble or tof):
+        raise ValueError("range_sensor must enable ble, tof, or both")
+    noise = {}
+    for key in ("ble_noise_db", "tof_noise_m"):
+        if key in raw:
+            if not _plain_number(raw[key]) or raw[key] < 0 or raw[key] > MAX_RANGE_NOISE:
+                raise ValueError(
+                    f"range_sensor {key} must be a finite number between 0 and {MAX_RANGE_NOISE:g}"
+                )
+            noise[key] = float(raw[key])
+    if "seed" in raw:
+        if not isinstance(raw["seed"], int) or isinstance(raw["seed"], bool):
+            raise ValueError("range_sensor seed must be an integer")
+        noise["seed"] = raw["seed"]
+    return RangeSensor(ble=ble, tof=tof, **noise)
+
+
+def run_gpx(
+    text: str,
+    dt: float = 0.5,
+    second: str | None = None,
+    *,
+    follow_filtered: bool = False,
+    close_approach_camera_gate_m: float | None = None,
+    camera: bool = False,
+    range_sensor: dict | None = None,
+) -> dict:
     """Read a GPX file and simulate a drone following it. Returns a trace with a summary.
 
     With `second`, a recording of the same ride on another phone, the first phone is
     the phone_gnss source and the second stands in for the tag (tag_gnss), and the
     summary says how far apart the two phones were.
+
+    The keyword options are opt-in and off by default, and the default trace is the
+    same as without them. `follow_filtered` and `close_approach_camera_gate_m` are the
+    council's options. `camera=True` adds the simulated camera (without it, a gate
+    holds the drone back whenever it is inside the gate distance, as no camera ever
+    confirms the rider). `range_sensor` is an object like {"ble": true, "tof": false}:
+    synthetic range readings made from the true distance, which only inflate the
+    estimate's uncertainty; optional `ble_noise_db` and `tof_noise_m` must be finite
+    numbers in [0, 100]. The options are checked as untrusted input.
     """
+    if not isinstance(follow_filtered, bool) or not isinstance(camera, bool):
+        raise ValueError("follow_filtered and camera must be booleans")
+    gate = close_approach_camera_gate_m
+    if gate is not None and not (_plain_number(gate) and gate > 0):
+        raise ValueError("close_approach_camera_gate_m must be a finite number above zero")
+    sensor = None if range_sensor is None else _parse_range_sensor_options(range_sensor)
+    council = None
+    if follow_filtered or gate is not None:
+        council = Council(follow_filtered=follow_filtered, close_approach_camera_gate_m=gate)
     if second is None:
         rec, other = read_gpx(text), None
     else:
         rec, other = read_gpx_pair(text, second)
     if rec.fixes[-1].t - rec.fixes[0].t > MAX_DURATION_S:
         raise ValueError("the recording is longer than 2 hours: trim it or split it")
-    trace = trace_track(rec.fixes, dt=dt, note=NOTE, second=other.fixes if other else None)
+    trace = trace_track(
+        rec.fixes, council, dt=dt, note=NOTE, second=other.fixes if other else None,
+        camera=Camera() if camera else None, range_sensor=sensor,
+    )
     trace["recording"] = _recording_info(rec)
     if other is not None:
         trace["recording"]["second"] = _recording_info(other)

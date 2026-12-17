@@ -717,3 +717,18 @@ body.dragging .drop-hint { border-color: var(--accent); }
   body.printing-marker #marker { position: absolute; left: 1.5cm; top: 1.5cm; }
   body.printing-marker #marker svg { width: 18cm; max-width: none; border: 0; }
 }
+
+/* Replay: opt-in simulation options and the settings pills */
+.sim-options { margin-top: 12px; max-width: 100%; }
+.sim-options-grid { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; min-width: 0; }
+.sim-options-grid label { display: inline-flex; align-items: center; gap: 8px; font-size: 0.9rem; color: var(--ink-2); max-width: 100%; min-width: 0; flex-wrap: wrap; }
+.sim-options-grid input[type="number"] {
+  width: 6rem; max-width: 100%; font: inherit; font-size: 0.9rem; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px;
+}
+.sim-options-grid input[type="number"]:disabled,
+.sim-options-grid input[type="checkbox"]:disabled { opacity: 0.65; }
+.sim-options p { margin: 6px 0 0; max-width: 100%; overflow-wrap: anywhere; }
+.settings-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.settings-badges .badge { white-space: normal; overflow-wrap: anywhere; }
+.range-check p { overflow-wrap: anywhere; }

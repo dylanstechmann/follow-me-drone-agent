@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { replayFileKind, traceProblem } from "../../site/assets/replay-files.js";
+import { buildSimOptions, replayFileKind, traceProblem } from "../../site/assets/replay-files.js";
 
 const file = (name, size = 1) => ({ name, size });
 
@@ -126,4 +126,112 @@ test("leaves non-simulation traces on the existing tick checks", () => {
   const tick = { t: 0, mode: "hold", readings: [], command: { yaw: 0, forward: 0, climb: 0 } };
   assert.equal(traceProblem({ format: "follow-me-trace/1", ticks: [tick] }), null);
   assert.equal(traceProblem({ format: "follow-me-trace/1", ticks: [{ ...tick, world: {} }] }), null);
+});
+
+const rangeCheck = (overrides = {}) => ({
+  consistent: true,
+  z_score: 0.4,
+  variance_scale: 1,
+  checked_sources: ["phone_gnss"],
+  ...overrides,
+});
+
+test("accepts settings and range_check values the Replay panel can draw", () => {
+  for (const check of [rangeCheck(), rangeCheck({ z_score: null }), rangeCheck({ consistent: false, variance_scale: 4.5, checked_sources: [] })]) {
+    assert.equal(traceProblem(simTrace({ ticks: [simTick({ range_check: check })] })), null);
+  }
+  assert.equal(traceProblem(simTrace({ settings: { range_sensor: { ble: true }, camera: { simulated: true } } })), null);
+  assert.equal(traceProblem(simTrace({ ticks: [simTick({ range_check: null })], settings: null })), null);
+});
+
+test("diagnoses malformed settings and range_check before the panel reads them", () => {
+  for (const settings of [[], "x", 3, true]) {
+    assert.match(traceProblem(simTrace({ settings })), /settings/);
+  }
+  for (const bad of [
+    "bad", [], 7, true,
+    rangeCheck({ consistent: "true" }),
+    rangeCheck({ consistent: 1 }),
+    rangeCheck({ consistent: undefined }),
+    rangeCheck({ z_score: "3.0" }),
+    rangeCheck({ z_score: NaN }),
+    rangeCheck({ z_score: Infinity }),
+    rangeCheck({ z_score: undefined }),
+    rangeCheck({ variance_scale: 0 }),
+    rangeCheck({ variance_scale: -1 }),
+    rangeCheck({ variance_scale: "NaN" }),
+    rangeCheck({ variance_scale: "2" }),
+    rangeCheck({ variance_scale: Infinity }),
+    rangeCheck({ variance_scale: undefined }),
+    rangeCheck({ checked_sources: "phone_gnss" }),
+    rangeCheck({ checked_sources: [123] }),
+    rangeCheck({ checked_sources: ["a", null] }),
+    rangeCheck({ checked_sources: undefined }),
+  ]) {
+    assert.match(traceProblem(simTrace({ ticks: [simTick(), simTick({ range_check: bad })] })), /Tick 2 has an invalid range check/);
+  }
+  const plain = { format: "follow-me-trace/1", ticks: [{ t: 0, mode: "hold", readings: [], command: { yaw: 0, forward: 0, climb: 0 }, range_check: "bad" }] };
+  assert.match(traceProblem(plain), /Tick 1 has an invalid range check/);
+});
+
+test("buildSimOptions returns no options when everything is off", () => {
+  assert.deepEqual(buildSimOptions({}), { options: null, error: null });
+  assert.deepEqual(
+    buildSimOptions({ followFiltered: false, camera: false, cameraGateText: "", ble: false, tof: false }),
+    { options: null, error: null },
+  );
+  assert.deepEqual(buildSimOptions(), { options: null, error: null });
+});
+
+test("buildSimOptions maps the controls to run_gpx keyword options", () => {
+  assert.deepEqual(buildSimOptions({ followFiltered: true }).options, { follow_filtered: true });
+  assert.deepEqual(buildSimOptions({ camera: true }).options, { camera: true });
+  assert.deepEqual(buildSimOptions({ camera: true, cameraGateText: "  6.5 " }).options, {
+    camera: true,
+    close_approach_camera_gate_m: 6.5,
+  });
+  assert.deepEqual(buildSimOptions({ camera: true, cameraGateText: "   " }).options, { camera: true });
+  assert.deepEqual(buildSimOptions({ ble: true }).options, { range_sensor: { ble: true, tof: false } });
+  assert.deepEqual(buildSimOptions({ tof: true }).options, { range_sensor: { ble: false, tof: true } });
+  assert.deepEqual(buildSimOptions({ ble: true, tof: true }).options, { range_sensor: { ble: true, tof: true } });
+  const all = buildSimOptions({ followFiltered: true, camera: true, cameraGateText: "5", ble: true, tof: true });
+  assert.equal(all.error, null);
+  assert.deepEqual(all.options, {
+    follow_filtered: true,
+    camera: true,
+    close_approach_camera_gate_m: 5,
+    range_sensor: { ble: true, tof: true },
+  });
+});
+
+test("buildSimOptions ignores the gate while the simulated camera is off", () => {
+  for (const text of ["12", "0", "abc", ""]) {
+    assert.deepEqual(buildSimOptions({ camera: false, cameraGateText: text }), { options: null, error: null });
+  }
+});
+
+test("buildSimOptions accepts valid scientific, decimal, and boundary camera gates", () => {
+  for (const [text, expected] of [
+    ["0.01", 0.01],
+    ["6.04", 6.04],
+    ["1e2", 100],
+    [".5", 0.5],
+    ["5.", 5],
+    ["+5", 5],
+  ]) {
+    const result = buildSimOptions({ camera: true, cameraGateText: text });
+    assert.equal(result.error, null, text);
+    assert.deepEqual(result.options, { camera: true, close_approach_camera_gate_m: expected }, text);
+  }
+});
+
+test("buildSimOptions refuses a bad camera gate before any worker is messaged", () => {
+  for (const text of [
+    "0", "0.004", "0.009", "-1", "-2", "abc", "not a number", "e",
+    "NaN", "Infinity", "-Infinity", "1e999", "5m", "0x10", "1,5", "--1", ".",
+  ]) {
+    const result = buildSimOptions({ camera: true, cameraGateText: text, ble: true });
+    assert.equal(result.options, null, text);
+    assert.match(result.error, /camera gate/i, text);
+  }
 });

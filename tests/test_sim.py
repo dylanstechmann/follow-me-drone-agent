@@ -438,3 +438,19 @@ def test_with_a_camera_noisy_fixes_still_never_bring_the_drone_too_close():
     for seed in range(3):
         ticks = simulate(fixes, noise_m=3.0, seed=seed, camera=Camera(seed=seed))
         assert min(s.distance for s in ticks if s.t >= 10) > near
+
+
+def test_trace_track_emits_range_sensor_and_camera_settings_only_when_set():
+    from follow_me.sim import Camera, RangeSensor
+
+    fixes = moving(3.0, seconds=20.0)
+    plain = trace_track(fixes)
+    assert "camera" not in plain["settings"] and "range_sensor" not in plain["settings"]
+    cam = trace_track(fixes, camera=Camera())
+    assert cam["settings"]["camera"] == {"simulated": True}
+    assert "range_sensor" not in cam["settings"]
+    rs = trace_track(fixes, range_sensor=RangeSensor(ble=True, tof=False, ble_noise_db=1.23456, seed=7))
+    assert "camera" not in rs["settings"]
+    assert rs["settings"]["range_sensor"] == {
+        "ble": True, "tof": False, "ble_noise_db": 1.235, "tof_noise_m": 0.0, "seed": 7, "synthetic": True,
+    }

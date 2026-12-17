@@ -220,3 +220,158 @@ def test_main_compares_two_phones(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "second phone, as the tag" in out and "the phones were apart by a median" in out
     assert recording.main(["recording", str(first), str(second), str(first)]) == 2
+
+
+# --- opt-in simulation options (Wave 8) ---------------------------------------------
+
+import math as _math
+
+from follow_me.sim import trace_track
+
+
+@pytest.mark.parametrize("two_phones", [False, True])
+def test_run_gpx_defaults_match_plain_trace_track(two_phones):
+    text = noisy_walk(seconds=60, sigma=1.0, reported=2.0, seed=1) if two_phones else walk(seconds=60)
+    second = noisy_walk(seconds=60, sigma=1.0, reported=2.0, seed=2) if two_phones else None
+    if two_phones:
+        rec, other = read_gpx_pair(text, second)
+        expected = trace_track(rec.fixes, dt=0.5, note=recording.NOTE, second=other.fixes)
+        expected["recording"] = recording._recording_info(rec)
+        expected["recording"]["second"] = recording._recording_info(other)
+        expected["recording"]["apart"] = apart(rec, other)
+    else:
+        rec = read_gpx(text)
+        expected = trace_track(rec.fixes, dt=0.5, note=recording.NOTE)
+        expected["recording"] = recording._recording_info(rec)
+    got = run_gpx(text, second=second)
+    assert got == expected
+    assert json.dumps(got) == json.dumps(expected)
+    assert "camera" not in got["settings"] and "range_sensor" not in got["settings"]
+    assert "follow_filtered" not in got["settings"]
+    assert "close_approach_camera_gate_m" not in got["settings"]
+    expected_rec_keys = {"fixes", "skipped", "accuracy_from", "duration_s", "path_m"}
+    if two_phones:
+        expected_rec_keys |= {"second", "apart"}
+    assert set(got["recording"]) == expected_rec_keys
+    # explicit "off" values are the same as no options at all
+    assert run_gpx(
+        text, second=second, follow_filtered=False, close_approach_camera_gate_m=None,
+        camera=False, range_sensor=None,
+    ) == got
+
+
+def _range_checks(trace):
+    return [t["range_check"] for t in trace["ticks"] if "range_check" in t]
+
+
+@pytest.mark.parametrize("two_phones", [False, True])
+def test_run_gpx_opt_ins_emit_settings_and_range_check(two_phones):
+    kwargs = {"second": noisy_walk(sigma=1.0, reported=2.0, seed=2)} if two_phones else {}
+    text = noisy_walk(sigma=1.0, reported=2.0, seed=1)
+    trace = run_gpx(
+        text, follow_filtered=True, close_approach_camera_gate_m=6.0, camera=True,
+        range_sensor={"ble": True, "tof": True, "seed": 5}, **kwargs,
+    )
+    s = trace["settings"]
+    assert s["follow_filtered"] is True
+    assert s["close_approach_camera_gate_m"] == 6.0
+    assert s["camera"] == {"simulated": True}
+    assert s["range_sensor"]["ble"] is True and s["range_sensor"]["tof"] is True
+    assert s["range_sensor"]["seed"] == 5 and s["range_sensor"]["synthetic"] is True
+    checks = _range_checks(trace)
+    assert checks and set(checks[0]) == {"consistent", "z_score", "variance_scale", "checked_sources"}
+    assert ("second" in trace["recording"]) is two_phones
+    assert set(trace["recording"]) - {"second", "apart"} == {
+        "fixes", "skipped", "accuracy_from", "duration_s", "path_m"}
+
+
+def test_run_gpx_single_option_changes_only_what_it_names():
+    text = noisy_walk(sigma=1.0, reported=2.0, seed=1)
+    ble = run_gpx(text, range_sensor={"ble": True})
+    assert ble["settings"]["range_sensor"]["tof"] is False and _range_checks(ble)
+    assert "follow_filtered" not in ble["settings"]
+    cam = run_gpx(text, camera=True)
+    assert cam["settings"]["camera"] == {"simulated": True} and not _range_checks(cam)
+    filt = run_gpx(text, follow_filtered=True)
+    assert filt["settings"]["follow_filtered"] is True and "camera" not in filt["settings"]
+
+
+def test_run_gpx_camera_gate_without_camera_zeroes_forward_motion_inside_gate():
+    text = noisy_walk(seconds=30, speed=3.0, sigma=0.0, reported=1.0, seed=1)
+    gate_m = 100.0
+    plain = run_gpx(text, camera=False)
+    gated_no_cam = run_gpx(text, camera=False, close_approach_camera_gate_m=gate_m)
+    gated_with_cam = run_gpx(text, camera=True, close_approach_camera_gate_m=gate_m)
+
+    assert any(t["command"]["forward"] > 0.0 for t in plain["ticks"])
+    inside_gate = [
+        t for t in gated_no_cam["ticks"]
+        if t["estimate"] is not None and _math.hypot(t["estimate"]["x"], t["estimate"]["y"]) <= gate_m
+    ]
+    assert inside_gate
+    assert all(t["command"]["forward"] <= 0.0 for t in inside_gate)
+    assert any(t["command"]["forward"] == 0.0 for t in inside_gate)
+    assert any(t["command"]["forward"] > 0.0 for t in gated_with_cam["ticks"])
+
+
+def test_run_gpx_accepts_max_range_noise_boundary():
+    text = walk(seconds=10)
+    trace = run_gpx(text, range_sensor={"ble": True, "tof": True, "ble_noise_db": 100.0, "tof_noise_m": 100.0, "seed": 1})
+    assert trace["settings"]["range_sensor"]["ble_noise_db"] == 100.0
+    assert trace["settings"]["range_sensor"]["tof_noise_m"] == 100.0
+
+
+class _DictSubclass(dict):
+    pass
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"follow_filtered": "yes"}, "follow_filtered and camera must be booleans"),
+    ({"follow_filtered": 1}, "follow_filtered and camera must be booleans"),
+    ({"camera": 1}, "follow_filtered and camera must be booleans"),
+    ({"camera": "true"}, "follow_filtered and camera must be booleans"),
+    ({"close_approach_camera_gate_m": True}, "close_approach_camera_gate_m must be a finite number above zero"),
+    ({"close_approach_camera_gate_m": 0}, "close_approach_camera_gate_m must be a finite number above zero"),
+    ({"close_approach_camera_gate_m": -2.0}, "close_approach_camera_gate_m must be a finite number above zero"),
+    ({"close_approach_camera_gate_m": float("nan")}, "close_approach_camera_gate_m must be a finite number above zero"),
+    ({"close_approach_camera_gate_m": float("inf")}, "close_approach_camera_gate_m must be a finite number above zero"),
+    ({"close_approach_camera_gate_m": "5"}, "close_approach_camera_gate_m must be a finite number above zero"),
+    ({"close_approach_camera_gate_m": 10**400}, "close_approach_camera_gate_m must be a finite number above zero"),
+    ({"range_sensor": []}, "range_sensor options must be an object"),
+    ({"range_sensor": "ble"}, "range_sensor options must be an object"),
+    ({"range_sensor": _DictSubclass(ble=True)}, "range_sensor options must be an object"),
+    ({"range_sensor": {}}, "range_sensor must enable ble, tof, or both"),
+    ({"range_sensor": {"ble": False, "tof": False}}, "range_sensor must enable ble, tof, or both"),
+    ({"range_sensor": {"ble": 1}}, "range_sensor ble and tof must be booleans"),
+    ({"range_sensor": {"tof": "yes"}}, "range_sensor ble and tof must be booleans"),
+    ({"range_sensor": {"ble": True, "bogus": 1}}, "unknown range_sensor option"),
+    ({"range_sensor": {1: True}}, "range_sensor option keys must be strings"),
+    ({"range_sensor": {"ble": True, 2: 3}}, "range_sensor option keys must be strings"),
+    ({"range_sensor": {"ble": True, "ble_noise_db": True}}, "range_sensor ble_noise_db must be a finite number between 0 and 100"),
+    ({"range_sensor": {"ble": True, "ble_noise_db": float("nan")}}, "range_sensor ble_noise_db must be a finite number between 0 and 100"),
+    ({"range_sensor": {"ble": True, "ble_noise_db": -1.0}}, "range_sensor ble_noise_db must be a finite number between 0 and 100"),
+    ({"range_sensor": {"ble": True, "ble_noise_db": "1"}}, "range_sensor ble_noise_db must be a finite number between 0 and 100"),
+    ({"range_sensor": {"ble": True, "ble_noise_db": 10**400}}, "range_sensor ble_noise_db must be a finite number between 0 and 100"),
+    ({"range_sensor": {"ble": True, "ble_noise_db": 101}}, "range_sensor ble_noise_db must be a finite number between 0 and 100"),
+    ({"range_sensor": {"ble": True, "ble_noise_db": 1e4}}, "range_sensor ble_noise_db must be a finite number between 0 and 100"),
+    ({"range_sensor": {"tof": True, "tof_noise_m": float("inf")}}, "range_sensor tof_noise_m must be a finite number between 0 and 100"),
+    ({"range_sensor": {"tof": True, "tof_noise_m": True}}, "range_sensor tof_noise_m must be a finite number between 0 and 100"),
+    ({"range_sensor": {"tof": True, "tof_noise_m": -0.1}}, "range_sensor tof_noise_m must be a finite number between 0 and 100"),
+    ({"range_sensor": {"tof": True, "tof_noise_m": 10**400}}, "range_sensor tof_noise_m must be a finite number between 0 and 100"),
+    ({"range_sensor": {"tof": True, "tof_noise_m": 101}}, "range_sensor tof_noise_m must be a finite number between 0 and 100"),
+    ({"range_sensor": {"tof": True, "tof_noise_m": 1e4}}, "range_sensor tof_noise_m must be a finite number between 0 and 100"),
+    ({"range_sensor": {"ble": True, "seed": True}}, "range_sensor seed must be an integer"),
+    ({"range_sensor": {"ble": True, "seed": 1.5}}, "range_sensor seed must be an integer"),
+    ({"range_sensor": {"ble": True, "seed": "1"}}, "range_sensor seed must be an integer"),
+])
+def test_run_gpx_rejects_untrusted_and_bool_options(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        run_gpx(walk(seconds=10), **kwargs)
+
+
+def test_replay_and_default_traces_remain_unchanged_without_range_readings():
+    trace = run_gpx(walk(seconds=30))
+    assert not _range_checks(trace)
+    assert not {"range_sensor", "camera", "follow_filtered", "close_approach_camera_gate_m"} & set(trace["settings"])
+    assert all("range_check" not in t for t in trace["ticks"])
+    assert all(_math.isfinite(t["t"]) for t in trace["ticks"])

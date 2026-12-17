@@ -539,6 +539,17 @@ def trace_track(
         "max_speed_mps": limits.max_speed_mps,
         "max_yaw_rate_dps": limits.max_yaw_rate_dps,
     })
+    if camera is not None:  # opt-in only, so default traces keep their exact keys
+        settings["camera"] = {"simulated": True}
+    if range_sensor is not None:
+        settings["range_sensor"] = {
+            "ble": bool(range_sensor.ble),
+            "tof": bool(range_sensor.tof),
+            "ble_noise_db": _round(range_sensor.ble_noise_db, 3),
+            "tof_noise_m": _round(range_sensor.tof_noise_m, 3),
+            "seed": int(range_sensor.seed),
+            "synthetic": True,
+        }
     return {
         "format": TRACE_FORMAT,
         "kind": "simulation",
