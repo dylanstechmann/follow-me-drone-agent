@@ -67,13 +67,18 @@ python3 -m http.server -d _site 8000                 # preview at http://localho
 3. Add the page to `PAGES` in `tests/test_website.py`, build, preview, and look at it at phone width and in both themes before committing.
 
 The replay page also has a collapsed **Simulation options (GPX recordings only)** section, off by default,
-that applies to the next GPX recording opened: follow the filtered position, a simulated camera with an
-optional gate distance (the gate box stays disabled until the camera is checked), and synthetic BLE and/or
-ToF range checks. The readings are computed from the simulation's true distance, so the page says they are
-synthetic and that nothing has flown. A trace made with them shows setting pills and, per tick, a
-"Range-only check" block; the check only inflates uncertainty and never steers. A bad gate is reported in the
-page's note before the worker is messaged, and "Forget opened files" resets every option. The options go to
-`run_gpx()` through the worker as a whitelisted object; `PY_MODULES` is unchanged.
+that applies to every GPX recording you open until you change or forget it (and disables and explains its
+controls when `data/build.json` reports no browser Python runtime): follow the filtered position, a simulated
+camera with an optional gate distance of at least `0.01` m (the gate box stays disabled until the camera is
+checked, with `aria-describedby` explaining the camera requirement), and synthetic BLE and/or ToF range checks.
+The readings are computed from the simulation's true distance, so the page says they are synthetic and that
+nothing has flown. A trace made with them (as well as `sim-example-camera`, which carries
+`settings.camera = {"simulated": True}`) shows setting pills inside a `role="group"` container (with 2-decimal
+gate formatting) and, per tick when range checks are present, a "Range-only check" block with readable labels
+(`Companion BLE`, `ToF`); the check only inflates uncertainty and never steers. A bad gate is reported in the
+page's note before `importRace.begin()` or messaging the worker, and "Forget opened files" resets every option.
+The options go to `run_gpx()` through the worker after strict type/finite-number validation and serialization,
+with JS `finally` cleanup of Pyodide globals; `PY_MODULES` is unchanged.
 
 Local replay imports validate the entire file selection and check required trace
 structure before replacing the current replay, including simulation summaries

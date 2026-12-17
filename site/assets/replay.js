@@ -31,6 +31,7 @@ const els = {
   optGate: $("opt-camera-gate"),
   optBle: $("opt-ble"),
   optTof: $("opt-tof"),
+  simOptionsPythonNote: $("sim-options-python-note"),
   follow: $("follow"),
   kpis: $("follow-kpis"),
   distance: $("distance-chart"),
@@ -160,8 +161,18 @@ function readSimOptions() {
   });
 }
 
+function syncSimOptionsAvailability() {
+  const enabled = state.python;
+  for (const box of [els.optFollow, els.optCamera, els.optBle, els.optTof]) {
+    box.disabled = !enabled;
+    if (!enabled) box.checked = false;
+  }
+  if (els.simOptionsPythonNote) els.simOptionsPythonNote.hidden = enabled;
+  syncGateInput();
+}
+
 function syncGateInput() {
-  const on = els.optCamera.checked;
+  const on = state.python && els.optCamera.checked;
   els.optGate.disabled = !on;
   if (!on) els.optGate.value = "";
 }
@@ -169,22 +180,24 @@ function syncGateInput() {
 function resetSimOptions() {
   for (const box of [els.optFollow, els.optCamera, els.optBle, els.optTof]) box.checked = false;
   els.optGate.value = "";
-  els.optGate.disabled = true;
   els.simOptions.open = false;
+  syncSimOptionsAvailability();
 }
 
 async function openRecording(files) {
-  const generation = importRace.begin();
-  els.forget.hidden = false;
   if (!state.python) {
+    els.forget.hidden = false;
     showMessage(`This build of the site has no Python runtime. The command line gives the same trace: ${SIM_CMD}`, true);
     return;
   }
   const { options, error: optionError } = readSimOptions();
   if (optionError) {
+    els.forget.hidden = false;
     showMessage(optionError, true);
     return;
   }
+  const generation = importRace.begin();
+  els.forget.hidden = false;
   const file = files[0];
   const name = files.map((f) => f.name).join(" and ");
   let texts;
@@ -566,7 +579,7 @@ function settingBadges(settings) {
   if (!settings) return out;
   if (settings.follow_filtered === true) out.push("Filtered follow");
   const gate = settings.close_approach_camera_gate_m;
-  if (Number.isFinite(gate) && gate > 0) out.push(`Camera gate ≤ ${fixed(gate, 1)} m`);
+  if (Number.isFinite(gate) && gate > 0) out.push(`Camera gate ≤ ${fixed(gate, 2)} m`);
   if (settings.camera != null && settings.camera.simulated === true) out.push("Simulated camera");
   const range = settings.range_sensor;
   if (range && (range.ble === true || range.tof === true)) {
@@ -607,15 +620,16 @@ function renderPanel(tick) {
       h("td", {}, gateText(r, tick, gate)),
     );
   });
+  const badges = settingBadges(state.trace.settings);
   clear(els.panel).append(
     h("div", { class: "tick-head" },
       h("span", { class: "t" }, `t = ${fixed(tick.t, 1)} s`),
       h("span", { class: "chip" }, h("span", { class: "dot", style: { background: info.color } }), `${info.icon} ${info.label}`),
       h("span", { class: "small muted" }, `gain ${fixed(tick.gain, 1)} · tick ${state.index + 1} of ${n}`),
     ),
-    ...(settingBadges(state.trace.settings).length
-      ? [h("div", { class: "settings-badges", "aria-label": "Simulation options in this trace" },
-          settingBadges(state.trace.settings).map((text) => h("span", { class: "badge" }, text)))]
+    ...(badges.length
+      ? [h("div", { class: "settings-badges", role: "group", "aria-label": "Simulation options in this trace" },
+          badges.map((text) => h("span", { class: "badge" }, text)))]
       : []),
     h("div", { class: "panel-block" }, h("h3", {}, "Fused estimate"), h("p", { class: "small" }, estimate)),
     ...(tick.range_check != null ? [rangeCheckBlock(tick.range_check)] : []),
@@ -1062,7 +1076,13 @@ function wire() {
 async function main() {
   initPage();
   wire();
-  fetchJSON("data/build.json").then((b) => { state.python = Boolean(b.python); }).catch(() => {});
+  const buildInfo = fetchJSON("data/build.json")
+    .then((b) => Boolean(b && b.python))
+    .catch(() => false);
+  buildInfo.then((hasPython) => {
+    state.python = hasPython;
+    syncSimOptionsAvailability();
+  });
   try {
     const trace = await fetchJSON("data/replay-example.json");
     const note = trace.note || "Example trace.";
@@ -1071,6 +1091,7 @@ async function main() {
   } catch (error) {
     showMessage(`Could not load the example trace (${error.message}). Build the site with: PYTHONPATH=src python3 -m follow_me.website`, true);
   }
+  await buildInfo;
   for (const [key, file, label] of [
     ["sim-example", "data/sim-example.json", "Example: a simulated follow, made up"],
     ["sim-camera", "data/sim-example-camera.json", "Example: the same ride with a camera"],

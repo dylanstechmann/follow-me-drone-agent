@@ -242,17 +242,25 @@ def _recording_info(rec: Recording) -> dict:
 
 
 _RANGE_SENSOR_KEYS = frozenset({"ble", "tof", "ble_noise_db", "tof_noise_m", "seed"})
+MAX_RANGE_NOISE = 100.0
 
 
 def _plain_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _parse_range_sensor_options(raw: object) -> RangeSensor:
     """Turn an untrusted options object (from the browser) into a RangeSensor, or refuse it."""
-    if not isinstance(raw, dict):
+    if type(raw) is not dict:
         raise ValueError("range_sensor options must be an object")
-    unknown = sorted(str(k) for k in set(raw) - _RANGE_SENSOR_KEYS)
+    if any(type(k) is not str for k in raw):
+        raise ValueError("range_sensor option keys must be strings")
+    unknown = sorted(set(raw) - _RANGE_SENSOR_KEYS)
     if unknown:
         raise ValueError(f"unknown range_sensor option(s): {', '.join(unknown)}")
     ble, tof = raw.get("ble", False), raw.get("tof", False)
@@ -263,8 +271,10 @@ def _parse_range_sensor_options(raw: object) -> RangeSensor:
     noise = {}
     for key in ("ble_noise_db", "tof_noise_m"):
         if key in raw:
-            if not _plain_number(raw[key]) or raw[key] < 0:
-                raise ValueError(f"range_sensor {key} must be a finite number, not negative")
+            if not _plain_number(raw[key]) or raw[key] < 0 or raw[key] > MAX_RANGE_NOISE:
+                raise ValueError(
+                    f"range_sensor {key} must be a finite number between 0 and {MAX_RANGE_NOISE:g}"
+                )
             noise[key] = float(raw[key])
     if "seed" in raw:
         if not isinstance(raw["seed"], int) or isinstance(raw["seed"], bool):
@@ -295,7 +305,8 @@ def run_gpx(
     holds the drone back whenever it is inside the gate distance, as no camera ever
     confirms the rider). `range_sensor` is an object like {"ble": true, "tof": false}:
     synthetic range readings made from the true distance, which only inflate the
-    estimate's uncertainty. The options are checked as untrusted input.
+    estimate's uncertainty; optional `ble_noise_db` and `tof_noise_m` must be finite
+    numbers in [0, 100]. The options are checked as untrusted input.
     """
     if not isinstance(follow_filtered, bool) or not isinstance(camera, bool):
         raise ValueError("follow_filtered and camera must be booleans")

@@ -210,8 +210,26 @@ test("buildSimOptions ignores the gate while the simulated camera is off", () =>
   }
 });
 
+test("buildSimOptions accepts valid scientific, decimal, and boundary camera gates", () => {
+  for (const [text, expected] of [
+    ["0.01", 0.01],
+    ["6.04", 6.04],
+    ["1e2", 100],
+    [".5", 0.5],
+    ["5.", 5],
+    ["+5", 5],
+  ]) {
+    const result = buildSimOptions({ camera: true, cameraGateText: text });
+    assert.equal(result.error, null, text);
+    assert.deepEqual(result.options, { camera: true, close_approach_camera_gate_m: expected }, text);
+  }
+});
+
 test("buildSimOptions refuses a bad camera gate before any worker is messaged", () => {
-  for (const text of ["0", "-1", "-2", "abc", "e", "NaN", "Infinity", "-Infinity", "1e999", "5m", "0x10", "1,5", "--1", "."]) {
+  for (const text of [
+    "0", "0.004", "0.009", "-1", "-2", "abc", "not a number", "e",
+    "NaN", "Infinity", "-Infinity", "1e999", "5m", "0x10", "1,5", "--1", ".",
+  ]) {
     const result = buildSimOptions({ camera: true, cameraGateText: text, ble: true });
     assert.equal(result.options, null, text);
     assert.match(result.error, /camera gate/i, text);

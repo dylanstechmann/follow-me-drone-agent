@@ -77,7 +77,7 @@ function rangeCheckProblem(check) {
 const GATE_TEXT = /^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 
 // Turn the Simulation options controls into run_gpx keyword options (or say why not).
-// The gate only counts while the simulated camera is on, and it must be a number above zero.
+// The gate only counts while the simulated camera is on, and it must be at least 0.01 m.
 export function buildSimOptions({ followFiltered, camera, cameraGateText, ble, tof } = {}) {
   const options = {};
   if (followFiltered) options.follow_filtered = true;
@@ -86,8 +86,8 @@ export function buildSimOptions({ followFiltered, camera, cameraGateText, ble, t
     const text = String(cameraGateText ?? "").trim();
     if (text) {
       const gate = GATE_TEXT.test(text) ? Number(text) : NaN;
-      if (!Number.isFinite(gate) || gate <= 0) {
-        return { options: null, error: "The camera gate distance must be a number of meters above zero, or empty for no gate." };
+      if (!Number.isFinite(gate) || gate < 0.01) {
+        return { options: null, error: "The camera gate distance must be at least 0.01 m, or empty for no gate." };
       }
       options.close_approach_camera_gate_m = gate;
     }

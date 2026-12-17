@@ -47,12 +47,14 @@
           <label for="opt-follow-filtered"><input type="checkbox" id="opt-follow-filtered" autocomplete="off"> Follow filtered position</label>
           <label for="opt-camera"><input type="checkbox" id="opt-camera" autocomplete="off"> Simulated camera (default recall &amp; noise)</label>
           <label for="opt-camera-gate">Camera must confirm inside (m)
-            <input type="number" id="opt-camera-gate" min="0.5" step="0.5" placeholder="off" disabled autocomplete="off">
+            <input type="number" id="opt-camera-gate" min="0.01" step="0.5" placeholder="off" disabled autocomplete="off" aria-describedby="opt-camera-gate-note">
           </label>
           <label for="opt-ble"><input type="checkbox" id="opt-ble" autocomplete="off"> Synthetic BLE range check</label>
           <label for="opt-tof"><input type="checkbox" id="opt-tof" autocomplete="off"> Synthetic ToF range check</label>
         </div>
-        <p class="small muted">Synthetic only: camera and range readings are computed from the simulation's true distance, not measured. Applies to the next GPX recording you open. No hardware; nothing has flown.</p>
+        <p class="small muted" id="opt-camera-gate-note">The camera gate applies only when Simulated camera is checked (at least 0.01 m, or empty for no gate).</p>
+        <p class="small muted" id="sim-options-note">Synthetic only: camera and range readings are computed from the simulation's true distance, not measured. Applies to every GPX recording you open until you change or forget it. No hardware; nothing has flown.</p>
+        <p class="small muted" id="sim-options-python-note" hidden>This build of the site has no browser Python runtime, so GPX simulation options are disabled here. Use the command line to simulate recordings locally.</p>
       </details>
       <p class="message" id="log-note" role="status"></p>
     </section>

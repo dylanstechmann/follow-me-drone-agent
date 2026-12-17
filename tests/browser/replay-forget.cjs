@@ -73,6 +73,12 @@ const server = createServer(async (req, res) => {
     });
     await context.addInitScript(() => {
       const NativeWorker = window.Worker;
+      const nativePostMessage = NativeWorker.prototype.postMessage;
+      window.__workerPostCount = 0;
+      NativeWorker.prototype.postMessage = function (...args) {
+        window.__workerPostCount += 1;
+        return nativePostMessage.apply(this, args);
+      };
       window.Worker = class {
         constructor(...args) {
           const worker = new NativeWorker(...args);
@@ -139,9 +145,15 @@ const server = createServer(async (req, res) => {
     await page.locator("#opt-camera").check();
     await page.locator("#opt-camera-gate").fill("0");
     const eventsBeforeBadGate = workerEvents.length;
+    const postsBeforeBadGate = await page.evaluate(() => window.__workerPostCount);
     await upload("#gpx-input", `${marker}-gate.gpx`, gpx, "application/gpx+xml");
     await page.waitForFunction(() => document.querySelector("#log-note").classList.contains("error"));
     assert.match(await page.locator("#log-note").textContent(), /camera gate/i);
+    assert.equal(
+      await page.evaluate(() => window.__workerPostCount),
+      postsBeforeBadGate,
+      "A bad gate must be refused before Worker.prototype.postMessage is called",
+    );
     assert.equal(workerEvents.length, eventsBeforeBadGate, "A bad gate must be refused before the worker is messaged");
     await page.locator("#forget-files").click();
     await ready();
@@ -184,11 +196,22 @@ const server = createServer(async (req, res) => {
 
     const build = JSON.parse(await readFile(resolve(root, "data/build.json"), "utf8"));
     assert.equal(build.python, true, "The offline fixture build must include Pyodide");
+    assert.equal(await page.locator("#sim-options-python-note").isHidden(), true);
+    await page.evaluate(() => { window.__noReloadSentinel = "alive"; });
     await page.locator("#sim-options > summary").click();
     await page.locator("#opt-follow-filtered").check();
+    await page.locator("#opt-camera").check();
+    await page.locator("#opt-camera-gate").fill("5");
     await page.locator("#opt-ble").check();
+    await page.locator("#opt-tof").check();
+    const postsBeforeLiveWorker = await page.evaluate(() => window.__workerPostCount);
     await upload("#gpx-input", `${marker}.gpx`, gpx, "application/gpx+xml");
     await page.waitForFunction(() => document.querySelector("#log-note").textContent.includes("Starting Python"));
+    assert.equal(
+      await page.evaluate(() => window.__workerPostCount),
+      postsBeforeLiveWorker + 1,
+      "Worker.prototype.postMessage instrumentation must count live GPX posts",
+    );
     // The binding, rather than page globals, survives any accidental reload.
     await page.waitForFunction(() => document.querySelector("#log-note").textContent.includes("Simulating"), null, { timeout: 120000 });
     assert.ok(workerEvents.includes("running"), "The real Python GPX worker must be active before Forget");
@@ -196,6 +219,11 @@ const server = createServer(async (req, res) => {
     assert.equal(workerEvents.includes("finished"), false, "Forget must happen before parsing completes");
     await page.locator("#forget-files").click();
     await assertForgotten();
+    assert.equal(
+      await page.evaluate(() => window.__noReloadSentinel),
+      "alive",
+      "Forget with a live worker must resetSimOptions() without reloading the page",
+    );
     assert.deepEqual(await optionState(), defaultOptions, "Forget with a live worker must reset the options without a reload");
     const deadline = Date.now() + 120000;
     while (!workerEvents.includes("finished") && !workerEvents.some((event) => event.startsWith("error:"))) {
@@ -204,6 +232,7 @@ const server = createServer(async (req, res) => {
     }
     assert.deepEqual(workerEvents.filter((event) => event.startsWith("error:")), []);
     assert.ok(workerEvents.includes("finished"), "Forget must not reload and terminate the parsing worker");
+    assert.equal(await page.evaluate(() => window.__noReloadSentinel), "alive");
     await assertForgotten();
 
     // Options reach the real worker: a synthetic BLE check with filtered follow shows its panel and pills.
@@ -211,16 +240,17 @@ const server = createServer(async (req, res) => {
     await page.locator("#sim-options > summary").click();
     await page.locator("#opt-follow-filtered").check();
     await page.locator("#opt-camera").check();
-    await page.locator("#opt-camera-gate").fill("6");
+    await page.locator("#opt-camera-gate").fill("6.04");
     await page.locator("#opt-ble").check();
     await page.locator("#opt-tof").check();
     await upload("#gpx-input", `${marker}-range.gpx`, gpx, "application/gpx+xml");
-    await page.waitForFunction((n) => document.querySelectorAll("#log-select option").length === 5, null, { timeout: 120000 });
+    await page.waitForFunction(() => document.querySelectorAll("#log-select option").length === 5, null, { timeout: 120000 });
     assert.equal(workerEvents.filter((event) => event === "finished").length, finishedBefore + 1);
     await page.waitForFunction(() => document.querySelector("#tick-panel .range-check"), null, { timeout: 5000 });
     assert.match(await page.locator("#tick-panel .range-check h3").textContent(), /Range-only check/);
+    assert.equal(await page.locator("#tick-panel .settings-badges").getAttribute("role"), "group");
     const pills = await page.locator("#tick-panel .settings-badges .badge").allTextContents();
-    for (const pill of ["Filtered follow", "Camera gate ≤ 6.0 m", "Simulated camera", "Synthetic BLE + ToF"]) {
+    for (const pill of ["Filtered follow", "Camera gate ≤ 6.04 m", "Simulated camera", "Synthetic BLE + ToF"]) {
       assert.ok(pills.includes(pill), `missing settings pill: ${pill} in ${pills}`);
     }
     await page.locator("#forget-files").click();

@@ -84,17 +84,27 @@ def test_replay_data_is_the_trace_of_the_example_log():
 
 def test_sim_example_is_the_made_up_ride_followed_by_the_simulated_drone(site):
     assert sim_example_data() == trace_track(example_track(), note=EXAMPLE_NOTE)
+    assert "camera" not in sim_example_data()["settings"]
+    assert "range_sensor" not in sim_example_data()["settings"]
+    assert "camera" not in sim_example_data("before")["settings"]
+    assert "range_sensor" not in sim_example_data("before")["settings"]
+    assert sim_example_data("camera")["settings"]["camera"] == {"simulated": True}
+    assert "range_sensor" not in sim_example_data("camera")["settings"]
     data = json.loads((site / "data" / "sim-example.json").read_text(encoding="utf-8"))
     assert data["kind"] == "simulation" and data["note"] == EXAMPLE_NOTE
+    assert "camera" not in data["settings"] and "range_sensor" not in data["settings"]
     assert len(data["ticks"]) == 291
     modes = {t["mode"] for t in data["ticks"]}
     assert modes == {"tracking", "degraded", "dead_reckoning", "hold"}  # the example shows each step
     before = json.loads((site / "data" / "sim-example-before.json").read_text(encoding="utf-8"))
     assert before == trace_track(example_track(), council=Council(feed_forward=False, margin_sigmas=0.0), note=before["note"])
+    assert "camera" not in before["settings"] and "range_sensor" not in before["settings"]
     assert data["summary"]["median_distance_m"] < before["summary"]["median_distance_m"]
     assert "motion" in data["ticks"][-1]
     camera = json.loads((site / "data" / "sim-example-camera.json").read_text(encoding="utf-8"))
     assert camera == trace_track(example_track(), note=camera["note"], camera=Camera())
+    assert camera["settings"]["camera"] == {"simulated": True}
+    assert "range_sensor" not in camera["settings"]
     assert camera["summary"]["camera_share"] > 0.3  # the measured recall at these distances
     assert camera["summary"]["median_distance_m"] < data["summary"]["median_distance_m"]
 
@@ -376,18 +386,43 @@ def test_replay_page_offers_collapsed_off_by_default_simulation_options(site):
         assert f'id="{control}"' in page and f'<label for="{control}"' in page
         assert f'id="{control}" checked' not in page
     assert re.search(r'id="opt-camera-gate"[^>]*\bdisabled\b', page)
+    assert re.search(r'id="opt-camera-gate"[^>]*\baria-describedby="opt-camera-gate-note"', page)
+    assert 'id="opt-camera-gate-note"' in page
+    assert 'id="sim-options-python-note"' in page
+    assert "Applies to every GPX recording you open until you change or forget it." in page
     assert "Synthetic only" in page and "No hardware; nothing has flown." in page
     # The picker still lists only the example; the built-in simulations are added by replay.js.
     assert len(re.findall(r'<select id="log-select">\s*<option', page)) == 1
     for text in ("hobby and learning project", "written by AI coding agents",
                  "No review of the code by the owner is recorded", 'href="scenario.html"'):
         assert text in page
-    assert "innerHTML" not in (site / "assets" / "replay.js").read_text(encoding="utf-8")
+    replay_js = (site / "assets" / "replay.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in replay_js
+    assert "fixed(gate, 2)" in replay_js
+    assert 'class: "settings-badges", role: "group"' in replay_js
+    open_rec_start = replay_js.index("async function openRecording(")
+    assert replay_js.index("readSimOptions()", open_rec_start) < replay_js.index("importRace.begin()", open_rec_start)
+    assert "syncSimOptionsAvailability()" in replay_js
 
 
 def test_replay_worker_keeps_its_default_call_and_running_status(site):
     source = (site / "assets" / "replay-worker.js").read_text(encoding="utf-8")
     assert 'self.postMessage({ id, status: "running" });' in source
-    assert "out = json.dumps(run_gpx(gpx_text, second=gpx_second or None))" in source
-    assert "del gpx_text, gpx_second, gpx_options" in source
-    assert source.count("gpx_options") >= 3
+    default_python = (
+        '"import json\\nfrom follow_me.recording import run_gpx\\ntry:\\n'
+        '    out = json.dumps(run_gpx(gpx_text, second=gpx_second or None))\\n'
+        'finally:\\n    del gpx_text, gpx_second\\nout"'
+    )
+    options_python = (
+        '"import json\\nfrom follow_me.recording import run_gpx\\ntry:\\n'
+        '    out = json.dumps(run_gpx(gpx_text, second=gpx_second or None, **json.loads(gpx_options)))\\n'
+        'finally:\\n    del gpx_text, gpx_second, gpx_options\\nout"'
+    )
+    assert default_python in source
+    assert "gpx_options" not in default_python
+    assert options_python in source
+    default_branch = re.search(r"let code = DEFAULT_PYTHON;\s*if \(optionsJson !== null\) \{", source)
+    assert default_branch is not None
+    assert "gpx_options" not in default_branch.group(0)
+    assert source.index("serializeWorkerOptions(") < source.index('pyodide.globals.set("gpx_text"')
+    assert 'clearPyodideGlobals(pyodide.globals, ["gpx_text", "gpx_second", "gpx_options"])' in source

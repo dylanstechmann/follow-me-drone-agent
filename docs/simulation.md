@@ -189,12 +189,12 @@ The recording is not uploaded. See [website.md](website.md).
 ### Simulation options (opt-in, synthetic only)
 
 `run_gpx()` takes four keyword-only options, all off by default, and the replay page offers them in a collapsed
-"Simulation options" section that applies to the next GPX recording opened:
+"Simulation options" section that applies to every GPX recording opened until changed or forgotten:
 - `follow_filtered=True`: the council steers from its Kalman-predicted position when the pose is known;
 - `camera=True` with `close_approach_camera_gate_m=N`: a simulated camera with default recall and noise, and a gate that blocks forward approach inside N meters unless the camera is kept. Without the camera, the gate holds the drone back on every tick inside N meters, which looks like a bug, so the page pairs them;
 - `range_sensor={"ble": true, "tof": false, ...}`: synthetic BLE and/or ToF distance readings made from the simulation's true distance. They are a consistency check: they only inflate the estimate's uncertainty and never steer or vote on bearing.
 
-The options are checked as untrusted input: flags must be real booleans, numbers may not be booleans, NaN or infinite, the gate must be above zero, unknown keys are refused and at least one range sensor must be on. With no option set, the trace is byte-identical to before. When set, `settings` gains `follow_filtered`, `close_approach_camera_gate_m`, `camera` and `range_sensor` keys (each only when used), and ticks gain `range_check`. Nothing here is a measurement and nothing has flown.
+The options are checked as untrusted input: flags must be real booleans, `range_sensor` must be a plain `dict` with string keys, numbers may not be booleans, NaN, infinite, or overflowing integers, `ble_noise_db` and `tof_noise_m` must be finite numbers in `[0, 100]` (so extreme noise values fail at validation rather than mid-simulation), the gate must be finite and above zero (at least `0.01` m in the browser UI), unknown keys are refused and at least one range sensor must be on. With no option set, default traces (`run_gpx(text)` and built-in `sim-example` / `sim-example-before`) stay byte-identical to before, while `sim-example-camera` gains `settings["camera"] = {"simulated": True}` and shows the `"Simulated camera"` pill. When options are set, `settings` gains `follow_filtered`, `close_approach_camera_gate_m`, `camera` and `range_sensor` keys (each only when used), and ticks gain `range_check`. Nothing here is a measurement and nothing has flown.
 
 ## Tests
 
