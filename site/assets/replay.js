@@ -4,8 +4,13 @@
 // recording is simulated by that same Python, run in this tab by replay-worker.js.
 import { clear, fetchJSON, fixed, h, ImportRace, initPage, makeTooltip, MODES, modeInfo, niceMax, percent, signed, sourceInfo, svg } from "./common.js";
 
-import { buildSimOptions, replayFileKind, traceProblem } from "./replay-files.js";
-const SIM_CMD = "PYTHONPATH=src python3 -m follow_me.recording --json RECORDING.gpx > recording.trace.json";
+import {
+  buildSimOptions,
+  formatRecordingCommand,
+  replayFileKind,
+  traceDownloadName,
+  traceProblem,
+} from "./replay-files.js";
 const W = 640; // plot viewBox width
 
 const $ = (id) => document.getElementById(id);
@@ -23,14 +28,19 @@ const els = {
   speed: $("speed"),
   select: $("log-select"),
   file: $("file-input"),
+  download: $("download-trace"),
   forget: $("forget-files"),
   gpx: $("gpx-input"),
   simOptions: $("sim-options"),
   optFollow: $("opt-follow-filtered"),
   optCamera: $("opt-camera"),
+  optCameraCrop: $("opt-camera-crop"),
   optGate: $("opt-camera-gate"),
   optBle: $("opt-ble"),
   optTof: $("opt-tof"),
+  optNoiseM: $("opt-noise-m"),
+  optBiasEast: $("opt-bias-east"),
+  optBiasNorth: $("opt-bias-north"),
   simOptionsPythonNote: $("sim-options-python-note"),
   follow: $("follow"),
   kpis: $("follow-kpis"),
@@ -61,8 +71,42 @@ function load(trace, note) {
   drawTable();
   drawFollow();
   els.scrub.max = String(trace.ticks.length - 1);
+  if (els.download) els.download.disabled = !trace;
   showMessage(note);
   seek(indexFromHash() ?? 0);
+}
+
+function stringifyFiniteJson(value) {
+  return JSON.stringify(value, (_key, item) => {
+    if (typeof item === "number" && !Number.isFinite(item)) {
+      throw new Error("Trace contains a non-finite number.");
+    }
+    return item;
+  });
+}
+
+function downloadTrace() {
+  if (!state.trace) return;
+  let json;
+  try {
+    json = `${stringifyFiniteJson(state.trace)}\n`;
+  } catch (error) {
+    showMessage(`Could not export trace: ${error.message}`, true);
+    return;
+  }
+  const selected = els.select.selectedOptions && els.select.selectedOptions[0];
+  const filename = traceDownloadName(els.select.value, selected ? selected.textContent : "");
+  const blob = new Blob([json], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = h("a", { href: url, download: filename, hidden: true });
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  showMessage(`Saved ${filename} locally from this tab. Nothing was uploaded.`);
 }
 
 function addTrace(key, label, trace, note) {
@@ -106,13 +150,19 @@ function openFile(file) {
 let worker = null;
 let jobs = 0;
 let activeWorkerGeneration = 0;
+let lastWorkerOptions = null;
 
 function pythonWorker() {
   if (!worker) {
-    worker = new Worker(new URL("./replay-worker.js", import.meta.url), { type: "module" });
-    worker.addEventListener("error", () => {
-      showMessage(`Python could not start in this browser. The command line gives the same trace: ${SIM_CMD}`, true);
+    const created = new Worker(new URL("./replay-worker.js", import.meta.url), { type: "module" });
+    worker = created;
+    created.addEventListener("error", () => {
+      if (worker !== created) return;
       worker = null;
+      const current = activeWorkerGeneration !== 0 && importRace.isCurrent(activeWorkerGeneration);
+      activeWorkerGeneration = 0;
+      if (!current) return;
+      showMessage(`Python could not start in this browser. The command line gives the same trace: ${formatRecordingCommand(lastWorkerOptions)}`, true);
     });
   }
   return worker;
@@ -151,13 +201,17 @@ function readText(file) {
 
 function readSimOptions() {
   // A number box holding text that is not a number reads as empty, so report it as bad.
-  const gate = els.optGate.validity.badInput ? "not a number" : els.optGate.value;
+  const numberText = (el) => (el.validity.badInput ? "not a number" : el.value);
   return buildSimOptions({
     followFiltered: els.optFollow.checked,
     camera: els.optCamera.checked,
-    cameraGateText: gate,
+    cameraCrop: els.optCameraCrop.checked,
+    cameraGateText: numberText(els.optGate),
     ble: els.optBle.checked,
     tof: els.optTof.checked,
+    noiseMText: numberText(els.optNoiseM),
+    biasEastText: numberText(els.optBiasEast),
+    biasNorthText: numberText(els.optBiasNorth),
   });
 }
 
@@ -167,30 +221,36 @@ function syncSimOptionsAvailability() {
     box.disabled = !enabled;
     if (!enabled) box.checked = false;
   }
+  for (const field of [els.optNoiseM, els.optBiasEast, els.optBiasNorth]) {
+    field.disabled = !enabled;
+    if (!enabled) field.value = "";
+  }
   if (els.simOptionsPythonNote) els.simOptionsPythonNote.hidden = enabled;
-  syncGateInput();
+  syncCameraOptions();
 }
 
-function syncGateInput() {
+function syncCameraOptions() {
   const on = state.python && els.optCamera.checked;
+  els.optCameraCrop.disabled = !on;
+  if (!on) els.optCameraCrop.checked = false;
   els.optGate.disabled = !on;
   if (!on) els.optGate.value = "";
 }
 
 function resetSimOptions() {
-  for (const box of [els.optFollow, els.optCamera, els.optBle, els.optTof]) box.checked = false;
-  els.optGate.value = "";
+  for (const box of [els.optFollow, els.optCamera, els.optCameraCrop, els.optBle, els.optTof]) box.checked = false;
+  for (const field of [els.optGate, els.optNoiseM, els.optBiasEast, els.optBiasNorth]) field.value = "";
   els.simOptions.open = false;
   syncSimOptionsAvailability();
 }
 
 async function openRecording(files) {
+  const { options, error: optionError } = readSimOptions();
   if (!state.python) {
     els.forget.hidden = false;
-    showMessage(`This build of the site has no Python runtime. The command line gives the same trace: ${SIM_CMD}`, true);
+    showMessage(`This build of the site has no Python runtime. The command line gives the same trace: ${formatRecordingCommand(options)}`, true);
     return;
   }
-  const { options, error: optionError } = readSimOptions();
   if (optionError) {
     els.forget.hidden = false;
     showMessage(optionError, true);
@@ -210,6 +270,7 @@ async function openRecording(files) {
   if (!importRace.isCurrent(generation)) return;
   const id = ++jobs;
   activeWorkerGeneration = generation;
+  lastWorkerOptions = options;
   const w = pythonWorker();
   showMessage(`Starting Python in this tab to read ${name}. The first time downloads about 6 MB from this site; nothing is uploaded.`);
   const onMessage = (event) => {
@@ -245,6 +306,7 @@ function forgetFiles() {
   const workerActive = activeWorkerGeneration !== 0;
   importRace.forget();
   activeWorkerGeneration = 0;
+  lastWorkerOptions = null;
   resetSimOptions();
   if (!workerActive) {
     els.file.value = "";
@@ -580,11 +642,24 @@ function settingBadges(settings) {
   if (settings.follow_filtered === true) out.push("Filtered follow");
   const gate = settings.close_approach_camera_gate_m;
   if (Number.isFinite(gate) && gate > 0) out.push(`Camera gate ≤ ${fixed(gate, 2)} m`);
-  if (settings.camera != null && settings.camera.simulated === true) out.push("Simulated camera");
+  if (settings.camera != null && settings.camera.simulated === true) {
+    out.push(settings.camera.crop === true ? "Simulated camera (crop)" : "Simulated camera");
+  }
   const range = settings.range_sensor;
   if (range && (range.ble === true || range.tof === true)) {
     out.push(range.ble === true && range.tof === true ? "Synthetic BLE + ToF"
       : range.ble === true ? "Synthetic BLE" : "Synthetic ToF");
+  }
+  const fmtDisturbance = (v) => (v !== 0 && Math.abs(v) < 0.05 ? String(v) : fixed(v, 1));
+  const fmtSignedDisturbance = (v) =>
+    (v !== 0 && Math.abs(v) < 0.05 ? `${v < 0 ? "−" : "+"}${Math.abs(v)}` : signed(v, 1));
+  const noise = settings.gnss_noise;
+  if (noise && Number.isFinite(noise.sigma_m) && noise.sigma_m > 0) {
+    out.push(`GNSS noise ${fmtDisturbance(noise.sigma_m)} m`);
+  }
+  const bias = settings.gnss_bias_en;
+  if (Array.isArray(bias) && bias.length === 2 && Number.isFinite(bias[0]) && Number.isFinite(bias[1]) && (bias[0] !== 0 || bias[1] !== 0)) {
+    out.push(`GNSS bias ${fmtSignedDisturbance(bias[0])} E, ${fmtSignedDisturbance(bias[1])} N m`);
   }
   return out;
 }
@@ -1039,9 +1114,10 @@ function wire() {
   });
 
   // Let the local worker finish, but invalidate its callback before restoring built-ins.
+  els.download.addEventListener("click", downloadTrace);
   els.forget.addEventListener("click", forgetFiles);
-  els.optCamera.addEventListener("change", syncGateInput);
-  syncGateInput();
+  els.optCamera.addEventListener("change", syncCameraOptions);
+  syncCameraOptions();
   els.file.addEventListener("change", () => {
     if (els.file.files && els.file.files.length) openAny([...els.file.files]);
     els.file.value = "";

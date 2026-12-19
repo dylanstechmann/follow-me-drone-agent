@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildSimOptions, replayFileKind, traceProblem } from "../../site/assets/replay-files.js";
+import {
+  buildSimOptions,
+  formatRecordingCommand,
+  replayFileKind,
+  traceDownloadName,
+  traceProblem,
+} from "../../site/assets/replay-files.js";
 
 const file = (name, size = 1) => ({ name, size });
 
@@ -233,5 +239,146 @@ test("buildSimOptions refuses a bad camera gate before any worker is messaged", 
     const result = buildSimOptions({ camera: true, cameraGateText: text, ble: true });
     assert.equal(result.options, null, text);
     assert.match(result.error, /camera gate/i, text);
+  }
+});
+
+test("buildSimOptions handles cameraCrop, noiseMText, and biasEastText/biasNorthText with strict bounds", () => {
+  assert.deepEqual(buildSimOptions({ camera: false, cameraCrop: true }), { options: null, error: null });
+  assert.deepEqual(buildSimOptions({ camera: true, cameraCrop: true }), {
+    options: { camera: true, camera_crop: true },
+    error: null,
+  });
+
+  // Noise: empty, 0, -0 omitted; positive valid emitted; negative/overflow/garbage rejected.
+  for (const text of ["", "   ", "0", "-0", "0.0"]) {
+    assert.deepEqual(buildSimOptions({ noiseMText: text }), { options: null, error: null }, text);
+  }
+  assert.deepEqual(buildSimOptions({ noiseMText: " 2.5 " }), { options: { noise_m: 2.5 }, error: null });
+  assert.deepEqual(buildSimOptions({ noiseMText: "100" }), { options: { noise_m: 100 }, error: null });
+  for (const bad of ["-1", "-0.01", "101", "1e3", "abc", "NaN", "Infinity", "not a number"]) {
+    const res = buildSimOptions({ noiseMText: bad, camera: true });
+    assert.equal(res.options, null, bad);
+    assert.match(res.error, /noise/i, bad);
+  }
+
+  // Bias: both empty/0/-0 omitted; non-zero emitted with -0 normalized to 0; out of [-500, 500] rejected.
+  assert.deepEqual(buildSimOptions({ biasEastText: "-0", biasNorthText: "0" }), { options: null, error: null });
+  assert.deepEqual(buildSimOptions({ biasEastText: "", biasNorthText: "" }), { options: null, error: null });
+  const both = buildSimOptions({ biasEastText: "-12.5", biasNorthText: "3" });
+  assert.deepEqual(both, { options: { gnss_bias_en: [-12.5, 3] }, error: null });
+  const eastOnly = buildSimOptions({ biasEastText: "15", biasNorthText: "-0" });
+  assert.deepEqual(eastOnly, { options: { gnss_bias_en: [15, 0] }, error: null });
+  assert.equal(Object.is(eastOnly.options.gnss_bias_en[1], 0), true);
+  assert.deepEqual(buildSimOptions({ biasEastText: "-500", biasNorthText: "500" }), {
+    options: { gnss_bias_en: [-500, 500] },
+    error: null,
+  });
+  for (const [east, north] of [
+    ["501", "0"],
+    ["-501", "0"],
+    ["0", "501"],
+    ["0", "-501"],
+    ["NaN", "0"],
+    ["0", "Infinity"],
+    ["abc", ""],
+    ["", "not a number"],
+  ]) {
+    const res = buildSimOptions({ biasEastText: east, biasNorthText: north });
+    assert.equal(res.options, null, `${east},${north}`);
+    assert.match(res.error, /bias/i, `${east},${north}`);
+  }
+});
+
+test("traceDownloadName always returns a safe <stem>.trace.json filename", () => {
+  const safePattern = /^[A-Za-z0-9][A-Za-z0-9._-]*\.trace\.json$/;
+  assert.equal(traceDownloadName("example", "Example: three sources, made up"), "example.trace.json");
+  assert.equal(traceDownloadName("sim-camera", "Example: camera"), "sim-camera.trace.json");
+  assert.equal(traceDownloadName("gpx:my ride (1).gpx:4", "Your recording: my ride (1).gpx"), "my-ride-1.trace.json");
+  assert.equal(traceDownloadName("gpx:CON.gpx:1", ""), "trace-CON.trace.json");
+  assert.equal(traceDownloadName("file:nul.json:2", ""), "trace-nul.trace.json");
+  assert.equal(traceDownloadName("gpx:LPT1.foo.gpx:3", ""), "trace-LPT1.foo.trace.json");
+  for (const [key, label] of [
+    ["example", "Example"],
+    ["gpx:my ride (1).gpx:4", "Your recording"],
+    ["file:../../evil/..trace.json:2", "Your file"],
+    ["file:..\\..\\bad\\foo..bar.trace.json:7", ""],
+    ["gpx:CON.gpx:1", ""],
+    ["file:nul.json:2", ""],
+    ["gpx:LPT1.foo.gpx:3", ""],
+    [`gpx:CON.${"a".repeat(80)}.gpx:4`, ""],
+    ["", ""],
+    ["...", "..."],
+    ["\x00\x07\x1f", "\n\t"],
+    [`gpx:${"a".repeat(120)}.gpx:1`, ""],
+  ]) {
+    const out = traceDownloadName(key, label);
+    assert.match(out, safePattern, `${key} -> ${out}`);
+    assert.equal(out.includes(".."), false, `${key} -> ${out}`);
+    assert.ok(out.length <= 80 + ".trace.json".length, `${key} -> ${out}`);
+  }
+});
+
+test("formatRecordingCommand matches recording.main() CLI flags and baseline command", () => {
+  const baseline = "PYTHONPATH=src python3 -m follow_me.recording --json RECORDING.gpx > recording.trace.json";
+  assert.equal(formatRecordingCommand(), baseline);
+  assert.equal(formatRecordingCommand(null), baseline);
+  assert.equal(formatRecordingCommand({}), baseline);
+  assert.equal(
+    formatRecordingCommand({
+      follow_filtered: true,
+      camera: true,
+      camera_crop: true,
+      close_approach_camera_gate_m: 5.5,
+      range_sensor: { ble: true, tof: true, ble_noise_db: 1.5, tof_noise_m: 0.05, seed: 9 },
+      noise_m: 1.5,
+      seed: 4,
+      gnss_bias_en: [-10, 2.5],
+    }),
+    "PYTHONPATH=src python3 -m follow_me.recording --json --follow-filtered --camera --camera-crop " +
+      "--camera-gate 5.5 --ble --tof --ble-noise-db 1.5 --tof-noise-m 0.05 --range-seed 9 " +
+      "--noise-m 1.5 --seed 4 --gnss-bias-east -10 --gnss-bias-north 2.5 RECORDING.gpx > recording.trace.json",
+  );
+  assert.equal(
+    formatRecordingCommand({ camera: true, gnss_bias_en: [15, 0] }),
+    "PYTHONPATH=src python3 -m follow_me.recording --json --camera --gnss-bias-east 15 RECORDING.gpx > recording.trace.json",
+  );
+  // eslint-disable-next-line no-sparse-arrays
+  const sparseBias = [, 5];
+  sparseBias.length = 2;
+  assert.equal(formatRecordingCommand({ gnss_bias_en: sparseBias }), baseline);
+});
+
+test("traceProblem validates optional settings.camera, settings.gnss_noise, and settings.gnss_bias_en", () => {
+  assert.equal(
+    traceProblem(simTrace({
+      settings: {
+        camera: { simulated: true, crop: true },
+        gnss_noise: { sigma_m: 2.5, seed: 7, synthetic: true },
+        gnss_bias_en: [-12.5, 3],
+      },
+    })),
+    null,
+  );
+  // eslint-disable-next-line no-sparse-arrays
+  const sparsePair = [, 5];
+  sparsePair.length = 2;
+  for (const [settings, expected] of [
+    [{ camera: [] }, /camera settings/i],
+    [{ camera: "yes" }, /camera settings/i],
+    [{ camera: { simulated: "yes" } }, /camera settings/i],
+    [{ camera: { simulated: true, crop: "yes" } }, /camera settings/i],
+    [{ gnss_noise: [] }, /GNSS noise settings/i],
+    [{ gnss_noise: { sigma_m: -1 } }, /GNSS noise settings/i],
+    [{ gnss_noise: { sigma_m: NaN } }, /GNSS noise settings/i],
+    [{ gnss_noise: { sigma_m: Infinity } }, /GNSS noise settings/i],
+    [{ gnss_noise: { sigma_m: "2" } }, /GNSS noise settings/i],
+    [{ gnss_noise: { sigma_m: 2, seed: 1.5 } }, /GNSS noise settings/i],
+    [{ gnss_bias_en: [1] }, /GNSS bias settings/i],
+    [{ gnss_bias_en: [1, 2, 3] }, /GNSS bias settings/i],
+    [{ gnss_bias_en: [1, NaN] }, /GNSS bias settings/i],
+    [{ gnss_bias_en: sparsePair }, /GNSS bias settings/i],
+    [{ gnss_bias_en: "1,2" }, /GNSS bias settings/i],
+  ]) {
+    assert.match(traceProblem(simTrace({ settings })), expected, JSON.stringify(settings));
   }
 });

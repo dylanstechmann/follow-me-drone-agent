@@ -120,6 +120,87 @@ test("serializeWorkerOptions copies single-read values into fresh clean objects,
   assert.equal(toJsonCalled, 0);
 });
 
+test("serializeWorkerOptions validates camera_crop, noise_m, seed, and gnss_bias_en including TOCTOU array traps", () => {
+  const valid = serializeWorkerOptions({
+    camera: true,
+    camera_crop: true,
+    noise_m: 2.5,
+    seed: -7,
+    gnss_bias_en: [-12.5, -0],
+  });
+  assert.equal(valid.includes("-0"), false);
+  assert.deepEqual(JSON.parse(valid), {
+    camera: true,
+    camera_crop: true,
+    noise_m: 2.5,
+    seed: -7,
+    gnss_bias_en: [-12.5, 0],
+  });
+
+  class ArraySubclass extends Array {}
+  const sub = new ArraySubclass();
+  sub.push(1, 2);
+  // eslint-disable-next-line no-sparse-arrays
+  const sparse = [, 0];
+  sparse.length = 2;
+
+  for (const bad of [
+    { camera_crop: true },
+    { camera: false, camera_crop: true },
+    { camera: true, camera_crop: "yes" },
+    { camera: true, camera_crop: 1 },
+    { noise_m: -0.1 },
+    { noise_m: 100.1 },
+    { noise_m: NaN },
+    { noise_m: Infinity },
+    { noise_m: "2" },
+    { noise_m: true },
+    { seed: true },
+    { seed: 1.5 },
+    { seed: NaN },
+    { seed: "3" },
+    { seed: Number.MAX_SAFE_INTEGER + 1 },
+    { seed: Number.MIN_SAFE_INTEGER - 1 },
+    { gnss_bias_en: "12" },
+    { gnss_bias_en: { 0: 1, 1: 2, length: 2 } },
+    { gnss_bias_en: [1] },
+    { gnss_bias_en: [1, 2, 3] },
+    { gnss_bias_en: [501, 0] },
+    { gnss_bias_en: [0, -501] },
+    { gnss_bias_en: [NaN, 0] },
+    { gnss_bias_en: [0, Infinity] },
+    { gnss_bias_en: ["1", 0] },
+    { gnss_bias_en: [true, 0] },
+    { gnss_bias_en: sub },
+    { gnss_bias_en: sparse },
+  ]) {
+    assert.throws(() => serializeWorkerOptions(bad), /Simulation options/i, JSON.stringify(bad));
+  }
+
+  // Single-read TOCTOU trap on gnss_bias_en element getter and toJSON trap.
+  let reads = 0;
+  const shiftingBias = [0, 0];
+  Object.defineProperty(shiftingBias, 0, {
+    enumerable: true,
+    get() {
+      reads += 1;
+      return reads === 1 ? -15 : NaN;
+    },
+  });
+  let toJsonCalled = 0;
+  Object.defineProperty(shiftingBias, "toJSON", {
+    enumerable: false,
+    value() {
+      toJsonCalled += 1;
+      return [9999, 9999];
+    },
+  });
+  const serialized = serializeWorkerOptions({ gnss_bias_en: shiftingBias });
+  assert.deepEqual(JSON.parse(serialized), { gnss_bias_en: [-15, 0] });
+  assert.equal(reads, 1);
+  assert.equal(toJsonCalled, 0);
+});
+
 function makeMockPyodide({ throwOnRun = null, throwOnMissingDelete = false } = {}) {
   const store = new Map();
   const deleted = [];

@@ -66,24 +66,32 @@ python3 -m http.server -d _site 8000                 # preview at http://localho
 2. If it needs data, add a function in `src/follow_me/website.py` that writes it under `data/`, computed by the tested modules rather than in JavaScript.
 3. Add the page to `PAGES` in `tests/test_website.py`, build, preview, and look at it at phone width and in both themes before committing.
 
+The replay page also has a **Download trace JSON** button (disabled until a trace is loaded) that serializes the active trace with a strict finite-number check and saves a sanitized `<stem>.trace.json` locally via `Blob` and `URL.createObjectURL` with zero uploads or network requests; exported traces re-import cleanly through the trace picker.
+
 The replay page also has a collapsed **Simulation options (GPX recordings only)** section, off by default,
-that applies to every GPX recording you open until you change or forget it (and disables and explains its
-controls when `data/build.json` reports no browser Python runtime): follow the filtered position, a simulated
-camera with an optional gate distance of at least `0.01` m (the gate box stays disabled until the camera is
-checked, with `aria-describedby` explaining the camera requirement), and synthetic BLE and/or ToF range checks.
+that applies to every GPX recording you open until you change or forget it (disabling and explaining its
+controls in `#sim-options-python-note` when `data/build.json` reports no browser Python runtime, while
+`formatRecordingCommand()` formats the matching `follow_me.recording` CLI hint in the status note when
+browser Python is unavailable or fails to start): follow the filtered position, a simulated camera with optional
+cropping around the expected rider (`Camera(crop=True)`) and an optional gate distance of at least `0.01` m
+(both crop and the gate stay disabled until the camera is checked, with `aria-describedby` explaining the
+camera requirement), synthetic BLE and/or ToF range checks, and synthetic phone-GNSS disturbance (noise σ
+`0` to `100` m and east/north bias `−500` to `500` m, linked via `aria-describedby` to an explanation note).
 The readings are computed from the simulation's true distance, so the page says they are synthetic and that
 nothing has flown. A trace made with them (as well as `sim-example-camera`, which carries
-`settings.camera = {"simulated": True}`) shows setting pills inside a `role="group"` container (with 2-decimal
-gate formatting) and, per tick when range checks are present, a "Range-only check" block with readable labels
-(`Companion BLE`, `ToF`); the check only inflates uncertainty and never steers. A bad gate is reported in the
-page's note before `importRace.begin()` or messaging the worker, and "Forget opened files" resets every option.
-The options go to `run_gpx()` through the worker after strict type/finite-number validation and serialization,
-with JS `finally` cleanup of Pyodide globals; `PY_MODULES` is unchanged.
+`settings.camera = {"simulated": True}`) shows setting pills inside a `role="group"` container (`Simulated camera`
+or `Simulated camera (crop)`, 2-decimal gate formatting, `GNSS noise X.X m`, `GNSS bias ±X.X E, ±Y.Y N m`) and,
+per tick when range checks are present, a "Range-only check" block with readable labels (`Companion BLE`,
+`ToF`); the check only inflates uncertainty and never steers. Invalid gate, noise, or bias inputs are reported
+in the page's note before `importRace.begin()` or messaging the worker, and "Forget opened files" resets every
+option in both reload and active-worker paths. The options go to `run_gpx()` through the worker after strict
+type/finite-number/single-read validation and serialization, with JS `finally` cleanup of Pyodide globals;
+`PY_MODULES` is unchanged.
 
 Local replay imports validate the entire file selection and check required trace
 structure before replacing the current replay, including simulation summaries
 (ordered follow band, finite per-mode seconds and follow share) and per-tick
-simulated worlds, plus a `settings` object and each tick's `range_check` (boolean
-`consistent`, finite or null `z_score`, positive finite `variance_scale`, string
-`checked_sources`). These checks concern offline viewer input handling in the
-local replay viewer.
+simulated worlds, plus a `settings` object (including optional `camera`, `gnss_noise`,
+and `gnss_bias_en`) and each tick's `range_check` (boolean `consistent`, finite or
+null `z_score`, positive finite `variance_scale`, string `checked_sources`). These
+checks concern offline viewer input handling in the local replay viewer.

@@ -29,7 +29,7 @@ function plainObject(value) {
 }
 
 function finitePair(value) {
-  return Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
+  return Array.isArray(value) && value.length === 2 && Number.isFinite(value[0]) && Number.isFinite(value[1]);
 }
 
 function simulationProblem(data) {
@@ -75,14 +75,35 @@ function rangeCheckProblem(check) {
 }
 
 const GATE_TEXT = /^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+const SIGNED_NUMBER_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+const MAX_GNSS_NOISE_M = 100;
+const MAX_GNSS_BIAS_M = 500;
+const MAX_DOWNLOAD_STEM = 80;
+
+function parseBoundedSigned(raw, min, max, label) {
+  const text = String(raw ?? "").trim();
+  if (!text) return { value: 0, error: null };
+  const num = SIGNED_NUMBER_TEXT.test(text) ? Number(text) : NaN;
+  if (!Number.isFinite(num) || num < min || num > max) {
+    return {
+      value: 0,
+      error: `${label} must be a finite number between ${min} and ${max} m, or empty for off.`,
+    };
+  }
+  return { value: num === 0 ? 0 : num, error: null };
+}
 
 // Turn the Simulation options controls into run_gpx keyword options (or say why not).
-// The gate only counts while the simulated camera is on, and it must be at least 0.01 m.
-export function buildSimOptions({ followFiltered, camera, cameraGateText, ble, tof } = {}) {
+// Camera crop and the close-approach gate only count while the simulated camera is on.
+export function buildSimOptions({
+  followFiltered, camera, cameraCrop, cameraGateText, ble, tof,
+  noiseMText, biasEastText, biasNorthText,
+} = {}) {
   const options = {};
   if (followFiltered) options.follow_filtered = true;
   if (camera) {
     options.camera = true;
+    if (cameraCrop) options.camera_crop = true;
     const text = String(cameraGateText ?? "").trim();
     if (text) {
       const gate = GATE_TEXT.test(text) ? Number(text) : NaN;
@@ -93,7 +114,108 @@ export function buildSimOptions({ followFiltered, camera, cameraGateText, ble, t
     }
   }
   if (ble || tof) options.range_sensor = { ble: Boolean(ble), tof: Boolean(tof) };
+  const noise = parseBoundedSigned(noiseMText, 0, MAX_GNSS_NOISE_M, "GNSS noise sigma");
+  if (noise.error) return { options: null, error: noise.error };
+  if (noise.value > 0) options.noise_m = noise.value;
+  const east = parseBoundedSigned(biasEastText, -MAX_GNSS_BIAS_M, MAX_GNSS_BIAS_M, "GNSS east bias");
+  if (east.error) return { options: null, error: east.error };
+  const north = parseBoundedSigned(biasNorthText, -MAX_GNSS_BIAS_M, MAX_GNSS_BIAS_M, "GNSS north bias");
+  if (north.error) return { options: null, error: north.error };
+  if (east.value !== 0 || north.value !== 0) options.gnss_bias_en = [east.value, north.value];
   return { options: Object.keys(options).length ? options : null, error: null };
+}
+
+const WINDOWS_RESERVED_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+function sanitizeStem(raw) {
+  const stripped = String(raw ?? "")
+    .replace(/^(?:gpx|file):/, "")
+    .replace(/:\d+$/, "")
+    .replace(/[\x00-\x1f\x7f]/g, "");
+  const segments = stripped.split(/[/\\]/).filter(Boolean);
+  const leaf = segments.length ? segments[segments.length - 1] : stripped;
+  const withoutExt = leaf.replace(/(?:\.trace\.json|\.json|\.gpx)+$/i, "");
+  let cleaned = withoutExt
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/[._-]+$/, "")
+    .slice(0, MAX_DOWNLOAD_STEM)
+    .replace(/[._-]+$/, "");
+  if (WINDOWS_RESERVED_STEM.test(cleaned)) {
+    cleaned = `trace-${cleaned}`.slice(0, MAX_DOWNLOAD_STEM).replace(/[._-]+$/, "");
+  }
+  return cleaned;
+}
+
+export function traceDownloadName(key, label = "") {
+  const stem = sanitizeStem(key) || sanitizeStem(label) || "replay";
+  return `${stem}.trace.json`;
+}
+
+export function formatRecordingCommand(options = null) {
+  const flags = ["--json"];
+  if (plainObject(options)) {
+    if (options.follow_filtered === true) flags.push("--follow-filtered");
+    if (options.camera === true) {
+      flags.push("--camera");
+      if (options.camera_crop === true) flags.push("--camera-crop");
+    }
+    if (typeof options.close_approach_camera_gate_m === "number" &&
+        Number.isFinite(options.close_approach_camera_gate_m) &&
+        options.close_approach_camera_gate_m > 0) {
+      flags.push("--camera-gate", String(options.close_approach_camera_gate_m));
+    }
+    if (plainObject(options.range_sensor)) {
+      const rs = options.range_sensor;
+      if (rs.ble === true) flags.push("--ble");
+      if (rs.tof === true) flags.push("--tof");
+      if (rs.ble === true && typeof rs.ble_noise_db === "number" && Number.isFinite(rs.ble_noise_db) && rs.ble_noise_db >= 0) {
+        flags.push("--ble-noise-db", String(rs.ble_noise_db));
+      }
+      if (rs.tof === true && typeof rs.tof_noise_m === "number" && Number.isFinite(rs.tof_noise_m) && rs.tof_noise_m >= 0) {
+        flags.push("--tof-noise-m", String(rs.tof_noise_m));
+      }
+      if ((rs.ble === true || rs.tof === true) && Number.isSafeInteger(rs.seed)) {
+        flags.push("--range-seed", String(rs.seed));
+      }
+    }
+    if (typeof options.noise_m === "number" && Number.isFinite(options.noise_m) && options.noise_m > 0) {
+      flags.push("--noise-m", String(options.noise_m));
+      if (Number.isSafeInteger(options.seed) && options.seed !== 0) {
+        flags.push("--seed", String(options.seed));
+      }
+    }
+    if (finitePair(options.gnss_bias_en)) {
+      const [e, n] = options.gnss_bias_en;
+      if (e !== 0) flags.push("--gnss-bias-east", String(e));
+      if (n !== 0) flags.push("--gnss-bias-north", String(n));
+    }
+  }
+  return `PYTHONPATH=src python3 -m follow_me.recording ${flags.join(" ")} RECORDING.gpx > recording.trace.json`;
+}
+
+function settingsProblem(settings) {
+  if (!plainObject(settings)) return "This trace's settings must be an object.";
+  if (settings.camera != null) {
+    if (!plainObject(settings.camera) || typeof settings.camera.simulated !== "boolean" ||
+        (settings.camera.crop !== undefined && typeof settings.camera.crop !== "boolean")) {
+      return "This trace has invalid camera settings.";
+    }
+  }
+  if (settings.gnss_noise != null) {
+    const gn = settings.gnss_noise;
+    if (!plainObject(gn) || typeof gn.sigma_m !== "number" || !Number.isFinite(gn.sigma_m) || gn.sigma_m < 0 ||
+        (gn.seed !== undefined && !Number.isSafeInteger(gn.seed)) ||
+        (gn.synthetic !== undefined && typeof gn.synthetic !== "boolean")) {
+      return "This trace has invalid GNSS noise settings.";
+    }
+  }
+  if (settings.gnss_bias_en != null && !finitePair(settings.gnss_bias_en)) {
+    return "This trace has invalid GNSS bias settings.";
+  }
+  return null;
 }
 
 export function traceProblem(data) {
@@ -103,7 +225,10 @@ export function traceProblem(data) {
     return `This file is not a replay trace (expected format ${TRACE_FORMAT}).`;
   }
   if (!Array.isArray(data.ticks) || data.ticks.length === 0) return "This trace has no ticks.";
-  if (data.settings != null && !plainObject(data.settings)) return "This trace's settings must be an object.";
+  if (data.settings != null) {
+    const problem = settingsProblem(data.settings);
+    if (problem) return problem;
+  }
   for (const [index, tick] of data.ticks.entries()) {
     const at = `Tick ${index + 1}`;
     if (!Number.isFinite(tick?.t) || !Array.isArray(tick.readings) || typeof tick.mode !== "string") {

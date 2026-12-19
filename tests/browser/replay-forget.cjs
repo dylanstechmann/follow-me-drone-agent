@@ -17,6 +17,14 @@ const gpx = `<?xml version="1.0" encoding="UTF-8"?>
     <trkpt lat="0.000020" lon="0.000000"><time>2000-01-01T00:00:02Z</time><hdop>1.0</hdop></trkpt>
   </trkseg></trk>
 </gpx>`;
+const gpxTight = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Synthetic offline replay fixture" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><name>Fake fixture, not a real route</name><trkseg>
+    <trkpt lat="0.000000" lon="0.000000"><time>2000-01-01T00:00:00Z</time><extensions><accuracy>1.0</accuracy></extensions></trkpt>
+    <trkpt lat="0.000010" lon="0.000000"><time>2000-01-01T00:00:01Z</time><extensions><accuracy>1.0</accuracy></extensions></trkpt>
+    <trkpt lat="0.000020" lon="0.000000"><time>2000-01-01T00:00:02Z</time><extensions><accuracy>1.0</accuracy></extensions></trkpt>
+  </trkseg></trk>
+</gpx>`;
 const types = {
   ".html": "text/html", ".js": "application/javascript", ".mjs": "application/javascript",
   ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml",
@@ -60,7 +68,7 @@ const server = createServer(async (req, res) => {
   let browser;
   try {
     browser = await chromium.launch({ executablePath: process.env.CHROME || chromium.executablePath() });
-    const context = await browser.newContext({ serviceWorkers: "block" });
+    const context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: true });
     await context.route("**/*", (route) => {
       const req = route.request();
       const url = new URL(req.url());
@@ -121,13 +129,19 @@ const server = createServer(async (req, res) => {
       open: document.querySelector("#sim-options").open,
       follow: document.querySelector("#opt-follow-filtered").checked,
       camera: document.querySelector("#opt-camera").checked,
+      cameraCrop: document.querySelector("#opt-camera-crop").checked,
+      cameraCropDisabled: document.querySelector("#opt-camera-crop").disabled,
       gate: document.querySelector("#opt-camera-gate").value,
       gateDisabled: document.querySelector("#opt-camera-gate").disabled,
       ble: document.querySelector("#opt-ble").checked,
       tof: document.querySelector("#opt-tof").checked,
+      noiseM: document.querySelector("#opt-noise-m").value,
+      biasEast: document.querySelector("#opt-bias-east").value,
+      biasNorth: document.querySelector("#opt-bias-north").value,
     }));
     const defaultOptions = {
-      open: false, follow: false, camera: false, gate: "", gateDisabled: true, ble: false, tof: false,
+      open: false, follow: false, camera: false, cameraCrop: false, cameraCropDisabled: true,
+      gate: "", gateDisabled: true, ble: false, tof: false, noiseM: "", biasEast: "", biasNorth: "",
     };
     const upload = async (selector, name, data, mimeType) => page.locator(selector).setInputFiles({
       name, mimeType, buffer: Buffer.from(data),
@@ -135,12 +149,18 @@ const server = createServer(async (req, res) => {
 
     await page.goto(`${base}/replay.html`);
     await ready();
+    assert.equal(await page.locator("#download-trace").isDisabled(), false, "Download button must enable once a trace loads");
     assert.deepEqual(await optionState(), defaultOptions, "Simulation options must start collapsed and off");
     await page.locator("#sim-options > summary").click();
+    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
     assert.equal(await page.locator("#opt-camera-gate").isDisabled(), true);
     await page.locator("#opt-camera").check();
+    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), false);
     assert.equal(await page.locator("#opt-camera-gate").isDisabled(), false);
+    await page.locator("#opt-camera-crop").check();
     await page.locator("#opt-camera").uncheck();
+    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
+    assert.equal(await page.locator("#opt-camera-crop").isChecked(), false);
     assert.equal(await page.locator("#opt-camera-gate").isDisabled(), true);
     await page.locator("#opt-camera").check();
     await page.locator("#opt-camera-gate").fill("0");
@@ -155,6 +175,19 @@ const server = createServer(async (req, res) => {
       "A bad gate must be refused before Worker.prototype.postMessage is called",
     );
     assert.equal(workerEvents.length, eventsBeforeBadGate, "A bad gate must be refused before the worker is messaged");
+
+    // Invalid noise (>100) and invalid east bias (>500) must also be refused before posting to the worker.
+    await page.locator("#opt-camera").uncheck();
+    await page.locator("#opt-noise-m").fill("101");
+    await upload("#gpx-input", `${marker}-noise.gpx`, gpx, "application/gpx+xml");
+    await page.waitForFunction(() => /noise/i.test(document.querySelector("#log-note").textContent));
+    assert.equal(await page.evaluate(() => window.__workerPostCount), postsBeforeBadGate, "Bad noise must not post to worker");
+    await page.locator("#opt-noise-m").fill("");
+    await page.locator("#opt-bias-east").fill("600");
+    await upload("#gpx-input", `${marker}-bias.gpx`, gpx, "application/gpx+xml");
+    await page.waitForFunction(() => /bias/i.test(document.querySelector("#log-note").textContent));
+    assert.equal(await page.evaluate(() => window.__workerPostCount), postsBeforeBadGate, "Bad bias must not post to worker");
+
     await forget();
     assert.deepEqual(await optionState(), defaultOptions, "Forget must reset the options");
     assert.equal(await options.count(), 4);
@@ -200,6 +233,7 @@ const server = createServer(async (req, res) => {
     await page.locator("#sim-options > summary").click();
     await page.locator("#opt-follow-filtered").check();
     await page.locator("#opt-camera").check();
+    await page.locator("#opt-camera-crop").check();
     await page.locator("#opt-camera-gate").fill("5");
     assert.deepEqual(
       await page.evaluate(() => {
@@ -211,6 +245,9 @@ const server = createServer(async (req, res) => {
     );
     await page.locator("#opt-ble").check();
     await page.locator("#opt-tof").check();
+    await page.locator("#opt-noise-m").fill("2.5");
+    await page.locator("#opt-bias-east").fill("-10");
+    await page.locator("#opt-bias-north").fill("5");
     const postsBeforeLiveWorker = await page.evaluate(() => window.__workerPostCount);
     await upload("#gpx-input", `${marker}.gpx`, gpx, "application/gpx+xml");
     await page.waitForFunction(() => document.querySelector("#log-note").textContent.includes("Starting Python"));
@@ -270,6 +307,54 @@ const server = createServer(async (req, res) => {
     }
     await forget();
     assert.deepEqual(await optionState(), defaultOptions, "Forget after a finished run must reset the options");
+
+    // Wave 9 E2E: crop + BLE + synthetic GNSS east bias (+15 m) triggers range discrepancy,
+    // downloads locally as .trace.json with zero network requests, and re-imports cleanly.
+    const finishedBeforeCrop = workerEvents.filter((event) => event === "finished").length;
+    await page.locator("#sim-options > summary").click();
+    await page.locator("#opt-camera").check();
+    await page.locator("#opt-camera-crop").check();
+    await page.locator("#opt-ble").check();
+    await page.locator("#opt-bias-east").fill("15");
+    await upload("#gpx-input", `${marker} ride (1).gpx`, gpxTight, "application/gpx+xml");
+    await page.waitForFunction(() => document.querySelectorAll("#log-select option").length === 5, null, { timeout: 120000 });
+    assert.equal(workerEvents.filter((event) => event === "finished").length, finishedBeforeCrop + 1);
+    await page.waitForFunction(() => document.querySelector("#tick-panel .range-check"), null, { timeout: 5000 });
+    const cropPills = await page.locator("#tick-panel .settings-badges .badge").allTextContents();
+    for (const pill of ["Simulated camera (crop)", "Synthetic BLE", "GNSS bias +15.0 E, +0.0 N m"]) {
+      assert.ok(cropPills.includes(pill), `missing Wave 9 pill: ${pill} in ${cropPills}`);
+    }
+    const rangePanelText = await page.locator("#tick-panel .range-check").textContent();
+    assert.match(rangePanelText, /Consistent: no — variance inflated/);
+    assert.match(rangePanelText, /Variance scale: ×[1-9]\d*\./);
+    const kpiText = await page.locator("#follow-kpis").textContent();
+    const inconsistentMatch = kpiText.match(/Range check inconsistent\s*(\d+)\s+of\s+(\d+)\s+ticks/);
+    assert.ok(inconsistentMatch && Number(inconsistentMatch[1]) > 0, `expected inconsistent ticks > 0 in KPIs: ${kpiText}`);
+
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#download-trace").click(),
+    ]);
+    const suggested = download.suggestedFilename();
+    assert.ok(suggested.endsWith(".trace.json"), `expected .trace.json download name, got ${suggested}`);
+    assert.equal(suggested.includes("/") || suggested.includes("\\") || suggested.includes(".."), false);
+    const downloadedPath = await download.path();
+    const downloadedBytes = await readFile(downloadedPath, "utf8");
+    const downloadedTrace = JSON.parse(downloadedBytes);
+    assert.equal(downloadedTrace.format, "follow-me-trace/1");
+    assert.equal(downloadedTrace.settings.camera.crop, true);
+    assert.deepEqual(downloadedTrace.settings.gnss_bias_en, [15, 0]);
+    assert.deepEqual(bad, [], "Local trace export must make zero unexpected requests");
+
+    // Re-import the exported trace cleanly via #file-input.
+    await upload("#file-input", suggested, downloadedBytes, "application/json");
+    await page.waitForFunction(() => document.querySelectorAll("#log-select option").length === 6, null, { timeout: 10000 });
+    const reimportedPills = await page.locator("#tick-panel .settings-badges .badge").allTextContents();
+    for (const pill of ["Simulated camera (crop)", "Synthetic BLE", "GNSS bias +15.0 E, +0.0 N m"]) {
+      assert.ok(reimportedPills.includes(pill), `missing re-imported pill: ${pill} in ${reimportedPills}`);
+    }
+    await forget();
+    assert.deepEqual(await optionState(), defaultOptions, "Forget after export/re-import must reset the options");
     assert.deepEqual(bad, []);
     assert.deepEqual(pageErrors, []);
     const receipt = {
@@ -284,7 +369,10 @@ const server = createServer(async (req, res) => {
       importedTraceRemainedAbsent: true,
       simulationOptionsDefaultOffAndResetByForget: true,
       badGateRefusedBeforeWorker: true,
+      badDisturbanceRefusedBeforeWorker: true,
       rangeCheckPanelAndSettingsPillsRendered: true,
+      cropAndBiasDiscrepancyRendered: true,
+      localTraceExportAndReimportVerified: true,
       observedRequests: requests.length,
       methods: [...new Set(requests.map((entry) => entry[0]))],
       observedStaticPaths: [...new Set(requests.map((entry) => entry[1]))].sort(),

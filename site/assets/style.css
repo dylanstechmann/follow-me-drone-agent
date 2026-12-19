@@ -298,6 +298,7 @@ select, input[type="search"], .btn {
 }
 .btn { cursor: pointer; }
 .btn:hover { background: var(--page); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn[aria-pressed="true"] { background: var(--accent-wash); border-color: var(--accent); }
 input[type="range"] { accent-color: var(--accent); width: 100%; }
 .file-btn { position: relative; overflow: hidden; display: inline-flex; align-items: center; }
