@@ -2338,3 +2338,344 @@ def test_escalation_mode_confirmation_rejects_bool_custom_mode() -> None:
         sup.step_adapter(fake, Command(0.0, 0.5, 0.0), now=10.2, mode=Mode.RETURN_HOME_REQUESTED)
         assert sup.escalation_confirmed is False
         assert fake.rtl_calls == 1
+
+
+def test_wave10_constructor_validation_rejects_bad_health_gate_args() -> None:
+    for bad_bool in (1, 0, "true", None):
+        with pytest.raises(ValueError, match="require_ekf_healthy"):
+            SafetySupervisor(require_ekf_healthy=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="escalate_on_ekf_unhealthy"):
+            SafetySupervisor(require_ekf_healthy=True, escalate_on_ekf_unhealthy=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="require_battery_ok"):
+            SafetySupervisor(require_battery_ok=bad_bool)  # type: ignore[arg-type]
+
+    for bad_pos in (True, False, 0.0, -0.5, float("nan"), float("inf"), float("-inf"), 10**400, "1.0"):
+        with pytest.raises(ValueError, match="max_ekf_variance"):
+            SafetySupervisor(max_ekf_variance=bad_pos)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_vibration_mps2"):
+            SafetySupervisor(max_vibration_mps2=bad_pos)  # type: ignore[arg-type]
+
+    for bad_pct in (True, False, -1, 101, 25.0, "25", 10**400):
+        with pytest.raises(ValueError, match="min_battery_remaining_pct"):
+            SafetySupervisor(min_battery_remaining_pct=bad_pct)  # type: ignore[arg-type]
+
+    # escalate_on_ekf_unhealthy=True requires require_ekf_healthy=True or max_ekf_variance.
+    with pytest.raises(ValueError, match="escalate_on_ekf_unhealthy"):
+        SafetySupervisor(escalate_on_ekf_unhealthy=True)
+
+    # Valid combinations construct cleanly.
+    sup1 = SafetySupervisor(require_ekf_healthy=True, escalate_on_ekf_unhealthy=True)
+    assert sup1.require_ekf_healthy is True and sup1.escalate_on_ekf_unhealthy is True
+    sup2 = SafetySupervisor(max_ekf_variance=0.8, escalate_on_ekf_unhealthy=True)
+    assert sup2.max_ekf_variance == pytest.approx(0.8) and sup2.escalate_on_ekf_unhealthy is True
+    sup3 = SafetySupervisor(min_battery_remaining_pct=0, max_vibration_mps2=30.0)
+    assert sup3.min_battery_remaining_pct == 0
+    sup4 = SafetySupervisor(min_battery_remaining_pct=100, require_battery_ok=True)
+    assert sup4.min_battery_remaining_pct == 100 and sup4.require_battery_ok is True
+
+
+def test_wave10_ekf_gate_clamps_and_escalates_land_below_manual_kill() -> None:
+    bridge, clk, transport, adapter, next_seq, push_fresh, sent_cmds = _make_bridge_harness(100.0)
+    healthy_flags = (
+        bridge.EKF_ATTITUDE
+        | bridge.EKF_VELOCITY_HORIZ
+        | bridge.EKF_VELOCITY_VERT
+        | bridge.EKF_POS_HORIZ_REL
+        | bridge.EKF_POS_HORIZ_ABS
+        | bridge.EKF_POS_VERT_ABS
+    )
+
+    # 1. Clamp-only mode: missing EKF fails closed, healthy EKF passes, each fault flag / variance spike clamps.
+    sup = SafetySupervisor(require_ekf_healthy=True, max_ekf_variance=0.8)
+    push_fresh(custom_mode=4)
+    res_missing = sup.step_adapter(adapter, Command(0.1, 0.5, 0.0))
+    assert res_missing.clamped is True
+    assert res_missing.command == Command(0.0, 0.0, 0.0)
+    assert "ekf_telemetry_stale" in res_missing.reasons
+
+    transport.inbox.append(
+        bridge.encode_ekf_status_report(
+            seq=next_seq(), flags=healthy_flags, pos_horiz_variance=0.25, velocity_variance=0.15
+        )
+    )
+    res_ok = sup.step_adapter(adapter, Command(0.1, 0.5, 0.0))
+    assert res_ok.clamped is False
+    assert res_ok.command == Command(0.1, 0.5, 0.0)
+
+    # Fault flags (const_pos_mode, uninitialized, gps_glitching, missing pos_horiz_abs) clamp to zero.
+    for bad_flags in (
+        healthy_flags | bridge.EKF_CONST_POS_MODE,
+        healthy_flags | bridge.EKF_UNINITIALIZED,
+        healthy_flags | bridge.EKF_GPS_GLITCHING,
+        bridge.EKF_ATTITUDE | bridge.EKF_VELOCITY_HORIZ,
+    ):
+        clk.t += 0.1
+        push_fresh(custom_mode=4)
+        transport.inbox.append(
+            bridge.encode_ekf_status_report(seq=next_seq(), flags=bad_flags, pos_horiz_variance=0.1)
+        )
+        res_bad = sup.step_adapter(adapter, Command(0.1, 0.5, 0.0))
+        assert res_bad.clamped is True
+        assert res_bad.command == Command(0.0, 0.0, 0.0)
+        assert "ekf_unhealthy" in res_bad.reasons
+
+    # High variance clamps to zero even when flags look healthy.
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_ekf_status_report(seq=next_seq(), flags=healthy_flags, compass_variance=0.85)
+    )
+    res_var = sup.step_adapter(adapter, Command(0.1, 0.5, 0.0))
+    assert res_var.clamped is True
+    assert res_var.command == Command(0.0, 0.0, 0.0)
+    assert "ekf_variance_exceeded" in res_var.reasons
+
+    # Stale EKF fails closed after stale_after_s (2.0s) even while HB/pos/alt remain fresh.
+    clk.t += 2.5
+    push_fresh(custom_mode=4)
+    res_stale = sup.step_adapter(adapter, Command(0.1, 0.5, 0.0))
+    assert res_stale.clamped is True
+    assert res_stale.command == Command(0.0, 0.0, 0.0)
+    assert "ekf_telemetry_stale" in res_stale.reasons
+
+    # 2. Escalation mode: EKF unhealthy latches LAND, outranks mission RTL, retries with confirmation,
+    #    and is strictly outranked by manual_kill.
+    bridge2, clk2, transport2, adapter2, next_seq2, push_fresh2, sent_cmds2 = _make_bridge_harness(200.0)
+    sup_esc = SafetySupervisor(
+        escalate_return_home=True,
+        require_ekf_healthy=True,
+        max_ekf_variance=0.8,
+        escalate_on_ekf_unhealthy=True,
+        escalation_retry_interval_s=0.5,
+        escalation_max_attempts=3,
+        rtl_custom_mode=6,
+        land_custom_mode=9,
+    )
+    push_fresh2(custom_mode=4)
+    transport2.inbox.append(
+        bridge2.encode_ekf_status_report(seq=next_seq2(), flags=healthy_flags, pos_horiz_variance=0.1)
+    )
+    # Trigger mission RTL first.
+    res_rtl = sup_esc.step_adapter(
+        adapter2, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED
+    )
+    assert res_rtl.clamped is True
+    assert "mission_rtl_requested" in res_rtl.reasons
+    assert sup_esc.rtl_requested is True
+    assert sup_esc.land_requested is False
+    assert sent_cmds2() == [(bridge2.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0)]
+
+    # Now EKF degrades -> LAND latches and outranks RTL (dispatches NAV_LAND with confirmation=0, then retries at 0.5s).
+    clk2.t += 0.2
+    push_fresh2(custom_mode=6)
+    transport2.inbox.append(
+        bridge2.encode_ekf_status_report(
+            seq=next_seq2(), flags=healthy_flags | bridge2.EKF_GPS_GLITCHING, pos_horiz_variance=0.95
+        )
+    )
+    res_land = sup_esc.step_adapter(adapter2, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert res_land.clamped is True
+    assert sup_esc.land_requested is True
+    assert "ekf_unhealthy_land_requested" in res_land.reasons
+    assert sent_cmds2() == [
+        (bridge2.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0),
+        (bridge2.MAV_CMD_NAV_LAND, 0),
+    ]
+
+    clk2.t += 0.6
+    push_fresh2(custom_mode=6)
+    sup_esc.step_adapter(adapter2, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sent_cmds2() == [
+        (bridge2.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0),
+        (bridge2.MAV_CMD_NAV_LAND, 0),
+        (bridge2.MAV_CMD_NAV_LAND, 1),
+    ]
+    assert sup_esc.escalation_attempts == 2
+
+    # Mode confirmation (LAND=9) stops retries cleanly.
+    clk2.t += 0.2
+    push_fresh2(custom_mode=9)
+    sup_esc.step_adapter(adapter2, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert sup_esc.escalation_confirmed is True
+    clk2.t += 1.0
+    push_fresh2(custom_mode=9)
+    sup_esc.step_adapter(adapter2, Command(0.0, 0.5, 0.0), mode=Mode.RETURN_HOME_REQUESTED)
+    assert len(sent_cmds2()) == 3
+
+    # reset_escalation clears EKF LAND latch cleanly after disarm confirmation.
+    sup_esc.reset_escalation(confirmed_disarmed=True)
+    assert sup_esc.land_requested is False
+    assert sup_esc.rtl_requested is False
+    assert sup_esc.escalation_attempts == 0
+    assert sup_esc.escalation_confirmed is False
+
+    # Manual kill ALWAYS outranks EKF LAND escalation (no NAV_LAND sent when kill triggers first).
+    bridge3, clk3, transport3, adapter3, next_seq3, push_fresh3, sent_cmds3 = _make_bridge_harness(
+        300.0, kill_channel=6
+    )
+    sup_kill = SafetySupervisor(require_ekf_healthy=True, escalate_on_ekf_unhealthy=True)
+    push_fresh3(custom_mode=4)
+    transport3.inbox.extend(
+        [
+            bridge3.encode_rc_channels(
+                seq=next_seq3(), time_boot_ms=0, channels=[1000, 1000, 1000, 1000, 1000, 2000]
+            ),
+            bridge3.encode_ekf_status_report(seq=next_seq3(), flags=bridge3.EKF_UNINITIALIZED),
+        ]
+    )
+    res_kill = sup_kill.step_adapter(adapter3, Command(0.2, 0.5, 0.0))
+    assert res_kill.kill_latched is True
+    assert res_kill.command == Command(0.0, 0.0, 0.0)
+    assert "manual_kill_latched" in res_kill.reasons
+    assert sup_kill.land_requested is False
+    assert sent_cmds3() == []
+
+
+def test_wave10_battery_status_and_vibration_gates_fail_closed() -> None:
+    bridge, clk, transport, adapter, next_seq, push_fresh, _ = _make_bridge_harness(100.0)
+
+    # 1. require_battery_ok=True: missing -> fail closed; OK+fault=0 -> passes; all other states or fault!=0 -> clamp.
+    sup_batt_ok = SafetySupervisor(require_battery_ok=True)
+    push_fresh(custom_mode=4)
+    res_missing = sup_batt_ok.step_adapter(adapter, Command(0.1, 0.4, 0.0))
+    assert res_missing.clamped is True
+    assert "battery_status_stale" in res_missing.reasons
+
+    transport.inbox.append(
+        bridge.encode_battery_status(
+            seq=next_seq(),
+            id=0,
+            voltages=(12600,) + (65535,) * 9,
+            battery_remaining=80,
+            charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+            fault_bitmask=0,
+        )
+    )
+    res_ok = sup_batt_ok.step_adapter(adapter, Command(0.1, 0.4, 0.0))
+    assert res_ok.clamped is False
+    assert res_ok.command == Command(0.1, 0.4, 0.0)
+
+    for bad_state, bad_fault in (
+        (bridge.MAV_BATTERY_CHARGE_STATE_UNDEFINED, 0),
+        (bridge.MAV_BATTERY_CHARGE_STATE_LOW, 0),
+        (bridge.MAV_BATTERY_CHARGE_STATE_CRITICAL, 0),
+        (bridge.MAV_BATTERY_CHARGE_STATE_EMERGENCY, 0),
+        (bridge.MAV_BATTERY_CHARGE_STATE_FAILED, 0),
+        (bridge.MAV_BATTERY_CHARGE_STATE_UNHEALTHY, 0),
+        (bridge.MAV_BATTERY_CHARGE_STATE_CHARGING, 0),
+        (bridge.MAV_BATTERY_CHARGE_STATE_OK, 0x02),
+    ):
+        clk.t += 0.1
+        push_fresh(custom_mode=4)
+        transport.inbox.append(
+            bridge.encode_battery_status(
+                seq=next_seq(), id=0, charge_state=bad_state, fault_bitmask=bad_fault
+            )
+        )
+        res_bad = sup_batt_ok.step_adapter(adapter, Command(0.1, 0.4, 0.0))
+        assert res_bad.clamped is True
+        assert res_bad.command == Command(0.0, 0.0, 0.0)
+        assert "battery_status_unhealthy" in res_bad.reasons
+
+    # Stale battery_status fails closed.
+    clk.t += 2.5
+    push_fresh(custom_mode=4)
+    res_stale = sup_batt_ok.step_adapter(adapter, Command(0.1, 0.4, 0.0))
+    assert res_stale.clamped is True
+    assert "battery_status_stale" in res_stale.reasons
+
+    # 2. min_battery_remaining_pct=25: missing/stale/remaining=-1/24 clamp; 25 passes.
+    sup_rem = SafetySupervisor(min_battery_remaining_pct=25)
+    assert sup_rem.step_adapter(adapter, Command(0.0, 0.5, 0.0)).clamped is True
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_battery_status(
+            seq=next_seq(),
+            id=0,
+            battery_remaining=-1,
+            charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+        )
+    )
+    res_none = sup_rem.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+    assert res_none.clamped is True
+    assert "battery_remaining_unavailable" in res_none.reasons
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_battery_status(
+            seq=next_seq(),
+            id=0,
+            battery_remaining=24,
+            charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+        )
+    )
+    res_24 = sup_rem.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+    assert res_24.clamped is True
+    assert "battery_remaining_low" in res_24.reasons
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_battery_status(
+            seq=next_seq(),
+            id=0,
+            battery_remaining=25,
+            charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+        )
+    )
+    res_25 = sup_rem.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+    assert res_25.clamped is False
+    assert res_25.command == Command(0.0, 0.5, 0.0)
+
+    # 3. max_vibration_mps2=30.0: missing/stale/30.1 clamp; 29.9 passes.
+    sup_vib = SafetySupervisor(max_vibration_mps2=30.0)
+    res_vib_missing = sup_vib.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+    assert res_vib_missing.clamped is True
+    assert "vibration_telemetry_stale" in res_vib_missing.reasons
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_vibration(seq=next_seq(), vibration_x=10.0, vibration_y=29.9, vibration_z=15.0)
+    )
+    res_vib_ok = sup_vib.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+    assert res_vib_ok.clamped is False
+    assert res_vib_ok.command == Command(0.0, 0.5, 0.0)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_vibration(seq=next_seq(), vibration_x=10.0, vibration_y=30.1, vibration_z=15.0)
+    )
+    res_vib_high = sup_vib.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+    assert res_vib_high.clamped is True
+    assert "excessive_vibration" in res_vib_high.reasons
+
+    clk.t += 2.5
+    push_fresh(custom_mode=4)
+    res_vib_stale = sup_vib.step_adapter(adapter, Command(0.0, 0.5, 0.0))
+    assert res_vib_stale.clamped is True
+    assert "vibration_telemetry_stale" in res_vib_stale.reasons
+
+    # 4. Legacy duck-typed adapter lacking ekf_status / battery_status / vibration:
+    #    100% inert when defaults are off, fails closed when gates are enabled.
+    legacy = FakeAutopilot(Pose(0.0, 0.0, 0.0), altitude_m=5.0)
+    sup_default = SafetySupervisor()
+    res_legacy_off = sup_default.step_adapter(legacy, Command(0.1, 0.5, 0.0))
+    assert res_legacy_off.clamped is False
+    assert res_legacy_off.command == Command(0.1, 0.5, 0.0)
+
+    for sup_on, expected_reason in (
+        (SafetySupervisor(require_ekf_healthy=True), "ekf_telemetry_stale"),
+        (SafetySupervisor(max_ekf_variance=0.8), "ekf_telemetry_stale"),
+        (SafetySupervisor(require_battery_ok=True), "battery_status_stale"),
+        (SafetySupervisor(min_battery_remaining_pct=20), "battery_status_stale"),
+        (SafetySupervisor(max_vibration_mps2=30.0), "vibration_telemetry_stale"),
+    ):
+        res_legacy_on = sup_on.step_adapter(legacy, Command(0.1, 0.5, 0.0))
+        assert res_legacy_on.clamped is True
+        assert res_legacy_on.command == Command(0.0, 0.0, 0.0)
+        assert expected_reason in res_legacy_on.reasons
