@@ -39,6 +39,7 @@
         </label>
         <span class="btn file-btn">Open a trace file…<input id="file-input" type="file" accept=".json,application/json" aria-label="Open a trace file"></span>
         <span class="btn file-btn">Open one or two recordings (GPX)…<input id="gpx-input" type="file" accept=".gpx,application/gpx+xml" multiple aria-label="Open one or two GPX recordings"></span>
+        <button class="btn" type="button" id="download-trace" disabled>Download trace JSON</button>
         <button class="btn" type="button" id="forget-files" hidden>Forget opened files</button>
       </div>
       <details id="sim-options" class="sim-options">
@@ -46,13 +47,24 @@
         <div class="sim-options-grid">
           <label for="opt-follow-filtered"><input type="checkbox" id="opt-follow-filtered" autocomplete="off"> Follow filtered position</label>
           <label for="opt-camera"><input type="checkbox" id="opt-camera" autocomplete="off"> Simulated camera (default recall &amp; noise)</label>
+          <label for="opt-camera-crop"><input type="checkbox" id="opt-camera-crop" disabled autocomplete="off" aria-describedby="opt-camera-gate-note"> Crop around expected rider</label>
           <label for="opt-camera-gate">Camera must confirm inside (m)
-            <input type="number" id="opt-camera-gate" min="0.01" step="0.01" placeholder="off" disabled autocomplete="off" aria-describedby="opt-camera-gate-note">
+            <input type="number" id="opt-camera-gate" min="0.01" step="0.01" placeholder="off" disabled autocomplete="off" inputmode="decimal" aria-describedby="opt-camera-gate-note">
           </label>
           <label for="opt-ble"><input type="checkbox" id="opt-ble" autocomplete="off"> Synthetic BLE range check</label>
           <label for="opt-tof"><input type="checkbox" id="opt-tof" autocomplete="off"> Synthetic ToF range check</label>
+          <label for="opt-noise-m">GNSS noise σ (m)
+            <input type="number" id="opt-noise-m" min="0" max="100" step="0.01" placeholder="off" autocomplete="off" inputmode="decimal" aria-describedby="opt-disturbance-note">
+          </label>
+          <label for="opt-bias-east">GNSS east bias (m)
+            <input type="number" id="opt-bias-east" min="-500" max="500" step="0.01" placeholder="0" autocomplete="off" inputmode="decimal" aria-describedby="opt-disturbance-note">
+          </label>
+          <label for="opt-bias-north">GNSS north bias (m)
+            <input type="number" id="opt-bias-north" min="-500" max="500" step="0.01" placeholder="0" autocomplete="off" inputmode="decimal" aria-describedby="opt-disturbance-note">
+          </label>
         </div>
-        <p class="small muted" id="opt-camera-gate-note">The camera gate applies only when Simulated camera is checked (at least 0.01 m, or empty for no gate).</p>
+        <p class="small muted" id="opt-camera-gate-note">Crop and camera gate apply only when Simulated camera is checked (gate at least 0.01 m, or empty for no gate).</p>
+        <p class="small muted" id="opt-disturbance-note">Synthetic GNSS disturbance (noise 0 to 100 m, east/north bias −500 to 500 m) shifts phone GNSS relative to the true track so range checks and margins can be tested on a single recording.</p>
         <p class="small muted" id="sim-options-note">Synthetic only: camera and range readings are computed from the simulation's true distance, not measured. Applies to every GPX recording you open until you change or forget it. No hardware; nothing has flown.</p>
         <p class="small muted" id="sim-options-python-note" hidden>This build of the site has no browser Python runtime, so GPX simulation options are disabled here. Use the command line to simulate recordings locally.</p>
       </details>
