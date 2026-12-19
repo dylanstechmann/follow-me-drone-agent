@@ -110,7 +110,10 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         84: 143,
         132: 85,
         141: 47,
+        147: 154,
         162: 189,
+        193: 71,
+        241: 90,
         242: 104,
         245: 130,
         253: 83,
@@ -130,7 +133,10 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         84: "SET_POSITION_TARGET_LOCAL_NED",
         132: "DISTANCE_SENSOR",
         141: "ALTITUDE",
+        147: "BATTERY_STATUS",
         162: "FENCE_STATUS",
+        193: "EKF_STATUS_REPORT",
+        241: "VIBRATION",
         242: "HOME_POSITION",
         245: "EXTENDED_SYS_STATE",
         253: "STATUSTEXT",
@@ -150,7 +156,10 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         84: 53,
         132: 39,
         141: 32,
+        147: 54,
         162: 9,
+        193: 26,
+        241: 32,
         242: 60,
         245: 2,
         253: 54,
@@ -167,7 +176,10 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         (b"command_long", 152),
         (b"command_ack", 143),
         (b"heartbeat", 47),
+        (b"battery_status", 154),
         (b"fence_status", 189),
+        (b"ekf_status_report", 71),
+        (b"vibration", 90),
         (b"extended_sys_state", 130),
         (b"statustext", 83),
         (b"setup_signing", 71),
@@ -6685,10 +6697,10 @@ def test_wire_seq_gap_separates_unknown_msgids_from_rf_loss() -> None:
         [
             bridge.encode_heartbeat(seq=0, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=1, sysid=1, compid=1),
-            _unknown_v2_frame(241, seq=2, sysid=1, compid=1),
+            _unknown_v2_frame(125, seq=2, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=3, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=4, sysid=1, compid=1),
-            _unknown_v2_frame(241, seq=5, sysid=1, compid=1),
+            _unknown_v2_frame(125, seq=5, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=6, sysid=1, compid=1),
             # Filtered component unknown frame must NOT affect wire-seq tracking.
             _unknown_v2_frame(111, seq=99, sysid=1, compid=2),
@@ -7613,3 +7625,458 @@ def test_wave7_link_recovery_and_avoidance_evaluators_46_strict_vs_45_clear_sema
         is False
     )
     assert rep_av_bad.checks["avoidance_rtl_fence_breach_cleared"] is False
+
+
+def test_wave10_encode_decode_battery_ekf_vibration_and_pymavlink_parity() -> None:
+    # BATTERY_STATUS (147, common) full payload round-trip.
+    voltages = (4120, 4115, 4110, 65535, 65535, 65535, 65535, 65535, 65535, 65535)
+    voltages_ext = (3900, 0, 0, 0)
+    raw_batt = bridge.encode_battery_status(
+        seq=11,
+        id=0,
+        battery_function=1,
+        type=1,
+        temperature=2650,
+        voltages=voltages,
+        current_battery=1450,
+        current_consumed=320,
+        energy_consumed=42,
+        battery_remaining=78,
+        time_remaining=900,
+        charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+        voltages_ext=voltages_ext,
+        mode=0,
+        fault_bitmask=0x00000004,
+    )
+    f_batt = bridge.decode_frame(raw_batt)
+    assert f_batt.msgid == bridge.MSG_BATTERY_STATUS
+    assert f_batt.fields["id"] == 0
+    assert f_batt.fields["temperature"] == 2650
+    assert f_batt.fields["voltages"] == voltages
+    assert f_batt.fields["voltages_ext"] == voltages_ext
+    assert f_batt.fields["battery_remaining"] == 78
+    assert f_batt.fields["time_remaining"] == 900
+    assert f_batt.fields["charge_state"] == bridge.MAV_BATTERY_CHARGE_STATE_OK
+    assert f_batt.fields["fault_bitmask"] == 4
+
+    # 36-byte MAVLink 2 zero-trimmed base BATTERY_STATUS (no extension fields).
+    base_batt_payload = struct.pack(
+        "<iih10HhBBBb",
+        250,
+        18,
+        32767,
+        12580,
+        65535,
+        65535,
+        65535,
+        65535,
+        65535,
+        65535,
+        65535,
+        65535,
+        65535,
+        800,
+        0,
+        0,
+        0,
+        65,
+    )
+    assert len(base_batt_payload) == 36
+    raw_batt_base = frame_with(
+        bridge.MSG_BATTERY_STATUS,
+        base_batt_payload,
+        seq=12,
+        crc_extra=bridge.CRC_EXTRA[bridge.MSG_BATTERY_STATUS],
+    )
+    f_batt_base = bridge.decode_frame(raw_batt_base)
+    assert f_batt_base.fields["battery_remaining"] == 65
+    assert f_batt_base.fields["time_remaining"] == 0
+    assert f_batt_base.fields["charge_state"] == bridge.MAV_BATTERY_CHARGE_STATE_UNDEFINED
+    assert f_batt_base.fields["voltages_ext"] == (0, 0, 0, 0)
+    assert f_batt_base.fields["fault_bitmask"] == 0
+
+    # EKF_STATUS_REPORT (193, ardupilotmega) full and 22-byte zero-trimmed base payloads.
+    ekf_flags = (
+        bridge.EKF_ATTITUDE
+        | bridge.EKF_VELOCITY_HORIZ
+        | bridge.EKF_VELOCITY_VERT
+        | bridge.EKF_POS_HORIZ_REL
+        | bridge.EKF_POS_HORIZ_ABS
+        | bridge.EKF_POS_VERT_ABS
+    )
+    raw_ekf = bridge.encode_ekf_status_report(
+        seq=13,
+        flags=ekf_flags,
+        velocity_variance=0.05,
+        pos_horiz_variance=0.08,
+        pos_vert_variance=0.03,
+        compass_variance=0.11,
+        terrain_alt_variance=0.0,
+        airspeed_variance=0.02,
+    )
+    f_ekf = bridge.decode_frame(raw_ekf)
+    assert f_ekf.msgid == bridge.MSG_EKF_STATUS_REPORT
+    assert f_ekf.fields["flags"] == ekf_flags
+    assert f_ekf.fields["velocity_variance"] == pytest.approx(0.05, rel=1e-6)
+    assert f_ekf.fields["pos_horiz_variance"] == pytest.approx(0.08, rel=1e-6)
+    assert f_ekf.fields["airspeed_variance"] == pytest.approx(0.02, rel=1e-6)
+
+    base_ekf_payload = struct.pack("<5fH", 0.1, 0.2, 0.3, 0.4, 0.5, ekf_flags)
+    assert len(base_ekf_payload) == 22
+    raw_ekf_base = frame_with(
+        bridge.MSG_EKF_STATUS_REPORT,
+        base_ekf_payload,
+        seq=14,
+        crc_extra=bridge.CRC_EXTRA[bridge.MSG_EKF_STATUS_REPORT],
+    )
+    f_ekf_base = bridge.decode_frame(raw_ekf_base)
+    assert f_ekf_base.fields["flags"] == ekf_flags
+    assert f_ekf_base.fields["airspeed_variance"] == pytest.approx(0.0)
+
+    # VIBRATION (241, common) signed + unsigned round-trip.
+    signing = bridge.MavlinkSigning(b"\x44" * 32, link_id=3, initial_timestamp=8000)
+    raw_vib_unsigned = bridge.encode_vibration(
+        seq=15,
+        time_usec=1234567890,
+        vibration_x=4.25,
+        vibration_y=5.5,
+        vibration_z=9.75,
+        clipping_0=1,
+        clipping_1=2,
+        clipping_2=3,
+    )
+    raw_vib_signed = bridge.encode_vibration(
+        seq=15,
+        time_usec=1234567890,
+        vibration_x=4.25,
+        vibration_y=5.5,
+        vibration_z=9.75,
+        clipping_0=1,
+        clipping_1=2,
+        clipping_2=3,
+        signing=signing,
+    )
+    f_vib = bridge.decode_frame(
+        raw_vib_signed, signing=signing.derive_link(3, initial_timestamp=8000)
+    )
+    assert f_vib.msgid == bridge.MSG_VIBRATION and f_vib.signed is True
+    assert f_vib.fields["time_usec"] == 1234567890
+    assert f_vib.fields["vibration_x"] == pytest.approx(4.25)
+    assert f_vib.fields["vibration_y"] == pytest.approx(5.5)
+    assert f_vib.fields["vibration_z"] == pytest.approx(9.75)
+    assert (f_vib.fields["clipping_0"], f_vib.fields["clipping_1"], f_vib.fields["clipping_2"]) == (
+        1,
+        2,
+        3,
+    )
+
+    # Encoder validation checks (bounds, bools, NaN/Inf/negative, array types/lengths).
+    with pytest.raises(bridge.FrameError, match="voltages"):
+        bridge.encode_battery_status(seq=0, voltages=(4000,) * 9)
+    with pytest.raises(bridge.FrameError, match="voltages_ext"):
+        bridge.encode_battery_status(seq=0, voltages_ext=(0,) * 3)
+    with pytest.raises(bridge.FrameError, match="voltages"):
+        bridge.encode_battery_status(seq=0, voltages=b"\x00" * 10)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="voltages_ext"):
+        bridge.encode_battery_status(seq=0, voltages_ext=memoryview(b"\x00\x00\x00\x00"))  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="id"):
+        bridge.encode_battery_status(seq=0, id=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="battery_remaining"):
+        bridge.encode_battery_status(seq=0, battery_remaining=128)
+    with pytest.raises(bridge.FrameError, match="flags"):
+        bridge.encode_ekf_status_report(seq=0, flags=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="velocity_variance"):
+        bridge.encode_ekf_status_report(seq=0, velocity_variance=-0.01)
+    with pytest.raises(bridge.FrameError, match="pos_horiz_variance"):
+        bridge.encode_ekf_status_report(seq=0, pos_horiz_variance=float("nan"))
+    with pytest.raises(bridge.FrameError, match="compass_variance"):
+        bridge.encode_ekf_status_report(seq=0, compass_variance=float("inf"))
+    with pytest.raises(bridge.FrameError, match="airspeed_variance"):
+        bridge.encode_ekf_status_report(seq=0, airspeed_variance=10**400)
+    with pytest.raises(bridge.FrameError, match="vibration_x"):
+        bridge.encode_vibration(seq=0, vibration_x=-1.0)
+    with pytest.raises(bridge.FrameError, match="vibration_y"):
+        bridge.encode_vibration(seq=0, vibration_y=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="vibration_z"):
+        bridge.encode_vibration(seq=0, vibration_z=float("nan"))
+    with pytest.raises(bridge.FrameError, match="clipping_0"):
+        bridge.encode_vibration(seq=0, clipping_0=-1)
+
+    # Byte-exact pymavlink parity when pymavlink is installed (e.g. /tmp/sitl-venv).
+    try:
+        from pymavlink.dialects.v20 import ardupilotmega as m2_apm
+        from pymavlink.dialects.v20 import common as m2_common
+    except ImportError:
+        return
+
+    mav_common = m2_common.MAVLink(None, srcSystem=1, srcComponent=1)
+    mav_common.seq = 11
+    p_batt = mav_common.battery_status_encode(
+        0,
+        1,
+        1,
+        2650,
+        list(voltages),
+        1450,
+        320,
+        42,
+        78,
+        900,
+        bridge.MAV_BATTERY_CHARGE_STATE_OK,
+        list(voltages_ext),
+        0,
+        0x00000004,
+    ).pack(mav_common)
+    assert p_batt == raw_batt
+
+    mav_common.seq = 15
+    p_vib = mav_common.vibration_encode(1234567890, 4.25, 5.5, 9.75, 1, 2, 3).pack(mav_common)
+    assert p_vib == raw_vib_unsigned
+
+    mav_apm = m2_apm.MAVLink(None, srcSystem=1, srcComponent=1)
+    mav_apm.seq = 13
+    p_ekf = mav_apm.ekf_status_report_encode(
+        ekf_flags, 0.05, 0.08, 0.03, 0.11, 0.0, 0.02
+    ).pack(mav_apm)
+    assert p_ekf == raw_ekf
+
+
+def test_wave10_adapter_health_snapshots_isolation_and_fail_closed() -> None:
+    clock = Clock(100.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport, clock=clock, target_system=1, target_component=1, stale_after_s=2.0
+    )
+
+    # Wrong sysid / compid are ignored fail-closed.
+    transport.inbox.extend(
+        [
+            bridge.encode_battery_status(
+                seq=0,
+                id=0,
+                voltages=(12600,) + (65535,) * 9,
+                battery_remaining=95,
+                charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+                sysid=2,
+                compid=1,
+            ),
+            bridge.encode_battery_status(
+                seq=1,
+                id=0,
+                voltages=(12600,) + (65535,) * 9,
+                battery_remaining=95,
+                charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+                sysid=1,
+                compid=190,
+            ),
+            bridge.encode_ekf_status_report(
+                seq=2,
+                flags=bridge.EKF_ATTITUDE | bridge.EKF_VELOCITY_HORIZ | bridge.EKF_POS_HORIZ_ABS,
+                sysid=2,
+                compid=1,
+            ),
+            bridge.encode_vibration(seq=3, vibration_x=1.0, sysid=1, compid=190),
+        ]
+    )
+    adapter.poll()
+    assert adapter.battery_status() is None
+    assert adapter.battery_status_fresh() is False
+    assert adapter.ekf_status() is None
+    assert adapter.ekf_status_fresh() is False
+    assert adapter.vibration() is None
+    assert adapter.vibration_fresh() is False
+
+    # Multi-battery ID isolation: id=1 must never overwrite id=0; sentinels excluded from pack_voltage_v.
+    transport.inbox.extend(
+        [
+            bridge.encode_battery_status(
+                seq=4,
+                id=0,
+                temperature=2500,
+                voltages=(4200, 4190, 4180, 65534, 65535, 65535, 65535, 65535, 65535, 65535),
+                voltages_ext=(4170, 0, 65534, 65535),
+                battery_remaining=84,
+                charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+                fault_bitmask=0,
+            ),
+            bridge.encode_battery_status(
+                seq=5,
+                id=1,
+                temperature=32767,
+                voltages=(65535,) * 10,
+                voltages_ext=(0, 0, 0, 0),
+                battery_remaining=-1,
+                charge_state=bridge.MAV_BATTERY_CHARGE_STATE_LOW,
+                fault_bitmask=0,
+            ),
+        ]
+    )
+    adapter.poll()
+    b0 = adapter.battery_status(0)
+    b1 = adapter.battery_status(1)
+    assert b0 is not None and b1 is not None
+    assert b0.battery_id == 0
+    assert b0.pack_voltage_v == pytest.approx((4200 + 4190 + 4180 + 4170) / 1000.0)
+    assert b0.temperature_c == pytest.approx(25.0)
+    assert b0.battery_remaining_pct == 84
+    assert b0.is_healthy is True
+    assert b0.is_low_or_worse is False
+    assert b1.battery_id == 1
+    assert b1.pack_voltage_v is None
+    assert b1.temperature_c is None
+    assert b1.battery_remaining_pct is None
+    assert b1.is_healthy is False
+    assert b1.is_low_or_worse is True
+    assert set(adapter.battery_statuses().keys()) == {0, 1}
+    assert adapter.battery_status_fresh(battery_id=0) is True
+    assert adapter.battery_status_fresh(battery_id=1) is True
+    assert adapter.battery_status_fresh(battery_id=2) is False
+
+    # Fault bitmask forces is_healthy=False and is_low_or_worse=True even when charge_state==OK.
+    transport.inbox.append(
+        bridge.encode_battery_status(
+            seq=6,
+            id=2,
+            charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+            fault_bitmask=1,
+        )
+    )
+    adapter.poll()
+    b2 = adapter.battery_status(2)
+    assert b2 is not None and b2.is_healthy is False and b2.is_low_or_worse is True
+
+    # EKF healthy vs fault flags, and NaN/Inf/negative variance fail-closed rejection on wire.
+    healthy_flags = (
+        bridge.EKF_ATTITUDE | bridge.EKF_VELOCITY_HORIZ | bridge.EKF_POS_HORIZ_ABS
+    )
+    transport.inbox.append(
+        bridge.encode_ekf_status_report(
+            seq=7,
+            flags=healthy_flags,
+            velocity_variance=0.1,
+            pos_horiz_variance=0.2,
+            pos_vert_variance=0.05,
+            compass_variance=0.35,
+            terrain_alt_variance=0.0,
+            airspeed_variance=0.0,
+        )
+    )
+    adapter.poll()
+    ekf = adapter.ekf_status()
+    assert ekf is not None
+    assert ekf.is_healthy is True
+    assert ekf.has_attitude and ekf.has_velocity_horiz and ekf.has_pos_horiz_abs
+    assert not ekf.const_pos_mode and not ekf.uninitialized and not ekf.gps_glitching
+    assert ekf.max_variance == pytest.approx(0.35, rel=1e-6)
+    assert adapter.ekf_status_fresh() is True
+
+    clock.t = 101.0
+    # Inject raw wire frames with NaN, Inf, and negative EKF variance — none may overwrite or refresh!
+    for idx, bad_val in enumerate((float("nan"), float("inf"), float("-inf"), -0.01)):
+        bad_payload = struct.pack("<5fHf", bad_val, 0.1, 0.1, 0.1, 0.0, healthy_flags, 0.0)
+        transport.inbox.append(
+            frame_with(
+                bridge.MSG_EKF_STATUS_REPORT,
+                bad_payload,
+                seq=8 + idx,
+                crc_extra=bridge.CRC_EXTRA[bridge.MSG_EKF_STATUS_REPORT],
+            )
+        )
+    adapter.poll()
+    assert adapter.ekf_status() == ekf  # timestamp stays 100.0, not refreshed by bad frames
+    assert adapter.ekf_status().updated_s == 100.0
+
+    # Fault flags flip is_healthy to False.
+    for idx, bad_flag in enumerate(
+        (bridge.EKF_CONST_POS_MODE, bridge.EKF_UNINITIALIZED, bridge.EKF_GPS_GLITCHING)
+    ):
+        transport.inbox.append(
+            bridge.encode_ekf_status_report(seq=12 + idx, flags=healthy_flags | bad_flag)
+        )
+        adapter.poll()
+        snap = adapter.ekf_status()
+        assert snap is not None and snap.is_healthy is False
+
+    # VIBRATION valid + NaN/Inf/negative rejection on wire.
+    clock.t = 102.0
+    transport.inbox.append(
+        bridge.encode_vibration(
+            seq=15,
+            time_usec=5555,
+            vibration_x=2.5,
+            vibration_y=12.25,
+            vibration_z=8.0,
+            clipping_0=1,
+            clipping_1=0,
+            clipping_2=4,
+        )
+    )
+    adapter.poll()
+    vib = adapter.vibration()
+    assert vib is not None
+    assert vib.max_vibration_mps2 == pytest.approx(12.25)
+    assert vib.total_clipping == 5
+    assert adapter.vibration_fresh() is True
+
+    clock.t = 103.0
+    for idx, bad_val in enumerate((float("nan"), float("inf"), -0.5)):
+        bad_vib_payload = struct.pack("<Q3f3I", 6000 + idx, 1.0, bad_val, 1.0, 0, 0, 0)
+        transport.inbox.append(
+            frame_with(
+                bridge.MSG_VIBRATION,
+                bad_vib_payload,
+                seq=16 + idx,
+                crc_extra=bridge.CRC_EXTRA[bridge.MSG_VIBRATION],
+            )
+        )
+    adapter.poll()
+    assert adapter.vibration() == vib
+    assert adapter.vibration().updated_s == 102.0
+
+    # Freshness expiry & custom max_age_s validation.
+    assert adapter.battery_status_fresh(max_age_s=2.0, battery_id=0, now=102.0) is True
+    assert adapter.battery_status_fresh(max_age_s=2.0, battery_id=0, now=102.01) is False
+    assert adapter.ekf_status_fresh(max_age_s=1.0, now=102.0) is True
+    assert adapter.ekf_status_fresh(max_age_s=1.0, now=102.01) is False
+    assert adapter.vibration_fresh(max_age_s=1.5, now=103.5) is True
+    assert adapter.vibration_fresh(max_age_s=1.5, now=103.51) is False
+    for bad_age in (0.0, -1.0, True, float("nan"), float("inf"), 10**400):
+        with pytest.raises(ValueError):
+            adapter.ekf_status_fresh(max_age_s=bad_age)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            adapter.battery_status_fresh(max_age_s=bad_age)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            adapter.vibration_fresh(max_age_s=bad_age)  # type: ignore[arg-type]
+
+    # Unsigned frames are rejected fail-closed when MAVLink 2 signing is active.
+    key = b"\x77" * 32
+    ap_sign = bridge.MavlinkSigning(key, link_id=1, initial_timestamp=20000)
+    gcs_sign = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=20000)
+    t_sig = FakeTransport()
+    a_sig = bridge.MavlinkAdapter(t_sig, clock=Clock(200.0), signing=gcs_sign)
+    t_sig.inbox.extend(
+        [
+            bridge.encode_battery_status(seq=0, charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK),
+            bridge.encode_ekf_status_report(seq=1, flags=healthy_flags),
+            bridge.encode_vibration(seq=2, vibration_x=3.0),
+        ]
+    )
+    a_sig.poll()
+    assert a_sig.battery_status() is None
+    assert a_sig.ekf_status() is None
+    assert a_sig.vibration() is None
+    assert a_sig.signature_error_count == 3
+
+    t_sig.inbox.extend(
+        [
+            bridge.encode_battery_status(
+                seq=3, charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK, signing=ap_sign
+            ),
+            bridge.encode_ekf_status_report(seq=4, flags=healthy_flags, signing=ap_sign),
+            bridge.encode_vibration(seq=5, vibration_x=3.0, signing=ap_sign),
+        ]
+    )
+    a_sig.poll()
+    assert a_sig.battery_status() is not None and a_sig.battery_status().is_healthy is True
+    assert a_sig.ekf_status() is not None and a_sig.ekf_status().is_healthy is True
+    assert a_sig.vibration() is not None and a_sig.vibration().max_vibration_mps2 == pytest.approx(3.0)

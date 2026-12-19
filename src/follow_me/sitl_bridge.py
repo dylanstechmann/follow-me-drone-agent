@@ -1,18 +1,20 @@
 """MAVLink 2 byte layer and adapter for the synthetic SITL path.
 
 SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
-The bridge has run against one pinned ArduPilot Copter SITL build through an opt-in
+The bridge has run against two pinned ArduPilot Copter SITL builds through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for eighteen
-messages, opt-in MAVLink 2 SHA-256-48 packet signing, a loopback-only UDP transport,
-deterministic test/SITL transport wrappers (`AltitudeRefreshTransport`,
-`LinkImpairmentTransport`), and a `MavlinkAdapter` implementing
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twenty-one
+messages (twenty `common`-dialect messages plus the bridge's first `ardupilotmega`-dialect
+message, `EKF_STATUS_REPORT` 193, added because ArduCopter 4.5.7 and 4.6.3 emit ID 193 and
+do not emit PX4-only `ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
+a loopback-only UDP transport, deterministic test/SITL transport wrappers
+(`AltitudeRefreshTransport`, `LinkImpairmentTransport`), and a `MavlinkAdapter` implementing
 `safety_supervisor.AutopilotAdapter`.
 
-The wire definitions were transcribed from the MAVLink common message set; the
-CRC_EXTRA seeds come from the generated common dialect and are covered by
-reference tests. MAVLink 2 signing is opt-in via `MavlinkSigning` (off by default,
+The wire definitions were transcribed from the MAVLink common and ardupilotmega message
+sets; the CRC_EXTRA seeds come from the generated dialects and are covered by reference
+tests. MAVLink 2 signing is opt-in via `MavlinkSigning` (off by default,
 in which case frames with any set incompatibility flag are rejected). When signing
 is enabled, SHA-256-48 authentication is verified before timestamp replay state is
 updated, and unsigned frames are rejected fail-closed unless explicitly allowed.
@@ -66,7 +68,10 @@ MSG_COMMAND_ACK: Final[int] = 77
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
 MSG_DISTANCE_SENSOR: Final[int] = 132
 MSG_ALTITUDE: Final[int] = 141
+MSG_BATTERY_STATUS: Final[int] = 147
 MSG_FENCE_STATUS: Final[int] = 162
+MSG_EKF_STATUS_REPORT: Final[int] = 193
+MSG_VIBRATION: Final[int] = 241
 MSG_HOME_POSITION: Final[int] = 242
 MSG_EXTENDED_SYS_STATE: Final[int] = 245
 MSG_STATUSTEXT: Final[int] = 253
@@ -126,6 +131,31 @@ GPS_FIX_TYPE_2D: Final[int] = 2
 GPS_FIX_TYPE_3D: Final[int] = 3
 UINT16_UNKNOWN: Final[int] = 0xFFFF
 SYS_STATUS_VOLTAGE_INVALID_MV: Final[int] = 0xFFFF
+BATTERY_TEMP_INVALID_CDEG: Final[int] = 0x7FFF
+BATTERY_CELL_VOLTAGE_OVERFLOW_MV: Final[int] = 0xFFFE
+BATTERY_CELL_VOLTAGE_INVALID_MV: Final[int] = 0xFFFF
+BATTERY_VOLTAGES_LEN: Final[int] = 10
+BATTERY_VOLTAGES_EXT_LEN: Final[int] = 4
+MAV_BATTERY_CHARGE_STATE_UNDEFINED: Final[int] = 0
+MAV_BATTERY_CHARGE_STATE_OK: Final[int] = 1
+MAV_BATTERY_CHARGE_STATE_LOW: Final[int] = 2
+MAV_BATTERY_CHARGE_STATE_CRITICAL: Final[int] = 3
+MAV_BATTERY_CHARGE_STATE_EMERGENCY: Final[int] = 4
+MAV_BATTERY_CHARGE_STATE_FAILED: Final[int] = 5
+MAV_BATTERY_CHARGE_STATE_UNHEALTHY: Final[int] = 6
+MAV_BATTERY_CHARGE_STATE_CHARGING: Final[int] = 7
+EKF_ATTITUDE: Final[int] = 1
+EKF_VELOCITY_HORIZ: Final[int] = 2
+EKF_VELOCITY_VERT: Final[int] = 4
+EKF_POS_HORIZ_REL: Final[int] = 8
+EKF_POS_HORIZ_ABS: Final[int] = 16
+EKF_POS_VERT_ABS: Final[int] = 32
+EKF_POS_VERT_AGL: Final[int] = 64
+EKF_CONST_POS_MODE: Final[int] = 128
+EKF_PRED_POS_HORIZ_REL: Final[int] = 256
+EKF_PRED_POS_HORIZ_ABS: Final[int] = 512
+EKF_UNINITIALIZED: Final[int] = 1024
+EKF_GPS_GLITCHING: Final[int] = 32768
 # Exact float32 integer ceiling for COMMAND_LONG float parameters (2^24).
 COMMAND_LONG_EXACT_INT_MAX: Final[int] = 1 << 24
 # Position, acceleration and yaw are ignored; velocity and yaw rate are used.
@@ -408,6 +438,36 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         32,
         47,
     ),
+    # Full MAVLink 2 common dialect layout (54B, including time_remaining, charge_state,
+    # voltages_ext[4], mode, and fault_bitmask extensions): 36B base payloads decode
+    # cleanly via MAVLink 2 zero-extension.
+    MSG_BATTERY_STATUS: _MessageDef(
+        MSG_BATTERY_STATUS,
+        "BATTERY_STATUS",
+        "<iih10HhBBBbiB4HBI",
+        (
+            "current_consumed",
+            "energy_consumed",
+            "temperature",
+            "voltages",
+            "current_battery",
+            "id",
+            "battery_function",
+            "type",
+            "battery_remaining",
+            "time_remaining",
+            "charge_state",
+            "voltages_ext",
+            "mode",
+            "fault_bitmask",
+        ),
+        54,
+        154,
+        array_fields=(
+            ("voltages", BATTERY_VOLTAGES_LEN),
+            ("voltages_ext", BATTERY_VOLTAGES_EXT_LEN),
+        ),
+    ),
     MSG_FENCE_STATUS: _MessageDef(
         MSG_FENCE_STATUS,
         "FENCE_STATUS",
@@ -421,6 +481,42 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         9,
         189,
+    ),
+    # First ardupilotmega-dialect message in the bridge (26B, including the float32
+    # airspeed_variance extension; 22B base payloads decode cleanly via MAVLink 2
+    # zero-extension). ArduCopter 4.5.7 and 4.6.3 emit EKF_STATUS_REPORT (193) and
+    # do not emit PX4-only ESTIMATOR_STATUS (230).
+    MSG_EKF_STATUS_REPORT: _MessageDef(
+        MSG_EKF_STATUS_REPORT,
+        "EKF_STATUS_REPORT",
+        "<5fHf",
+        (
+            "velocity_variance",
+            "pos_horiz_variance",
+            "pos_vert_variance",
+            "compass_variance",
+            "terrain_alt_variance",
+            "flags",
+            "airspeed_variance",
+        ),
+        26,
+        71,
+    ),
+    MSG_VIBRATION: _MessageDef(
+        MSG_VIBRATION,
+        "VIBRATION",
+        "<Q3f3I",
+        (
+            "time_usec",
+            "vibration_x",
+            "vibration_y",
+            "vibration_z",
+            "clipping_0",
+            "clipping_1",
+            "clipping_2",
+        ),
+        32,
+        90,
     ),
     MSG_HOME_POSITION: _MessageDef(
         MSG_HOME_POSITION,
@@ -517,6 +613,24 @@ def _check_int(value: object, name: str, minimum: int, maximum: int) -> int:
     if not minimum <= value <= maximum:
         raise FrameError(f"{name} must be in {minimum}..{maximum}")
     return value
+
+
+def _check_non_negative_float32(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise FrameError(f"{name} must be a finite non-negative number")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise FrameError(f"{name} must be a finite non-negative number") from exc
+    if not math.isfinite(out) or out < 0.0:
+        raise FrameError(f"{name} must be a finite non-negative number")
+    try:
+        packed = struct.pack("<f", out)
+    except OverflowError as exc:
+        raise FrameError(f"{name} overflows float32") from exc
+    if not math.isfinite(struct.unpack("<f", packed)[0]):
+        raise FrameError(f"{name} overflows float32")
+    return out
 
 
 def signing_timestamp_now(wall_clock_s: float | None = None) -> int:
@@ -1016,6 +1130,147 @@ class SysStatus:
             and (self.onboard_control_sensors_enabled & sensor_bit) == sensor_bit
             and (self.onboard_control_sensors_health & sensor_bit) == sensor_bit
         )
+
+
+@dataclass(frozen=True)
+class BatteryStatus:
+    """Read-only BATTERY_STATUS (ID 147) snapshot decoded from accepted autopilot frames."""
+
+    battery_id: int
+    battery_function: int
+    battery_type: int
+    temperature_cdeg: int
+    voltages_mv: tuple[int, ...]
+    voltages_ext_mv: tuple[int, ...]
+    current_battery_ca: int
+    current_consumed_mah: int
+    energy_consumed_hj: int
+    battery_remaining_pct: int | None
+    time_remaining_s: int
+    charge_state: int
+    mode: int
+    fault_bitmask: int
+    updated_s: float
+
+    @property
+    def pack_voltage_v(self) -> float | None:
+        """Pack voltage in volts across valid cell slots, or None if no valid cell reported."""
+        valid_main = [v for v in self.voltages_mv if 0 <= v < BATTERY_CELL_VOLTAGE_OVERFLOW_MV]
+        valid_ext = [v for v in self.voltages_ext_mv if 0 < v < BATTERY_CELL_VOLTAGE_OVERFLOW_MV]
+        if not valid_main and not valid_ext:
+            return None
+        return (sum(valid_main) + sum(valid_ext)) / 1000.0
+
+    @property
+    def temperature_c(self) -> float | None:
+        """Battery temperature in degrees Celsius, or None when INT16_MAX (32767)."""
+        if self.temperature_cdeg == BATTERY_TEMP_INVALID_CDEG:
+            return None
+        return self.temperature_cdeg / 100.0
+
+    @property
+    def is_healthy(self) -> bool:
+        """True only when charge_state is OK and fault_bitmask is zero."""
+        return self.charge_state == MAV_BATTERY_CHARGE_STATE_OK and self.fault_bitmask == 0
+
+    @property
+    def is_low_or_worse(self) -> bool:
+        """True when charge_state is LOW/CRITICAL/EMERGENCY/FAILED/UNHEALTHY or fault_bitmask != 0."""
+        return (
+            self.charge_state
+            in (
+                MAV_BATTERY_CHARGE_STATE_LOW,
+                MAV_BATTERY_CHARGE_STATE_CRITICAL,
+                MAV_BATTERY_CHARGE_STATE_EMERGENCY,
+                MAV_BATTERY_CHARGE_STATE_FAILED,
+                MAV_BATTERY_CHARGE_STATE_UNHEALTHY,
+            )
+            or self.fault_bitmask != 0
+        )
+
+
+@dataclass(frozen=True)
+class EkfStatusReport:
+    """Read-only EKF_STATUS_REPORT (ID 193, ardupilotmega) snapshot from accepted autopilot frames."""
+
+    flags: int
+    velocity_variance: float
+    pos_horiz_variance: float
+    pos_vert_variance: float
+    compass_variance: float
+    terrain_alt_variance: float
+    airspeed_variance: float
+    updated_s: float
+
+    @property
+    def has_attitude(self) -> bool:
+        return bool(self.flags & EKF_ATTITUDE)
+
+    @property
+    def has_velocity_horiz(self) -> bool:
+        return bool(self.flags & EKF_VELOCITY_HORIZ)
+
+    @property
+    def has_pos_horiz_abs(self) -> bool:
+        return bool(self.flags & EKF_POS_HORIZ_ABS)
+
+    @property
+    def const_pos_mode(self) -> bool:
+        return bool(self.flags & EKF_CONST_POS_MODE)
+
+    @property
+    def uninitialized(self) -> bool:
+        return bool(self.flags & EKF_UNINITIALIZED)
+
+    @property
+    def gps_glitching(self) -> bool:
+        return bool(self.flags & EKF_GPS_GLITCHING)
+
+    @property
+    def is_healthy(self) -> bool:
+        """True when attitude, horizontal velocity, and absolute horizontal position are valid without fault flags."""
+        return (
+            self.has_attitude
+            and self.has_velocity_horiz
+            and self.has_pos_horiz_abs
+            and not (self.const_pos_mode or self.uninitialized or self.gps_glitching)
+        )
+
+    @property
+    def max_variance(self) -> float:
+        """Maximum variance ratio across all six EKF innovation variance fields."""
+        return max(
+            self.velocity_variance,
+            self.pos_horiz_variance,
+            self.pos_vert_variance,
+            self.compass_variance,
+            self.terrain_alt_variance,
+            self.airspeed_variance,
+        )
+
+
+@dataclass(frozen=True)
+class VibrationState:
+    """Read-only VIBRATION (ID 241) snapshot decoded from accepted autopilot frames."""
+
+    time_usec: int
+    vibration_x: float
+    vibration_y: float
+    vibration_z: float
+    clipping_0: int
+    clipping_1: int
+    clipping_2: int
+    updated_s: float
+
+    @property
+    def max_vibration_mps2(self) -> float:
+        """Maximum single-axis vibration level in m/s^2."""
+        return max(self.vibration_x, self.vibration_y, self.vibration_z)
+
+    @property
+    def total_clipping(self) -> int:
+        """Total accelerometer clipping count across all three IMU instances."""
+        return self.clipping_0 + self.clipping_1 + self.clipping_2
 
 
 @dataclass(frozen=True)
@@ -1678,10 +1933,13 @@ class AltitudeRefreshTransport:
 
 
 def _finite_positive(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be finite and positive")
-    out = float(value)
-    if out <= 0.0:
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite and positive") from exc
+    if not math.isfinite(out) or out <= 0.0:
         raise ValueError(f"{name} must be finite and positive")
     return out
 
@@ -1969,7 +2227,10 @@ class MavlinkAdapter:
     `global_position()`/`global_position_fresh()`, `drone_pose()`,
     `extended_sys_state()`/`extended_sys_state_fresh()`,
     `distance_sensor()`/`distance_sensor_fresh()`/`downward_range_m()`/`forward_obstacle_m()`,
-    `home_position()`/`home_position_fresh()`, and `last_status_text()`/`status_texts()`
+    `home_position()`/`home_position_fresh()`,
+    `battery_status()`/`battery_statuses()`/`battery_status_fresh()`,
+    `ekf_status()`/`ekf_status_fresh()`, `vibration()`/`vibration_fresh()`, and
+    `last_status_text()`/`status_texts()`
     expose autopilot telemetry without changing kill semantics. Opt-in
     `request_return_to_launch()`, `request_land()`, `request_mode()`,
     `request_message_interval()`, and `request_message()` send `COMMAND_LONG` frames,
@@ -2048,6 +2309,10 @@ class MavlinkAdapter:
         self._pending_commands: dict[int, PendingCommand] = {}
         self._fence_status: FenceStatus | None = None
         self._sys_status: SysStatus | None = None
+        self._lock = threading.RLock()
+        self._battery_statuses: dict[int, BatteryStatus] = {}
+        self._ekf_status: EkfStatusReport | None = None
+        self._vibration: VibrationState | None = None
         self._gps_raw: GpsRaw | None = None
         self._global_position: GlobalPosition | None = None
         self._extended_sys_state: ExtendedSysState | None = None
@@ -2613,6 +2878,99 @@ class MavlinkAdapter:
                 errors_comm=int(frame.fields["errors_comm"]),
                 updated_s=now,
             )
+        elif frame.msgid == MSG_BATTERY_STATUS:
+            if not self._is_autopilot_source(frame):
+                return
+            voltages_raw = frame.fields["voltages"]
+            voltages_ext_raw = frame.fields["voltages_ext"]
+            if (
+                not isinstance(voltages_raw, tuple)
+                or len(voltages_raw) != BATTERY_VOLTAGES_LEN
+                or not isinstance(voltages_ext_raw, tuple)
+                or len(voltages_ext_raw) != BATTERY_VOLTAGES_EXT_LEN
+            ):
+                return
+            raw_remaining = int(frame.fields["battery_remaining"])
+            remaining_pct = raw_remaining if 0 <= raw_remaining <= 100 else None
+            battery_id = int(frame.fields["id"])
+            snapshot = BatteryStatus(
+                battery_id=battery_id,
+                battery_function=int(frame.fields["battery_function"]),
+                battery_type=int(frame.fields["type"]),
+                temperature_cdeg=int(frame.fields["temperature"]),
+                voltages_mv=tuple(int(v) for v in voltages_raw),
+                voltages_ext_mv=tuple(int(v) for v in voltages_ext_raw),
+                current_battery_ca=int(frame.fields["current_battery"]),
+                current_consumed_mah=int(frame.fields["current_consumed"]),
+                energy_consumed_hj=int(frame.fields["energy_consumed"]),
+                battery_remaining_pct=remaining_pct,
+                time_remaining_s=int(frame.fields["time_remaining"]),
+                charge_state=int(frame.fields["charge_state"]),
+                mode=int(frame.fields["mode"]),
+                fault_bitmask=int(frame.fields["fault_bitmask"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._battery_statuses[battery_id] = snapshot
+        elif frame.msgid == MSG_EKF_STATUS_REPORT:
+            if not self._is_autopilot_source(frame):
+                return
+            variances = (
+                frame.fields["velocity_variance"],
+                frame.fields["pos_horiz_variance"],
+                frame.fields["pos_vert_variance"],
+                frame.fields["compass_variance"],
+                frame.fields["terrain_alt_variance"],
+                frame.fields["airspeed_variance"],
+            )
+            if not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                and float(v) >= 0.0
+                for v in variances
+            ):
+                return
+            ekf_snap = EkfStatusReport(
+                flags=int(frame.fields["flags"]),
+                velocity_variance=float(variances[0]),
+                pos_horiz_variance=float(variances[1]),
+                pos_vert_variance=float(variances[2]),
+                compass_variance=float(variances[3]),
+                terrain_alt_variance=float(variances[4]),
+                airspeed_variance=float(variances[5]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._ekf_status = ekf_snap
+        elif frame.msgid == MSG_VIBRATION:
+            if not self._is_autopilot_source(frame):
+                return
+            vibs = (
+                frame.fields["vibration_x"],
+                frame.fields["vibration_y"],
+                frame.fields["vibration_z"],
+            )
+            if not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                and float(v) >= 0.0
+                for v in vibs
+            ):
+                return
+            vib_snap = VibrationState(
+                time_usec=int(frame.fields["time_usec"]),
+                vibration_x=float(vibs[0]),
+                vibration_y=float(vibs[1]),
+                vibration_z=float(vibs[2]),
+                clipping_0=int(frame.fields["clipping_0"]),
+                clipping_1=int(frame.fields["clipping_1"]),
+                clipping_2=int(frame.fields["clipping_2"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._vibration = vib_snap
         elif frame.msgid == MSG_STATUSTEXT:
             if not self._is_autopilot_source(frame):
                 return
@@ -2824,6 +3182,80 @@ class MavlinkAdapter:
             self._sys_status is not None
             and current - self._sys_status.updated_s <= self.stale_after_s
         )
+
+    def battery_status(self, battery_id: int = 0) -> BatteryStatus | None:
+        """Read-only BATTERY_STATUS snapshot for `battery_id` from accepted autopilot, or None."""
+        _check_int(battery_id, "battery_id", 0, 255)
+        with self._lock:
+            return self._battery_statuses.get(battery_id)
+
+    def battery_statuses(self) -> dict[int, BatteryStatus]:
+        """Read-only shallow copy of latest accepted BATTERY_STATUS snapshots keyed by battery_id."""
+        with self._lock:
+            return dict(self._battery_statuses)
+
+    def battery_status_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        battery_id: int = 0,
+        now: float | None = None,
+    ) -> bool:
+        """True when a BATTERY_STATUS snapshot for `battery_id` arrived within `max_age_s`."""
+        _check_int(battery_id, "battery_id", 0, 255)
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            bs = self._battery_statuses.get(battery_id)
+        return bs is not None and current - bs.updated_s <= limit
+
+    def ekf_status(self) -> EkfStatusReport | None:
+        """Read-only EKF_STATUS_REPORT snapshot from the accepted autopilot, or None."""
+        with self._lock:
+            return self._ekf_status
+
+    def ekf_status_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when the read-only EKF_STATUS_REPORT snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            ekf = self._ekf_status
+        return ekf is not None and current - ekf.updated_s <= limit
+
+    def vibration(self) -> VibrationState | None:
+        """Read-only VIBRATION snapshot from the accepted autopilot, or None."""
+        with self._lock:
+            return self._vibration
+
+    def vibration_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when the read-only VIBRATION snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            vib = self._vibration
+        return vib is not None and current - vib.updated_s <= limit
 
     def last_status_text(self) -> StatusText | None:
         """Read-only latest STATUSTEXT snapshot from the accepted autopilot, or None."""
@@ -3950,6 +4382,152 @@ def encode_obstacle_distance(
             float(angle_offset),
             frame,
         ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_battery_status(
+    *,
+    seq: int,
+    id: int = 0,
+    battery_function: int = 0,
+    type: int = 0,
+    temperature: int = BATTERY_TEMP_INVALID_CDEG,
+    voltages: Sequence[int] = (BATTERY_CELL_VOLTAGE_INVALID_MV,) * BATTERY_VOLTAGES_LEN,
+    current_battery: int = -1,
+    current_consumed: int = -1,
+    energy_consumed: int = -1,
+    battery_remaining: int = -1,
+    time_remaining: int = 0,
+    charge_state: int = MAV_BATTERY_CHARGE_STATE_UNDEFINED,
+    voltages_ext: Sequence[int] = (0,) * BATTERY_VOLTAGES_EXT_LEN,
+    mode: int = 0,
+    fault_bitmask: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode BATTERY_STATUS (ID 147, 54-byte full MAVLink 2 common dialect layout)."""
+    _check_int(current_consumed, "current_consumed", -0x80000000, 0x7FFFFFFF)
+    _check_int(energy_consumed, "energy_consumed", -0x80000000, 0x7FFFFFFF)
+    _check_int(temperature, "temperature", -0x8000, 0x7FFF)
+    if not isinstance(voltages, Sequence) or isinstance(
+        voltages, (str, bytes, bytearray, memoryview)
+    ):
+        raise FrameError(f"voltages must be a sequence of {BATTERY_VOLTAGES_LEN} integers")
+    if len(voltages) != BATTERY_VOLTAGES_LEN:
+        raise FrameError(
+            f"voltages must contain exactly {BATTERY_VOLTAGES_LEN} slots, got {len(voltages)}"
+        )
+    checked_voltages = tuple(
+        _check_int(val, f"voltages[{idx}]", 0, 0xFFFF) for idx, val in enumerate(voltages)
+    )
+    _check_int(current_battery, "current_battery", -0x8000, 0x7FFF)
+    _check_int(id, "id", 0, 255)
+    _check_int(battery_function, "battery_function", 0, 255)
+    _check_int(type, "type", 0, 255)
+    _check_int(battery_remaining, "battery_remaining", -128, 127)
+    _check_int(time_remaining, "time_remaining", -0x80000000, 0x7FFFFFFF)
+    _check_int(charge_state, "charge_state", 0, 255)
+    if not isinstance(voltages_ext, Sequence) or isinstance(
+        voltages_ext, (str, bytes, bytearray, memoryview)
+    ):
+        raise FrameError(f"voltages_ext must be a sequence of {BATTERY_VOLTAGES_EXT_LEN} integers")
+    if len(voltages_ext) != BATTERY_VOLTAGES_EXT_LEN:
+        raise FrameError(
+            f"voltages_ext must contain exactly {BATTERY_VOLTAGES_EXT_LEN} slots, got {len(voltages_ext)}"
+        )
+    checked_voltages_ext = tuple(
+        _check_int(val, f"voltages_ext[{idx}]", 0, 0xFFFF)
+        for idx, val in enumerate(voltages_ext)
+    )
+    _check_int(mode, "mode", 0, 255)
+    _check_int(fault_bitmask, "fault_bitmask", 0, 0xFFFFFFFF)
+    return encode_message(
+        MSG_BATTERY_STATUS,
+        (
+            current_consumed,
+            energy_consumed,
+            temperature,
+            checked_voltages,
+            current_battery,
+            id,
+            battery_function,
+            type,
+            battery_remaining,
+            time_remaining,
+            charge_state,
+            checked_voltages_ext,
+            mode,
+            fault_bitmask,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_ekf_status_report(
+    *,
+    seq: int,
+    flags: int = 0,
+    velocity_variance: float = 0.0,
+    pos_horiz_variance: float = 0.0,
+    pos_vert_variance: float = 0.0,
+    compass_variance: float = 0.0,
+    terrain_alt_variance: float = 0.0,
+    airspeed_variance: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode EKF_STATUS_REPORT (ID 193, 26-byte MAVLink 2 ardupilotmega dialect layout)."""
+    _check_int(flags, "flags", 0, 0xFFFF)
+    vel_v = _check_non_negative_float32(velocity_variance, "velocity_variance")
+    pos_h_v = _check_non_negative_float32(pos_horiz_variance, "pos_horiz_variance")
+    pos_v_v = _check_non_negative_float32(pos_vert_variance, "pos_vert_variance")
+    comp_v = _check_non_negative_float32(compass_variance, "compass_variance")
+    terr_v = _check_non_negative_float32(terrain_alt_variance, "terrain_alt_variance")
+    air_v = _check_non_negative_float32(airspeed_variance, "airspeed_variance")
+    return encode_message(
+        MSG_EKF_STATUS_REPORT,
+        (vel_v, pos_h_v, pos_v_v, comp_v, terr_v, flags, air_v),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_vibration(
+    *,
+    seq: int,
+    time_usec: int = 0,
+    vibration_x: float = 0.0,
+    vibration_y: float = 0.0,
+    vibration_z: float = 0.0,
+    clipping_0: int = 0,
+    clipping_1: int = 0,
+    clipping_2: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode VIBRATION (ID 241, 32-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_usec, "time_usec", 0, 0xFFFFFFFFFFFFFFFF)
+    vx = _check_non_negative_float32(vibration_x, "vibration_x")
+    vy = _check_non_negative_float32(vibration_y, "vibration_y")
+    vz = _check_non_negative_float32(vibration_z, "vibration_z")
+    _check_int(clipping_0, "clipping_0", 0, 0xFFFFFFFF)
+    _check_int(clipping_1, "clipping_1", 0, 0xFFFFFFFF)
+    _check_int(clipping_2, "clipping_2", 0, 0xFFFFFFFF)
+    return encode_message(
+        MSG_VIBRATION,
+        (time_usec, vx, vy, vz, clipping_0, clipping_1, clipping_2),
         seq=seq,
         sysid=sysid,
         compid=compid,
