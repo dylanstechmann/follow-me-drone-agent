@@ -442,8 +442,13 @@ def test_replay_page_adds_trace_export_crop_and_disturbance_controls(site):
     for num_control in ("opt-noise-m", "opt-bias-east", "opt-bias-north"):
         assert re.search(rf'id="{num_control}"[^>]*\baria-describedby="opt-disturbance-note"', page)
     assert re.search(r'id="opt-noise-m"[^>]*\bmin="0"[^>]*\bmax="100"', page)
+    assert re.search(r'id="opt-noise-m"[^>]*\binputmode="decimal"', page)
+    assert re.search(r'id="opt-camera-gate"[^>]*\binputmode="decimal"', page)
     assert re.search(r'id="opt-bias-east"[^>]*\bmin="-500"[^>]*\bmax="500"', page)
     assert re.search(r'id="opt-bias-north"[^>]*\bmin="-500"[^>]*\bmax="500"', page)
+    for signed_control in ("opt-bias-east", "opt-bias-north"):
+        tag = re.search(rf'<input[^>]*id="{signed_control}"[^>]*>', page)
+        assert tag is not None and 'inputmode="decimal"' not in tag.group(0)
     replay_js = (site / "assets" / "replay.js").read_text(encoding="utf-8")
     assert "innerHTML" not in replay_js
     assert "traceDownloadName" in replay_js

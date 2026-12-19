@@ -509,6 +509,13 @@ def _round(value: float, digits: int = 2) -> float:
     return round(value, digits)
 
 
+def _round_nonzero(value: float, digits: int = 3) -> float:
+    rounded = _round(value, digits)
+    if value != 0.0 and rounded == 0.0:
+        return float(value)
+    return rounded + 0.0
+
+
 def trace_track(
     fixes: list[RiderFix],
     council: Council | None = None,
@@ -573,10 +580,10 @@ def trace_track(
         }
     bias_e, bias_n = float(gnss_bias_en[0]), float(gnss_bias_en[1])
     if bias_e != 0.0 or bias_n != 0.0:
-        settings["gnss_bias_en"] = [_round(bias_e, 3) + 0.0, _round(bias_n, 3) + 0.0]
+        settings["gnss_bias_en"] = [_round_nonzero(bias_e, 3), _round_nonzero(bias_n, 3)]
     if noise_m > 0.0:
         settings["gnss_noise"] = {
-            "sigma_m": _round(float(noise_m), 3) + 0.0,
+            "sigma_m": _round_nonzero(float(noise_m), 3),
             "seed": int(seed),
             "synthetic": True,
         }

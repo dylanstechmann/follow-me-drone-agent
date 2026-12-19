@@ -29,7 +29,7 @@ function plainObject(value) {
 }
 
 function finitePair(value) {
-  return Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
+  return Array.isArray(value) && value.length === 2 && Number.isFinite(value[0]) && Number.isFinite(value[1]);
 }
 
 function simulationProblem(data) {
@@ -125,6 +125,8 @@ export function buildSimOptions({
   return { options: Object.keys(options).length ? options : null, error: null };
 }
 
+const WINDOWS_RESERVED_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
 function sanitizeStem(raw) {
   const stripped = String(raw ?? "")
     .replace(/^(?:gpx|file):/, "")
@@ -133,7 +135,7 @@ function sanitizeStem(raw) {
   const segments = stripped.split(/[/\\]/).filter(Boolean);
   const leaf = segments.length ? segments[segments.length - 1] : stripped;
   const withoutExt = leaf.replace(/(?:\.trace\.json|\.json|\.gpx)+$/i, "");
-  const cleaned = withoutExt
+  let cleaned = withoutExt
     .replace(/[^A-Za-z0-9._-]+/g, "-")
     .replace(/\.{2,}/g, ".")
     .replace(/-{2,}/g, "-")
@@ -141,6 +143,9 @@ function sanitizeStem(raw) {
     .replace(/[._-]+$/, "")
     .slice(0, MAX_DOWNLOAD_STEM)
     .replace(/[._-]+$/, "");
+  if (WINDOWS_RESERVED_STEM.test(cleaned)) {
+    cleaned = `trace-${cleaned}`.slice(0, MAX_DOWNLOAD_STEM).replace(/[._-]+$/, "");
+  }
   return cleaned;
 }
 

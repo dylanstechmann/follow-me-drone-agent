@@ -508,6 +508,11 @@ def test_trace_track_forwards_crop_noise_seed_and_bias_settings():
 
 
 @pytest.mark.parametrize("kwargs, match", [
+    ({"dt": True}, "dt"),
+    ({"dt": float("nan")}, "dt"),
+    ({"dt": float("inf")}, "dt"),
+    ({"dt": float("-inf")}, "dt"),
+    ({"dt": 10**400}, "dt"),
     ({"noise_m": float("nan")}, "noise_m"),
     ({"noise_m": float("inf")}, "noise_m"),
     ({"noise_m": float("-inf")}, "noise_m"),
@@ -531,3 +536,10 @@ def test_simulate_rejects_nonfinite_or_bool_noise_seed_and_bias(kwargs, match):
     fixes = moving(3.0, seconds=5.0)
     with pytest.raises(ValueError, match=match):
         simulate(fixes, **kwargs)
+
+
+def test_trace_track_preserves_submillimeter_nonzero_disturbance():
+    fixes = moving(3.0, seconds=5.0)
+    tr = trace_track(fixes, noise_m=0.0001, seed=3, gnss_bias_en=(0.0001, -0.0002))
+    assert tr["settings"]["gnss_noise"] == {"sigma_m": 0.0001, "seed": 3, "synthetic": True}
+    assert tr["settings"]["gnss_bias_en"] == [0.0001, -0.0002]

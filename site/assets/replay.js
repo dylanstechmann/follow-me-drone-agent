@@ -156,8 +156,10 @@ function pythonWorker() {
   if (!worker) {
     worker = new Worker(new URL("./replay-worker.js", import.meta.url), { type: "module" });
     worker.addEventListener("error", () => {
-      showMessage(`Python could not start in this browser. The command line gives the same trace: ${formatRecordingCommand(lastWorkerOptions)}`, true);
       worker = null;
+      if (activeWorkerGeneration === 0) return;
+      activeWorkerGeneration = 0;
+      showMessage(`Python could not start in this browser. The command line gives the same trace: ${formatRecordingCommand(lastWorkerOptions)}`, true);
     });
   }
   return worker;
@@ -301,6 +303,7 @@ function forgetFiles() {
   const workerActive = activeWorkerGeneration !== 0;
   importRace.forget();
   activeWorkerGeneration = 0;
+  lastWorkerOptions = null;
   resetSimOptions();
   if (!workerActive) {
     els.file.value = "";
@@ -649,7 +652,7 @@ function settingBadges(settings) {
     out.push(`GNSS noise ${fixed(noise.sigma_m, 1)} m`);
   }
   const bias = settings.gnss_bias_en;
-  if (Array.isArray(bias) && bias.length === 2 && bias.every(Number.isFinite) && (bias[0] !== 0 || bias[1] !== 0)) {
+  if (Array.isArray(bias) && bias.length === 2 && Number.isFinite(bias[0]) && Number.isFinite(bias[1]) && (bias[0] !== 0 || bias[1] !== 0)) {
     out.push(`GNSS bias ${signed(bias[0], 1)} E, ${signed(bias[1], 1)} N m`);
   }
   return out;

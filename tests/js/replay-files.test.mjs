@@ -294,11 +294,18 @@ test("traceDownloadName always returns a safe <stem>.trace.json filename", () =>
   assert.equal(traceDownloadName("example", "Example: three sources, made up"), "example.trace.json");
   assert.equal(traceDownloadName("sim-camera", "Example: camera"), "sim-camera.trace.json");
   assert.equal(traceDownloadName("gpx:my ride (1).gpx:4", "Your recording: my ride (1).gpx"), "my-ride-1.trace.json");
+  assert.equal(traceDownloadName("gpx:CON.gpx:1", ""), "trace-CON.trace.json");
+  assert.equal(traceDownloadName("file:nul.json:2", ""), "trace-nul.trace.json");
+  assert.equal(traceDownloadName("gpx:LPT1.foo.gpx:3", ""), "trace-LPT1.foo.trace.json");
   for (const [key, label] of [
     ["example", "Example"],
     ["gpx:my ride (1).gpx:4", "Your recording"],
     ["file:../../evil/..trace.json:2", "Your file"],
     ["file:..\\..\\bad\\foo..bar.trace.json:7", ""],
+    ["gpx:CON.gpx:1", ""],
+    ["file:nul.json:2", ""],
+    ["gpx:LPT1.foo.gpx:3", ""],
+    [`gpx:CON.${"a".repeat(80)}.gpx:4`, ""],
     ["", ""],
     ["...", "..."],
     ["\x00\x07\x1f", "\n\t"],
@@ -335,6 +342,10 @@ test("formatRecordingCommand matches recording.main() CLI flags and baseline com
     formatRecordingCommand({ camera: true, gnss_bias_en: [15, 0] }),
     "PYTHONPATH=src python3 -m follow_me.recording --json --camera --gnss-bias-east 15 RECORDING.gpx > recording.trace.json",
   );
+  // eslint-disable-next-line no-sparse-arrays
+  const sparseBias = [, 5];
+  sparseBias.length = 2;
+  assert.equal(formatRecordingCommand({ gnss_bias_en: sparseBias }), baseline);
 });
 
 test("traceProblem validates optional settings.camera, settings.gnss_noise, and settings.gnss_bias_en", () => {
@@ -348,6 +359,9 @@ test("traceProblem validates optional settings.camera, settings.gnss_noise, and 
     })),
     null,
   );
+  // eslint-disable-next-line no-sparse-arrays
+  const sparsePair = [, 5];
+  sparsePair.length = 2;
   for (const [settings, expected] of [
     [{ camera: [] }, /camera settings/i],
     [{ camera: "yes" }, /camera settings/i],
@@ -362,6 +376,7 @@ test("traceProblem validates optional settings.camera, settings.gnss_noise, and 
     [{ gnss_bias_en: [1] }, /GNSS bias settings/i],
     [{ gnss_bias_en: [1, 2, 3] }, /GNSS bias settings/i],
     [{ gnss_bias_en: [1, NaN] }, /GNSS bias settings/i],
+    [{ gnss_bias_en: sparsePair }, /GNSS bias settings/i],
     [{ gnss_bias_en: "1,2" }, /GNSS bias settings/i],
   ]) {
     assert.match(traceProblem(simTrace({ settings })), expected, JSON.stringify(settings));

@@ -144,7 +144,7 @@ PYTHONPATH=src python3 -m follow_me.recording --json ~/walk.gpx > ~/walk.trace.j
 PYTHONPATH=src python3 -m follow_me.recording --help                              # list all opt-in simulation flags
 ```
 
-The command line supports the same opt-in simulation options as `run_gpx()` and the browser Replay page: `--dt`, `--follow-filtered`, `--camera`, `--camera-crop`, `--camera-gate`, `--ble`, `--tof`, `--ble-noise-db`, `--tof-noise-m`, `--range-seed`, `--noise-m`, `--seed`, `--gnss-bias-east`, and `--gnss-bias-north`. Orphan sub-options (such as `--camera-crop` without `--camera` or `--ble-noise-db` without `--ble`) exit with status 2. Default summaries are unchanged; traces made with opt-in options or range checks append conditional `options:` and `range check:` lines.
+The command line supports the same opt-in simulation options as `run_gpx()` and the browser Replay page: `--dt`, `--follow-filtered`, `--camera`, `--camera-crop`, `--camera-gate`, `--ble`, `--tof`, `--ble-noise-db`, `--tof-noise-m`, `--range-seed`, `--noise-m`, `--seed`, `--gnss-bias-east`, and `--gnss-bias-north`. Orphan sub-options (such as `--camera-crop` without `--camera`, `--ble-noise-db` without `--ble`, or `--seed` without `--noise-m > 0`) exit with status 2. Default summaries are unchanged; traces made with opt-in options or range checks append conditional `options:` and `range check:` lines.
 
 - **What it keeps.** `recording.py` keeps each fix's seconds and meters from the first fix, and its accuracy. It drops the coordinates, dates and names as it reads them, and writes no files. See [privacy-and-rules.md](privacy-and-rules.md).
 - **Where the drone starts.** The simulated drone starts mid-band behind the rider, against the direction of their first 10 m.

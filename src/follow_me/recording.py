@@ -486,7 +486,7 @@ def _build_parser() -> _RecordingParser:
     parser.add_argument("--tof-noise-m", type=float, default=None, help="synthetic ToF range noise sigma in m (requires --tof)")
     parser.add_argument("--range-seed", type=int, default=None, help="RNG seed for synthetic range sensors (requires --ble or --tof)")
     parser.add_argument("--noise-m", type=float, default=0.0, help="synthetic per-fix phone GNSS noise sigma in m (0 to 100)")
-    parser.add_argument("--seed", type=int, default=0, help="RNG seed for synthetic phone GNSS noise")
+    parser.add_argument("--seed", type=int, default=None, help="RNG seed for synthetic phone GNSS noise (requires --noise-m > 0)")
     parser.add_argument("--gnss-bias-east", type=float, default=None, help="synthetic phone GNSS east bias in m (-500 to 500)")
     parser.add_argument("--gnss-bias-north", type=float, default=None, help="synthetic phone GNSS north bias in m (-500 to 500)")
     parser.add_argument("files", nargs="*", metavar="RECORDING.gpx", help="one or two .gpx recordings")
@@ -505,6 +505,8 @@ def main(argv: list[str]) -> int:
             parser.error("--tof-noise-m requires --tof")
         if ns.range_seed is not None and not (ns.ble or ns.tof):
             parser.error("--range-seed requires --ble or --tof")
+        if ns.seed is not None and ns.noise_m == 0:
+            parser.error("--seed requires --noise-m > 0")
         if len(ns.files) not in (1, 2) or not all(f.lower().endswith(".gpx") for f in ns.files):
             parser.error("provide one or two .gpx files")
     except _CliExit as exc:
@@ -539,16 +541,17 @@ def main(argv: list[str]) -> int:
             camera_crop=ns.camera_crop,
             range_sensor=range_sensor,
             noise_m=ns.noise_m,
-            seed=ns.seed,
+            seed=0 if ns.seed is None else ns.seed,
             gnss_bias_en=gnss_bias_en,
         )
-    except (OSError, UnicodeDecodeError, ValueError) as e:
+        if ns.as_json:
+            output = json.dumps(trace, separators=(",", ":"), allow_nan=False)
+        else:
+            output = "\n".join(summary_lines(trace))
+    except (OSError, UnicodeDecodeError, ValueError, OverflowError) as e:
         print(f"could not use the recording: {e}", file=sys.stderr)
         return 1
-    if ns.as_json:
-        print(json.dumps(trace, separators=(",", ":"), allow_nan=False))
-    else:
-        print("\n".join(summary_lines(trace)))
+    print(output)
     return 0
 
 

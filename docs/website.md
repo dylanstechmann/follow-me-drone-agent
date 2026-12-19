@@ -69,9 +69,10 @@ python3 -m http.server -d _site 8000                 # preview at http://localho
 The replay page also has a **Download trace JSON** button (disabled until a trace is loaded) that serializes the active trace with a strict finite-number check and saves a sanitized `<stem>.trace.json` locally via `Blob` and `URL.createObjectURL` with zero uploads or network requests; exported traces re-import cleanly through the trace picker.
 
 The replay page also has a collapsed **Simulation options (GPX recordings only)** section, off by default,
-that applies to every GPX recording you open until you change or forget it (and disables and explains its
-controls when `data/build.json` reports no browser Python runtime, showing the matching `follow_me.recording`
-CLI command via `formatRecordingCommand()`): follow the filtered position, a simulated camera with optional
+that applies to every GPX recording you open until you change or forget it (disabling and explaining its
+controls in `#sim-options-python-note` when `data/build.json` reports no browser Python runtime, while
+`formatRecordingCommand()` formats the matching `follow_me.recording` CLI hint in the status note when
+browser Python is unavailable or fails to start): follow the filtered position, a simulated camera with optional
 cropping around the expected rider (`Camera(crop=True)`) and an optional gate distance of at least `0.01` m
 (both crop and the gate stay disabled until the camera is checked, with `aria-describedby` explaining the
 camera requirement), synthetic BLE and/or ToF range checks, and synthetic phone-GNSS disturbance (noise σ

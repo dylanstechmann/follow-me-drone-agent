@@ -526,8 +526,11 @@ def test_main_cli_parity_matches_run_gpx_for_all_options(tmp_path, capsys):
     (["--ble-noise-db", "1.0"], 2, "--ble-noise-db requires --ble"),
     (["--tof-noise-m", "0.1"], 2, "--tof-noise-m requires --tof"),
     (["--range-seed", "3"], 2, "--range-seed requires --ble or --tof"),
+    (["--seed", "5"], 2, "--seed requires --noise-m > 0"),
+    (["--noise-m", "0", "--seed", "5"], 2, "--seed requires --noise-m > 0"),
     (["--unknown-flag"], 2, "unrecognized arguments"),
     (["--dt", "not-a-number"], 2, "invalid float"),
+    (["--noise-m", "-1", "--seed", "5"], 1, "noise_m"),
     (["--noise-m", "101"], 1, "noise_m"),
     (["--gnss-bias-east", "-600"], 1, "gnss_bias_en"),
     (["--dt", "0.01"], 1, "dt"),
@@ -538,6 +541,25 @@ def test_main_cli_rejects_orphan_or_bad_flags_and_returns_int(tmp_path, capsys, 
     rc = recording.main(["recording", *extra_args, str(path)])
     assert type(rc) is int and rc == expected_rc
     assert err_match in capsys.readouterr().err
+
+
+def test_main_cli_handles_nonfinite_apart_ratio_and_accuracy_overflow_cleanly(tmp_path, capsys):
+    # Two-phone extreme tiny accuracy with non-zero separation yields apart()["ratio"] == inf;
+    # json.dumps(..., allow_nan=False) raises ValueError and main() must return 1 cleanly.
+    a, b = tmp_path / "a.gpx", tmp_path / "b.gpx"
+    a.write_text(noisy_walk(seconds=10, reported=1e-308, east_bias=0.0), encoding="utf-8")
+    b.write_text(noisy_walk(seconds=10, reported=1e-308, east_bias=5.0), encoding="utf-8")
+    rc_inf = recording.main(["recording", "--json", str(a), str(b)])
+    assert type(rc_inf) is int and rc_inf == 1
+    assert "could not use the recording:" in capsys.readouterr().err
+
+    # Huge accuracy triggers OverflowError when squaring into variance; main() must return 1 cleanly.
+    huge = "<extensions><accuracy>1e200</accuracy></extensions>"
+    c = tmp_path / "c.gpx"
+    c.write_text(walk(seconds=10, inner=huge), encoding="utf-8")
+    rc_ovf = recording.main(["recording", str(c)])
+    assert type(rc_ovf) is int and rc_ovf == 1
+    assert "could not use the recording:" in capsys.readouterr().err
 
 
 def test_main_cli_bad_paths_and_help_never_raise_system_exit(tmp_path, capsys):
