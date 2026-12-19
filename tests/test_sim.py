@@ -454,3 +454,80 @@ def test_trace_track_emits_range_sensor_and_camera_settings_only_when_set():
     assert rs["settings"]["range_sensor"] == {
         "ble": True, "tof": False, "ble_noise_db": 1.235, "tof_noise_m": 0.0, "seed": 7, "synthetic": True,
     }
+
+
+def test_trace_track_defaults_and_plain_camera_keep_exact_settings_keys():
+    from follow_me.sim import Camera
+
+    fixes = moving(3.0, seconds=20.0)
+    plain = trace_track(fixes)
+    for key in ("camera", "range_sensor", "gnss_noise", "gnss_bias_en"):
+        assert key not in plain["settings"]
+    assert trace_track(fixes, gnss_bias_en=(-0.0, 0.0), noise_m=0.0, seed=0) == plain
+    cam = trace_track(fixes, camera=Camera())
+    assert cam["settings"]["camera"] == {"simulated": True}
+    assert "crop" not in cam["settings"]["camera"]
+
+
+def test_trace_track_forwards_crop_noise_seed_and_bias_settings():
+    from follow_me.sim import Camera, RangeSensor
+
+    fixes = moving(3.0, seconds=20.0)
+    cropped = trace_track(fixes, camera=Camera(crop=True))
+    assert cropped["settings"]["camera"] == {"simulated": True, "crop": True}
+
+    noisy_a = trace_track(fixes, noise_m=2.5, seed=7)
+    noisy_b = trace_track(fixes, noise_m=2.5, seed=7)
+    noisy_c = trace_track(fixes, noise_m=2.5, seed=8)
+    assert noisy_a["settings"]["gnss_noise"] == {"sigma_m": 2.5, "seed": 7, "synthetic": True}
+    assert noisy_a == noisy_b
+    assert noisy_a["ticks"] != noisy_c["ticks"]
+    assert noisy_c["settings"]["gnss_noise"] == {"sigma_m": 2.5, "seed": 8, "synthetic": True}
+
+    biased = trace_track(fixes, gnss_bias_en=(-4.0, 2.5))
+    assert biased["settings"]["gnss_bias_en"] == [-4.0, 2.5]
+    assert biased["ticks"][0]["readings"] != trace_track(fixes)["ticks"][0]["readings"]
+    neg_zero = trace_track(fixes, gnss_bias_en=(-4.0, -0.0))
+    assert neg_zero["settings"]["gnss_bias_en"] == [-4.0, 0.0]
+    assert "-0.0" not in json.dumps(neg_zero["settings"]["gnss_bias_en"])
+
+    standing_fixes = standing(0.0, 10.0, seconds=20.0, accuracy=1.0)
+    biased_ble = trace_track(
+        standing_fixes,
+        gnss_bias_en=(-15.0, 0.0),
+        range_sensor=RangeSensor(ble=True, tof=False),
+    )
+    assert biased_ble["settings"]["gnss_bias_en"] == [-15.0, 0.0]
+    inconsistent = [
+        t["range_check"]
+        for t in biased_ble["ticks"]
+        if "range_check" in t and t["range_check"]["consistent"] is False
+    ]
+    assert inconsistent
+    assert any(rc["variance_scale"] > 1.0 for rc in inconsistent)
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"noise_m": float("nan")}, "noise_m"),
+    ({"noise_m": float("inf")}, "noise_m"),
+    ({"noise_m": float("-inf")}, "noise_m"),
+    ({"noise_m": True}, "noise_m"),
+    ({"noise_m": -0.1}, "noise_m"),
+    ({"noise_m": 10**400}, "noise_m"),
+    ({"noise_m": "1.0"}, "noise_m"),
+    ({"seed": True}, "seed"),
+    ({"seed": False}, "seed"),
+    ({"seed": 1.5}, "seed"),
+    ({"seed": "7"}, "seed"),
+    ({"gnss_bias_en": (True, 0.0)}, "gnss_bias_en"),
+    ({"gnss_bias_en": (0.0, False)}, "gnss_bias_en"),
+    ({"gnss_bias_en": (float("nan"), 0.0)}, "gnss_bias_en"),
+    ({"gnss_bias_en": (0.0, float("inf"))}, "gnss_bias_en"),
+    ({"gnss_bias_en": (10**400, 0.0)}, "gnss_bias_en"),
+    ({"gnss_bias_en": (1.0,)}, "gnss_bias_en"),
+    ({"gnss_bias_en": "12"}, "gnss_bias_en"),
+])
+def test_simulate_rejects_nonfinite_or_bool_noise_seed_and_bias(kwargs, match):
+    fixes = moving(3.0, seconds=5.0)
+    with pytest.raises(ValueError, match=match):
+        simulate(fixes, **kwargs)

@@ -246,8 +246,17 @@ def example_track() -> list[RiderFix]:
     return fixes
 
 
+def _is_finite_number(value: object) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _check(fixes: list[RiderFix], dt: float) -> None:
-    if dt <= 0:
+    if not _is_finite_number(dt) or dt <= 0:
         raise ValueError("dt must be positive")
     if len(fixes) < 2:
         raise ValueError("need at least two fixes")
@@ -401,11 +410,18 @@ def simulate(
     optionally supplies BLE/ToF range-only consistency readings.
     """
     _check(fixes, dt)
-    if noise_m < 0:
-        raise ValueError("noise_m must not be negative")
-    bias_e, bias_n = gnss_bias_en
-    if not (math.isfinite(bias_e) and math.isfinite(bias_n)):
-        raise ValueError("gnss_bias_en must be finite")
+    if not _is_finite_number(noise_m) or noise_m < 0:
+        raise ValueError("noise_m must be finite and not negative")
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        raise ValueError("seed must be an integer")
+    if (
+        not isinstance(gnss_bias_en, (tuple, list))
+        or len(gnss_bias_en) != 2
+        or not (_is_finite_number(gnss_bias_en[0]) and _is_finite_number(gnss_bias_en[1]))
+    ):
+        raise ValueError("gnss_bias_en must be a pair of finite numbers")
+    noise_m = float(noise_m)
+    bias_e, bias_n = float(gnss_bias_en[0]), float(gnss_bias_en[1])
     council = council or Council()
     drone = start or default_start(fixes, council)
     rng = random.Random(seed)
@@ -503,11 +519,13 @@ def trace_track(
     second: list[RiderFix] | None = None,
     range_sensor: RangeSensor | None = None,
     gnss_bias_en: tuple[float, float] = (0.0, 0.0),
+    noise_m: float = 0.0,
+    seed: int = 0,
 ) -> dict:
     """Simulate a track and return a trace the replay viewer reads, with the drone's world."""
     council = council or Council()
     ticks = simulate(
-        fixes, council, dt, limits, camera=camera, second=second,
+        fixes, council, dt, limits, noise_m=noise_m, seed=seed, camera=camera, second=second,
         range_sensor=range_sensor, gnss_bias_en=gnss_bias_en,
     )
     out = []
@@ -540,7 +558,10 @@ def trace_track(
         "max_yaw_rate_dps": limits.max_yaw_rate_dps,
     })
     if camera is not None:  # opt-in only, so default traces keep their exact keys
-        settings["camera"] = {"simulated": True}
+        cam_settings: dict[str, bool] = {"simulated": True}
+        if camera.crop:
+            cam_settings["crop"] = True
+        settings["camera"] = cam_settings
     if range_sensor is not None:
         settings["range_sensor"] = {
             "ble": bool(range_sensor.ble),
@@ -548,6 +569,15 @@ def trace_track(
             "ble_noise_db": _round(range_sensor.ble_noise_db, 3),
             "tof_noise_m": _round(range_sensor.tof_noise_m, 3),
             "seed": int(range_sensor.seed),
+            "synthetic": True,
+        }
+    bias_e, bias_n = float(gnss_bias_en[0]), float(gnss_bias_en[1])
+    if bias_e != 0.0 or bias_n != 0.0:
+        settings["gnss_bias_en"] = [_round(bias_e, 3) + 0.0, _round(bias_n, 3) + 0.0]
+    if noise_m > 0.0:
+        settings["gnss_noise"] = {
+            "sigma_m": _round(float(noise_m), 3) + 0.0,
+            "seed": int(seed),
             "synthetic": True,
         }
     return {
