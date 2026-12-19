@@ -99,6 +99,23 @@ def _call_with_optional_now(fn: object, current: float | None) -> object:
     return fn()
 
 
+def _call_health_fresh(
+    fn: object, current: float | None, *, fallback_pos_arg: int | None = None
+) -> bool:
+    """Invoke a Wave 10 health freshness helper without misbinding `now` as a positional arg."""
+    pass_now = current is not None and _accepts_kwarg(fn, "now")
+    try:
+        result = fn(now=current) if pass_now else fn()
+    except TypeError:
+        if fallback_pos_arg is None:
+            return False
+        try:
+            result = fn(fallback_pos_arg, now=current) if pass_now else fn(fallback_pos_arg)
+        except TypeError:
+            return False
+    return result is True
+
+
 def _read_last_command_ack(adapter: object, cmd_id: int) -> object | None:
     ack_getter = getattr(adapter, "last_command_ack", None)
     if not callable(ack_getter):
@@ -482,6 +499,12 @@ class SafetySupervisor:
         escalation_max_attempts: int = 1,
         rtl_custom_mode: int | None = None,
         land_custom_mode: int | None = None,
+        require_ekf_healthy: bool = False,
+        max_ekf_variance: float | None = None,
+        escalate_on_ekf_unhealthy: bool = False,
+        require_battery_ok: bool = False,
+        min_battery_remaining_pct: int | None = None,
+        max_vibration_mps2: float | None = None,
     ) -> None:
         self.envelope = envelope or SafetyEnvelope()
         self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
@@ -553,6 +576,30 @@ class SafetySupervisor:
             or land_custom_mode < 0
         ):
             raise ValueError("land_custom_mode must be a non-negative integer")
+        if not isinstance(require_ekf_healthy, bool):
+            raise ValueError("require_ekf_healthy must be a bool")
+        if max_ekf_variance is not None:
+            max_ekf_variance = _check_finite_positive(max_ekf_variance, "max_ekf_variance")
+        if not isinstance(escalate_on_ekf_unhealthy, bool):
+            raise ValueError("escalate_on_ekf_unhealthy must be a bool")
+        if escalate_on_ekf_unhealthy and not (
+            require_ekf_healthy or max_ekf_variance is not None
+        ):
+            raise ValueError(
+                "require_ekf_healthy=True or max_ekf_variance is required when escalate_on_ekf_unhealthy=True"
+            )
+        if not isinstance(require_battery_ok, bool):
+            raise ValueError("require_battery_ok must be a bool")
+        if min_battery_remaining_pct is not None and (
+            isinstance(min_battery_remaining_pct, bool)
+            or not isinstance(min_battery_remaining_pct, int)
+            or not 0 <= min_battery_remaining_pct <= 100
+        ):
+            raise ValueError("min_battery_remaining_pct must be an integer in 0..100")
+        if max_vibration_mps2 is not None:
+            max_vibration_mps2 = _check_finite_positive(
+                max_vibration_mps2, "max_vibration_mps2"
+            )
         self.escalate_return_home = escalate_return_home
         self.escalate_action = escalate_action
         self.suppress_non_guided = suppress_non_guided
@@ -568,10 +615,18 @@ class SafetySupervisor:
         self.escalation_max_attempts = escalation_max_attempts
         self.rtl_custom_mode = rtl_custom_mode
         self.land_custom_mode = land_custom_mode
+        self.require_ekf_healthy = require_ekf_healthy
+        self.max_ekf_variance = max_ekf_variance
+        self.escalate_on_ekf_unhealthy = escalate_on_ekf_unhealthy
+        self.require_battery_ok = require_battery_ok
+        self.min_battery_remaining_pct = min_battery_remaining_pct
+        self.max_vibration_mps2 = max_vibration_mps2
         self._kill_latched = False
         self._kill_cause: str | None = None
         self._rtl_requested = False
         self._rtl_command_sent = False
+        self._gps_land_requested = False
+        self._ekf_land_requested = False
         self._land_requested = False
         self._land_command_sent = False
         self._escalation_active_cmd: int | None = None
@@ -623,6 +678,8 @@ class SafetySupervisor:
             raise ValueError("explicit confirmed_disarmed=True is required to reset mission RTL")
         self._rtl_requested = False
         self._rtl_command_sent = False
+        self._gps_land_requested = False
+        self._ekf_land_requested = False
         self._land_requested = False
         self._land_command_sent = False
         self._escalation_active_cmd = None
@@ -684,6 +741,14 @@ class SafetySupervisor:
         ground_clearance_stale: bool = False,
         tilt_deg: float | None = None,
         attitude_telemetry_stale: bool = False,
+        ekf_unhealthy: bool = False,
+        ekf_telemetry_stale: bool = False,
+        ekf_variance: float | None = None,
+        battery_status_unhealthy: bool = False,
+        battery_status_stale: bool = False,
+        battery_remaining_pct: int | None = None,
+        vibration_mps2: float | None = None,
+        vibration_telemetry_stale: bool = False,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
 
@@ -695,14 +760,16 @@ class SafetySupervisor:
         When opt-in `escalate_return_home=True` is configured, `request_return_home=True`
         or `mode=Mode.RETURN_HOME_REQUESTED` latches mission escalation (RTL or LAND per
         `escalate_action`) and zeroes commands. Opt-in `require_gps_3d_fix=True` (with
-        optional `escalate_on_gps_loss=True` latching LAND), `min_battery_voltage_v`,
-        `max_tilt_deg`, and `suppress_on_fence_breach=True` fail closed to zero commands
-        on unhealthy telemetry or active autopilot fence breach. Opt-in
-        `min_obstacle_distance_m` clamps forward approach while permitting backing away
-        and turning, and `min_ground_clearance_m` clamps downward descent while permitting
-        climb. When opt-in `suppress_non_guided=True` is configured,
+        optional `escalate_on_gps_loss=True` latching LAND), `require_ekf_healthy=True` /
+        `max_ekf_variance` (with optional `escalate_on_ekf_unhealthy=True` latching LAND),
+        `min_battery_voltage_v`, `require_battery_ok=True`, `min_battery_remaining_pct`,
+        `max_vibration_mps2`, `max_tilt_deg`, and `suppress_on_fence_breach=True` fail
+        closed to zero commands on unhealthy or stale telemetry or active autopilot fence
+        breach. Opt-in `min_obstacle_distance_m` clamps forward approach while permitting
+        backing away and turning, and `min_ground_clearance_m` clamps downward descent
+        while permitting climb. When opt-in `suppress_non_guided=True` is configured,
         `autopilot_non_guided=True` suppresses non-zero commands to zero. Manual kill
-        always takes highest priority.
+        always takes highest priority, followed by LAND escalation, then RTL escalation.
         """
         if mode is not None and not isinstance(mode, Mode):
             raise ValueError("mode must be a Mode or None")
@@ -726,10 +793,27 @@ class SafetySupervisor:
             raise ValueError("ground_clearance_stale must be a bool")
         if not isinstance(attitude_telemetry_stale, bool):
             raise ValueError("attitude_telemetry_stale must be a bool")
+        if not isinstance(ekf_unhealthy, bool):
+            raise ValueError("ekf_unhealthy must be a bool")
+        if not isinstance(ekf_telemetry_stale, bool):
+            raise ValueError("ekf_telemetry_stale must be a bool")
+        if not isinstance(battery_status_unhealthy, bool):
+            raise ValueError("battery_status_unhealthy must be a bool")
+        if not isinstance(battery_status_stale, bool):
+            raise ValueError("battery_status_stale must be a bool")
+        if not isinstance(vibration_telemetry_stale, bool):
+            raise ValueError("vibration_telemetry_stale must be a bool")
+        if battery_remaining_pct is not None and (
+            isinstance(battery_remaining_pct, bool)
+            or not isinstance(battery_remaining_pct, int)
+        ):
+            raise ValueError("battery_remaining_pct must be an integer or None")
         for opt_name, opt_val in (
             ("forward_obstacle_m", forward_obstacle_m),
             ("ground_clearance_m", ground_clearance_m),
             ("tilt_deg", tilt_deg),
+            ("ekf_variance", ekf_variance),
+            ("vibration_mps2", vibration_mps2),
         ):
             if opt_val is not None and (
                 isinstance(opt_val, bool) or not isinstance(opt_val, (int, float))
@@ -750,6 +834,30 @@ class SafetySupervisor:
         ):
             self._rtl_requested = True
         if self.require_gps_3d_fix and self.escalate_on_gps_loss and gps_unhealthy:
+            self._gps_land_requested = True
+            self._land_requested = True
+        ekf_gate_enabled = self.require_ekf_healthy or self.max_ekf_variance is not None
+        ekf_var_finite = ekf_variance is not None and _is_finite_number(ekf_variance)
+        ekf_stale_hit = ekf_gate_enabled and (
+            ekf_telemetry_stale
+            or (
+                self.max_ekf_variance is not None
+                and (ekf_variance is None or not ekf_var_finite or float(ekf_variance) < 0.0)
+            )
+        )
+        ekf_unhealthy_hit = (
+            self.require_ekf_healthy and not ekf_telemetry_stale and ekf_unhealthy
+        )
+        ekf_var_hit = (
+            self.max_ekf_variance is not None
+            and not ekf_stale_hit
+            and ekf_var_finite
+            and float(ekf_variance) > self.max_ekf_variance + _EDGE_TOL
+        )
+        if self.escalate_on_ekf_unhealthy and (
+            ekf_stale_hit or ekf_unhealthy_hit or ekf_var_hit
+        ):
+            self._ekf_land_requested = True
             self._land_requested = True
         if self._rtl_requested or self._land_requested:
             esc_reasons: list[str] = []
@@ -759,8 +867,12 @@ class SafetySupervisor:
                     if self.escalate_action == "land"
                     else "mission_rtl_requested"
                 )
-            if self._land_requested:
+            if self._gps_land_requested or (
+                self._land_requested and not self._ekf_land_requested
+            ):
                 esc_reasons.append("gps_loss_land_requested")
+            if self._ekf_land_requested:
+                esc_reasons.append("ekf_unhealthy_land_requested")
             if self.suppress_non_guided and autopilot_non_guided:
                 esc_reasons.append("autopilot_non_guided")
             return SafeCommand(
@@ -787,10 +899,11 @@ class SafetySupervisor:
             forward_obstacle_m,
             ground_clearance_m,
             tilt_deg,
+            ekf_variance,
+            vibration_mps2,
         )
-        if any(isinstance(v, bool) or not math.isfinite(v) for v in numeric_values) or any(
-            v is not None and (isinstance(v, bool) or not math.isfinite(v))
-            for v in optional_limits
+        if any(not _is_finite_number(v) for v in numeric_values) or any(
+            v is not None and not _is_finite_number(v) for v in optional_limits
         ):
             return SafeCommand(
                 command=Command(0.0, 0.0, 0.0),
@@ -825,6 +938,36 @@ class SafetySupervisor:
                 health_reasons.append("autopilot_fence_breach")
             elif fence_status_stale:
                 health_reasons.append("fence_status_stale")
+        if ekf_gate_enabled:
+            if ekf_stale_hit:
+                health_reasons.append("ekf_telemetry_stale")
+            else:
+                if ekf_unhealthy_hit:
+                    health_reasons.append("ekf_unhealthy")
+                if ekf_var_hit:
+                    health_reasons.append("ekf_variance_exceeded")
+        if self.require_battery_ok:
+            if battery_status_stale:
+                health_reasons.append("battery_status_stale")
+            elif battery_status_unhealthy:
+                health_reasons.append("battery_status_unhealthy")
+        if self.min_battery_remaining_pct is not None:
+            if battery_status_stale:
+                if "battery_status_stale" not in health_reasons:
+                    health_reasons.append("battery_status_stale")
+            elif (
+                battery_remaining_pct is None
+                or battery_remaining_pct < 0
+                or battery_remaining_pct > 100
+            ):
+                health_reasons.append("battery_remaining_unavailable")
+            elif battery_remaining_pct < self.min_battery_remaining_pct:
+                health_reasons.append("battery_remaining_low")
+        if self.max_vibration_mps2 is not None:
+            if vibration_telemetry_stale or vibration_mps2 is None or vibration_mps2 < 0.0:
+                health_reasons.append("vibration_telemetry_stale")
+            elif float(vibration_mps2) > self.max_vibration_mps2 + _EDGE_TOL:
+                health_reasons.append("excessive_vibration")
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
@@ -1081,7 +1224,15 @@ class SafetySupervisor:
         `min_ground_clearance_m` is set, clamps forward approach or downward
         descent respectively. When opt-in `suppress_non_guided=True` is enabled,
         fails closed by suppressing non-zero commands whenever the adapter does
-        not report a fresh autopilot `custom_mode == guided_custom_mode`.
+        not report a fresh autopilot `custom_mode == guided_custom_mode`. When
+        opt-in `require_ekf_healthy=True` or `max_ekf_variance` is set, fails
+        closed on missing/stale/unhealthy `ekf_status()` or excess variance, and
+        with `escalate_on_ekf_unhealthy=True` latches `adapter.request_land()`
+        (outranking mission RTL and always outranked by `manual_kill`). When
+        opt-in `require_battery_ok=True`, `min_battery_remaining_pct`, or
+        `max_vibration_mps2` is set, fails closed whenever `battery_status()` or
+        `vibration()` telemetry is missing, stale, unhealthy, below remaining %,
+        or above the vibration limit.
         """
         if now is not None:
             if isinstance(now, bool) or not isinstance(now, (int, float)):
@@ -1330,6 +1481,91 @@ class SafetySupervisor:
             else:
                 ground_clearance_m = float(raw_rng)
 
+        ekf_unhealthy = False
+        ekf_telemetry_stale = False
+        ekf_variance: float | None = None
+        if self.require_ekf_healthy or self.max_ekf_variance is not None:
+            ekf_getter = getattr(adapter, "ekf_status", None)
+            ekf = ekf_getter() if callable(ekf_getter) else None
+            if ekf is None:
+                ekf_telemetry_stale = True
+            else:
+                ekf_fresh_getter = getattr(adapter, "ekf_status_fresh", None)
+                if callable(ekf_fresh_getter):
+                    ekf_fresh = _call_health_fresh(ekf_fresh_getter, current)
+                else:
+                    ekf_fresh = True
+                if ekf_fresh is not True:
+                    ekf_telemetry_stale = True
+                else:
+                    if self.require_ekf_healthy and getattr(ekf, "is_healthy", False) is not True:
+                        ekf_unhealthy = True
+                    if self.max_ekf_variance is not None:
+                        raw_var = getattr(ekf, "max_variance", None)
+                        if not _is_finite_number(raw_var) or float(raw_var) < 0.0:
+                            ekf_telemetry_stale = True
+                        else:
+                            ekf_variance = float(raw_var)
+
+        battery_status_unhealthy = False
+        battery_status_stale = False
+        battery_remaining_pct: int | None = None
+        if self.require_battery_ok or self.min_battery_remaining_pct is not None:
+            bs_getter = getattr(adapter, "battery_status", None)
+            bs = None
+            if callable(bs_getter):
+                try:
+                    bs = bs_getter()
+                except TypeError:
+                    try:
+                        bs = bs_getter(0)
+                    except TypeError:
+                        bs = None
+            if bs is None:
+                battery_status_stale = True
+            else:
+                bs_fresh_getter = getattr(adapter, "battery_status_fresh", None)
+                if callable(bs_fresh_getter):
+                    bs_fresh = _call_health_fresh(bs_fresh_getter, current, fallback_pos_arg=0)
+                else:
+                    bs_fresh = True
+                if bs_fresh is not True:
+                    battery_status_stale = True
+                else:
+                    if self.require_battery_ok and getattr(bs, "is_healthy", False) is not True:
+                        battery_status_unhealthy = True
+                    if self.min_battery_remaining_pct is not None:
+                        raw_rem = getattr(bs, "battery_remaining_pct", None)
+                        if (
+                            not isinstance(raw_rem, bool)
+                            and isinstance(raw_rem, int)
+                            and 0 <= raw_rem <= 100
+                        ):
+                            battery_remaining_pct = raw_rem
+
+        vibration_mps2: float | None = None
+        vibration_telemetry_stale = False
+        if self.max_vibration_mps2 is not None:
+            vib_getter = getattr(adapter, "vibration", None)
+            vib = vib_getter() if callable(vib_getter) else None
+            if vib is None:
+                vibration_telemetry_stale = True
+            else:
+                vib_fresh_getter = getattr(adapter, "vibration_fresh", None)
+                if callable(vib_fresh_getter):
+                    vib_fresh = _call_health_fresh(vib_fresh_getter, current)
+                else:
+                    vib_fresh = True
+                raw_vib = getattr(vib, "max_vibration_mps2", None)
+                if (
+                    vib_fresh is not True
+                    or not _is_finite_number(raw_vib)
+                    or float(raw_vib) < 0.0
+                ):
+                    vibration_telemetry_stale = True
+                else:
+                    vibration_mps2 = float(raw_vib)
+
         kill_getter = adapter.manual_kill_active
         manual_kill = (
             kill_getter(now=current)
@@ -1360,6 +1596,14 @@ class SafetySupervisor:
             ground_clearance_stale=ground_clearance_stale,
             tilt_deg=tilt_deg,
             attitude_telemetry_stale=attitude_telemetry_stale,
+            ekf_unhealthy=ekf_unhealthy,
+            ekf_telemetry_stale=ekf_telemetry_stale,
+            ekf_variance=ekf_variance,
+            battery_status_unhealthy=battery_status_unhealthy,
+            battery_status_stale=battery_status_stale,
+            battery_remaining_pct=battery_remaining_pct,
+            vibration_mps2=vibration_mps2,
+            vibration_telemetry_stale=vibration_telemetry_stale,
         )
         if self._land_requested and not safe.kill_latched:
             self._dispatch_escalation(
