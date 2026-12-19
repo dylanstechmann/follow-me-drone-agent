@@ -7950,6 +7950,45 @@ def test_wave10_adapter_health_snapshots_isolation_and_fail_closed() -> None:
     b2 = adapter.battery_status(2)
     assert b2 is not None and b2.is_healthy is False and b2.is_low_or_worse is True
 
+    # Direct construction of EkfStatusReport / VibrationState with NaN or negative in non-first slots
+    # must return NaN (never silently ignoring NaN via Python max(0.1, float('nan'))).
+    for field_name in (
+        "velocity_variance",
+        "pos_horiz_variance",
+        "pos_vert_variance",
+        "compass_variance",
+        "terrain_alt_variance",
+        "airspeed_variance",
+    ):
+        for bad_slot in (float("nan"), -0.05):
+            kwargs = {
+                "flags": bridge.EKF_ATTITUDE | bridge.EKF_VELOCITY_HORIZ | bridge.EKF_POS_HORIZ_ABS,
+                "velocity_variance": 0.1,
+                "pos_horiz_variance": 0.1,
+                "pos_vert_variance": 0.1,
+                "compass_variance": 0.1,
+                "terrain_alt_variance": 0.1,
+                "airspeed_variance": 0.1,
+                "updated_s": 100.0,
+            }
+            kwargs[field_name] = bad_slot
+            assert math.isnan(bridge.EkfStatusReport(**kwargs).max_variance)
+
+    for axis in ("vibration_x", "vibration_y", "vibration_z"):
+        for bad_slot in (float("nan"), -0.1):
+            kwargs = {
+                "time_usec": 1000,
+                "vibration_x": 1.0,
+                "vibration_y": 1.0,
+                "vibration_z": 1.0,
+                "clipping_0": 0,
+                "clipping_1": 0,
+                "clipping_2": 0,
+                "updated_s": 100.0,
+            }
+            kwargs[axis] = bad_slot
+            assert math.isnan(bridge.VibrationState(**kwargs).max_vibration_mps2)
+
     # EKF healthy vs fault flags, and NaN/Inf/negative variance fail-closed rejection on wire.
     healthy_flags = (
         bridge.EKF_ATTITUDE | bridge.EKF_VELOCITY_HORIZ | bridge.EKF_POS_HORIZ_ABS
@@ -8038,6 +8077,30 @@ def test_wave10_adapter_health_snapshots_isolation_and_fail_closed() -> None:
     assert adapter.vibration() == vib
     assert adapter.vibration().updated_s == 102.0
 
+    # Out-of-range battery_remaining (101, -2 -> None) and unknown charge_state=8 (is_healthy is False).
+    transport.inbox.extend(
+        [
+            bridge.encode_battery_status(
+                seq=20,
+                id=3,
+                battery_remaining=101,
+                charge_state=bridge.MAV_BATTERY_CHARGE_STATE_OK,
+            ),
+            bridge.encode_battery_status(
+                seq=21,
+                id=4,
+                battery_remaining=-2,
+                charge_state=8,
+            ),
+        ]
+    )
+    adapter.poll()
+    b3 = adapter.battery_status(3)
+    b4 = adapter.battery_status(4)
+    assert b3 is not None and b3.battery_remaining_pct is None and b3.is_healthy is True
+    assert b4 is not None and b4.battery_remaining_pct is None and b4.charge_state == 8
+    assert b4.is_healthy is False
+
     # Freshness expiry & custom max_age_s validation.
     assert adapter.battery_status_fresh(max_age_s=2.0, battery_id=0, now=102.0) is True
     assert adapter.battery_status_fresh(max_age_s=2.0, battery_id=0, now=102.01) is False
@@ -8090,6 +8153,7 @@ def test_wave10_adapter_health_snapshots_isolation_and_fail_closed() -> None:
 def passing_health_gates_observation(harness: types.ModuleType) -> object:
     return harness.HealthGatesObservation(
         modes_available=True,
+        guided_custom_mode=4,
         interval_acks_accepted=True,
         ground_landed_state_seen=True,
         checked_arm_accepted=True,
@@ -8122,6 +8186,8 @@ def passing_health_gates_observation(harness: types.ModuleType) -> object:
         ekf_degraded_seen=True,
         ekf_degraded_max_variance=0.72,
         ekf_degraded_flags=0x0087,
+        mode_before_land_cmd=4,
+        ekf_failsafe_text_seen=False,
         ekf_supervisor_land_latched=True,
         ekf_supervisor_land_reason_seen=True,
         ekf_land_cmd_sent=True,
@@ -8130,6 +8196,7 @@ def passing_health_gates_observation(harness: types.ModuleType) -> object:
         land_mode_gcs=True,
         land_mode_adapter=True,
         land_mode_stays_land=True,
+        gcs_land_mode_exited=False,
         post_degrade_setpoints_zero=True,
         min_altitude_m=0.05,
         final_altitude_m=0.05,
@@ -8138,9 +8205,12 @@ def passing_health_gates_observation(harness: types.ModuleType) -> object:
         sim_hit_ground=True,
         disarm_statustext_gcs=True,
         disarm_statustext_adapter=True,
+        armed_last=False,
+        gcs_rearmed_after_disarm=False,
         gcs_disarmed=True,
         adapter_disarmed=True,
         disarm_s=14.2,
+        no_fence_breach=True,
         adapter_framing_errors_delta=0,
         adapter_unknown_msgid_count=42,
         adapter_decode_counter_consistent=True,
@@ -8157,7 +8227,9 @@ def test_wave10_harness_health_gates_params_and_evaluator(tmp_path: Path) -> Non
     assert not any(line.startswith("SR1_EXTRA3") for line in hg_lines)
     assert any(line == "BATT_FS_LOW_ACT 0" for line in hg_lines)
     assert any(line == "BATT_FS_CRT_ACT 0" for line in hg_lines)
+    assert any(line == "FS_EKF_ACTION 2" for line in hg_lines)
     expected = harness.health_gates_expected()
+    assert expected["FS_EKF_ACTION"] == 2.0
     assert harness.health_gates_param_mismatches(dict(expected)) == []
     bad = dict(expected)
     bad["FS_EKF_THRESH"] = 1.5
@@ -8176,6 +8248,43 @@ def test_wave10_harness_health_gates_params_and_evaluator(tmp_path: Path) -> Non
     assert payload["non_fatal"] == []
     assert payload["scenario"] == "health_gates"
 
+    # _ingest_health_gates_messages tracks FENCE_STATUS breach, LAND exit, re-arm, and EKF failsafe text.
+    class _FakeMsg:
+        def __init__(self, kind: str, **attrs: object) -> None:
+            self._kind = kind
+            for k, v in attrs.items():
+                setattr(self, k, v)
+
+        def get_type(self) -> str:
+            return self._kind
+
+        def get_srcSystem(self) -> int:
+            return 1
+
+        def get_srcComponent(self) -> int:
+            return 1
+
+    ing = harness.HealthGatesObservation()
+    harness._ingest_health_gates_messages(
+        ing,
+        [
+            _FakeMsg("FENCE_STATUS", breach_status=1, breach_count=1, breach_type=2),
+            _FakeMsg("STATUSTEXT", text="EKF Failsafe: changed to AltHold Mode"),
+            _FakeMsg("HEARTBEAT", custom_mode=9, base_mode=bridge.MAV_MODE_FLAG_SAFETY_ARMED),
+            _FakeMsg("HEARTBEAT", custom_mode=9, base_mode=0),
+            _FakeMsg("HEARTBEAT", custom_mode=4, base_mode=bridge.MAV_MODE_FLAG_SAFETY_ARMED),
+        ],
+        target_system=1,
+        land_custom_mode=9,
+        t0=0.0,
+    )
+    assert ing.no_fence_breach is False
+    assert ing.ekf_failsafe_text_seen is True
+    assert ing.gcs_land_mode_exited is True
+    assert ing.gcs_rearmed_after_disarm is True
+    assert ing.gcs_disarmed is False
+    assert ing.armed_last is True
+
 
 @pytest.mark.parametrize(
     ("field", "value", "check"),
@@ -8185,19 +8294,34 @@ def test_wave10_harness_health_gates_params_and_evaluator(tmp_path: Path) -> Non
         ("baseline_ekf_healthy", False, "health_gates_baseline_ekf_healthy"),
         ("baseline_vibration_seen", False, "health_gates_baseline_vibration_seen"),
         ("healthy_command_passed", False, "health_gates_healthy_command_passed"),
+        ("elevated_vibration_max_mps2", 0.12, "health_gates_vibration_gate_clamped"),
         ("vibration_gate_clamped_below", False, "health_gates_vibration_gate_clamped"),
         ("battery_low_state_seen", False, "health_gates_battery_low_state_seen"),
+        ("battery_low_voltage_v", float("nan"), "health_gates_battery_low_state_seen"),
+        ("battery_low_voltage_v", 7.5, "health_gates_battery_low_state_seen"),
         ("battery_ok_gate_clamped", False, "health_gates_battery_ok_gate_clamped"),
         ("battery_remaining_gate_clamped", False, "health_gates_battery_remaining_gate_clamped"),
         ("battery_crt_state_seen", False, "health_gates_battery_crt_state_seen"),
+        ("battery_crt_voltage_v", float("nan"), "health_gates_battery_crt_state_seen"),
+        ("battery_crt_voltage_v", 7.5, "health_gates_battery_crt_state_seen"),
         ("ekf_degraded_seen", False, "health_gates_ekf_degraded_seen"),
+        ("mode_before_land_cmd", 9, "health_gates_mode_guided_before_land_cmd"),
+        ("mode_before_land_cmd", 2, "health_gates_mode_guided_before_land_cmd"),
+        ("mode_before_land_cmd", None, "health_gates_mode_guided_before_land_cmd"),
+        ("ekf_failsafe_text_seen", True, "health_gates_mode_guided_before_land_cmd"),
         ("ekf_supervisor_land_latched", False, "health_gates_ekf_supervisor_land_latched"),
         ("ekf_land_cmd_sent", False, "health_gates_ekf_land_cmd_sent"),
         ("ekf_escalation_confirmed", False, "health_gates_ekf_escalation_confirmed"),
         ("land_mode_adapter", False, "health_gates_land_mode_confirmed"),
+        ("gcs_land_mode_exited", True, "health_gates_land_mode_confirmed"),
         ("post_degrade_setpoints_zero", False, "health_gates_post_degrade_setpoints_zero"),
+        ("min_altitude_m", -1.0, "health_gates_descended_to_touchdown"),
+        ("final_altitude_m", -1.0, "health_gates_descended_to_touchdown"),
         ("ext_state_on_ground_final", False, "health_gates_ext_state_on_ground_final"),
+        ("armed_last", True, "health_gates_gcs_auto_disarmed"),
+        ("gcs_rearmed_after_disarm", True, "health_gates_gcs_auto_disarmed"),
         ("adapter_disarmed", False, "health_gates_adapter_auto_disarmed"),
+        ("no_fence_breach", False, "health_gates_no_fence_breach"),
         ("adapter_framing_errors_delta", 1, "health_gates_adapter_framing_errors_zero"),
         ("adapter_unknown_msgid_count", 0, "health_gates_adapter_unknown_msgid_split"),
     ],

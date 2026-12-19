@@ -1239,7 +1239,7 @@ class EkfStatusReport:
     @property
     def max_variance(self) -> float:
         """Maximum variance ratio across all six EKF innovation variance fields."""
-        return max(
+        vals = (
             self.velocity_variance,
             self.pos_horiz_variance,
             self.pos_vert_variance,
@@ -1247,6 +1247,9 @@ class EkfStatusReport:
             self.terrain_alt_variance,
             self.airspeed_variance,
         )
+        if any(math.isnan(v) or v < 0.0 for v in vals):
+            return float("nan")
+        return max(vals)
 
 
 @dataclass(frozen=True)
@@ -1265,7 +1268,10 @@ class VibrationState:
     @property
     def max_vibration_mps2(self) -> float:
         """Maximum single-axis vibration level in m/s^2."""
-        return max(self.vibration_x, self.vibration_y, self.vibration_z)
+        vals = (self.vibration_x, self.vibration_y, self.vibration_z)
+        if any(math.isnan(v) or v < 0.0 for v in vals):
+            return float("nan")
+        return max(vals)
 
     @property
     def total_clipping(self) -> int:

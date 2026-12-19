@@ -99,6 +99,23 @@ def _call_with_optional_now(fn: object, current: float | None) -> object:
     return fn()
 
 
+def _call_health_fresh(
+    fn: object, current: float | None, *, fallback_pos_arg: int | None = None
+) -> bool:
+    """Invoke a Wave 10 health freshness helper without misbinding `now` as a positional arg."""
+    pass_now = current is not None and _accepts_kwarg(fn, "now")
+    try:
+        result = fn(now=current) if pass_now else fn()
+    except TypeError:
+        if fallback_pos_arg is None:
+            return False
+        try:
+            result = fn(fallback_pos_arg, now=current) if pass_now else fn(fallback_pos_arg)
+        except TypeError:
+            return False
+    return result is True
+
+
 def _read_last_command_ack(adapter: object, cmd_id: int) -> object | None:
     ack_getter = getattr(adapter, "last_command_ack", None)
     if not callable(ack_getter):
@@ -825,7 +842,7 @@ class SafetySupervisor:
             ekf_telemetry_stale
             or (
                 self.max_ekf_variance is not None
-                and (ekf_variance is None or (ekf_var_finite and float(ekf_variance) < 0.0))
+                and (ekf_variance is None or not ekf_var_finite or float(ekf_variance) < 0.0)
             )
         )
         ekf_unhealthy_hit = (
@@ -1207,7 +1224,15 @@ class SafetySupervisor:
         `min_ground_clearance_m` is set, clamps forward approach or downward
         descent respectively. When opt-in `suppress_non_guided=True` is enabled,
         fails closed by suppressing non-zero commands whenever the adapter does
-        not report a fresh autopilot `custom_mode == guided_custom_mode`.
+        not report a fresh autopilot `custom_mode == guided_custom_mode`. When
+        opt-in `require_ekf_healthy=True` or `max_ekf_variance` is set, fails
+        closed on missing/stale/unhealthy `ekf_status()` or excess variance, and
+        with `escalate_on_ekf_unhealthy=True` latches `adapter.request_land()`
+        (outranking mission RTL and always outranked by `manual_kill`). When
+        opt-in `require_battery_ok=True`, `min_battery_remaining_pct`, or
+        `max_vibration_mps2` is set, fails closed whenever `battery_status()` or
+        `vibration()` telemetry is missing, stale, unhealthy, below remaining %,
+        or above the vibration limit.
         """
         if now is not None:
             if isinstance(now, bool) or not isinstance(now, (int, float)):
@@ -1467,7 +1492,7 @@ class SafetySupervisor:
             else:
                 ekf_fresh_getter = getattr(adapter, "ekf_status_fresh", None)
                 if callable(ekf_fresh_getter):
-                    ekf_fresh = _call_with_optional_now(ekf_fresh_getter, current)
+                    ekf_fresh = _call_health_fresh(ekf_fresh_getter, current)
                 else:
                     ekf_fresh = True
                 if ekf_fresh is not True:
@@ -1501,7 +1526,7 @@ class SafetySupervisor:
             else:
                 bs_fresh_getter = getattr(adapter, "battery_status_fresh", None)
                 if callable(bs_fresh_getter):
-                    bs_fresh = _call_with_optional_now(bs_fresh_getter, current)
+                    bs_fresh = _call_health_fresh(bs_fresh_getter, current, fallback_pos_arg=0)
                 else:
                     bs_fresh = True
                 if bs_fresh is not True:
@@ -1528,7 +1553,7 @@ class SafetySupervisor:
             else:
                 vib_fresh_getter = getattr(adapter, "vibration_fresh", None)
                 if callable(vib_fresh_getter):
-                    vib_fresh = _call_with_optional_now(vib_fresh_getter, current)
+                    vib_fresh = _call_health_fresh(vib_fresh_getter, current)
                 else:
                     vib_fresh = True
                 raw_vib = getattr(vib, "max_vibration_mps2", None)

@@ -2679,3 +2679,115 @@ def test_wave10_battery_status_and_vibration_gates_fail_closed() -> None:
         assert res_legacy_on.clamped is True
         assert res_legacy_on.command == Command(0.0, 0.0, 0.0)
         assert expected_reason in res_legacy_on.reasons
+
+
+def test_wave10_filter_non_finite_ekf_variance_escalation_vs_clamp() -> None:
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.1, 0.5, 0.0)
+    for bad_var in (float("nan"), float("inf"), float("-inf"), 10**400):
+        # With escalate_on_ekf_unhealthy=True, non-finite ekf_variance latches LAND (matching step_adapter).
+        sup_esc = SafetySupervisor(max_ekf_variance=0.8, escalate_on_ekf_unhealthy=True)
+        res_esc = sup_esc.filter(cmd, pose, 5.0, False, ekf_variance=bad_var)
+        assert res_esc.clamped is True
+        assert res_esc.command == Command(0.0, 0.0, 0.0)
+        assert sup_esc.land_requested is True
+        assert "ekf_unhealthy_land_requested" in res_esc.reasons
+
+        # With escalate_on_ekf_unhealthy=False, non-finite ekf_variance still returns ("non_finite_input",).
+        sup_clamp = SafetySupervisor(max_ekf_variance=0.8, escalate_on_ekf_unhealthy=False)
+        res_clamp = sup_clamp.filter(cmd, pose, 5.0, False, ekf_variance=bad_var)
+        assert res_clamp.clamped is True
+        assert res_clamp.command == Command(0.0, 0.0, 0.0)
+        assert sup_clamp.land_requested is False
+        assert res_clamp.reasons == ("non_finite_input",)
+
+
+def test_wave10_custom_adapter_health_fresh_signature_safety() -> None:
+    class _HealthyEkf:
+        is_healthy = True
+        max_variance = 0.1
+
+    class _HealthyBatt:
+        is_healthy = True
+        battery_remaining_pct = 80
+
+    class _LowVib:
+        max_vibration_mps2 = 2.0
+
+    class _CustomHealthAdapter(FakeAutopilot):
+        def __init__(self) -> None:
+            super().__init__(Pose(0.0, 0.0, 0.0), altitude_m=5.0)
+            self.ekf_max_age_seen: list[float] = []
+            self.batt_id_seen: list[int] = []
+            self.vib_max_age_seen: list[float] = []
+
+        def now(self) -> float:
+            return 500.0
+
+        def ekf_status(self) -> object:
+            return _HealthyEkf()
+
+        def ekf_status_fresh(self, max_age_s: float = 2.0) -> bool:
+            self.ekf_max_age_seen.append(max_age_s)
+            return True
+
+        def battery_status(self, battery_id: int = 0) -> object:
+            assert battery_id == 0
+            return _HealthyBatt()
+
+        def battery_status_fresh(self, battery_id: int) -> bool:
+            self.batt_id_seen.append(battery_id)
+            return battery_id == 0
+
+        def vibration(self) -> object:
+            return _LowVib()
+
+        def vibration_fresh(self, max_age_s: float = 2.0) -> bool:
+            self.vib_max_age_seen.append(max_age_s)
+            return True
+
+    custom = _CustomHealthAdapter()
+    sup = SafetySupervisor(
+        require_ekf_healthy=True,
+        max_ekf_variance=0.8,
+        require_battery_ok=True,
+        min_battery_remaining_pct=50,
+        max_vibration_mps2=20.0,
+    )
+    res = sup.step_adapter(custom, Command(0.1, 0.4, 0.0), now=500.0)
+    assert res.clamped is False
+    assert res.command == Command(0.1, 0.4, 0.0)
+    assert custom.ekf_max_age_seen == [2.0]
+    assert custom.batt_id_seen == [0]
+    assert custom.vib_max_age_seen == [2.0]
+
+    # Required-arg signature mismatch on freshness helpers fails closed instead of crashing.
+    class _IncompatibleFreshAdapter(FakeAutopilot):
+        def now(self) -> float:
+            return 500.0
+
+        def ekf_status(self) -> object:
+            return _HealthyEkf()
+
+        def ekf_status_fresh(self, required_a: int, required_b: int) -> bool:
+            return True
+
+        def battery_status(self) -> object:
+            return _HealthyBatt()
+
+        def battery_status_fresh(self, required_a: int, required_b: int) -> bool:
+            return True
+
+        def vibration(self) -> object:
+            return _LowVib()
+
+        def vibration_fresh(self, required_a: int, required_b: int) -> bool:
+            return True
+
+    bad_adapter = _IncompatibleFreshAdapter(Pose(0.0, 0.0, 0.0), altitude_m=5.0)
+    res_bad = sup.step_adapter(bad_adapter, Command(0.1, 0.4, 0.0), now=500.0)
+    assert res_bad.clamped is True
+    assert res_bad.command == Command(0.0, 0.0, 0.0)
+    assert "ekf_telemetry_stale" in res_bad.reasons
+    assert "battery_status_stale" in res_bad.reasons
+    assert "vibration_telemetry_stale" in res_bad.reasons

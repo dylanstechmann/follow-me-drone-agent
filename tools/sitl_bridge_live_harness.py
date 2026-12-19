@@ -447,6 +447,7 @@ SIGNED_RTL_DISARM_LIMIT_S = 45.0
 SIGNED_RTL_HOME_RADIUS_M = 2.0
 
 FS_EKF_ACTION_LAND = 1
+FS_EKF_ACTION_ALTHOLD = 2
 FS_EKF_THRESH_DEFAULT = 0.8
 EXTENDED_SYS_STATE_INTERVAL_US = 500_000
 GNSS_LAND_MIN_MOTION_M = 2.0
@@ -526,7 +527,9 @@ HEALTH_GATES_BATT_CRT_VOLT = 10.0
 HEALTH_GATES_BATT_LOW_TEST_VOLT = 10.4
 HEALTH_GATES_BATT_CRT_TEST_VOLT = 9.6
 HEALTH_GATES_BATT_NOMINAL_VOLT = 12.6
-HEALTH_GATES_VIB_TEST_LEVEL = 15.0
+HEALTH_GATES_VIB_MOT_MAX_HZ = 120.0
+HEALTH_GATES_VIB_ACC_RND_MPS2 = 5.0
+HEALTH_GATES_VIB_TARGET_MPS2 = 2.0
 HEALTH_GATES_EKF_MAX_VAR = 0.5
 HEALTH_GATES_BATT_INTERVAL_US = 500_000
 HEALTH_GATES_EKF_INTERVAL_US = 200_000
@@ -858,8 +861,11 @@ IMPAIRED_ESCALATION_PARAM_LINES = GNSS_LAND_PARAM_LINES
 # Health telemetry & SafetySupervisor gates scenario: keeps SR1_EXTRA3 absent/0
 # (explicitly requests IDs 147, 193, 241, 245 via MAV_CMD_SET_MESSAGE_INTERVAL),
 # uses report-only battery thresholds (BATT_FS_LOW_ACT=0, BATT_FS_CRT_ACT=0) so
-# BATTERY_STATUS transitions OK -> LOW -> CRITICAL in GUIDED hover, and keeps
-# FS_EKF_ACTION=1 / FS_EKF_THRESH=0.8 while testing EKF LAND escalation on SIM_GPS_DISABLE=1.
+# BATTERY_STATUS transitions OK -> LOW -> CRITICAL in GUIDED hover, and sets
+# FS_EKF_ACTION=2 (AltHold) / FS_EKF_THRESH=0.8 so pre-arm EKF checks remain active
+# while ArduCopter cannot autonomously switch GUIDED -> LAND on SIM_GPS_DISABLE=1
+# (note: ArduCopter FS_EKF_ACTION=0 falls through to default: LAND in ekf_check.cpp),
+# giving falsifiable causal attribution that SafetySupervisor drove GUIDED -> LAND.
 HEALTH_GATES_PARAM_LINES = (
     tuple(
         line
@@ -893,7 +899,7 @@ HEALTH_GATES_PARAM_LINES = (
         f"BATT_LOW_VOLT {HEALTH_GATES_BATT_LOW_VOLT:g}",
         f"BATT_CRT_VOLT {HEALTH_GATES_BATT_CRT_VOLT:g}",
         f"BATT_ARM_VOLT {BATT_ARM_VOLT:g}",
-        f"FS_EKF_ACTION {FS_EKF_ACTION_LAND}",
+        f"FS_EKF_ACTION {FS_EKF_ACTION_ALTHOLD}",
         f"FS_EKF_THRESH {FS_EKF_THRESH_DEFAULT:g}",
         f"SR1_EXT_STAT {SR1_EXT_STAT_HZ}",
     )
@@ -1168,6 +1174,7 @@ def health_gates_expected() -> dict[str, float]:
             "BATT_LOW_VOLT": HEALTH_GATES_BATT_LOW_VOLT,
             "BATT_CRT_VOLT": HEALTH_GATES_BATT_CRT_VOLT,
             "BATT_ARM_VOLT": BATT_ARM_VOLT,
+            "FS_EKF_ACTION": float(FS_EKF_ACTION_ALTHOLD),
         }
     )
     return expected
@@ -3837,6 +3844,7 @@ class HealthGatesObservation:
     """Observed live telemetry & SafetySupervisor health-gate outcomes."""
 
     modes_available: bool = False
+    guided_custom_mode: int | None = None
     interval_acks_accepted: bool = False
     ground_landed_state_seen: bool = False
     checked_arm_accepted: bool = False
@@ -3869,6 +3877,8 @@ class HealthGatesObservation:
     ekf_degraded_seen: bool = False
     ekf_degraded_max_variance: float | None = None
     ekf_degraded_flags: int | None = None
+    mode_before_land_cmd: int | None = None
+    ekf_failsafe_text_seen: bool = False
     ekf_supervisor_land_latched: bool = False
     ekf_supervisor_land_reason_seen: bool = False
     ekf_land_cmd_sent: bool = False
@@ -3877,6 +3887,7 @@ class HealthGatesObservation:
     land_mode_gcs: bool = False
     land_mode_adapter: bool = False
     land_mode_stays_land: bool = False
+    gcs_land_mode_exited: bool = False
     post_degrade_setpoints_zero: bool = False
     min_altitude_m: float = float("inf")
     final_altitude_m: float = float("inf")
@@ -3885,9 +3896,12 @@ class HealthGatesObservation:
     sim_hit_ground: bool = False
     disarm_statustext_gcs: bool = False
     disarm_statustext_adapter: bool = False
+    armed_last: bool = True
+    gcs_rearmed_after_disarm: bool = False
     gcs_disarmed: bool = False
     adapter_disarmed: bool = False
     disarm_s: float | None = None
+    no_fence_breach: bool = True
     adapter_framing_errors_delta: int = 0
     adapter_unknown_msgid_count: int = 0
     adapter_decode_counter_consistent: bool = False
@@ -3936,19 +3950,23 @@ def evaluate_health_gates_observation(report: Report, obs: HealthGatesObservatio
             "health_gates_vibration_gate_clamped",
             obs.sim_vib_set
             and obs.sim_vib_restored
+            and obs.baseline_vibration_max_mps2 is not None
+            and math.isfinite(obs.baseline_vibration_max_mps2)
             and obs.elevated_vibration_max_mps2 is not None
             and math.isfinite(obs.elevated_vibration_max_mps2)
-            and obs.elevated_vibration_max_mps2 > 0.0
+            and obs.elevated_vibration_max_mps2 >= HEALTH_GATES_VIB_TARGET_MPS2
+            and obs.elevated_vibration_max_mps2 > obs.baseline_vibration_max_mps2 * 2.0
             and obs.vibration_gate_passed_above
             and obs.vibration_gate_clamped_below,
-            obs.elevated_vibration_max_mps2,
+            f"base={obs.baseline_vibration_max_mps2!r} elev={obs.elevated_vibration_max_mps2!r}",
         ),
         report.check(
             "health_gates_battery_low_state_seen",
             obs.sim_batt_low_set
             and obs.battery_low_state_seen
             and obs.battery_low_voltage_v is not None
-            and obs.battery_low_voltage_v <= HEALTH_GATES_BATT_LOW_TEST_VOLT + 0.25,
+            and math.isfinite(obs.battery_low_voltage_v)
+            and 8.0 <= obs.battery_low_voltage_v <= HEALTH_GATES_BATT_LOW_TEST_VOLT + 0.25,
             obs.battery_low_voltage_v,
         ),
         report.check("health_gates_battery_ok_gate_clamped", obs.battery_ok_gate_clamped),
@@ -3961,7 +3979,8 @@ def evaluate_health_gates_observation(report: Report, obs: HealthGatesObservatio
             obs.sim_batt_crt_set
             and obs.battery_crt_state_seen
             and obs.battery_crt_voltage_v is not None
-            and obs.battery_crt_voltage_v <= HEALTH_GATES_BATT_CRT_TEST_VOLT + 0.25,
+            and math.isfinite(obs.battery_crt_voltage_v)
+            and 8.0 <= obs.battery_crt_voltage_v <= HEALTH_GATES_BATT_CRT_TEST_VOLT + 0.25,
             obs.battery_crt_voltage_v,
         ),
         report.check(
@@ -3976,6 +3995,14 @@ def evaluate_health_gates_observation(report: Report, obs: HealthGatesObservatio
             f"var={obs.ekf_degraded_max_variance!r} flags={obs.ekf_degraded_flags!r}",
         ),
         report.check(
+            "health_gates_mode_guided_before_land_cmd",
+            obs.guided_custom_mode is not None
+            and obs.mode_before_land_cmd == obs.guided_custom_mode
+            and not obs.ekf_failsafe_text_seen,
+            f"mode_before={obs.mode_before_land_cmd!r} guided={obs.guided_custom_mode!r} "
+            f"ekf_fs_txt={obs.ekf_failsafe_text_seen!r}",
+        ),
+        report.check(
             "health_gates_ekf_supervisor_land_latched",
             obs.ekf_supervisor_land_latched and obs.ekf_supervisor_land_reason_seen,
         ),
@@ -3984,7 +4011,10 @@ def evaluate_health_gates_observation(report: Report, obs: HealthGatesObservatio
         report.check("health_gates_ekf_escalation_confirmed", obs.ekf_escalation_confirmed),
         report.check(
             "health_gates_land_mode_confirmed",
-            obs.land_mode_gcs and obs.land_mode_adapter and obs.land_mode_stays_land,
+            obs.land_mode_gcs
+            and obs.land_mode_adapter
+            and obs.land_mode_stays_land
+            and not obs.gcs_land_mode_exited,
         ),
         report.check(
             "health_gates_post_degrade_setpoints_zero",
@@ -3994,8 +4024,8 @@ def evaluate_health_gates_observation(report: Report, obs: HealthGatesObservatio
             "health_gates_descended_to_touchdown",
             math.isfinite(obs.min_altitude_m)
             and math.isfinite(obs.final_altitude_m)
-            and obs.min_altitude_m <= 0.6
-            and obs.final_altitude_m <= 0.6,
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.min_altitude_m <= 0.6
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.final_altitude_m <= 0.6,
             f"min={obs.min_altitude_m:.2f} final={obs.final_altitude_m:.2f}"
             if math.isfinite(obs.min_altitude_m) and math.isfinite(obs.final_altitude_m)
             else None,
@@ -4005,13 +4035,17 @@ def evaluate_health_gates_observation(report: Report, obs: HealthGatesObservatio
         report.check("health_gates_sim_hit_ground", obs.sim_hit_ground),
         report.check("health_gates_disarm_statustext_gcs", obs.disarm_statustext_gcs),
         report.check("health_gates_disarm_statustext_adapter", obs.disarm_statustext_adapter),
-        report.check("health_gates_gcs_auto_disarmed", obs.gcs_disarmed),
+        report.check(
+            "health_gates_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm and not obs.armed_last,
+        ),
         report.check("health_gates_adapter_auto_disarmed", obs.adapter_disarmed),
         report.check(
             "health_gates_auto_disarm_time",
             obs.disarm_s is not None and 0.0 < obs.disarm_s <= HEALTH_GATES_DISARM_LIMIT_S,
             obs.disarm_s,
         ),
+        report.check("health_gates_no_fence_breach", obs.no_fence_breach),
         report.check(
             "health_gates_adapter_framing_errors_zero",
             obs.adapter_framing_errors_delta == 0,
@@ -11614,6 +11648,25 @@ def run_impaired_escalation_phase(
     )
 
 
+def _record_health_gates_fence_status(
+    obs: HealthGatesObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    fence_status: object | None = None,
+) -> None:
+    for msg in messages:
+        if msg.get_type() == "FENCE_STATUS" and _is_autopilot_msg(msg, target_system):
+            fields = fence_status_fields(msg)
+            if fields["breach_status"] or fields["breach_count"] > 0:
+                obs.no_fence_breach = False
+    if fence_status is not None and (
+        getattr(fence_status, "breach_status", 0) != 0
+        or getattr(fence_status, "breach_count", 0) > 0
+    ):
+        obs.no_fence_breach = False
+
+
 def _ingest_health_gates_messages(
     obs: HealthGatesObservation,
     messages: list[object],
@@ -11624,7 +11677,11 @@ def _ingest_health_gates_messages(
 ) -> None:
     for msg in messages:
         kind = msg.get_type()
-        if kind == "STATUSTEXT":
+        if kind == "FENCE_STATUS" and _is_autopilot_msg(msg, target_system):
+            fields = fence_status_fields(msg)
+            if fields["breach_status"] or fields["breach_count"] > 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
             if not _is_autopilot_msg(msg, target_system):
                 continue
             text = str(getattr(msg, "text", ""))
@@ -11633,17 +11690,24 @@ def _ingest_health_gates_messages(
                 obs.sim_hit_ground = True
             if is_disarming_text(text):
                 obs.disarm_statustext_gcs = True
+            if "ekf failsafe" in text.lower():
+                obs.ekf_failsafe_text_seen = True
         elif kind == "HEARTBEAT":
             if not _is_autopilot_msg(msg, target_system):
                 continue
             custom_mode = int(getattr(msg, "custom_mode", -1))
-            armed = bool(int(getattr(msg, "base_mode", 0)) & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.armed_last = bool(int(getattr(msg, "base_mode", 0)) & MAV_MODE_FLAG_SAFETY_ARMED)
             if custom_mode == land_custom_mode:
                 obs.land_mode_gcs = True
-            if obs.land_mode_gcs and not armed and custom_mode == land_custom_mode:
-                obs.gcs_disarmed = True
-                if obs.disarm_s is None:
+            elif obs.land_mode_gcs:
+                obs.gcs_land_mode_exited = True
+            if obs.land_mode_gcs and not obs.armed_last and custom_mode == land_custom_mode:
+                if not obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm:
                     obs.disarm_s = time.monotonic() - t0
+                obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+            elif obs.gcs_disarmed and obs.armed_last:
+                obs.gcs_rearmed_after_disarm = True
+                obs.gcs_disarmed = False
 
 
 def run_health_gates_phase(
@@ -11664,6 +11728,7 @@ def run_health_gates_phase(
     obs.modes_available = guided_mode is not None and land_mode is not None
     report.require("health_gates_modes_available", obs.modes_available, str(modes))
     assert guided_mode is not None and land_mode is not None
+    obs.guided_custom_mode = guided_mode
 
     # Phase 1: Explicitly request IDs 147, 193, 241, 245 via MAV_CMD_SET_MESSAGE_INTERVAL
     # while leaving SR1_EXTRA3=0 untouched on all existing scenarios.
@@ -11692,7 +11757,9 @@ def run_health_gates_phase(
             ):
                 acked = True
                 break
-            _drain_messages(master)
+            _record_health_gates_fence_status(
+                obs, _drain_messages(master), target_system=master.target_system
+            )
             time.sleep(0.05)
         if not acked:
             all_interval_acks = False
@@ -11710,6 +11777,7 @@ def run_health_gates_phase(
             vib = adapter_a.vibration()
             vib_fresh = adapter_a.vibration_fresh()
             ext = adapter_a.extended_sys_state()
+            fs = adapter_a.fence_status()
         if ext is not None and ext.is_on_ground:
             obs.ground_landed_state_seen = True
         if bs is not None and bs_fresh and bs.is_healthy and bs.pack_voltage_v is not None:
@@ -11723,7 +11791,9 @@ def run_health_gates_phase(
             obs.baseline_vibration_seen = True
             obs.baseline_vibration_max_mps2 = vib.max_vibration_mps2
             obs.baseline_vibration_clipping = vib.total_clipping
-        _drain_messages(master)
+        _record_health_gates_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
         if (
             obs.ground_landed_state_seen
             and obs.baseline_battery_ok
@@ -11738,7 +11808,8 @@ def run_health_gates_phase(
     rc.neutral = True
     rc_wait = time.monotonic() + 5.0
     while time.monotonic() < rc_wait:
-        channels = transport.last_rc_channels
+        with runner.lock:
+            channels = transport.last_rc_channels
         if channels is not None and channels[2] <= 1050:
             break
         time.sleep(0.05)
@@ -11755,10 +11826,13 @@ def run_health_gates_phase(
         with runner.lock:
             adapter_a.poll()
             ext = adapter_a.extended_sys_state()
+            fs = adapter_a.fence_status()
+        _record_health_gates_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
         if ext is not None and ext.is_in_air:
             obs.in_air_landed_state_seen = True
             break
-        _drain_messages(master)
         time.sleep(0.1)
 
     with runner.lock:
@@ -11795,10 +11869,20 @@ def run_health_gates_phase(
     ):
         obs.healthy_command_passed = True
 
-    # Phase 2: Live VIBRATION (241) elevation via SIM_ACC1_RND + deterministic max_vibration_mps2 gate.
-    vib_val = runner.set_param("SIM_ACC1_RND", HEALTH_GATES_VIB_TEST_LEVEL, PARAM_TYPE_REAL32)
+    # Phase 2: Live VIBRATION (241) elevation via SIM_VIB_MOT_MAX + SIM_ACC1_RND
+    # (AP_InertialSensor_SITL multiplies motor-harmonic sin(phase) by accel_noise[0])
+    # and deterministic max_vibration_mps2 pass/clamp verification.
+    vib_mot_val = runner.set_param(
+        "SIM_VIB_MOT_MAX", HEALTH_GATES_VIB_MOT_MAX_HZ, PARAM_TYPE_REAL32
+    )
+    vib_acc_val = runner.set_param(
+        "SIM_ACC1_RND", HEALTH_GATES_VIB_ACC_RND_MPS2, PARAM_TYPE_REAL32
+    )
     obs.sim_vib_set = (
-        vib_val is not None and abs(vib_val - HEALTH_GATES_VIB_TEST_LEVEL) <= 0.1
+        vib_mot_val is not None
+        and abs(vib_mot_val - HEALTH_GATES_VIB_MOT_MAX_HZ) <= 0.1
+        and vib_acc_val is not None
+        and abs(vib_acc_val - HEALTH_GATES_VIB_ACC_RND_MPS2) <= 0.1
     )
     vib_deadline = time.monotonic() + 8.0
     elevated_vib = 0.0
@@ -11807,12 +11891,15 @@ def run_health_gates_phase(
             adapter_a.poll()
             vib = adapter_a.vibration()
             vib_fresh = adapter_a.vibration_fresh()
-        if vib is not None and vib_fresh and vib.max_vibration_mps2 >= 2.0:
+            fs = adapter_a.fence_status()
+        _record_health_gates_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if vib is not None and vib_fresh and vib.max_vibration_mps2 >= HEALTH_GATES_VIB_TARGET_MPS2:
             elevated_vib = vib.max_vibration_mps2
             break
         if vib is not None and vib_fresh:
             elevated_vib = max(elevated_vib, vib.max_vibration_mps2)
-        _drain_messages(master)
         time.sleep(0.1)
     with runner.lock:
         adapter_a.poll()
@@ -11825,9 +11912,7 @@ def run_health_gates_phase(
         obs.elevated_vibration_max_mps2 = max(elevated_vib, vib_cur)
         if vib_cur > 0.0:
             vib_pass_sup = SafetySupervisor(wide_env, max_vibration_mps2=vib_cur + 5.0)
-            vib_clamp_sup = SafetySupervisor(
-                wide_env, max_vibration_mps2=max(0.001, vib_cur * 0.5)
-            )
+            vib_clamp_sup = SafetySupervisor(wide_env, max_vibration_mps2=vib_cur * 0.5)
             s_vp = vib_pass_sup.step_adapter(
                 adapter_a, Command(0.0, 0.3, 0.0), now=adapter_a.now()
             )
@@ -11846,8 +11931,14 @@ def run_health_gates_phase(
                 and all(runner.all_zero(f) for _s, _d, f in vc_frames)
             ):
                 obs.vibration_gate_clamped_below = True
-    vib_reset = runner.set_param("SIM_ACC1_RND", 0.0, PARAM_TYPE_REAL32)
-    obs.sim_vib_restored = vib_reset is not None and abs(vib_reset) <= 0.1
+    vib_mot_reset = runner.set_param("SIM_VIB_MOT_MAX", 0.0, PARAM_TYPE_REAL32)
+    vib_acc_reset = runner.set_param("SIM_ACC1_RND", 0.0, PARAM_TYPE_REAL32)
+    obs.sim_vib_restored = (
+        vib_mot_reset is not None
+        and abs(vib_mot_reset) <= 0.1
+        and vib_acc_reset is not None
+        and abs(vib_acc_reset) <= 0.1
+    )
 
     # Phase 3: Live BATTERY_STATUS (147) OK -> LOW -> CRITICAL via SIM_BATT_VOLTAGE + battery gates.
     # Brief hover until battery_remaining_pct drops strictly below 100% (BATT_CAPACITY=500 mAh).
@@ -11856,13 +11947,16 @@ def run_health_gates_phase(
         with runner.lock:
             adapter_a.poll()
             bs_now = adapter_a.battery_status(0)
+            fs = adapter_a.fence_status()
+        _record_health_gates_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
         if (
             bs_now is not None
             and bs_now.battery_remaining_pct is not None
             and bs_now.battery_remaining_pct < 100
         ):
             break
-        _drain_messages(master)
         time.sleep(0.2)
 
     low_val = runner.set_param("SIM_BATT_VOLTAGE", HEALTH_GATES_BATT_LOW_TEST_VOLT, PARAM_TYPE_REAL32)
@@ -11875,6 +11969,10 @@ def run_health_gates_phase(
             adapter_a.poll()
             bs_now = adapter_a.battery_status(0)
             bs_fresh = adapter_a.battery_status_fresh(battery_id=0)
+            fs = adapter_a.fence_status()
+        _record_health_gates_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
         if (
             bs_now is not None
             and bs_fresh
@@ -11930,7 +12028,6 @@ def run_health_gates_phase(
                 ):
                     obs.battery_remaining_gate_clamped = True
             break
-        _drain_messages(master)
         time.sleep(0.1)
 
     crt_val = runner.set_param("SIM_BATT_VOLTAGE", HEALTH_GATES_BATT_CRT_TEST_VOLT, PARAM_TYPE_REAL32)
@@ -11943,6 +12040,10 @@ def run_health_gates_phase(
             adapter_a.poll()
             bs_now = adapter_a.battery_status(0)
             bs_fresh = adapter_a.battery_status_fresh(battery_id=0)
+            fs = adapter_a.fence_status()
+        _record_health_gates_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
         if (
             bs_now is not None
             and bs_fresh
@@ -11954,13 +12055,13 @@ def run_health_gates_phase(
             obs.battery_crt_state_seen = True
             obs.battery_crt_voltage_v = bs_now.pack_voltage_v
             break
-        _drain_messages(master)
         time.sleep(0.1)
     runner.set_param("SIM_BATT_VOLTAGE", HEALTH_GATES_BATT_NOMINAL_VOLT, PARAM_TYPE_REAL32)
 
-    # Phase 4: Live EKF_STATUS_REPORT (193) degradation via SIM_GPS_DISABLE=1 +
-    # SafetySupervisor(require_ekf_healthy=True, max_ekf_variance=0.5, escalate_on_ekf_unhealthy=True)
-    # -> active LAND escalation confirmed by HEARTBEAT LAND, touchdown, and auto-disarm.
+    # Phase 4: Live EKF_STATUS_REPORT (193) degradation via SIM_GPS_DISABLE=1 with
+    # FS_EKF_ACTION=2 (AltHold) so ArduCopter cannot autonomously switch GUIDED -> LAND,
+    # proving SafetySupervisor(require_ekf_healthy=True, max_ekf_variance=0.5,
+    # escalate_on_ekf_unhealthy=True) drives GUIDED -> LAND via MAV_CMD_NAV_LAND.
     with runner.lock:
         gp_pre = adapter_a.global_position()
         obs.altitude_before_ekf_m = (
@@ -11979,7 +12080,9 @@ def run_health_gates_phase(
         escalation_max_attempts=5,
         land_custom_mode=land_mode,
     )
-    _drain_messages(master)
+    _record_health_gates_fence_status(
+        obs, _drain_messages(master), target_system=master.target_system
+    )
     t_ekf_wall = time.monotonic()
     gps_val = runner.set_param("SIM_GPS_DISABLE", 1.0, PARAM_TYPE_INT8)
     obs.sim_gps_disable_set = gps_val == 1.0
@@ -11997,13 +12100,18 @@ def run_health_gates_phase(
         step_idx += 1
         with runner.lock:
             now = adapter_a.now()
+            was_land_latched = ekf_sup.land_requested
+            ap_before = adapter_a.autopilot_state()
             mark_step = len(transport.sent_log)
             safe_e = ekf_sup.step_adapter(adapter_a, Command(0.0, fwd_cmd, 0.0), now=now)
+            if not was_land_latched and ekf_sup.land_requested and obs.mode_before_land_cmd is None:
+                obs.mode_before_land_cmd = ap_before.custom_mode if ap_before is not None else None
             ekf_now = adapter_a.ekf_status()
             ack_land = adapter_a.last_command_ack(command=MAV_CMD_NAV_LAND)
             ap_now = adapter_a.autopilot_state()
             gp_now = adapter_a.global_position()
             ext_now = adapter_a.extended_sys_state()
+            fs_now = adapter_a.fence_status()
             alt_now = (
                 gp_now.relative_alt_m if gp_now is not None else adapter_a.altitude_m()
             )
@@ -12012,6 +12120,9 @@ def run_health_gates_phase(
                 for entry in adapter_a.status_texts()
                 if entry.updated_s >= t_ekf_adapter
             ]
+        _record_health_gates_fence_status(
+            obs, [], target_system=master.target_system, fence_status=fs_now
+        )
         if ekf_now is not None and (
             not ekf_now.is_healthy or ekf_now.max_variance > HEALTH_GATES_EKF_MAX_VAR
         ):
@@ -12050,6 +12161,8 @@ def run_health_gates_phase(
                 obs.ext_state_on_ground_final = True
         if any(is_disarming_text(t) for t in ad_texts):
             obs.disarm_statustext_adapter = True
+        if any("ekf failsafe" in t.lower() for t in ad_texts):
+            obs.ekf_failsafe_text_seen = True
         if ap_now is not None:
             if ap_now.custom_mode == land_mode:
                 obs.land_mode_adapter = True
@@ -12080,6 +12193,7 @@ def run_health_gates_phase(
         post_frames = [] if post_degrade_mark is None else runner.id84_since(post_degrade_mark)
         ap_final = adapter_a.autopilot_state()
         ext_final = adapter_a.extended_sys_state()
+        fs_final = adapter_a.fence_status()
         obs.adapter_statustexts = [entry.text for entry in adapter_a.status_texts()]
         obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
         obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
@@ -12089,6 +12203,9 @@ def run_health_gates_phase(
             + adapter_a.framing_error_count
             + adapter_a.signature_error_count
         )
+    _record_health_gates_fence_status(
+        obs, [], target_system=master.target_system, fence_status=fs_final
+    )
     for _ts, dgram in sent_since_ekf:
         try:
             fr = decode_frame(dgram)
@@ -12128,6 +12245,9 @@ def run_health_gates_phase(
     report.metric("health_gates_battery_crt_v", obs.battery_crt_voltage_v)
     report.metric("health_gates_ekf_degraded_max_var", obs.ekf_degraded_max_variance)
     report.metric("health_gates_ekf_degraded_flags", obs.ekf_degraded_flags)
+    report.metric("health_gates_mode_before_land_cmd", obs.mode_before_land_cmd)
+    report.metric("health_gates_ekf_failsafe_text_seen", obs.ekf_failsafe_text_seen)
+    report.metric("health_gates_no_fence_breach", obs.no_fence_breach)
     report.metric("health_gates_ekf_land_cmds_sent", land_cmds)
     report.metric("health_gates_framing_errors_delta", obs.adapter_framing_errors_delta)
     report.metric("health_gates_unknown_msgid_count", obs.adapter_unknown_msgid_count)

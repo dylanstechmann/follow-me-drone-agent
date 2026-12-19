@@ -64,11 +64,13 @@ failure. Separate opt-in tests cover:
 - 21-message bridge health telemetry & opt-in `SafetySupervisor` gates (`BATTERY_STATUS`
   147, `EKF_STATUS_REPORT` 193 `ardupilotmega`, `VIBRATION` 241): explicit
   `MAV_CMD_SET_MESSAGE_INTERVAL` stream requests (keeping `SR1_EXTRA3=0` on all scenarios),
-  baseline OK battery + healthy EKF + live vibration decode, `SIM_VIB_MOT_MAX` elevation +
-  `max_vibration_mps2` clamp, `SIM_BATT_VOLTAGE` drop (`OK -> LOW -> CRITICAL`) +
-  `require_battery_ok` / `min_battery_remaining_pct` clamping, and `SIM_GPS_DISABLE=1` EKF
-  degradation + active `escalate_on_ekf_unhealthy=True` `LAND` confirmed by live `HEARTBEAT`
-  through touchdown and auto-disarm (`--scenario health_gates`)
+  baseline OK battery + healthy EKF + live vibration decode, `SIM_VIB_MOT_MAX` +
+  `SIM_ACC1_RND` elevation + `max_vibration_mps2` clamp, `SIM_BATT_VOLTAGE` drop
+  (`OK -> LOW -> CRITICAL`) + `require_battery_ok` / `min_battery_remaining_pct` clamping,
+  and `SIM_GPS_DISABLE=1` EKF degradation with `FS_EKF_ACTION=2` (`AltHold`) + active
+  `escalate_on_ekf_unhealthy=True` `LAND` from `GUIDED` (`mode_before_land_cmd == 4`)
+  confirmed by live `HEARTBEAT` through touchdown and auto-disarm with zero fence breach
+  (`--scenario health_gates`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -1090,6 +1092,7 @@ HEALTH_GATES_REQUIRED_CHECKS = (
     "health_gates_altitude_before_ekf_4m",
     "health_gates_sim_gps_disable_set",
     "health_gates_ekf_degraded_seen",
+    "health_gates_mode_guided_before_land_cmd",
     "health_gates_ekf_supervisor_land_latched",
     "health_gates_ekf_land_cmd_sent",
     "health_gates_ekf_land_ack_accepted",
@@ -1105,6 +1108,7 @@ HEALTH_GATES_REQUIRED_CHECKS = (
     "health_gates_gcs_auto_disarmed",
     "health_gates_adapter_auto_disarmed",
     "health_gates_auto_disarm_time",
+    "health_gates_no_fence_breach",
     "health_gates_adapter_framing_errors_zero",
     "health_gates_adapter_unknown_msgid_split",
     "health_gates_response_complete",
