@@ -154,11 +154,14 @@ let lastWorkerOptions = null;
 
 function pythonWorker() {
   if (!worker) {
-    worker = new Worker(new URL("./replay-worker.js", import.meta.url), { type: "module" });
-    worker.addEventListener("error", () => {
+    const created = new Worker(new URL("./replay-worker.js", import.meta.url), { type: "module" });
+    worker = created;
+    created.addEventListener("error", () => {
+      if (worker !== created) return;
       worker = null;
-      if (activeWorkerGeneration === 0) return;
+      const current = activeWorkerGeneration !== 0 && importRace.isCurrent(activeWorkerGeneration);
       activeWorkerGeneration = 0;
+      if (!current) return;
       showMessage(`Python could not start in this browser. The command line gives the same trace: ${formatRecordingCommand(lastWorkerOptions)}`, true);
     });
   }
@@ -647,13 +650,16 @@ function settingBadges(settings) {
     out.push(range.ble === true && range.tof === true ? "Synthetic BLE + ToF"
       : range.ble === true ? "Synthetic BLE" : "Synthetic ToF");
   }
+  const fmtDisturbance = (v) => (v !== 0 && Math.abs(v) < 0.05 ? String(v) : fixed(v, 1));
+  const fmtSignedDisturbance = (v) =>
+    (v !== 0 && Math.abs(v) < 0.05 ? `${v < 0 ? "−" : "+"}${Math.abs(v)}` : signed(v, 1));
   const noise = settings.gnss_noise;
   if (noise && Number.isFinite(noise.sigma_m) && noise.sigma_m > 0) {
-    out.push(`GNSS noise ${fixed(noise.sigma_m, 1)} m`);
+    out.push(`GNSS noise ${fmtDisturbance(noise.sigma_m)} m`);
   }
   const bias = settings.gnss_bias_en;
   if (Array.isArray(bias) && bias.length === 2 && Number.isFinite(bias[0]) && Number.isFinite(bias[1]) && (bias[0] !== 0 || bias[1] !== 0)) {
-    out.push(`GNSS bias ${signed(bias[0], 1)} E, ${signed(bias[1], 1)} N m`);
+    out.push(`GNSS bias ${fmtSignedDisturbance(bias[0])} E, ${fmtSignedDisturbance(bias[1])} N m`);
   }
   return out;
 }
