@@ -2016,6 +2016,10 @@ def test_harness_fence_status_and_statustext_helpers() -> None:
     }
     assert harness.is_fence_breach_text("Circle fence breached")
     assert harness.is_fence_breach_text("FENCE BREACHED")
+    assert harness.is_fence_breach_text("Fence breach")
+    assert not harness.is_fence_breach_text("Fence breach cleared")
+    assert not harness.is_fence_breach_text("FENCE BREACH CLEARED")
+    assert harness.is_fence_cleared_text("Fence breach cleared")
     assert not harness.is_fence_breach_text("Arming motors")
     assert not harness.is_fence_breach_text("fence active")
     assert harness.is_maxalt_breach_text("Max Alt fence breached")
@@ -5037,7 +5041,8 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     harness = load_harness()
     assert "gnss_land" in harness.SCENARIOS
     assert "link_recovery" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 15
+    assert "health_gates" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 16
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -8080,3 +8085,129 @@ def test_wave10_adapter_health_snapshots_isolation_and_fail_closed() -> None:
     assert a_sig.battery_status() is not None and a_sig.battery_status().is_healthy is True
     assert a_sig.ekf_status() is not None and a_sig.ekf_status().is_healthy is True
     assert a_sig.vibration() is not None and a_sig.vibration().max_vibration_mps2 == pytest.approx(3.0)
+
+
+def passing_health_gates_observation(harness: types.ModuleType) -> object:
+    return harness.HealthGatesObservation(
+        modes_available=True,
+        interval_acks_accepted=True,
+        ground_landed_state_seen=True,
+        checked_arm_accepted=True,
+        in_air_landed_state_seen=True,
+        baseline_battery_ok=True,
+        baseline_battery_voltage_v=12.55,
+        baseline_battery_remaining_pct=96,
+        baseline_ekf_healthy=True,
+        baseline_ekf_max_variance=0.06,
+        baseline_vibration_seen=True,
+        baseline_vibration_max_mps2=0.12,
+        baseline_vibration_clipping=0,
+        healthy_command_passed=True,
+        sim_vib_set=True,
+        elevated_vibration_max_mps2=4.5,
+        vibration_gate_passed_above=True,
+        vibration_gate_clamped_below=True,
+        sim_vib_restored=True,
+        sim_batt_low_set=True,
+        battery_low_state_seen=True,
+        battery_low_voltage_v=10.4,
+        battery_ok_gate_clamped=True,
+        battery_remaining_gate_passed=True,
+        battery_remaining_gate_clamped=True,
+        sim_batt_crt_set=True,
+        battery_crt_state_seen=True,
+        battery_crt_voltage_v=9.6,
+        altitude_before_ekf_m=5.0,
+        sim_gps_disable_set=True,
+        ekf_degraded_seen=True,
+        ekf_degraded_max_variance=0.72,
+        ekf_degraded_flags=0x0087,
+        ekf_supervisor_land_latched=True,
+        ekf_supervisor_land_reason_seen=True,
+        ekf_land_cmd_sent=True,
+        ekf_land_ack_accepted=True,
+        ekf_escalation_confirmed=True,
+        land_mode_gcs=True,
+        land_mode_adapter=True,
+        land_mode_stays_land=True,
+        post_degrade_setpoints_zero=True,
+        min_altitude_m=0.05,
+        final_altitude_m=0.05,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        gcs_disarmed=True,
+        adapter_disarmed=True,
+        disarm_s=14.2,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=42,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave10_harness_health_gates_params_and_evaluator(tmp_path: Path) -> None:
+    harness = load_harness()
+    assert "health_gates" in harness.SCENARIOS
+    assert harness.parse_args(["--scenario", "health_gates"]).scenario == "health_gates"
+    # Existing 15 scenarios and default PARAM_LINES keep SR1_EXTRA3 absent/0.
+    assert not any(line.startswith("SR1_EXTRA3") for line in harness.PARAM_LINES)
+    hg_lines = harness.param_lines("health_gates")
+    assert not any(line.startswith("SR1_EXTRA3") for line in hg_lines)
+    assert any(line == "BATT_FS_LOW_ACT 0" for line in hg_lines)
+    assert any(line == "BATT_FS_CRT_ACT 0" for line in hg_lines)
+    expected = harness.health_gates_expected()
+    assert harness.health_gates_param_mismatches(dict(expected)) == []
+    bad = dict(expected)
+    bad["FS_EKF_THRESH"] = 1.5
+    assert harness.health_gates_param_mismatches(bad)
+
+    report = harness.Report()
+    report.scenario = "health_gates"
+    report.report_path = tmp_path / "health_gates_report.json"
+    obs = passing_health_gates_observation(harness)
+    assert harness.evaluate_health_gates_observation(report, obs) is True
+    assert all(report.checks.values())
+    assert report.non_fatal == set()
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True
+    assert payload["non_fatal"] == []
+    assert payload["scenario"] == "health_gates"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("interval_acks_accepted", False, "health_gates_interval_acks_accepted"),
+        ("baseline_battery_ok", False, "health_gates_baseline_battery_ok"),
+        ("baseline_ekf_healthy", False, "health_gates_baseline_ekf_healthy"),
+        ("baseline_vibration_seen", False, "health_gates_baseline_vibration_seen"),
+        ("healthy_command_passed", False, "health_gates_healthy_command_passed"),
+        ("vibration_gate_clamped_below", False, "health_gates_vibration_gate_clamped"),
+        ("battery_low_state_seen", False, "health_gates_battery_low_state_seen"),
+        ("battery_ok_gate_clamped", False, "health_gates_battery_ok_gate_clamped"),
+        ("battery_remaining_gate_clamped", False, "health_gates_battery_remaining_gate_clamped"),
+        ("battery_crt_state_seen", False, "health_gates_battery_crt_state_seen"),
+        ("ekf_degraded_seen", False, "health_gates_ekf_degraded_seen"),
+        ("ekf_supervisor_land_latched", False, "health_gates_ekf_supervisor_land_latched"),
+        ("ekf_land_cmd_sent", False, "health_gates_ekf_land_cmd_sent"),
+        ("ekf_escalation_confirmed", False, "health_gates_ekf_escalation_confirmed"),
+        ("land_mode_adapter", False, "health_gates_land_mode_confirmed"),
+        ("post_degrade_setpoints_zero", False, "health_gates_post_degrade_setpoints_zero"),
+        ("ext_state_on_ground_final", False, "health_gates_ext_state_on_ground_final"),
+        ("adapter_disarmed", False, "health_gates_adapter_auto_disarmed"),
+        ("adapter_framing_errors_delta", 1, "health_gates_adapter_framing_errors_zero"),
+        ("adapter_unknown_msgid_count", 0, "health_gates_adapter_unknown_msgid_split"),
+    ],
+)
+def test_wave10_harness_health_gates_evaluation_fails_closed(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_health_gates_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    assert harness.evaluate_health_gates_observation(report, obs) is False
+    assert report.checks[check] is False
