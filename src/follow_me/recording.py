@@ -23,6 +23,7 @@ Usage:
 Keep recordings and their traces out of the repo: they hold a real route.
 """
 
+import argparse
 import json
 import math
 import re
@@ -242,7 +243,11 @@ def _recording_info(rec: Recording) -> dict:
 
 
 _RANGE_SENSOR_KEYS = frozenset({"ble", "tof", "ble_noise_db", "tof_noise_m", "seed"})
+MIN_DT_S = 0.1
+MAX_DT_S = 10.0
 MAX_RANGE_NOISE = 100.0
+MAX_GNSS_NOISE_M = 100.0
+MAX_GNSS_BIAS_M = 500.0
 
 
 def _plain_number(value: object) -> bool:
@@ -252,6 +257,23 @@ def _plain_number(value: object) -> bool:
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _parse_gnss_bias_en(raw: object) -> tuple[float, float]:
+    """Turn an untrusted (east, north) GNSS bias pair into a bounded float tuple, or refuse it."""
+    if raw is None:
+        return (0.0, 0.0)
+    if type(raw) not in (tuple, list) or len(raw) != 2:
+        raise ValueError("gnss_bias_en must be a pair of finite numbers")
+    e, n = raw
+    if not (
+        _plain_number(e) and -MAX_GNSS_BIAS_M <= e <= MAX_GNSS_BIAS_M
+        and _plain_number(n) and -MAX_GNSS_BIAS_M <= n <= MAX_GNSS_BIAS_M
+    ):
+        raise ValueError(
+            f"gnss_bias_en values must be finite numbers between -{MAX_GNSS_BIAS_M:g} and {MAX_GNSS_BIAS_M:g}"
+        )
+    return (float(e) + 0.0, float(n) + 0.0)
 
 
 def _parse_range_sensor_options(raw: object) -> RangeSensor:
@@ -291,7 +313,11 @@ def run_gpx(
     follow_filtered: bool = False,
     close_approach_camera_gate_m: float | None = None,
     camera: bool = False,
+    camera_crop: bool = False,
     range_sensor: dict | None = None,
+    noise_m: float = 0.0,
+    seed: int = 0,
+    gnss_bias_en: tuple[float, float] | list[float] | None = None,
 ) -> dict:
     """Read a GPX file and simulate a drone following it. Returns a trace with a summary.
 
@@ -301,18 +327,32 @@ def run_gpx(
 
     The keyword options are opt-in and off by default, and the default trace is the
     same as without them. `follow_filtered` and `close_approach_camera_gate_m` are the
-    council's options. `camera=True` adds the simulated camera (without it, a gate
-    holds the drone back whenever it is inside the gate distance, as no camera ever
-    confirms the rider). `range_sensor` is an object like {"ble": true, "tof": false}:
-    synthetic range readings made from the true distance, which only inflate the
-    estimate's uncertainty; optional `ble_noise_db` and `tof_noise_m` must be finite
-    numbers in [0, 100]. The options are checked as untrusted input.
+    council's options. `camera=True` adds the simulated camera (and `camera_crop=True`
+    turns on cropping around the council's expected rider position; without `camera`, a
+    gate holds the drone back whenever it is inside the gate distance). `range_sensor`
+    is an object like {"ble": true, "tof": false}: synthetic range readings made from
+    the true distance, which only inflate the estimate's uncertainty; optional
+    `ble_noise_db` and `tof_noise_m` must be finite numbers in [0, 100]. `noise_m`
+    (in [0, 100], drawn with `seed`) and `gnss_bias_en` (each in [-500, 500] m) add
+    synthetic phone-GNSS disturbance relative to the true track. All options are checked
+    as untrusted input.
     """
+    if not _plain_number(dt) or not (MIN_DT_S <= dt <= MAX_DT_S):
+        raise ValueError(f"dt must be a finite number between {MIN_DT_S:g} and {MAX_DT_S:g}")
     if not isinstance(follow_filtered, bool) or not isinstance(camera, bool):
         raise ValueError("follow_filtered and camera must be booleans")
+    if not isinstance(camera_crop, bool):
+        raise ValueError("camera_crop must be a boolean")
+    if camera_crop and not camera:
+        raise ValueError("camera_crop requires camera=True")
     gate = close_approach_camera_gate_m
     if gate is not None and not (_plain_number(gate) and gate > 0):
         raise ValueError("close_approach_camera_gate_m must be a finite number above zero")
+    if not _plain_number(noise_m) or not (0.0 <= noise_m <= MAX_GNSS_NOISE_M):
+        raise ValueError(f"noise_m must be a finite number between 0 and {MAX_GNSS_NOISE_M:g}")
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        raise ValueError("seed must be an integer")
+    bias = _parse_gnss_bias_en(gnss_bias_en)
     sensor = None if range_sensor is None else _parse_range_sensor_options(range_sensor)
     council = None
     if follow_filtered or gate is not None:
@@ -324,8 +364,9 @@ def run_gpx(
     if rec.fixes[-1].t - rec.fixes[0].t > MAX_DURATION_S:
         raise ValueError("the recording is longer than 2 hours: trim it or split it")
     trace = trace_track(
-        rec.fixes, council, dt=dt, note=NOTE, second=other.fixes if other else None,
-        camera=Camera() if camera else None, range_sensor=sensor,
+        rec.fixes, council, dt=float(dt), note=NOTE, second=other.fixes if other else None,
+        camera=Camera(crop=camera_crop) if camera else None, range_sensor=sensor,
+        gnss_bias_en=bias, noise_m=float(noise_m), seed=seed,
     )
     trace["recording"] = _recording_info(rec)
     if other is not None:
@@ -358,24 +399,154 @@ def summary_lines(trace: dict) -> list[str]:
         f"distance to the rider: median {s['median_distance_m']:g} m, max {s['max_distance_m']:g} m",
         f"return-home requested: {'yes' if s['return_home_requested'] else 'no'}",
     ]
+    settings = trace.get("settings") or {}
+    opt_parts: list[str] = []
+    if settings.get("follow_filtered") is True:
+        opt_parts.append("follow_filtered")
+    gate = settings.get("close_approach_camera_gate_m")
+    if gate is not None:
+        opt_parts.append(f"camera_gate={gate:g} m")
+    cam = settings.get("camera")
+    if isinstance(cam, dict) and cam.get("simulated") is True:
+        opt_parts.append("camera (crop)" if cam.get("crop") is True else "camera")
+    rs = settings.get("range_sensor")
+    if isinstance(rs, dict) and (rs.get("ble") or rs.get("tof")):
+        sensors = "+".join(name for name in ("ble", "tof") if rs.get(name))
+        opt_parts.append(f"range_sensor={sensors}")
+    gn = settings.get("gnss_noise")
+    if isinstance(gn, dict) and gn.get("sigma_m"):
+        opt_parts.append(f"gnss_noise={gn['sigma_m']:g} m (seed {gn.get('seed', 0)})")
+    gb = settings.get("gnss_bias_en")
+    if isinstance(gb, (list, tuple)) and len(gb) == 2:
+        opt_parts.append(f"gnss_bias_en=({gb[0]:+g}, {gb[1]:+g}) m")
+    if opt_parts:
+        lines.append("options: " + ", ".join(opt_parts))
+    checked = [t["range_check"] for t in trace.get("ticks", ()) if t.get("range_check") is not None]
+    if checked:
+        bad = sum(not rc["consistent"] for rc in checked)
+        max_scale = max(rc["variance_scale"] for rc in checked)
+        lines.append(f"range check: {bad} of {len(checked)} ticks inconsistent (max variance scale x{max_scale:g})")
     return lines
 
 
+_NUMERIC_FLAGS = frozenset({
+    "--dt", "--camera-gate", "--ble-noise-db", "--tof-noise-m",
+    "--range-seed", "--noise-m", "--seed", "--gnss-bias-east", "--gnss-bias-north",
+})
+
+
+class _CliExit(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+
+class _RecordingParser(argparse.ArgumentParser):
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        if message:
+            self._print_message(message, sys.stderr)
+        raise _CliExit(int(status))
+
+
+def _bind_numeric_option_values(args: list[str]) -> list[str]:
+    """Bind negative values to known numeric options so argparse does not treat them as flags."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            out.extend(args[i:])
+            break
+        if token in _NUMERIC_FLAGS and i + 1 < len(args):
+            nxt = args[i + 1]
+            if nxt.startswith("-") and not nxt.startswith("--") and nxt not in ("-h", "-"):
+                out.append(f"{token}={nxt}")
+                i += 2
+                continue
+        out.append(token)
+        i += 1
+    return out
+
+
+def _build_parser() -> _RecordingParser:
+    parser = _RecordingParser(
+        prog="python -m follow_me.recording",
+        description="Simulate a point drone following one or two recorded GPX tracks.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="emit a replay trace as JSON")
+    parser.add_argument("--dt", type=float, default=0.5, help="simulation tick length in seconds (0.1 to 10)")
+    parser.add_argument("--follow-filtered", action="store_true", help="steer from the Kalman-filtered position")
+    parser.add_argument("--camera", action="store_true", help="enable the simulated camera")
+    parser.add_argument("--camera-crop", action="store_true", help="crop around the expected rider (requires --camera)")
+    parser.add_argument("--camera-gate", type=float, default=None, help="require camera confirmation inside this distance (m)")
+    parser.add_argument("--ble", action="store_true", help="enable synthetic BLE range consistency check")
+    parser.add_argument("--tof", action="store_true", help="enable synthetic ToF range consistency check")
+    parser.add_argument("--ble-noise-db", type=float, default=None, help="synthetic BLE RSSI noise sigma in dB (requires --ble)")
+    parser.add_argument("--tof-noise-m", type=float, default=None, help="synthetic ToF range noise sigma in m (requires --tof)")
+    parser.add_argument("--range-seed", type=int, default=None, help="RNG seed for synthetic range sensors (requires --ble or --tof)")
+    parser.add_argument("--noise-m", type=float, default=0.0, help="synthetic per-fix phone GNSS noise sigma in m (0 to 100)")
+    parser.add_argument("--seed", type=int, default=0, help="RNG seed for synthetic phone GNSS noise")
+    parser.add_argument("--gnss-bias-east", type=float, default=None, help="synthetic phone GNSS east bias in m (-500 to 500)")
+    parser.add_argument("--gnss-bias-north", type=float, default=None, help="synthetic phone GNSS north bias in m (-500 to 500)")
+    parser.add_argument("files", nargs="*", metavar="RECORDING.gpx", help="one or two .gpx recordings")
+    return parser
+
+
 def main(argv: list[str]) -> int:
-    args = argv[1:]
-    as_json = "--json" in args
-    files = [a for a in args if a != "--json"]
-    if len(files) not in (1, 2) or not all(f.lower().endswith(".gpx") for f in files):
-        print("usage: python -m follow_me.recording [--json] RECORDING.gpx [SECOND_PHONE.gpx]", file=sys.stderr)
-        return 2
+    parser = _build_parser()
     try:
-        texts = [Path(f).read_text(encoding="utf-8") for f in files]
-        trace = run_gpx(texts[0], second=texts[1] if len(texts) == 2 else None)
+        ns = parser.parse_args(_bind_numeric_option_values(list(argv[1:])))
+        if ns.camera_crop and not ns.camera:
+            parser.error("--camera-crop requires --camera")
+        if ns.ble_noise_db is not None and not ns.ble:
+            parser.error("--ble-noise-db requires --ble")
+        if ns.tof_noise_m is not None and not ns.tof:
+            parser.error("--tof-noise-m requires --tof")
+        if ns.range_seed is not None and not (ns.ble or ns.tof):
+            parser.error("--range-seed requires --ble or --tof")
+        if len(ns.files) not in (1, 2) or not all(f.lower().endswith(".gpx") for f in ns.files):
+            parser.error("provide one or two .gpx files")
+    except _CliExit as exc:
+        return exc.status
+
+    range_sensor: dict[str, object] | None = None
+    if ns.ble or ns.tof:
+        range_sensor = {"ble": ns.ble, "tof": ns.tof}
+        if ns.ble_noise_db is not None:
+            range_sensor["ble_noise_db"] = ns.ble_noise_db
+        if ns.tof_noise_m is not None:
+            range_sensor["tof_noise_m"] = ns.tof_noise_m
+        if ns.range_seed is not None:
+            range_sensor["seed"] = ns.range_seed
+
+    gnss_bias_en: tuple[float, float] | None = None
+    if ns.gnss_bias_east is not None or ns.gnss_bias_north is not None:
+        gnss_bias_en = (
+            0.0 if ns.gnss_bias_east is None else ns.gnss_bias_east,
+            0.0 if ns.gnss_bias_north is None else ns.gnss_bias_north,
+        )
+
+    try:
+        texts = [Path(f).read_text(encoding="utf-8") for f in ns.files]
+        trace = run_gpx(
+            texts[0],
+            dt=ns.dt,
+            second=texts[1] if len(texts) == 2 else None,
+            follow_filtered=ns.follow_filtered,
+            close_approach_camera_gate_m=ns.camera_gate,
+            camera=ns.camera,
+            camera_crop=ns.camera_crop,
+            range_sensor=range_sensor,
+            noise_m=ns.noise_m,
+            seed=ns.seed,
+            gnss_bias_en=gnss_bias_en,
+        )
     except (OSError, UnicodeDecodeError, ValueError) as e:
         print(f"could not use the recording: {e}", file=sys.stderr)
         return 1
-    if as_json:
-        print(json.dumps(trace, separators=(",", ":")))
+    if ns.as_json:
+        print(json.dumps(trace, separators=(",", ":"), allow_nan=False))
     else:
         print("\n".join(summary_lines(trace)))
     return 0

@@ -375,3 +375,183 @@ def test_replay_and_default_traces_remain_unchanged_without_range_readings():
     assert not {"range_sensor", "camera", "follow_filtered", "close_approach_camera_gate_m"} & set(trace["settings"])
     assert all("range_check" not in t for t in trace["ticks"])
     assert all(_math.isfinite(t["t"]) for t in trace["ticks"])
+
+
+# --- Wave 9: CLI parity, camera_crop, and synthetic GNSS disturbance ---------------
+
+def test_run_gpx_accepts_camera_crop_and_synthetic_disturbance():
+    text = noisy_walk(seconds=60, speed=1.5, sigma=0.0, reported=1.0, seed=1)
+    trace = run_gpx(
+        text,
+        camera=True,
+        camera_crop=True,
+        noise_m=2.0,
+        seed=5,
+        gnss_bias_en=(-12.0, 0.0),
+        range_sensor={"ble": True},
+    )
+    s = trace["settings"]
+    assert s["camera"] == {"simulated": True, "crop": True}
+    assert s["gnss_noise"] == {"sigma_m": 2.0, "seed": 5, "synthetic": True}
+    assert s["gnss_bias_en"] == [-12.0, 0.0]
+    checks = _range_checks(trace)
+    assert checks
+    assert any(rc["consistent"] is False and rc["variance_scale"] > 1.0 for rc in checks)
+    # Explicit zero/off disturbance stays byte-identical to default run_gpx(text).
+    assert run_gpx(
+        text, camera_crop=False, noise_m=0.0, seed=0, gnss_bias_en=[0.0, -0.0],
+    ) == run_gpx(text)
+
+
+class _ListSubclass(list):
+    pass
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"camera_crop": True}, "camera_crop requires camera=True"),
+    ({"camera_crop": "yes"}, "camera_crop must be a boolean"),
+    ({"camera_crop": 1}, "camera_crop must be a boolean"),
+    ({"dt": 0.01}, "dt must be a finite number between 0.1 and 10"),
+    ({"dt": 11.0}, "dt must be a finite number between 0.1 and 10"),
+    ({"dt": float("nan")}, "dt must be a finite number between 0.1 and 10"),
+    ({"dt": float("inf")}, "dt must be a finite number between 0.1 and 10"),
+    ({"dt": True}, "dt must be a finite number between 0.1 and 10"),
+    ({"dt": 10**400}, "dt must be a finite number between 0.1 and 10"),
+    ({"noise_m": -1}, "noise_m must be a finite number between 0 and 100"),
+    ({"noise_m": 101}, "noise_m must be a finite number between 0 and 100"),
+    ({"noise_m": float("inf")}, "noise_m must be a finite number between 0 and 100"),
+    ({"noise_m": float("nan")}, "noise_m must be a finite number between 0 and 100"),
+    ({"noise_m": True}, "noise_m must be a finite number between 0 and 100"),
+    ({"noise_m": 10**400}, "noise_m must be a finite number between 0 and 100"),
+    ({"noise_m": "2.0"}, "noise_m must be a finite number between 0 and 100"),
+    ({"seed": True}, "seed must be an integer"),
+    ({"seed": False}, "seed must be an integer"),
+    ({"seed": 1.5}, "seed must be an integer"),
+    ({"seed": "3"}, "seed must be an integer"),
+    ({"gnss_bias_en": [1]}, "gnss_bias_en must be a pair"),
+    ({"gnss_bias_en": [1, 2, 3]}, "gnss_bias_en must be a pair"),
+    ({"gnss_bias_en": "12"}, "gnss_bias_en must be a pair"),
+    ({"gnss_bias_en": _ListSubclass([1.0, 2.0])}, "gnss_bias_en must be a pair"),
+    ({"gnss_bias_en": (501, 0)}, "between -500 and 500"),
+    ({"gnss_bias_en": (0, -501)}, "between -500 and 500"),
+    ({"gnss_bias_en": (float("nan"), 0)}, "between -500 and 500"),
+    ({"gnss_bias_en": (0, float("inf"))}, "between -500 and 500"),
+    ({"gnss_bias_en": (10**400, 0)}, "between -500 and 500"),
+    ({"gnss_bias_en": (True, 0)}, "between -500 and 500"),
+    ({"gnss_bias_en": (0, False)}, "between -500 and 500"),
+])
+def test_run_gpx_rejects_bad_crop_dt_noise_seed_and_bias(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        run_gpx(walk(seconds=10), **kwargs)
+
+
+def test_summary_lines_unchanged_for_default_and_describes_opt_in_options():
+    default_lines = summary_lines(run_gpx(walk()))
+    assert len(default_lines) == 6
+    assert not any(line.startswith("options:") or line.startswith("range check:") for line in default_lines)
+
+    opt_trace = run_gpx(
+        noisy_walk(seconds=40, sigma=0.0, reported=1.0),
+        follow_filtered=True,
+        camera=True,
+        camera_crop=True,
+        close_approach_camera_gate_m=5.0,
+        range_sensor={"ble": True, "tof": True},
+        noise_m=1.5,
+        seed=4,
+        gnss_bias_en=(-10.0, 2.5),
+    )
+    opt_lines = summary_lines(opt_trace)
+    options_line = next(line for line in opt_lines if line.startswith("options:"))
+    range_line = next(line for line in opt_lines if line.startswith("range check:"))
+    assert "follow_filtered" in options_line
+    assert "camera (crop)" in options_line
+    assert "camera_gate=5 m" in options_line
+    assert "ble+tof" in options_line
+    assert "gnss_noise=1.5 m" in options_line
+    assert "gnss_bias_en=(-10, +2.5) m" in options_line
+    assert "ticks inconsistent" in range_line
+
+
+def test_main_cli_parity_matches_run_gpx_for_all_options(tmp_path, capsys):
+    text = noisy_walk(seconds=40, sigma=0.0, reported=1.5)
+    path = tmp_path / "ride.gpx"
+    path.write_text(text, encoding="utf-8")
+
+    rc = recording.main([
+        "recording",
+        "--json",
+        "--dt", "1.0",
+        "--follow-filtered",
+        "--camera",
+        "--camera-crop",
+        "--camera-gate", "5.5",
+        "--ble",
+        "--tof",
+        "--ble-noise-db", "1.5",
+        "--tof-noise-m", "0.05",
+        "--range-seed", "9",
+        "--noise-m", "1.5",
+        "--seed", "4",
+        "--gnss-bias-east", "-10.0",
+        "--gnss-bias-north", "2.5",
+        str(path),
+    ])
+    assert rc == 0
+    cli_trace = json.loads(capsys.readouterr().out)
+    expected = run_gpx(
+        text,
+        dt=1.0,
+        follow_filtered=True,
+        camera=True,
+        camera_crop=True,
+        close_approach_camera_gate_m=5.5,
+        range_sensor={"ble": True, "tof": True, "ble_noise_db": 1.5, "tof_noise_m": 0.05, "seed": 9},
+        noise_m=1.5,
+        seed=4,
+        gnss_bias_en=(-10.0, 2.5),
+    )
+    assert cli_trace == expected
+
+    # Both negative bias flags without '=' parse cleanly.
+    rc_neg = recording.main([
+        "recording", "--json", "--gnss-bias-east", "-8.5", "--gnss-bias-north", "-2", str(path),
+    ])
+    assert rc_neg == 0
+    assert json.loads(capsys.readouterr().out)["settings"]["gnss_bias_en"] == [-8.5, -2.0]
+
+
+@pytest.mark.parametrize("extra_args, expected_rc, err_match", [
+    (["--camera-crop"], 2, "--camera-crop requires --camera"),
+    (["--ble-noise-db", "1.0"], 2, "--ble-noise-db requires --ble"),
+    (["--tof-noise-m", "0.1"], 2, "--tof-noise-m requires --tof"),
+    (["--range-seed", "3"], 2, "--range-seed requires --ble or --tof"),
+    (["--unknown-flag"], 2, "unrecognized arguments"),
+    (["--dt", "not-a-number"], 2, "invalid float"),
+    (["--noise-m", "101"], 1, "noise_m"),
+    (["--gnss-bias-east", "-600"], 1, "gnss_bias_en"),
+    (["--dt", "0.01"], 1, "dt"),
+])
+def test_main_cli_rejects_orphan_or_bad_flags_and_returns_int(tmp_path, capsys, extra_args, expected_rc, err_match):
+    path = tmp_path / "walk.gpx"
+    path.write_text(walk(seconds=10), encoding="utf-8")
+    rc = recording.main(["recording", *extra_args, str(path)])
+    assert type(rc) is int and rc == expected_rc
+    assert err_match in capsys.readouterr().err
+
+
+def test_main_cli_bad_paths_and_help_never_raise_system_exit(tmp_path, capsys):
+    a, b, c = tmp_path / "a.gpx", tmp_path / "b.gpx", tmp_path / "c.gpx"
+    for p in (a, b, c):
+        p.write_text(walk(seconds=10), encoding="utf-8")
+    rc_non_gpx = recording.main(["recording", "walk.txt"])
+    assert type(rc_non_gpx) is int and rc_non_gpx == 2
+    assert capsys.readouterr().err
+
+    rc_three = recording.main(["recording", str(a), str(b), str(c)])
+    assert type(rc_three) is int and rc_three == 2
+    assert capsys.readouterr().err
+
+    rc_help = recording.main(["recording", "--help"])
+    assert type(rc_help) is int and rc_help == 0
+    assert "follow_me.recording" in capsys.readouterr().out
