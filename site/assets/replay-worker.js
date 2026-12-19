@@ -3,9 +3,14 @@
 // worker only fetches Pyodide and the package's .py files from this site.
 import { errorText, loadPython } from "./python.js";
 
-const OPTION_KEYS = new Set(["follow_filtered", "close_approach_camera_gate_m", "camera", "range_sensor"]);
+const OPTION_KEYS = new Set([
+  "follow_filtered", "close_approach_camera_gate_m", "camera", "camera_crop",
+  "range_sensor", "noise_m", "seed", "gnss_bias_en",
+]);
 const RANGE_SENSOR_KEYS = new Set(["ble", "tof", "ble_noise_db", "tof_noise_m", "seed"]);
 const MAX_RANGE_NOISE = 100;
+const MAX_GNSS_NOISE_M = 100;
+const MAX_GNSS_BIAS_M = 500;
 
 export const DEFAULT_PYTHON =
   "import json\nfrom follow_me.recording import run_gpx\ntry:\n    out = json.dumps(run_gpx(gpx_text, second=gpx_second or None))\nfinally:\n    del gpx_text, gpx_second\nout";
@@ -69,6 +74,24 @@ function validateRangeSensor(sensor) {
   return cleanSensor;
 }
 
+function validateGnssBias(bias) {
+  if (!Array.isArray(bias) || Object.getPrototypeOf(bias) !== Array.prototype || bias.length !== 2) {
+    throw new Error("Simulation options gnss_bias_en must be a pair of finite numbers.");
+  }
+  if (!Object.hasOwn(bias, 0) || !Object.hasOwn(bias, 1)) {
+    throw new Error("Simulation options gnss_bias_en must be a pair of finite numbers.");
+  }
+  const e = bias[0];
+  const n = bias[1];
+  if (
+    !isFiniteNumber(e) || e < -MAX_GNSS_BIAS_M || e > MAX_GNSS_BIAS_M ||
+    !isFiniteNumber(n) || n < -MAX_GNSS_BIAS_M || n > MAX_GNSS_BIAS_M
+  ) {
+    throw new Error(`Simulation options gnss_bias_en values must be finite numbers between -${MAX_GNSS_BIAS_M} and ${MAX_GNSS_BIAS_M}.`);
+  }
+  return [e === 0 ? 0 : e, n === 0 ? 0 : n];
+}
+
 // Validate whitelisted option keys/types into fresh plain objects and serialize with a strict
 // finite-number replacer. Returns null when no options are set so the default call stays unchanged.
 export function serializeWorkerOptions(options) {
@@ -82,7 +105,7 @@ export function serializeWorkerOptions(options) {
     throw new Error("Simulation options must be an object of known options.");
   }
   const clean = {};
-  for (const flag of ["follow_filtered", "camera"]) {
+  for (const flag of ["follow_filtered", "camera", "camera_crop"]) {
     if (Object.hasOwn(options, flag)) {
       const val = options[flag];
       if (typeof val !== "boolean") {
@@ -90,6 +113,9 @@ export function serializeWorkerOptions(options) {
       }
       clean[flag] = val;
     }
+  }
+  if (clean.camera_crop === true && clean.camera !== true) {
+    throw new Error("Simulation options camera_crop requires camera to be true.");
   }
   if (Object.hasOwn(options, "close_approach_camera_gate_m")) {
     const gate = options.close_approach_camera_gate_m;
@@ -100,6 +126,23 @@ export function serializeWorkerOptions(options) {
   }
   if (Object.hasOwn(options, "range_sensor")) {
     clean.range_sensor = validateRangeSensor(options.range_sensor);
+  }
+  if (Object.hasOwn(options, "noise_m")) {
+    const noise = options.noise_m;
+    if (!isFiniteNumber(noise) || noise < 0 || noise > MAX_GNSS_NOISE_M) {
+      throw new Error(`Simulation options noise_m must be a finite number between 0 and ${MAX_GNSS_NOISE_M}.`);
+    }
+    clean.noise_m = noise === 0 ? 0 : noise;
+  }
+  if (Object.hasOwn(options, "seed")) {
+    const seed = options.seed;
+    if (!Number.isSafeInteger(seed)) {
+      throw new Error("Simulation options seed must be a safe integer.");
+    }
+    clean.seed = seed === 0 ? 0 : seed;
+  }
+  if (Object.hasOwn(options, "gnss_bias_en")) {
+    clean.gnss_bias_en = validateGnssBias(options.gnss_bias_en);
   }
   return stringifyStrictJson(clean);
 }
