@@ -2,13 +2,16 @@
 
 `src/follow_me/sim.py` flies a point drone after a rider, using the council's commands. It sits between the replay tool and the SITL gate. It closes the loop: where the drone goes changes what the next reading says. Like the rest of the repo, it was written by AI coding agents at the owner's direction, and nothing here has flown.
 
-## Offline estimate-loss report
+## Offline estimate-loss report and replay CLI options
 
 ```bash
 PYTHONPATH=src python3 -m follow_me.replay --outages examples/replay.example.json
+PYTHONPATH=src python3 -m follow_me.replay --help
 ```
 
 The JSON report groups consecutive ticks without a fused estimate. Each group records the preceding estimate time, the first and last missing samples, the number of missing ticks, every sampled fallback transition, and the first recovered estimate and its mode. A missing preceding estimate marks loss from the start of the log. A `null` recovery marks an outage still open at the end. A degraded estimate counts as recovery. The timestamps bracket onset and recovery at the log's sampling resolution. The report requires finite timestamps in nondecreasing order and rejects them before replay. Keep any private input logs local.
+
+`follow_me.replay` also accepts optional per-tick `"pose": {"east": ..., "north": ..., "heading_deg": ...}` objects in JSON sensor logs (enabling `RiderTracker` motion estimation, feed-forward, and filtered follow when present) and exposes opt-in `Council` CLI flags across text, `--json`, and `--outages` outputs: `--degraded-variance`, `--dead-reckon-s`, `--return-home-s`, `--margin-sigmas`, `--no-feed-forward`, `--follow-filtered`, and `--camera-gate` (as well as `outage_report(log, council=None)` in Python). All flags are off/default unless specified, reject non-finite/out-of-range values with exit status `2` (never leaking `SystemExit`), and leave default `replay-example` and `sim-example-before` trace JSON byte-identical (`trace_settings()` intentionally omits `"feed_forward"`).
 
 ## What it is, and what it is not
 

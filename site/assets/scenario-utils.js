@@ -184,3 +184,49 @@ export function outcomeText(summary) {
   if (!summary) return "No mission result.";
   return summary.success ? `Complete: ${summary.reason}` : `Stopped: ${summary.reason}`;
 }
+
+const MAX_DOWNLOAD_STEM = 80;
+const WINDOWS_RESERVED_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+function sanitizeScenarioStem(raw) {
+  const stripped = String(raw ?? "").replace(/[\x00-\x1f\x7f]/g, "");
+  const segments = stripped.split(/[/\\]/).filter(Boolean);
+  const leaf = segments.length ? segments[segments.length - 1] : stripped;
+  const withoutExt = leaf.replace(/(?:\.trace\.json|\.json)+$/i, "");
+  let cleaned = withoutExt
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/[._-]+$/, "")
+    .slice(0, MAX_DOWNLOAD_STEM)
+    .replace(/[._-]+$/, "");
+  if (WINDOWS_RESERVED_STEM.test(cleaned)) {
+    cleaned = `scenario-${cleaned}`.slice(0, MAX_DOWNLOAD_STEM).replace(/[._-]+$/, "");
+  }
+  return cleaned;
+}
+
+export function scenarioDownloadName(config = {}) {
+  let raw = "";
+  if (typeof config === "string") {
+    raw = config;
+  } else if (config && typeof config === "object") {
+    if (config.preset_id === "object_sandbox" && (config.target_kind || config.setting || config.surface)) {
+      const parts = [
+        config.preset_id,
+        config.target_kind,
+        config.setting,
+        config.surface,
+        config.waterproof === false ? "dry" : config.waterproof === true ? "waterproof" : "",
+      ].filter(Boolean);
+      raw = parts.join("-");
+    } else if (config.preset_id) {
+      raw = config.preset_id;
+    } else if (config.target_kind || config.setting || config.surface) {
+      raw = [config.target_kind, config.setting, config.surface].filter(Boolean).join("-");
+    }
+  }
+  const stem = sanitizeScenarioStem(raw) || "scenario";
+  return `${stem}.trace.json`;
+}

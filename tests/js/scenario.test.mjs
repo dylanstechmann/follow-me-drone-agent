@@ -4,7 +4,7 @@ import { test } from "node:test";
 import {
   PRESETS, SCENARIO_FORMAT, TimelineState, clampIndex, describeFrame, eventFrameIndex,
   formatMass, formatPercent, formatSeconds, outcomeText, phaseLabel, presetLabel,
-  restoreViewerTrace, sandboxFromConfig, targetLabel, traceProblem,
+  restoreViewerTrace, sandboxFromConfig, scenarioDownloadName, targetLabel, traceProblem,
 } from "../../site/assets/scenario-utils.js";
 
 const frame = (overrides = {}) => ({
@@ -124,4 +124,33 @@ test("formatting handles mission units and absent statistics", () => {
   assert.equal(formatPercent(1), "100%");
   assert.equal(formatPercent(null), "—");
   assert.equal(outcomeText({ success: false, reason: "payload too heavy" }), "Stopped: payload too heavy");
+});
+
+test("scenarioDownloadName produces safe .trace.json names and blocks paths, control chars, long stems, and DOS reserved names", () => {
+  assert.equal(scenarioDownloadName({ preset_id: "soccer_water" }), "soccer_water.trace.json");
+  assert.equal(
+    scenarioDownloadName({
+      preset_id: "object_sandbox",
+      target_kind: "soda_can",
+      setting: "indoor",
+      surface: "water",
+      waterproof: false,
+    }),
+    "object_sandbox-soda_can-indoor-water-dry.trace.json",
+  );
+  assert.equal(scenarioDownloadName(null), "scenario.trace.json");
+  assert.equal(scenarioDownloadName({}), "scenario.trace.json");
+  assert.equal(scenarioDownloadName({ preset_id: ".." }), "scenario.trace.json");
+  assert.equal(scenarioDownloadName({ preset_id: "../../etc/passwd" }), "passwd.trace.json");
+  assert.equal(scenarioDownloadName({ preset_id: "a\\b\\c..d\x00\x07\n.trace.json" }), "c.d.trace.json");
+  for (const reserved of ["CON", "prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9", "CON.txt", "../../NUL.json"]) {
+    const name = scenarioDownloadName({ preset_id: reserved });
+    assert.ok(name.endsWith(".trace.json"), name);
+    const stem = name.slice(0, -".trace.json".length);
+    assert.equal(/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem), false, `${reserved} -> ${name}`);
+    assert.equal(name.includes("/") || name.includes("\\") || name.includes(".."), false, name);
+  }
+  const longName = scenarioDownloadName({ preset_id: "a".repeat(200) });
+  assert.ok(longName.endsWith(".trace.json"));
+  assert.ok(longName.slice(0, -".trace.json".length).length <= 80);
 });

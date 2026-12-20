@@ -47,3 +47,64 @@ def test_bad_settings_and_empty_boxes():
         CameraView(hfov_deg=5.0)
     assert CameraView().step(0.0, {"cx": 0.5, "cy": 0.5, "height": 0.0})["readings"] == []
     assert math.isclose(CameraView(aspect=1.0).vfov_rad, CameraView(aspect=1.0).hfov_rad)
+
+
+@pytest.mark.parametrize(("hfov", "aspect"), [
+    (True, 4 / 3),
+    (70.0, True),
+    (float("nan"), 4 / 3),
+    (70.0, float("nan")),
+    (float("inf"), 4 / 3),
+    (70.0, float("inf")),
+    (10**400, 4 / 3),
+    (70.0, 10**400),
+    (0.0, 4 / 3),
+    (180.0, 4 / 3),
+    (70.0, 0.0),
+    (70.0, -1.0),
+    (70.0, 1e-20),   # saturates vfov_deg to 180.0
+    (70.0, 1e-309),  # overflows half_tan to inf
+    (1e-20, 1e308),  # underflows vfov_deg to 0.0
+    ("70", 4 / 3),
+])
+def test_vertical_fov_deg_and_camera_view_reject_invalid_inputs(hfov, aspect):
+    with pytest.raises(ValueError):
+        vertical_fov_deg(hfov, aspect)
+    with pytest.raises(ValueError):
+        CameraView(hfov_deg=hfov, aspect=aspect)
+
+
+def test_camera_view_rejects_extreme_aspect_overflow():
+    with pytest.raises(ValueError):
+        CameraView(hfov_deg=70.0, aspect=1e308)
+
+
+@pytest.mark.parametrize("bad_now", [True, False, float("nan"), float("inf"), -float("inf"), 10**400, "0.0"])
+def test_camera_view_step_rejects_invalid_now(bad_now):
+    with pytest.raises(ValueError):
+        CameraView().step(bad_now, None)
+
+
+@pytest.mark.parametrize("bad_box", [
+    "box",
+    [0.5, 0.5, 0.3],
+    {"cx": 0.5, "cy": 0.5},
+    {"cx": 0.5, "height": 0.3},
+    {"cy": 0.5, "height": 0.3},
+    {"cx": True, "cy": 0.5, "height": 0.3},
+    {"cx": 0.5, "cy": False, "height": 0.3},
+    {"cx": 0.5, "cy": 0.5, "height": True},
+    {"cx": float("nan"), "cy": 0.5, "height": 0.0},
+    {"cx": 0.5, "cy": float("inf"), "height": 0.3},
+    {"cx": 0.5, "cy": 0.5, "height": float("nan")},
+    {"cx": 0.5, "cy": 0.5, "height": float("inf")},
+    {"cx": 0.5, "cy": 0.5, "height": -0.1},
+    {"cx": 10**400, "cy": 0.5, "height": 0.3},
+    {"cx": 0.5, "cy": 0.5, "height": 10**400},
+    {"cx": 0.5, "cy": 0.5, "height": 1e-308},
+    {"cx": 0.5, "cy": 0.5, "height": 1e-160},
+    {"cx": "0.5", "cy": 0.5, "height": 0.3},
+])
+def test_camera_view_step_rejects_malformed_and_overflowing_boxes(bad_box):
+    with pytest.raises(ValueError):
+        CameraView().step(0.0, bad_box)

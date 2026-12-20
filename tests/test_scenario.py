@@ -1,11 +1,13 @@
 """Focused checks for the independent, synthetic 3D scenario sandbox."""
 
 from dataclasses import FrozenInstanceError, asdict, replace
+import hashlib
 import json
 import math
 
 import pytest
 
+from follow_me import handoff
 from follow_me.scenario import (
     GRIPPER_TO_TARGET,
     MODEL_NOTE,
@@ -15,6 +17,7 @@ from follow_me.scenario import (
     ScenarioConfig,
     Vec3,
     get_preset,
+    main,
     make_sandbox,
     preset_catalog,
     run_preset,
@@ -284,3 +287,160 @@ def test_fixed_dt_override_is_deterministic_and_default_missions_stay_bounded():
     assert coarse.summary.success
     assert coarse.summary.frame_count < 1200
     assert all(frame.drone_flight.position.z >= 0 for frame in coarse.frames)
+
+
+@pytest.mark.parametrize("coords", [
+    (True, 0.0, 0.0),
+    (0.0, False, 0.0),
+    (0.0, 0.0, math.nan),
+    (math.inf, 0.0, 0.0),
+    (10**400, 0.0, 0.0),
+    ("1.0", 0.0, 0.0),
+])
+def test_vec3_rejects_bool_nonfinite_overflow_and_strings(coords):
+    with pytest.raises(ValueError, match="3D coordinates must be finite"):
+        Vec3(*coords)
+
+
+@pytest.mark.parametrize("overrides, message", [
+    ({"waterproof": "false"}, "waterproof must be a boolean"),
+    ({"waterproof": 1}, "waterproof must be a boolean"),
+    ({"rider_consent": "no"}, "rider_consent must be a boolean"),
+    ({"viewer_orbit": 0}, "viewer_orbit must be a boolean"),
+    ({"generic_mass_kg": True}, "positive and finite"),
+    ({"generic_mass_kg": 10**400}, "positive and finite"),
+    ({"generic_mass_kg": math.inf}, "positive and finite"),
+    ({"dt_s": True}, "dt_s"),
+    ({"dt_s": 10**400}, "dt_s"),
+    ({"dt_s": 1e308}, "dt_s \\* max_frames"),
+    ({"max_frames": True}, "max_frames"),
+    ({"max_frames": 10**400}, "dt_s \\* max_frames"),
+    ({"target_position": (1.0, 2.0, 3.0)}, "target_position"),
+])
+def test_scenario_config_rejects_bool_truthy_string_and_overflow(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        replace(get_preset("object_sandbox"), **overrides)
+
+
+def test_run_scenario_and_cli_reject_extreme_dt_overflow(capsys):
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("soccer_land", dt_s=1e308)
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("follow_ride", dt_s=3e307, max_frames=2)
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("follow_ride", dt_s=4e307, max_frames=2)
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("soccer_land", dt_s=1e-322)
+    assert main(["soccer_land", "--dt", "1e308"]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "scenario:" in err
+
+    # Large finite dt_s that passes config checks must still serialize with allow_nan=False.
+    trace = trace_scenario("follow_ride", dt_s=1e155)
+    encoded = json.dumps(trace, allow_nan=False)
+    assert json.loads(encoded)["summary"]["final_phase"] == "stopped"
+    assert main(["follow_ride", "--dt", "1e155", "--json"]) == 0
+    cli_out, cli_err = capsys.readouterr()
+    assert cli_err == ""
+    assert json.loads(cli_out)["summary"]["final_phase"] == "stopped"
+
+
+def test_main_list_and_help_return_zero_without_system_exit(capsys):
+    assert main(["--list"]) == 0
+    listed = capsys.readouterr().out
+    for preset_id in PRESET_IDS:
+        assert preset_id in listed
+
+    assert main(["--help"]) == 0
+    help_out, help_err = capsys.readouterr()
+    assert help_err == ""
+    assert "--waterproof" in help_out
+    assert "--output" in help_out
+
+
+def test_main_text_and_stopped_runs_return_zero(capsys):
+    assert main(["soccer_water"]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "soccer_water" in out and "complete" in out
+
+    # Valid stopped mission (non-waterproof on water) still returns 0.
+    assert main(["soccer_water", "--no-waterproof"]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "stopped" in out and "waterproof" in out
+
+    # Consent disabled on follow_ride stops cleanly and returns 0.
+    assert main(["follow_ride", "--no-consent"]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "stopped" in out and "consent" in out
+
+    # Sandbox run with explicit target/setting/surface/mass returns 0.
+    assert main(["--target", "object", "--setting", "indoor", "--surface", "land", "--mass-kg", "12.0"]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "stopped" in out and "payload" in out
+
+
+def test_main_json_and_output_match_handoff_bytes_and_feed_handoff_cli(tmp_path, capsys):
+    assert main(["soccer_land", "--json"]) == 0
+    stdout_text = capsys.readouterr().out
+    expected_bytes = handoff.json_bytes(trace_scenario("soccer_land"))
+    assert stdout_text.encode("utf-8") == expected_bytes
+
+    trace_path = tmp_path / "soccer_water.trace.json"
+    assert main(["soccer_water", "--json", "--output", str(trace_path)]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert str(trace_path) in out
+    expected_water = handoff.json_bytes(trace_scenario("soccer_water"))
+    written_bytes = trace_path.read_bytes()
+    assert written_bytes == expected_water
+    assert hashlib.sha256(written_bytes).hexdigest() == hashlib.sha256(expected_water).hexdigest()
+
+    # The exported file drops straight into follow_me.handoff report with matching source SHA-256.
+    report_path = tmp_path / "report.json"
+    assert handoff.main(["report", str(trace_path), "--output", str(report_path)]) == 0
+    capsys.readouterr()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    direct = handoff.build_report(trace_scenario("soccer_water"))
+    assert report == direct
+
+
+@pytest.mark.parametrize("bad_args", [
+    ["--output", "out.json"],  # requires --json
+    ["unknown_preset"],
+    ["--target", "person"],
+    ["--setting", "garage"],
+    ["--surface", "mud"],
+    ["--mass-kg", "-1"],
+    ["--mass-kg", "0"],
+    ["--mass-kg", "nan"],
+    ["--mass-kg", "inf"],
+    ["--dt", "0"],
+    ["--dt", "-0.1"],
+    ["--dt", "nan"],
+    ["--max-frames", "0"],
+    ["--max-frames", "-5"],
+    ["follow_ride", "--target", "soda_can"],
+    ["--list", "--json"],
+    ["--list", "soccer_land"],
+    ["--unknown-flag"],
+])
+def test_main_rejects_invalid_cli_args_cleanly(capsys, bad_args):
+    assert main(bad_args) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.strip() != ""
+    assert "Traceback" not in err
+
+
+def test_main_output_io_error_returns_two(tmp_path, capsys):
+    missing_dir = tmp_path / "no-such-dir" / "trace.json"
+    assert main(["soccer_land", "--json", "--output", str(missing_dir)]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "scenario:" in err
+    assert not missing_dir.exists()

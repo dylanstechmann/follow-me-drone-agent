@@ -3,6 +3,7 @@
 Log format (JSON): {"ticks": [ ... ]}, each tick:
   {
     "t": 0.0,                              # seconds; the mode machine times losses with it
+    "pose": null | {"east": 0.0, "north": 0.0, "heading_deg": 0.0},  # optional drone pose
     "weather": null | {"precipitation_mm": 0.0, "wind_mps": 2.0, "fog": false},
     "link_quality": 1.0 | {"phone_gnss": 0.1},   # a number applies to all companions
     "gnss_quality": 1.0 | {"tag_gnss": 0.5},
@@ -18,6 +19,7 @@ Usage:
   python -m follow_me.replay --outages path/to/log.json  # fused-estimate loss and recovery
 """
 
+import argparse
 import json
 import math
 import sys
@@ -25,8 +27,10 @@ from pathlib import Path
 from typing import Final
 
 from follow_me.context import COMPANION_GNSS_SOURCES, Conditions, WeatherReport
-from follow_me.council import Council, TickResult
+from follow_me.council import DEFAULT_MARGIN_SIGMAS, Council, TickResult
 from follow_me.fusion import DEFAULT_GATE, Estimate, Reading
+from follow_me.mode import ModeMachine
+from follow_me.motion import Pose
 from follow_me.range_only import RangeReading, rssi_to_range
 
 TRACE_FORMAT: Final[str] = "follow-me-trace/1"
@@ -36,7 +40,10 @@ OUTAGE_FORMAT: Final[str] = "follow-me-outages/1"
 def _finite_float(value, field: str) -> float:
     if isinstance(value, bool):
         raise TypeError(f"{field} must be a number")
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field} must be finite") from exc
     if not math.isfinite(out):
         raise ValueError(f"{field} must be finite")
     return out
@@ -144,6 +151,19 @@ def _parse_overrides(tick: dict) -> dict[str, float] | None:
     return {src: _finite_float(factor, f"overrides[{src!r}]") for src, factor in overrides.items()}
 
 
+def _parse_pose(tick: dict) -> Pose | None:
+    raw = tick.get("pose")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise TypeError("pose must be a JSON object")
+    return Pose(
+        east=_finite_float(raw["east"], "pose.east"),
+        north=_finite_float(raw["north"], "pose.north"),
+        heading_deg=_finite_float(raw["heading_deg"], "pose.heading_deg"),
+    )
+
+
 def _log_ticks(log: dict) -> list[dict]:
     if not isinstance(log, dict):
         raise TypeError("replay log must be a JSON object")
@@ -166,6 +186,7 @@ def replay(log: dict, council: Council | None = None) -> list[tuple[float, TickR
             _parse_conditions(tick),
             overrides=_parse_overrides(tick),
             now=t,
+            pose=_parse_pose(tick),
             range_readings=_parse_range_readings(tick),
         )
         results.append((t, result))
@@ -267,13 +288,16 @@ def trace(log: dict, council: Council | None = None) -> dict:
     }
 
 
-def outage_report(log: dict) -> dict:
+def outage_report(log: dict, council: Council | None = None) -> dict:
     """Group consecutive replay ticks without a fused estimate."""
     previous_s = -math.inf
     for tick in _log_ticks(log):
         if isinstance(tick["t"], bool):
             raise TypeError("tick time must be a number")
-        time_s = float(tick["t"])
+        try:
+            time_s = float(tick["t"])
+        except OverflowError as exc:
+            raise ValueError("outage reports require finite tick times in nondecreasing order") from exc
         if not math.isfinite(time_s) or time_s < previous_s:
             raise ValueError("outage reports require finite tick times in nondecreasing order")
         previous_s = time_s
@@ -281,7 +305,8 @@ def outage_report(log: dict) -> dict:
     outages = []
     current = None
     last_estimate_s = None
-    for time_s, result in replay(log):
+    results = replay(log) if council is None else replay(log, council)
+    for time_s, result in results:
         if result.estimate is not None:
             if current is not None:
                 current["recovered_s"] = time_s
@@ -332,42 +357,153 @@ def _parse_finite_json_float(token: str) -> float:
     return value
 
 
-def main(argv: list[str]) -> int:
-    args = argv[1:]
-    formats = {"--json", "--outages"}
-    selected = formats.intersection(args)
-    files = [arg for arg in args if arg not in formats]
-    if len(files) != 1 or len(selected) > 1:
-        print("usage: python -m follow_me.replay [--json | --outages] LOG.json", file=sys.stderr)
-        return 2
+_NUMERIC_FLAGS = frozenset({
+    "--degraded-variance",
+    "--dead-reckon-s",
+    "--return-home-s",
+    "--margin-sigmas",
+    "--camera-gate",
+})
+
+
+class _CliExit(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+
+class _ReplayParser(argparse.ArgumentParser):
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        if message:
+            self._print_message(message, sys.stderr)
+        raise _CliExit(int(status))
+
+
+def _bind_numeric_option_values(args: list[str]) -> list[str]:
+    """Bind negative values to known numeric options so argparse does not treat them as flags."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            out.extend(args[i:])
+            break
+        if token in _NUMERIC_FLAGS and i + 1 < len(args):
+            nxt = args[i + 1]
+            if nxt.startswith("-") and not nxt.startswith("--") and nxt not in ("-h", "-"):
+                out.append(f"{token}={nxt}")
+                i += 2
+                continue
+        out.append(token)
+        i += 1
+    return out
+
+
+def _build_parser() -> _ReplayParser:
+    parser = _ReplayParser(
+        prog="python -m follow_me.replay",
+        description="Replay a sensor log JSON file through the follow-me council.",
+        allow_abbrev=False,
+    )
+    fmt = parser.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", dest="as_json", help="emit a trace JSON for the replay viewer")
+    fmt.add_argument("--outages", action="store_true", help="emit fused-estimate outage intervals as JSON")
+    parser.add_argument("--degraded-variance", type=float, default=None, help="variance threshold for DEGRADED mode (> 0)")
+    parser.add_argument("--dead-reckon-s", type=float, default=None, help="seconds of loss before HOLD (> 0)")
+    parser.add_argument("--return-home-s", type=float, default=None, help="seconds of loss before RETURN_HOME_REQUESTED")
+    parser.add_argument("--margin-sigmas", type=float, default=None, help="uncertainty standoff margin in sigmas (>= 0)")
+    parser.add_argument("--no-feed-forward", action="store_true", help="disable rider-velocity feed-forward")
+    parser.add_argument("--follow-filtered", action="store_true", help="steer from Kalman-predicted position when pose is given")
+    parser.add_argument("--camera-gate", type=float, default=None, help="block forward approach inside distance (m) without kept camera")
+    parser.add_argument("log_file", metavar="LOG.json", help="path to sensor log JSON file")
+    return parser
+
+
+def _build_council(ns: argparse.Namespace, parser: _ReplayParser) -> Council | None:
+    has_opts = any((
+        ns.degraded_variance is not None,
+        ns.dead_reckon_s is not None,
+        ns.return_home_s is not None,
+        ns.margin_sigmas is not None,
+        ns.no_feed_forward,
+        ns.follow_filtered,
+        ns.camera_gate is not None,
+    ))
+    if not has_opts:
+        return None
+
+    defaults = ModeMachine()
+    degraded_variance = defaults.degraded_variance if ns.degraded_variance is None else ns.degraded_variance
+    dead_reckon_s = defaults.dead_reckon_s if ns.dead_reckon_s is None else ns.dead_reckon_s
+    return_home_s = defaults.return_home_s if ns.return_home_s is None else ns.return_home_s
+    margin_sigmas = DEFAULT_MARGIN_SIGMAS if ns.margin_sigmas is None else ns.margin_sigmas
+    camera_gate = ns.camera_gate
+
+    if isinstance(degraded_variance, bool) or not math.isfinite(degraded_variance) or degraded_variance <= 0.0:
+        parser.error("--degraded-variance must be finite and positive")
+    if isinstance(dead_reckon_s, bool) or not math.isfinite(dead_reckon_s) or dead_reckon_s <= 0.0:
+        parser.error("--dead-reckon-s must be finite and positive")
+    if isinstance(return_home_s, bool) or not math.isfinite(return_home_s) or return_home_s <= 0.0:
+        parser.error("--return-home-s must be finite and positive")
+    if not (0.0 < dead_reckon_s < return_home_s):
+        parser.error("need 0 < --dead-reckon-s < --return-home-s")
+    if isinstance(margin_sigmas, bool) or not math.isfinite(margin_sigmas) or margin_sigmas < 0.0:
+        parser.error("--margin-sigmas must be finite and non-negative")
+    margin_sigmas = 0.0 if margin_sigmas == 0.0 else margin_sigmas
+    if camera_gate is not None and (isinstance(camera_gate, bool) or not math.isfinite(camera_gate) or camera_gate <= 0.0):
+        parser.error("--camera-gate must be finite and positive")
+
+    machine = ModeMachine(
+        degraded_variance=degraded_variance,
+        dead_reckon_s=dead_reckon_s,
+        return_home_s=return_home_s,
+    )
+    return Council(
+        machine=machine,
+        feed_forward=not ns.no_feed_forward,
+        margin_sigmas=margin_sigmas,
+        follow_filtered=ns.follow_filtered,
+        close_approach_camera_gate_m=camera_gate,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    raw_args = sys.argv[1:] if argv is None else list(argv[1:])
+    try:
+        ns = parser.parse_args(_bind_numeric_option_values(raw_args))
+        council = _build_council(ns, parser)
+    except _CliExit as exc:
+        return exc.status
     try:
         log = json.loads(
-            Path(files[0]).read_text(encoding="utf-8"),
+            Path(ns.log_file).read_text(encoding="utf-8"),
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_json_float,
         )
     except (OSError, ValueError) as error:
-        print(f"could not load replay log {files[0]!r}: {error}", file=sys.stderr)
+        print(f"could not load replay log {ns.log_file!r}: {error}", file=sys.stderr)
         return 2
-    if "--outages" in selected:
+    if ns.outages:
         try:
-            report = outage_report(log)
+            report = outage_report(log) if council is None else outage_report(log, council)
             payload = json.dumps(report, indent=1, allow_nan=False)
         except (KeyError, OverflowError, TypeError, ValueError) as error:
             print(f"outage report: {error}", file=sys.stderr)
             return 2
         print(payload)
         return 0
-    if "--json" in selected:
+    if ns.as_json:
         try:
-            payload = json.dumps(trace(log), indent=1, allow_nan=False)
+            tr = trace(log) if council is None else trace(log, council)
+            payload = json.dumps(tr, indent=1, allow_nan=False)
         except (KeyError, OverflowError, TypeError, ValueError) as error:
             print(f"replay trace: {error}", file=sys.stderr)
             return 2
         print(payload)
         return 0
     try:
-        results = replay(log)
+        results = replay(log) if council is None else replay(log, council)
     except (KeyError, OverflowError, TypeError, ValueError) as error:
         print(f"replay: {error}", file=sys.stderr)
         return 2
