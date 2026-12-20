@@ -25,9 +25,19 @@ export function errorText(error) {
 // Serialize JSON strictly, rejecting NaN, Infinity, -Infinity, and unserializable top-level values.
 export function stringifyStrictJson(value, message = "Data must not contain non-finite numbers.") {
   const encoded = JSON.stringify(value, (_key, item) => {
-    const raw = item instanceof Number ? Number.prototype.valueOf.call(item) : item;
-    if (typeof raw === "number" && !Number.isFinite(raw)) {
-      throw new Error(message);
+    let raw = item;
+    if (typeof item === "object" && item !== null) {
+      try {
+        raw = Number.prototype.valueOf.call(item);
+      } catch {
+        return item;
+      }
+    }
+    if (typeof raw === "number") {
+      if (!Number.isFinite(raw)) {
+        throw new Error(message);
+      }
+      return raw;
     }
     return item;
   });

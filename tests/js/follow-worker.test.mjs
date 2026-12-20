@@ -296,6 +296,7 @@ test("stringifyStrictJson rejects boxed Number(NaN)/Number(Infinity) and askWork
   assert.throws(() => stringifyStrictJson({ v: new Number(Infinity) }), /non-finite/i);
   assert.throws(() => stringifyStrictJson([new Number(-Infinity)]), /non-finite/i);
   assert.equal(stringifyStrictJson({ v: new Number(3) }), '{"v":3}');
+  assert.equal(stringifyStrictJson({ v: Object.assign(new Number(3), { valueOf: () => NaN }) }), '{"v":3}');
 
   // Missing removeEventListener rejects immediately.
   await assert.rejects(

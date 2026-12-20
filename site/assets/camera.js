@@ -217,8 +217,12 @@ async function start() {
     say(`The camera did not start: ${error.message}. Try a photo instead.`, true);
     return;
   }
-  if (session !== state.session) {
+  if (session !== state.session || document.hidden) {
     stream.getTracks().forEach((track) => track.stop());
+    if (session === state.session) {
+      stop();
+      say("The camera was turned off when the page was hidden.");
+    }
     return;
   }
   state.stream = stream;
@@ -239,6 +243,11 @@ async function start() {
     }
     say(`Could not start the detector: ${error.message}`, true);
     stop();
+    return;
+  }
+  if (document.hidden) {
+    stop();
+    say("The camera was turned off when the page was hidden.");
     return;
   }
   els.stop.disabled = false;
@@ -327,7 +336,7 @@ function wire() {
   });
   // Leaving the page, or hiding it, turns the camera off.
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden && state.running) {
+    if (document.hidden && (state.running || state.stream)) {
       stop();
       say("The camera was turned off when the page was hidden.");
     }

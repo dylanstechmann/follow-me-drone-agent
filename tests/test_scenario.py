@@ -325,10 +325,25 @@ def test_scenario_config_rejects_bool_truthy_string_and_overflow(overrides, mess
 def test_run_scenario_and_cli_reject_extreme_dt_overflow(capsys):
     with pytest.raises(ValueError, match="dt_s \\* max_frames"):
         run_scenario("soccer_land", dt_s=1e308)
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("follow_ride", dt_s=3e307, max_frames=2)
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("follow_ride", dt_s=4e307, max_frames=2)
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("soccer_land", dt_s=1e-322)
     assert main(["soccer_land", "--dt", "1e308"]) == 2
     out, err = capsys.readouterr()
     assert out == ""
     assert "scenario:" in err
+
+    # Large finite dt_s that passes config checks must still serialize with allow_nan=False.
+    trace = trace_scenario("follow_ride", dt_s=1e155)
+    encoded = json.dumps(trace, allow_nan=False)
+    assert json.loads(encoded)["summary"]["final_phase"] == "stopped"
+    assert main(["follow_ride", "--dt", "1e155", "--json"]) == 0
+    cli_out, cli_err = capsys.readouterr()
+    assert cli_err == ""
+    assert json.loads(cli_out)["summary"]["final_phase"] == "stopped"
 
 
 def test_main_list_and_help_return_zero_without_system_exit(capsys):

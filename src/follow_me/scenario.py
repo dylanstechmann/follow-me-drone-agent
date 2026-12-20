@@ -72,7 +72,8 @@ class Vec3:
 
     @property
     def length(self) -> float:
-        return math.sqrt(self.dot(self))
+        sq = self.dot(self)
+        return math.sqrt(sq) if math.isfinite(sq) else math.hypot(self.x, self.y, self.z)
 
     def distance(self, other: "Vec3") -> float:
         return (self - other).length
@@ -298,13 +299,25 @@ class ScenarioConfig:
         if any(not _is_finite_number(v) or v <= 0 for v in positive.values()):
             raise ValueError("physical limits, speeds, and durations must be positive and finite")
         try:
-            max_time = float(self.max_frames) * float(self.dt_s)
-            max_step = max(
-                self.horizontal_speed_mps, self.vertical_speed_mps, self.tentacle_speed_mps
-            ) * float(self.dt_s)
+            dt_s = float(self.dt_s)
+            max_time = float(self.max_frames) * dt_s
+            max_speed = max(
+                self.horizontal_speed_mps,
+                self.vertical_speed_mps,
+                self.tentacle_speed_mps,
+                7.0 if self.mode == "follow" else 0.0,
+            )
+            max_step = max_speed * dt_s
+            max_horizon = max_time * (20.0 if self.mode == "follow" else 1.0)
+            inv_dt = 1.0 / dt_s
         except OverflowError as exc:
             raise ValueError("dt_s * max_frames and step distances must be finite") from exc
-        if not (math.isfinite(max_time) and math.isfinite(max_step)):
+        if not (
+            math.isfinite(max_time)
+            and math.isfinite(max_step)
+            and math.isfinite(max_horizon)
+            and math.isfinite(inv_dt)
+        ):
             raise ValueError("dt_s * max_frames and step distances must be finite")
         if min(self.generic_dimensions_m.x, self.generic_dimensions_m.y, self.generic_dimensions_m.z) <= 0:
             raise ValueError("generic object dimensions must be positive")
