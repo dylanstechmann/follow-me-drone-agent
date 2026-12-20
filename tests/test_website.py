@@ -455,3 +455,25 @@ def test_replay_page_adds_trace_export_crop_and_disturbance_controls(site):
     assert "traceDownloadName" in replay_js
     assert "formatRecordingCommand" in replay_js
     assert "URL.createObjectURL" in replay_js and "URL.revokeObjectURL" in replay_js
+
+
+def test_scenario_page_adds_local_trace_export_and_hardened_worker(site):
+    page = (site / "scenario.html").read_text(encoding="utf-8")
+    dl = re.search(r'<button[^>]*id="download-trace"[^>]*>', page)
+    assert dl is not None
+    assert 'type="button"' in dl.group(0) and re.search(r"\bdisabled\b", dl.group(0))
+    actions = re.search(r'<div class="scenario-actions">.*?</div>', page, re.S)
+    assert actions is not None and 'id="download-trace"' in actions.group(0)
+
+    scenario_js = (site / "assets" / "scenario.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in scenario_js
+    assert "scenarioDownloadName" in scenario_js
+    assert "stringifyStrictJson" in scenario_js
+    assert "URL.createObjectURL" in scenario_js and "URL.revokeObjectURL" in scenario_js
+    assert "messageerror" in scenario_js
+
+    worker_js = (site / "assets" / "scenario-worker.js").read_text(encoding="utf-8")
+    assert "serializeScenarioConfig" in worker_js
+    assert "clearPyodideGlobals" in worker_js
+    assert "createPyodideLoader" in worker_js
+    assert worker_js.index("serializeScenarioConfig(") < worker_js.index('status: "loading"')

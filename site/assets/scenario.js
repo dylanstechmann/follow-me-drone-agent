@@ -1,17 +1,18 @@
 // Scenario page controller. The Python core computes every trace; JavaScript handles
 // loading, accessible transport controls, textual telemetry, and viewport rendering.
 import { clear, fetchJSON, fixed, h, initPage } from "./common.js";
+import { stringifyStrictJson } from "./python.js";
 import {
   PRESETS, TimelineState, describeFrame, eventFrameIndex, formatMass, formatMeters,
   formatPercent, formatSeconds, isTerminal, outcomeText, phaseLabel, presetLabel,
-  restoreViewerTrace, sandboxFromConfig, targetLabel, traceProblem,
+  restoreViewerTrace, sandboxFromConfig, scenarioDownloadName, targetLabel, traceProblem,
 } from "./scenario-utils.js";
 
 const $ = (id) => document.getElementById(id);
 const els = {
   select: $("scenario-select"), form: $("sandbox-form"), target: $("sandbox-target"),
   setting: $("sandbox-setting"), surface: $("sandbox-surface"), waterproof: $("sandbox-waterproof"),
-  mass: $("sandbox-mass"), run: $("run-scenario"), reset: $("reset-scenario"),
+  mass: $("sandbox-mass"), run: $("run-scenario"), reset: $("reset-scenario"), download: $("download-trace"),
   status: $("load-status"), error: $("scenario-error"), announcement: $("mission-announcement"),
   viewer: $("scenario-viewer"), viewerStatus: $("viewer-status"), camera: $("camera-select"),
   resetCamera: $("reset-camera"), viewportTitle: $("viewport-title"), viewBadge: $("view-badge"),
@@ -62,11 +63,36 @@ function updateControls() {
   els.previous.disabled = unavailable;
   els.next.disabled = unavailable;
   els.timeline.disabled = unavailable;
+  els.download.disabled = unavailable;
   els.run.disabled = state.busy || state.loading;
   els.run.textContent = state.busy ? "Running…" : "Run scenario";
   els.select.disabled = state.loading;
   els.play.setAttribute("aria-pressed", String(state.timeline.playing));
   els.play.textContent = state.timeline.playing ? "⏸ Pause" : "▶ Play";
+}
+
+function downloadTrace() {
+  if (!state.trace || state.busy || state.loading || state.dirty) return;
+  let json;
+  try {
+    json = `${stringifyStrictJson(state.trace, "Trace contains a non-finite number.")}\n`;
+  } catch (error) {
+    showStatus("Could not export the scenario trace.", true);
+    showError(`Could not export trace: ${error.message}`);
+    return;
+  }
+  const filename = scenarioDownloadName(state.trace.config);
+  const blob = new Blob([json], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = h("a", { href: url, download: filename, hidden: true });
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  showStatus(`Saved ${filename} locally from this tab. Nothing was uploaded.`);
 }
 
 function pause() {
@@ -240,7 +266,8 @@ function settingsChanged() {
 }
 
 function sandboxSettings() {
-  const mass = Number(els.mass.value);
+  const rawMass = els.mass.validity?.badInput ? "" : els.mass.value.trim();
+  const mass = rawMass === "" ? NaN : Number(rawMass);
   if (!Number.isFinite(mass) || mass < 0.05 || mass > 20) {
     throw new Error("Illustrative generic mass must be between 0.05 and 20 kg. Values above the model's 3 kg limit return an explicit stopped mission.");
   }
@@ -258,7 +285,9 @@ function scenarioWorker() {
   const worker = new Worker(new URL("./scenario-worker.js", import.meta.url), { type: "module" });
   state.worker = worker;
   worker.addEventListener("message", (event) => {
-    const msg = event.data;
+    if (state.worker !== worker) return; // stale worker
+    const msg = event && event.data && typeof event.data === "object" ? event.data : null;
+    if (!msg) return;
     const pending = state.pending;
     if (!pending || msg.id !== pending.id) return; // stale worker response
     if (msg.status) {
@@ -293,18 +322,21 @@ function scenarioWorker() {
       updateControls();
     }
   });
-  worker.addEventListener("error", (event) => {
+  const handleWorkerFailure = (detail) => {
+    if (state.worker !== worker) return; // stale worker
     if (state.pending) {
       state.pending = null;
       state.busy = false;
       state.dirty = true;
     }
     showStatus("Python could not start in this browser.", true);
-    showError(`Python worker failed${event.message ? `: ${event.message}` : ""}. Presets still work. Use the command-line scenario API or rebuild with --vendor to include the local Python runtime.`);
+    showError(`Python worker failed${detail ? `: ${detail}` : ""}. Presets still work. Use the command-line scenario API or rebuild with --vendor to include the local Python runtime.`);
     worker.terminate();
     state.worker = null;
     updateControls();
-  });
+  };
+  worker.addEventListener("error", (event) => handleWorkerFailure(event?.message || ""));
+  worker.addEventListener("messageerror", () => handleWorkerFailure("unreadable worker message"));
   return worker;
 }
 
@@ -441,6 +473,7 @@ async function initViewer() {
 function wire() {
   els.select.addEventListener("change", () => loadPreset(els.select.value));
   els.reset.addEventListener("click", () => loadPreset(els.select.value));
+  els.download.addEventListener("click", downloadTrace);
   els.form.addEventListener("submit", runCustom);
   for (const control of [els.target, els.setting, els.surface, els.waterproof, els.mass]) {
     control.addEventListener("change", settingsChanged);

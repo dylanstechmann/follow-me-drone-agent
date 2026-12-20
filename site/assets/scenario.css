@@ -40,7 +40,7 @@
 .sandbox-grid .waterproof-control { min-height: 54px; display: flex; flex-wrap: wrap; align-content: center; gap: 3px 7px; padding: 5px 0; }
 .waterproof-control input { accent-color: var(--accent); width: 17px; height: 17px; margin: 0; }
 .waterproof-control span { flex-basis: 100%; padding-left: 24px; font-weight: 400; }
-.scenario-actions { display: flex; gap: 7px; grid-column: 1 / -1; justify-content: flex-end; }
+.scenario-actions { display: flex; flex-wrap: wrap; gap: 7px; grid-column: 1 / -1; justify-content: flex-end; }
 .scenario-page .btn { border-radius: 5px; font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }
 .scenario-page .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .scenario-page .btn.primary:hover { filter: brightness(1.08); }

@@ -13,8 +13,12 @@ camera. The old 2D ``sim.py``/``motion.py`` contracts are deliberately unused.
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
+import sys
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from typing import Any
 
 SCENARIO_FORMAT = "follow-me-scenario-v1"  # SECRETS-GUARD-IGNORE: public format ID
@@ -23,6 +27,15 @@ MODEL_NOTE = (
     "object dimensions/masses, fixed-depth buoyancy and zero drag. Not flight "
     "validation, fluid physics, or a hardware capability claim."
 )
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class Vec3:
     """A finite 3D vector or position in metres, with z up."""
@@ -32,7 +45,7 @@ class Vec3:
     z: float = 0.0
 
     def __post_init__(self) -> None:
-        if not all(math.isfinite(v) for v in (self.x, self.y, self.z)):
+        if not all(_is_finite_number(v) for v in (self.x, self.y, self.z)):
             raise ValueError("3D coordinates must be finite")
 
     def __add__(self, other: "Vec3") -> "Vec3":
@@ -233,6 +246,8 @@ class ScenarioConfig:
     model_note: str = MODEL_NOTE
 
     def __post_init__(self) -> None:
+        if not isinstance(self.preset_id, str) or not self.preset_id:
+            raise ValueError("preset_id must be a non-empty string")
         if self.mode not in {"retrieval", "follow"}:
             raise ValueError("mode must be 'retrieval' or 'follow'")
         if self.target_kind not in OBJECT_SPECS:
@@ -241,7 +256,25 @@ class ScenarioConfig:
             raise ValueError("setting must be 'indoor' or 'outdoor'")
         if self.surface not in {"land", "water"}:
             raise ValueError("surface must be 'land' or 'water'")
-        if not math.isfinite(self.dt_s) or self.dt_s <= 0:
+        for flag_name, flag_value in (
+            ("waterproof", self.waterproof),
+            ("rider_consent", self.rider_consent),
+            ("viewer_orbit", self.viewer_orbit),
+        ):
+            if not isinstance(flag_value, bool):
+                raise ValueError(f"{flag_name} must be a boolean")
+        if self.target_position is not None and not isinstance(self.target_position, Vec3):
+            raise ValueError("target_position must be a Vec3 or None")
+        for vec_name, vec_value in (
+            ("generic_dimensions_m", self.generic_dimensions_m),
+            ("initial_drone_position", self.initial_drone_position),
+            ("drop_zone", self.drop_zone),
+            ("world_min", self.world_min),
+            ("world_max", self.world_max),
+        ):
+            if not isinstance(vec_value, Vec3):
+                raise ValueError(f"{vec_name} must be a Vec3")
+        if not _is_finite_number(self.dt_s) or self.dt_s <= 0:
             raise ValueError("dt_s must be positive and finite")
         if not isinstance(self.max_frames, int) or isinstance(self.max_frames, bool) or self.max_frames < 1:
             raise ValueError("max_frames must be a positive integer")
@@ -262,7 +295,7 @@ class ScenarioConfig:
             "follow_distance_m": self.follow_distance_m,
             "follow_altitude_m": self.follow_altitude_m,
         }
-        if any(not math.isfinite(v) or v <= 0 for v in positive.values()):
+        if any(not _is_finite_number(v) or v <= 0 for v in positive.values()):
             raise ValueError("physical limits, speeds, and durations must be positive and finite")
         if min(self.generic_dimensions_m.x, self.generic_dimensions_m.y, self.generic_dimensions_m.z) <= 0:
             raise ValueError("generic object dimensions must be positive")
@@ -882,3 +915,185 @@ def trace_scenario(
 ) -> dict[str, Any]:
     """Run and convert to an ``asdict``/``json.dumps``-compatible trace dictionary."""
     return run_scenario(config, dt_s=dt_s, max_frames=max_frames).to_dict()
+
+
+_NUMERIC_FLAGS = frozenset({"--mass-kg", "--dt", "--max-frames"})
+_TARGET_CHOICES = ("object", "generic", "generic_object", "soccer_ball", "soda_can", "pennyboard")
+
+
+class _CliExit(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+
+class _ScenarioParser(argparse.ArgumentParser):
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        if message:
+            self._print_message(message, sys.stderr)
+        raise _CliExit(int(status))
+
+
+def _bind_numeric_option_values(args: list[str]) -> list[str]:
+    """Bind negative values to numeric options so argparse does not misread them as flags."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            out.extend(args[i:])
+            break
+        if token in _NUMERIC_FLAGS and i + 1 < len(args):
+            nxt = args[i + 1]
+            if nxt.startswith("-") and not nxt.startswith("--") and nxt not in ("-h", "-"):
+                out.append(f"{token}={nxt}")
+                i += 2
+                continue
+        out.append(token)
+        i += 1
+    return out
+
+
+def _build_parser() -> _ScenarioParser:
+    parser = _ScenarioParser(
+        prog="python -m follow_me.scenario",
+        description="Run deterministic 3D retrieval and synthetic follow-me scenarios offline.",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "preset",
+        nargs="?",
+        choices=PRESET_IDS,
+        default=None,
+        help="built-in scenario preset ID (defaults to the generic object sandbox)",
+    )
+    parser.add_argument("--list", action="store_true", dest="list_presets", help="list built-in scenario presets")
+    parser.add_argument("--target", choices=_TARGET_CHOICES, default=None, help="override target kind")
+    parser.add_argument("--setting", choices=("indoor", "outdoor"), default=None, help="override indoor/outdoor setting")
+    parser.add_argument("--surface", choices=("land", "water"), default=None, help="override land/water surface")
+    parser.add_argument(
+        "--waterproof",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable or disable waterproof tentacle modeling",
+    )
+    parser.add_argument("--mass-kg", type=float, default=None, help="override illustrative generic object mass in kg")
+    parser.add_argument("--dt", type=float, default=None, help="override simulation fixed step in seconds")
+    parser.add_argument("--max-frames", type=int, default=None, help="override maximum frame count")
+    parser.add_argument(
+        "--consent",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable or disable scripted consent for synthetic follow scenarios",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="emit a follow-me-scenario-v1 JSON trace")
+    parser.add_argument("--output", default=None, metavar="PATH", help="write --json trace bytes to PATH")
+    return parser
+
+
+def _format_summary_lines(result: ScenarioResult) -> list[str]:
+    cfg = result.config
+    s = result.summary
+    outcome = "complete" if s.success else "stopped"
+    lines = [
+        f"preset: {cfg.preset_id} ({cfg.mode})",
+        f"setup: target={s.target_kind}, setting={s.setting}, surface={s.surface}, waterproof={cfg.waterproof}",
+        f"outcome: {outcome} ({s.final_phase}) - {s.reason}",
+        f"trace: {s.frame_count} frames, {s.duration_s:g} s (dt={cfg.dt_s:g} s)",
+    ]
+    if cfg.mode == "follow":
+        share = "n/a" if s.follow_in_frame_share is None else f"{s.follow_in_frame_share:.0%}"
+        lines.append(
+            f"follow: {s.follow_frames} frames, in_frame={share}, "
+            f"consenting_synthetic_rider={s.consenting_synthetic_rider}"
+        )
+    else:
+        drop_err = "n/a" if s.drop_error_m is None else f"{s.drop_error_m:g} m"
+        lines.append(
+            f"retrieval: pickup={s.pickup_achieved}, released={s.released}, "
+            f"water_contact={s.water_contact}, drone_water_contact={s.drone_water_contact}, "
+            f"max_tentacle_depth_m={s.max_tentacle_depth_m:g}, drop_error={drop_err}"
+        )
+    lines.append(f"note: {s.model_note}")
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    try:
+        ns = parser.parse_args(_bind_numeric_option_values(raw_args))
+        if ns.output is not None and not ns.as_json:
+            parser.error("--output requires --json")
+        if ns.list_presets:
+            conflicts = any((
+                ns.preset is not None,
+                ns.as_json,
+                ns.output is not None,
+                ns.target is not None,
+                ns.setting is not None,
+                ns.surface is not None,
+                ns.waterproof is not None,
+                ns.mass_kg is not None,
+                ns.dt is not None,
+                ns.max_frames is not None,
+                ns.consent is not None,
+            ))
+            if conflicts:
+                parser.error("--list cannot be combined with scenario run options")
+    except _CliExit as exc:
+        return exc.status
+
+    if ns.list_presets:
+        for preset_id, cfg in preset_catalog().items():
+            print(
+                f"{preset_id:<16} mode={cfg.mode:<9} target={cfg.target_kind:<11} "
+                f"setting={cfg.setting:<7} surface={cfg.surface:<5} waterproof={cfg.waterproof}"
+            )
+        return 0
+
+    try:
+        overrides: dict[str, Any] = {}
+        if ns.target is not None:
+            overrides["target_kind"] = "object" if ns.target in {"generic", "generic_object"} else ns.target
+        if ns.setting is not None:
+            overrides["setting"] = ns.setting
+        if ns.surface is not None:
+            overrides["surface"] = ns.surface
+        if ns.waterproof is not None:
+            overrides["waterproof"] = ns.waterproof
+        if ns.mass_kg is not None:
+            overrides["generic_mass_kg"] = ns.mass_kg
+        if ns.dt is not None:
+            overrides["dt_s"] = ns.dt
+        if ns.max_frames is not None:
+            overrides["max_frames"] = ns.max_frames
+        if ns.consent is not None:
+            overrides["rider_consent"] = ns.consent
+
+        if ns.preset is not None:
+            config = replace(get_preset(ns.preset), **overrides) if overrides else get_preset(ns.preset)
+        else:
+            config = sandbox_config(**overrides)
+
+        result = run_scenario(config)
+        if ns.as_json:
+            trace = result.to_dict()
+            text = json.dumps(trace, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            encoded = text.encode("utf-8")
+            if ns.output is not None:
+                Path(ns.output).write_bytes(encoded)
+                print(f"wrote {ns.output} ({len(encoded)} bytes)")
+            else:
+                sys.stdout.write(text)
+            return 0
+    except (OSError, OverflowError, TypeError, ValueError) as error:
+        print(f"scenario: {error}", file=sys.stderr)
+        return 2
+
+    print("\n".join(_format_summary_lines(result)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
