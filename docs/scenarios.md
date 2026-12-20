@@ -22,8 +22,9 @@ All positions are local synthetic offsets in metres, with **z up**. There are no
 1. Choose a preset. Its prebuilt trace loads paused at frame zero, and the sandbox controls show that preset's settings.
 2. Use **Play**, **Previous**, **Next**, the native timeline slider, or an event's time button. Playback stops at `complete` or `stopped`; playing again from the end restarts at zero. Nothing autoplays on page load. Reduced-motion preferences select 1× speed and disable decorative motion; manually requested playback remains available.
 3. Switch between **External orbit** and **Onboard · simulated footage**. Drag or scroll the external 3D view, or use the adjacent native orbit/raise/lower/zoom buttons. **Reset camera** restores the suggested external view. In onboard mode the view is computed from the frame's camera pose; it is not actual recording.
-4. To customize, change target, indoor/outdoor, land/water, waterproof, or the illustrative generic mass, then choose **Run scenario**. Changing a setting pauses playback, marks the previous trace as stale, and disables transport until the new run or a preset reset. Custom runs use the same Python in a same-origin Pyodide worker. Changing settings while a run is in flight makes its response stale, so it is discarded rather than overwriting newer choices.
+4. To customize, change target, indoor/outdoor, land/water, waterproof, or the illustrative generic mass, then choose **Run scenario**. Changing a setting pauses playback, marks the previous trace as stale, and disables transport and **Download trace JSON** until the new run or a preset reset. Custom runs use the same Python in a same-origin Pyodide worker after strict single-read configuration validation. Changing settings while a run is in flight makes its response stale, so it is discarded rather than overwriting newer choices.
 5. **Reset to preset** discards custom settings and restores the selected prebuilt trace.
+6. **Download trace JSON** serializes the active `follow-me-scenario-v1` trace with a strict finite-number check and saves a sanitized `<stem>.trace.json` file locally from the tab via `Blob` and `URL.createObjectURL`. It stays disabled while loading, running, or editing settings, and never uploads data or makes network requests.
 
 Space toggles playback and Left/Right Arrow step one frame only when focus is not in a native control, link, or editable element. Phase changes and terminal outcomes are announced politely; frame descriptions are not sent to an aria-live region on every animation frame. Hiding the page pauses playback.
 
@@ -99,7 +100,7 @@ The initial `approach` phase event supports readiness at relative second zero. O
 
 ```sh
 # After a website build has created _site/, make a disposable synthetic source trace.
-PYTHONPATH=src python3 -c "from pathlib import Path; from follow_me.handoff import json_bytes; from follow_me.scenario import trace_scenario; Path('_site/soccer_land.trace.json').write_bytes(json_bytes(trace_scenario('soccer_land')))"
+PYTHONPATH=src python3 -m follow_me.scenario soccer_land --json --output _site/soccer_land.trace.json
 
 # Write the source report, then the consumer document. No file is written by default.
 PYTHONPATH=src python3 -m follow_me.handoff report _site/soccer_land.trace.json --output _site/soccer_land.handoff-report.json
@@ -115,9 +116,14 @@ The shipped `soccer_land` release at 15.3 s becomes `completed_minute: 1`; deadl
 # Run the core and its focused tests.
 PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_scenario.py
 
-# Inspect a preset or a deliberately rejected water attempt.
-PYTHONPATH=src .venv/bin/python -c "from follow_me.scenario import run_preset; print(run_preset('soccer_water').summary)"
-PYTHONPATH=src .venv/bin/python -c "from follow_me.scenario import run_preset; print(run_preset('soccer_water', waterproof=False).summary)"
+# List presets, or run a preset or deliberately rejected water attempt via the stdlib CLI.
+PYTHONPATH=src .venv/bin/python -m follow_me.scenario --list
+PYTHONPATH=src .venv/bin/python -m follow_me.scenario soccer_water
+PYTHONPATH=src .venv/bin/python -m follow_me.scenario soccer_water --no-waterproof
+PYTHONPATH=src .venv/bin/python -m follow_me.scenario --target object --setting indoor --surface water --no-waterproof --mass-kg 4.0
+
+# Write a follow-me-scenario-v1 JSON trace (byte-identical to follow_me.handoff.json_bytes).
+PYTHONPATH=src .venv/bin/python -m follow_me.scenario soccer_water --json --output _site/soccer_water.trace.json
 
 # Build all six prebuilt traces and the scenario page (with the SVG fallback).
 PYTHONPATH=src .venv/bin/python -m follow_me.website _site
@@ -125,8 +131,10 @@ PYTHONPATH=src .venv/bin/python -m follow_me.website _site
 # Include pinned local three.js and Pyodide, enabling 3D and custom browser runs.
 PYTHONPATH=src .venv/bin/python -m follow_me.website _site --vendor --render-parts
 
-# Test the browser's pure helpers along with the existing JavaScript helpers.
+# Test the browser's pure helpers and worker modules along with the existing JavaScript helpers.
 node --test "tests/js/*.test.mjs"
 ```
 
-The website tests verify every generated preset against the core, browser Python module copies, local links, navigation, and privacy/honesty rules. The pure JavaScript tests cover configuration conversion, trace validation, timeline edges, descriptions, event navigation, and formatting. See [website.md](website.md) for the full build and [privacy-and-rules.md](privacy-and-rules.md) for footage and bystander rules.
+The CLI (`python3 -m follow_me.scenario --help`) supports optional preset selection plus `--list`, `--target`, `--setting`, `--surface`, `--waterproof`/`--no-waterproof`, `--mass-kg`, `--dt`, `--max-frames`, `--consent`/`--no-consent`, `--json`, and `--output PATH` (requiring `--json`), returning `0` for valid runs (including stopped missions) and `2` for CLI, validation, or I/O errors. `Vec3` and `ScenarioConfig` reject booleans, non-finite numbers, overflowing integers, and non-boolean flags (such as string `"false"`).
+
+The website tests verify every generated preset against the core, browser Python module copies, local links, navigation, and privacy/honesty rules. The pure JavaScript tests cover configuration conversion, download filename sanitization, trace validation, timeline edges, descriptions, event navigation, formatting, and `scenario-worker.js` pre-load validation and Pyodide global cleanup. `tests/browser/scenario-sandbox.cjs` verifies presets, dirty-export guards, invalid-mass rejection, live vendored Pyodide runs, and local `.trace.json` downloads offline in Chromium. See [website.md](website.md) for the full build and [privacy-and-rules.md](privacy-and-rules.md) for footage and bystander rules.

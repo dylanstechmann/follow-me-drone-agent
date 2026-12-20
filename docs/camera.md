@@ -116,6 +116,9 @@ On the website, the visitor starts their camera or chooses a photo:
    - A rider who is lost this frame is not drawn sharp and gets no box sent on, because someone else may stand where they were.
 4. The picture is drawn blurred, by shrinking and enlarging it, and only the rider's box is drawn sharp on top. A person the detector missed stays blurred.
 5. The rider's box, as shares of the frame, goes to the repo's own Python, run in the tab by Pyodide. `follow_me.camera_view.CameraView` keeps one council between frames, so a hidden marker walks down the modes in seconds, as on the drone. The page shows the estimate, the safety margin, the mode and the command.
+   - `camera_view.py` validates finite non-boolean inputs (`hfov_deg`, `aspect`, `now`, and `box` fields), rejects underflowing vertical fields of view, negative heights, and tiny-height numeric overflows (while preserving `height == 0.0 -> readings == []`).
+   - `site/assets/follow-worker.js` validates `kind` (`"setup"` or `"step"`) and single-read payloads before loading Pyodide, serializes with `allow_nan=False`, resets failed startup Promises cleanly via `createPyodideLoader`, and clears temporary globals in both Python and JavaScript `finally` blocks.
+   - `site/assets/camera.js` uses `askWorker()` so worker `"error"`, `"messageerror"`, or `postMessage` failures reject cleanly and reset crashed workers instead of hanging, guards `video.play()` inside `try` so failed starts release active camera tracks and re-enable **Start**, guards `#fov` aspect calculations (`|| 4 / 3`) with `.catch(...)`, and terminates workers on `pagehide`.
 
 The first start downloads about 15 MB from the site: the runtime, the model and Python. The field of view defaults to 70 degrees across, a guess for laptop cameras that the page lets the visitor change. The distance assumes a 1.75 m person, so it is rough.
 
