@@ -449,6 +449,7 @@ def _build_council(ns: argparse.Namespace, parser: _ReplayParser) -> Council | N
         parser.error("need 0 < --dead-reckon-s < --return-home-s")
     if isinstance(margin_sigmas, bool) or not math.isfinite(margin_sigmas) or margin_sigmas < 0.0:
         parser.error("--margin-sigmas must be finite and non-negative")
+    margin_sigmas = 0.0 if margin_sigmas == 0.0 else margin_sigmas
     if camera_gate is not None and (isinstance(camera_gate, bool) or not math.isfinite(camera_gate) or camera_gate <= 0.0):
         parser.error("--camera-gate must be finite and positive")
 

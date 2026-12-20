@@ -312,12 +312,23 @@ def test_vec3_rejects_bool_nonfinite_overflow_and_strings(coords):
     ({"generic_mass_kg": math.inf}, "positive and finite"),
     ({"dt_s": True}, "dt_s"),
     ({"dt_s": 10**400}, "dt_s"),
+    ({"dt_s": 1e308}, "dt_s \\* max_frames"),
     ({"max_frames": True}, "max_frames"),
+    ({"max_frames": 10**400}, "dt_s \\* max_frames"),
     ({"target_position": (1.0, 2.0, 3.0)}, "target_position"),
 ])
 def test_scenario_config_rejects_bool_truthy_string_and_overflow(overrides, message):
     with pytest.raises(ValueError, match=message):
         replace(get_preset("object_sandbox"), **overrides)
+
+
+def test_run_scenario_and_cli_reject_extreme_dt_overflow(capsys):
+    with pytest.raises(ValueError, match="dt_s \\* max_frames"):
+        run_scenario("soccer_land", dt_s=1e308)
+    assert main(["soccer_land", "--dt", "1e308"]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "scenario:" in err
 
 
 def test_main_list_and_help_return_zero_without_system_exit(capsys):

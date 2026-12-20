@@ -1,5 +1,6 @@
 import itertools
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -428,6 +429,15 @@ def test_main_cli_council_options_json_and_outages(tmp_path, capsys):
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 3
     assert all("degraded" in line for line in lines)
+
+    # --margin-sigmas -0.0 normalizes cleanly to +0.0 (never "-0.0" in JSON)
+    rc = main(["replay", "--json", "--margin-sigmas", "-0.0", str(log_path)])
+    assert rc == 0
+    raw_json = capsys.readouterr().out
+    assert '"margin_sigmas": -0.0' not in raw_json
+    parsed = json.loads(raw_json)
+    assert parsed["settings"]["margin_sigmas"] == 0.0
+    assert not math.copysign(1.0, parsed["settings"]["margin_sigmas"]) < 0.0
 
 
 @pytest.mark.parametrize(("bad_args", "expected_err"), [

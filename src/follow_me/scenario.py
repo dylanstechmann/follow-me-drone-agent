@@ -297,6 +297,15 @@ class ScenarioConfig:
         }
         if any(not _is_finite_number(v) or v <= 0 for v in positive.values()):
             raise ValueError("physical limits, speeds, and durations must be positive and finite")
+        try:
+            max_time = float(self.max_frames) * float(self.dt_s)
+            max_step = max(
+                self.horizontal_speed_mps, self.vertical_speed_mps, self.tentacle_speed_mps
+            ) * float(self.dt_s)
+        except OverflowError as exc:
+            raise ValueError("dt_s * max_frames and step distances must be finite") from exc
+        if not (math.isfinite(max_time) and math.isfinite(max_step)):
+            raise ValueError("dt_s * max_frames and step distances must be finite")
         if min(self.generic_dimensions_m.x, self.generic_dimensions_m.y, self.generic_dimensions_m.z) <= 0:
             raise ValueError("generic object dimensions must be positive")
         if any(

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { askWorker, createPyodideLoader } from "../../site/assets/python.js";
+import { askWorker, createPyodideLoader, stringifyStrictJson } from "../../site/assets/python.js";
 import {
   SETUP_PYTHON,
   STEP_PYTHON,
@@ -28,6 +28,8 @@ test("serializeSetupPayload validates hfov and aspect and closes getter TOCTOU a
     { hfov: 70, aspect: -1 },
     { hfov: 70, aspect: NaN },
     { hfov: 70, aspect: Infinity },
+    { hfov: 70, aspect: 1e-20 },
+    { hfov: 70, aspect: 1e-309 },
     { hfov: 70, aspect: 1e308 },
     { hfov: 70, aspect: "1.33" },
   ]) {
@@ -287,4 +289,60 @@ test("askWorker resolves matching replies, ignores non-object/other-id messages,
   );
   assert.equal(fatalCalls, 3);
   for (const set of throwWorker.listeners.values()) assert.equal(set.size, 0);
+});
+
+test("stringifyStrictJson rejects boxed Number(NaN)/Number(Infinity) and askWorker handles id: 0, empty error, missing removeEventListener, multi-error, and throwing onFatal", async () => {
+  assert.throws(() => stringifyStrictJson({ v: new Number(NaN) }), /non-finite/i);
+  assert.throws(() => stringifyStrictJson({ v: new Number(Infinity) }), /non-finite/i);
+  assert.throws(() => stringifyStrictJson([new Number(-Infinity)]), /non-finite/i);
+  assert.equal(stringifyStrictJson({ v: new Number(3) }), '{"v":3}');
+
+  // Missing removeEventListener rejects immediately.
+  await assert.rejects(
+    () => askWorker({ addEventListener() {}, postMessage() {} }, { kind: "setup" }),
+    /Worker is unavailable/i,
+  );
+
+  // Explicit falsy id: 0 is preserved and resolved.
+  const idZeroWorker = makeMockWorker({
+    onPost(msg, _transfer, selfWorker) {
+      assert.equal(msg.id, 0);
+      queueMicrotask(() => selfWorker.emit("message", { data: { id: 0, ok: true } }));
+    },
+  });
+  const reply0 = await askWorker(idZeroWorker, { id: 0, kind: "setup" });
+  assert.deepEqual(reply0, { id: 0, ok: true });
+
+  // Empty-string error property rejects rather than resolving.
+  const emptyErrWorker = makeMockWorker({
+    onPost(msg, _transfer, selfWorker) {
+      queueMicrotask(() => selfWorker.emit("message", { data: { id: msg.id, error: "" } }));
+    },
+  });
+  await assert.rejects(
+    () => askWorker(emptyErrWorker, { kind: "setup" }),
+    /Worker returned an error/i,
+  );
+
+  // Multiple error events invoke onFatal only once, and a throwing onFatal does not mask rejection.
+  let multiFatalCalls = 0;
+  const multiErrWorker = makeMockWorker({
+    onPost(_msg, _transfer, selfWorker) {
+      queueMicrotask(() => {
+        selfWorker.emit("error", { message: "first crash" });
+        selfWorker.emit("error", { message: "second crash" });
+        selfWorker.emit("messageerror", {});
+      });
+    },
+  });
+  await assert.rejects(
+    () => askWorker(multiErrWorker, { kind: "step" }, [], {
+      onFatal() {
+        multiFatalCalls += 1;
+        throw new Error("onFatal threw");
+      },
+    }),
+    /Worker failed: first crash/,
+  );
+  assert.equal(multiFatalCalls, 1);
 });

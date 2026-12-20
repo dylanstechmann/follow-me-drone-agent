@@ -484,11 +484,13 @@ def test_camera_page_and_follow_worker_are_hardened(site):
     assert "innerHTML" not in camera_js
     assert "askWorker" in camera_js
     assert "resetWorkers" in camera_js
+    assert "session: 0" in camera_js and "state.session" in camera_js
     assert "await video.play();" in camera_js
     start_body = camera_js[camera_js.index("async function start()"):camera_js.index("function stop()")]
     assert start_body.index("await video.play();") > start_body.rindex("try {")
+    assert "session !== state.session" in start_body
     fov_block = camera_js[camera_js.index('els.fov.addEventListener("change"'):camera_js.index('els.print.addEventListener("click"')]
-    assert "|| 4 / 3" in fov_block and ".catch(" in fov_block
+    assert "|| 4 / 3" in fov_block and ".catch(" in fov_block and "session !== state.session" in fov_block
 
     follow_js = (site / "assets" / "follow-worker.js").read_text(encoding="utf-8")
     assert "serializeSetupPayload" in follow_js

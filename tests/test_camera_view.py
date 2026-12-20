@@ -62,6 +62,8 @@ def test_bad_settings_and_empty_boxes():
     (180.0, 4 / 3),
     (70.0, 0.0),
     (70.0, -1.0),
+    (70.0, 1e-20),   # saturates vfov_deg to 180.0
+    (70.0, 1e-309),  # overflows half_tan to inf
     (1e-20, 1e308),  # underflows vfov_deg to 0.0
     ("70", 4 / 3),
 ])

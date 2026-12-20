@@ -15,7 +15,10 @@ const frame = document.createElement("canvas"); // the frame being worked on, ne
 const square = document.createElement("canvas"); // the detector's letterboxed input
 const small = document.createElement("canvas"); // the picture shrunk, for the blur
 square.width = square.height = INPUT;
-const state = { stream: null, video: null, running: false, rider: null, ready: false, detectMs: 0, frames: 0, crop: null };
+const state = {
+  stream: null, video: null, running: false, rider: null, ready: false,
+  detectMs: 0, frames: 0, crop: null, session: 0,
+};
 let markers = null; // js-aruco2's detector
 let detector = null; // camera-worker.js
 let follower = null; // follow-worker.js
@@ -64,14 +67,15 @@ async function setUp(aspect) {
     ask(detector, {}),
     ask(follower, { kind: "setup", hfov: Number(els.fov.value), aspect }),
   ]);
-  state.ready = true;
+  state.ready = Boolean(detector && follower);
 }
 
 // Find people and the marker in the frame on `frame`, pick the rider, and step the follow logic.
 // While there is a rider, found last frame or being waited for, the detector looks at a
 // crop around their last box, enlarged, which finds a small rider far more often, and
 // where a briefly missed rider most likely still is. Otherwise it looks at the whole frame.
-async function work(width, height) {
+async function work(width, height, expectedSession = null) {
+  if (expectedSession !== null && expectedSession !== state.session) return;
   const fctx = frame.getContext("2d", { willReadFrequently: true });
   const seen = markers.detect(fctx.getImageData(0, 0, width, height));
   const sctx = square.getContext("2d", { willReadFrequently: true });
@@ -83,11 +87,13 @@ async function work(width, height) {
   sctx.drawImage(frame, region.x, region.y, region.side, region.side, 0, 0, INPUT, INPUT);
   const pixels = sctx.getImageData(0, 0, INPUT, INPUT).data.buffer;
   const found = await ask(detector, { pixels, scale }, [pixels]);
+  if (expectedSession !== null && expectedSession !== state.session) return;
   state.detectMs = found.ms;
   const people = found.people.map((p) => ({ ...p, x: p.x + region.x, y: p.y + region.y }));
   state.rider = pickRider(people, seen, state.rider, performance.now());
   const box = state.rider && state.rider.found ? shareBox(state.rider.box, width, height) : null;
   const reply = await ask(follower, { kind: "step", now: performance.now() / 1000, box });
+  if (expectedSession !== null && expectedSession !== state.session) return;
   draw(width, height, seen);
   panel(JSON.parse(reply.tick), people.length, seen.some((m) => m.id === MARKER_ID));
 }
@@ -172,9 +178,9 @@ function panel(tick, people, markerSeen) {
   );
 }
 
-async function loop() {
+async function loop(session) {
   const video = state.video;
-  while (state.running) {
+  while (state.running && session === state.session) {
     const width = video.videoWidth;
     const height = video.videoHeight;
     if (width && height) {
@@ -182,13 +188,15 @@ async function loop() {
       frame.height = height;
       frame.getContext("2d", { willReadFrequently: true }).drawImage(video, 0, 0, width, height);
       try {
-        await work(width, height);
+        await work(width, height, session);
       } catch (error) {
+        if (session !== state.session || !state.running) return;
         say(`Something went wrong: ${error.message}`, true);
         stop();
         return;
       }
     }
+    if (session !== state.session || !state.running) return;
     await new Promise((resolve) => requestAnimationFrame(resolve));
   }
 }
@@ -198,23 +206,37 @@ async function start() {
     say("This browser cannot open a camera here. Try a photo instead.", true);
     return;
   }
+  const session = ++state.session;
   els.start.disabled = true;
+  let stream;
   try {
-    state.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
   } catch (error) {
+    if (session !== state.session) return;
     els.start.disabled = false;
     say(`The camera did not start: ${error.message}. Try a photo instead.`, true);
     return;
   }
+  if (session !== state.session) {
+    stream.getTracks().forEach((track) => track.stop());
+    return;
+  }
+  state.stream = stream;
   const video = (state.video = state.video || document.createElement("video"));
   video.muted = true;
   video.playsInline = true;
-  video.srcObject = state.stream;
+  video.srcObject = stream;
   try {
     await video.play();
+    if (session !== state.session) return;
     const aspect = (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 0) || 4 / 3;
     await setUp(aspect);
+    if (session !== state.session) return;
   } catch (error) {
+    if (session !== state.session) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
     say(`Could not start the detector: ${error.message}`, true);
     stop();
     return;
@@ -222,10 +244,11 @@ async function start() {
   els.stop.disabled = false;
   say("Running in this tab. Hold up the marker to be followed.");
   state.running = true;
-  loop();
+  loop(session);
 }
 
 function stop() {
+  state.session += 1;
   state.running = false;
   if (state.stream) state.stream.getTracks().forEach((track) => track.stop());
   state.stream = null;
@@ -236,11 +259,13 @@ function stop() {
 
 async function usePhoto(file) {
   stop();
+  const session = state.session;
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
+    if (session !== state.session) return;
     const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
     const width = Math.round(img.width * scale);
     const height = Math.round(img.height * scale);
@@ -248,10 +273,13 @@ async function usePhoto(file) {
     frame.height = height;
     frame.getContext("2d", { willReadFrequently: true }).drawImage(img, 0, 0, width, height);
     await setUp(width / height);
+    if (session !== state.session) return;
     state.rider = null;
-    await work(width, height);
+    await work(width, height, session);
+    if (session !== state.session) return;
     say(`Your photo, ${file.name}, worked on in this tab. It was not uploaded.`);
   } catch (error) {
+    if (session !== state.session) return;
     say(`Could not use ${file.name}: ${error.message}`, true);
   } finally {
     URL.revokeObjectURL(url);
@@ -282,10 +310,12 @@ function wire() {
   });
   els.fov.addEventListener("change", () => {
     if (!state.ready || !state.video || !state.running || !follower) return;
+    const session = state.session;
     const aspect = (state.video.videoWidth && state.video.videoHeight
       ? state.video.videoWidth / state.video.videoHeight
       : 0) || 4 / 3;
     ask(follower, { kind: "setup", hfov: Number(els.fov.value), aspect }).catch((error) => {
+      if (session !== state.session || !state.running) return;
       say(`Could not update the field of view: ${error.message}`, true);
       stop();
     });

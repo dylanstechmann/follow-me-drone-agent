@@ -40,8 +40,12 @@ export function serializeSetupPayload(msg) {
     throw new Error("Camera setup aspect must be a finite positive number.");
   }
   const halfTan = Math.tan((hfov * Math.PI) / 360) / aspect;
-  const vfov = Math.atan(halfTan);
-  if (!Number.isFinite(vfov) || vfov <= 0 || !Number.isFinite((1 / halfTan) * (1 / halfTan))) {
+  const vfovDeg = (2 * Math.atan(halfTan) * 180) / Math.PI;
+  if (
+    !Number.isFinite(halfTan) || halfTan <= 0 ||
+    !Number.isFinite(vfovDeg) || vfovDeg <= 0 || vfovDeg >= 180 ||
+    !Number.isFinite((1 / halfTan) * (1 / halfTan))
+  ) {
     throw new Error("Camera setup aspect produced an invalid vertical field of view.");
   }
   return stringifyStrictJson({ hfov, aspect }, "Camera setup must not contain non-finite numbers.");

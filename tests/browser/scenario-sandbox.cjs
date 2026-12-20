@@ -1,3 +1,4 @@
+"use strict";
 // Offline browser E2E test for scenario.html presets, dirty-export guard, real Pyodide worker,
 // and zero-upload local .trace.json export.
 // Usage: PW_CORE=/path/to/playwright-core CHROME=/path/to/chrome node tests/browser/scenario-sandbox.cjs [_site]
@@ -175,7 +176,7 @@ const server = createServer(async (req, res) => {
     await page.locator("#run-scenario").click();
     await page.waitForFunction(() =>
       document.querySelector("#scenario-error").hidden &&
-      /^1 \/ [2-9]\d*$|^1 \/ [1-9]\d{2,}$/.test(document.querySelector("#frame-counter").textContent.trim()) &&
+      /^1 \/ (?:[2-9]|[1-9]\d+)$/.test(document.querySelector("#frame-counter").textContent.trim()) &&
       !document.querySelector("#download-trace").disabled,
     null, { timeout: 120000 });
     assert.equal(await page.evaluate(() => window.__workerPostCount), 2);
@@ -226,7 +227,7 @@ const server = createServer(async (req, res) => {
     };
     const serialized = JSON.stringify(receipt, null, 2) + "\n";
     if (process.argv[3]) await writeFile(process.argv[3], serialized);
-    console.log(serialized, end="");
+    process.stdout.write(serialized);
   } finally {
     if (browser) await browser.close();
     server.closeAllConnections();

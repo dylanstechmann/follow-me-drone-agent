@@ -25,7 +25,8 @@ export function errorText(error) {
 // Serialize JSON strictly, rejecting NaN, Infinity, -Infinity, and unserializable top-level values.
 export function stringifyStrictJson(value, message = "Data must not contain non-finite numbers.") {
   const encoded = JSON.stringify(value, (_key, item) => {
-    if (typeof item === "number" && !Number.isFinite(item)) {
+    const raw = item instanceof Number ? Number.prototype.valueOf.call(item) : item;
+    if (typeof raw === "number" && !Number.isFinite(raw)) {
       throw new Error(message);
     }
     return item;
@@ -68,7 +69,12 @@ let workerRequestSerial = 0;
 // Send one id-correlated request to a Worker, rejecting cleanly on worker errors,
 // deserialization failures, or postMessage throws instead of hanging forever.
 export function askWorker(worker, message, transfer = [], { onFatal } = {}) {
-  if (!worker || typeof worker.addEventListener !== "function" || typeof worker.postMessage !== "function") {
+  if (
+    !worker ||
+    typeof worker.addEventListener !== "function" ||
+    typeof worker.removeEventListener !== "function" ||
+    typeof worker.postMessage !== "function"
+  ) {
     return Promise.reject(new Error("Worker is unavailable."));
   }
   const payload = message && typeof message === "object" ? message : {};
@@ -99,8 +105,11 @@ export function askWorker(worker, message, transfer = [], { onFatal } = {}) {
       if (settled) return;
       settled = true;
       cleanup();
-      if (data.error) reject(new Error(String(data.error)));
-      else resolve(data);
+      if (Object.hasOwn(data, "error") && data.error != null && data.error !== false) {
+        reject(new Error(String(data.error) || "Worker returned an error."));
+        return;
+      }
+      resolve(data);
     };
     const onError = (event) => {
       const detail = event && event.message ? `: ${event.message}` : "";

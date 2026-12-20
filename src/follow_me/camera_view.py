@@ -39,9 +39,12 @@ def vertical_fov_deg(hfov_deg: float, aspect: float) -> float:
         raise ValueError("hfov_deg must be between 0 and 180 degrees")
     if ratio <= 0.0:
         raise ValueError("aspect must be positive")
-    vfov = math.degrees(2.0 * math.atan(math.tan(math.radians(hfov) / 2.0) / ratio))
-    if not math.isfinite(vfov) or vfov <= 0.0:
-        raise ValueError("vertical field of view must be positive and finite")
+    half_tan = math.tan(math.radians(hfov) / 2.0) / ratio
+    if not math.isfinite(half_tan) or half_tan <= 0.0:
+        raise ValueError("vertical field of view must be between 0 and 180 degrees")
+    vfov = math.degrees(2.0 * math.atan(half_tan))
+    if not math.isfinite(vfov) or not 0.0 < vfov < 180.0:
+        raise ValueError("vertical field of view must be between 0 and 180 degrees")
     return vfov
 
 
