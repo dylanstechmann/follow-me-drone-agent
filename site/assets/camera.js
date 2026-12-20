@@ -3,6 +3,7 @@
 // drawn blurred except for the rider's box, then dropped. Nothing is recorded or sent.
 import { clear, fetchJSON, fixed, h, initPage, modeInfo, signed } from "./common.js";
 import { INPUT, PAD } from "./detector.js";
+import { askWorker } from "./python.js";
 import { MARKER_DICTIONARY, MARKER_ID, cropAround, pickRider, shareBox } from "./rider.js";
 
 const $ = (id) => document.getElementById(id);
@@ -18,26 +19,39 @@ const state = { stream: null, video: null, running: false, rider: null, ready: f
 let markers = null; // js-aruco2's detector
 let detector = null; // camera-worker.js
 let follower = null; // follow-worker.js
-let jobs = 0;
 
 function say(text, isError = false) {
   els.status.textContent = text;
   els.status.classList.toggle("error", isError);
 }
 
-// One request to a worker, answered by its id.
+function dropWorker(worker) {
+  if (worker === detector) {
+    detector.terminate();
+    detector = null;
+    state.ready = false;
+  } else if (worker === follower) {
+    follower.terminate();
+    follower = null;
+    state.ready = false;
+  }
+}
+
+function resetWorkers() {
+  if (detector) {
+    detector.terminate();
+    detector = null;
+  }
+  if (follower) {
+    follower.terminate();
+    follower = null;
+  }
+  state.ready = false;
+}
+
+// One request to a worker, answered by its id and rejected cleanly on worker failure.
 function ask(worker, message, transfer = []) {
-  const id = ++jobs;
-  return new Promise((resolve, reject) => {
-    const onMessage = (event) => {
-      if (event.data.id !== id) return;
-      worker.removeEventListener("message", onMessage);
-      if (event.data.error) reject(new Error(event.data.error));
-      else resolve(event.data);
-    };
-    worker.addEventListener("message", onMessage);
-    worker.postMessage({ ...message, id }, transfer);
-  });
+  return askWorker(worker, message, transfer, { onFatal: () => dropWorker(worker) });
 }
 
 async function setUp(aspect) {
@@ -196,9 +210,10 @@ async function start() {
   video.muted = true;
   video.playsInline = true;
   video.srcObject = state.stream;
-  await video.play();
   try {
-    await setUp(video.videoWidth / video.videoHeight || 4 / 3);
+    await video.play();
+    const aspect = (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 0) || 4 / 3;
+    await setUp(aspect);
   } catch (error) {
     say(`Could not start the detector: ${error.message}`, true);
     stop();
@@ -266,7 +281,14 @@ function wire() {
     els.photo.value = "";
   });
   els.fov.addEventListener("change", () => {
-    if (state.ready && state.video && state.running) ask(follower, { kind: "setup", hfov: Number(els.fov.value), aspect: state.video.videoWidth / state.video.videoHeight });
+    if (!state.ready || !state.video || !state.running || !follower) return;
+    const aspect = (state.video.videoWidth && state.video.videoHeight
+      ? state.video.videoWidth / state.video.videoHeight
+      : 0) || 4 / 3;
+    ask(follower, { kind: "setup", hfov: Number(els.fov.value), aspect }).catch((error) => {
+      say(`Could not update the field of view: ${error.message}`, true);
+      stop();
+    });
   });
   els.print.addEventListener("click", () => {
     document.body.classList.add("printing-marker");
@@ -280,7 +302,10 @@ function wire() {
       say("The camera was turned off when the page was hidden.");
     }
   });
-  window.addEventListener("pagehide", stop);
+  window.addEventListener("pagehide", () => {
+    stop();
+    resetWorkers();
+  });
 }
 
 async function main() {

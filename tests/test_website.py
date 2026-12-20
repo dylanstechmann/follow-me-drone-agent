@@ -477,3 +477,22 @@ def test_scenario_page_adds_local_trace_export_and_hardened_worker(site):
     assert "clearPyodideGlobals" in worker_js
     assert "createPyodideLoader" in worker_js
     assert worker_js.index("serializeScenarioConfig(") < worker_js.index('status: "loading"')
+
+
+def test_camera_page_and_follow_worker_are_hardened(site):
+    camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in camera_js
+    assert "askWorker" in camera_js
+    assert "resetWorkers" in camera_js
+    assert "await video.play();" in camera_js
+    start_body = camera_js[camera_js.index("async function start()"):camera_js.index("function stop()")]
+    assert start_body.index("await video.play();") > start_body.rindex("try {")
+    fov_block = camera_js[camera_js.index('els.fov.addEventListener("change"'):camera_js.index('els.print.addEventListener("click"')]
+    assert "|| 4 / 3" in fov_block and ".catch(" in fov_block
+
+    follow_js = (site / "assets" / "follow-worker.js").read_text(encoding="utf-8")
+    assert "serializeSetupPayload" in follow_js
+    assert "serializeStepPayload" in follow_js
+    assert "clearPyodideGlobals" in follow_js
+    assert "createPyodideLoader" in follow_js
+    assert "allow_nan=False" in follow_js
