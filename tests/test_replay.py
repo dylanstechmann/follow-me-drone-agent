@@ -8,7 +8,7 @@ from follow_me.context import Conditions, WeatherReport
 from follow_me.council import Council
 from follow_me.fusion import Estimate, Reading, fuse
 from follow_me.mode import Mode, ModeMachine
-from follow_me.replay import OUTAGE_FORMAT, TRACE_FORMAT, main, outage_report, replay, trace
+from follow_me.replay import OUTAGE_FORMAT, TRACE_FORMAT, main, outage_report, replay, trace, trace_settings
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "replay.example.json"
 
@@ -265,3 +265,237 @@ def test_main_json_rejects_nan_in_echoed_fields(tmp_path, capsys, monkeypatch):
     out, err = capsys.readouterr()
     assert out == ""
     assert "replay trace:" in err
+
+
+def _pose_log() -> dict:
+    """Synthetic moving-rider log with optional per-tick drone pose."""
+    return {
+        "ticks": [
+            {
+                "t": 0.0,
+                "pose": {"east": 0.0, "north": 0.0, "heading_deg": 0.0},
+                "readings": [{"source": "phone_gnss", "x": 10.0, "y": 0.0, "variance": 1.0}],
+            },
+            {
+                "t": 1.0,
+                "pose": {"east": 0.0, "north": 0.0, "heading_deg": 0.0},
+                "readings": [{"source": "phone_gnss", "x": 14.0, "y": 0.0, "variance": 1.0}],
+            },
+            {
+                "t": 2.0,
+                "pose": {"east": 0.0, "north": 0.0, "heading_deg": 0.0},
+                "readings": [{"source": "phone_gnss", "x": 18.0, "y": 0.0, "variance": 1.0}],
+            },
+        ]
+    }
+
+
+def test_replay_optional_pose_enables_motion_feed_forward_and_follow_filtered():
+    log = _pose_log()
+    res_default = replay(log)
+    assert res_default[0][1].motion is not None
+    assert res_default[-1][1].motion is not None
+    assert res_default[-1][1].motion.forward_mps > 1.0
+    assert res_default[-1][1].feed > 0.0
+
+    res_no_ff = replay(log, Council(feed_forward=False))
+    assert res_no_ff[-1][1].motion is not None
+    assert res_no_ff[-1][1].feed == 0.0
+    assert res_no_ff[-1][1].command.forward < res_default[-1][1].command.forward
+
+    # With stale repeated measurement (age_s=1.0), follow_filtered projects forward.
+    stale_log = {
+        "ticks": [
+            *_pose_log()["ticks"],
+            {
+                "t": 3.0,
+                "pose": {"east": 0.0, "north": 0.0, "heading_deg": 0.0},
+                "readings": [{"source": "phone_gnss", "x": 18.0, "y": 0.0, "variance": 1.0, "age_s": 1.0}],
+            },
+        ]
+    }
+    res_raw = replay(stale_log, Council(follow_filtered=False))
+    res_filtered = replay(stale_log, Council(follow_filtered=True))
+    assert res_filtered[-1][1].command.forward > res_raw[-1][1].command.forward
+
+    # Explicit pose: null behaves like absent pose.
+    null_pose = {"ticks": [{"t": 0.0, "pose": None, "readings": [{"source": "camera", "x": 10.0, "y": 0.0, "variance": 1.0}]}]}
+    assert replay(null_pose)[0][1].motion is None
+
+
+@pytest.mark.parametrize("bad_pose", [
+    [0.0, 0.0, 0.0],
+    "north",
+    123,
+    {"east": 0.0, "north": 0.0},
+    {"east": True, "north": 0.0, "heading_deg": 0.0},
+    {"east": 0.0, "north": False, "heading_deg": 0.0},
+    {"east": float("nan"), "north": 0.0, "heading_deg": 0.0},
+    {"east": 0.0, "north": float("inf"), "heading_deg": 0.0},
+    {"east": 0.0, "north": 0.0, "heading_deg": 10**400},
+    {"east": "nan", "north": 0.0, "heading_deg": 0.0},
+])
+def test_replay_rejects_invalid_pose(bad_pose):
+    log = {"ticks": [{"t": 0.0, "pose": bad_pose}]}
+    with pytest.raises((KeyError, TypeError, ValueError)):
+        replay(log)
+
+
+def test_replay_and_outage_report_reject_huge_int_time():
+    log = {"ticks": [{"t": 10**400}]}
+    with pytest.raises(ValueError, match="finite"):
+        replay(log)
+    with pytest.raises(ValueError, match="finite tick times"):
+        outage_report(log)
+
+
+def test_outage_report_accepts_custom_council_and_preserves_one_arg_default(monkeypatch):
+    log = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    council = Council(machine=ModeMachine(dead_reckon_s=1.0, return_home_s=1.5))
+    report = outage_report(log, council)
+    assert report["format"] == OUTAGE_FORMAT
+    assert report["outages"][0]["mode_transitions"] == [
+        {"time_s": 3.5, "mode": "dead_reckoning"},
+        {"time_s": 4.5, "mode": "hold"},
+        {"time_s": 5.0, "mode": "return_home_requested"},
+    ]
+
+    called = []
+    real_replay = replay
+
+    def one_arg_only(payload):
+        called.append(payload)
+        return real_replay(payload)
+
+    monkeypatch.setattr("follow_me.replay.replay", one_arg_only)
+    outage_report({"ticks": [{"t": 0.0}]})
+    assert len(called) == 1
+
+
+def test_main_cli_council_options_json_and_outages(tmp_path, capsys):
+    log_path = tmp_path / "pose.json"
+    log_path.write_text(json.dumps(_pose_log()), encoding="utf-8")
+
+    # Full council flags with --json
+    rc = main([
+        "replay",
+        "--json",
+        "--degraded-variance", "0.5",
+        "--dead-reckon-s", "2.0",
+        "--return-home-s", "8.0",
+        "--margin-sigmas", "0.0",
+        "--no-feed-forward",
+        "--follow-filtered",
+        "--camera-gate", "25.0",
+        str(log_path),
+    ])
+    assert rc == 0
+    tr = json.loads(capsys.readouterr().out)
+    assert tr["format"] == TRACE_FORMAT
+    settings = tr["settings"]
+    assert settings["degraded_variance"] == 0.5
+    assert settings["dead_reckon_s"] == 2.0
+    assert settings["return_home_s"] == 8.0
+    assert settings["margin_sigmas"] == 0.0
+    assert settings["follow_filtered"] is True
+    assert settings["close_approach_camera_gate_m"] == 25.0
+    assert "feed_forward" not in settings
+    # Pose enabled motion, --no-feed-forward zeroed feed, --camera-gate blocked forward (no camera kept)
+    last_tick = tr["ticks"][-1]
+    assert last_tick["mode"] == "degraded"  # variance 1.0 > degraded_variance 0.5
+    assert last_tick["motion"]["feed"] == 0.0
+    assert last_tick["command"]["forward"] == 0.0
+
+    # --outages with custom thresholds on EXAMPLE
+    rc = main([
+        "replay",
+        "--outages",
+        "--dead-reckon-s", "1.0",
+        "--return-home-s", "1.5",
+        str(EXAMPLE),
+    ])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["outages"][0]["mode_transitions"] == [
+        {"time_s": 3.5, "mode": "dead_reckoning"},
+        {"time_s": 4.5, "mode": "hold"},
+        {"time_s": 5.0, "mode": "return_home_requested"},
+    ]
+
+    # Default text output with --degraded-variance
+    rc = main(["replay", "--degraded-variance", "0.1", str(log_path)])
+    assert rc == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 3
+    assert all("degraded" in line for line in lines)
+
+
+@pytest.mark.parametrize(("bad_args", "expected_err"), [
+    (["--degraded-variance", "0"], "--degraded-variance must be finite and positive"),
+    (["--degraded-variance", "-1"], "--degraded-variance must be finite and positive"),
+    (["--degraded-variance", "nan"], "--degraded-variance must be finite and positive"),
+    (["--degraded-variance", "inf"], "--degraded-variance must be finite and positive"),
+    (["--degraded-variance", "1e500"], "--degraded-variance must be finite and positive"),
+    (["--dead-reckon-s", "0"], "--dead-reckon-s must be finite and positive"),
+    (["--dead-reckon-s", "-2.5"], "--dead-reckon-s must be finite and positive"),
+    (["--dead-reckon-s", "60"], "0 < --dead-reckon-s < --return-home-s"),
+    (["--dead-reckon-s", "5", "--return-home-s", "5"], "0 < --dead-reckon-s < --return-home-s"),
+    (["--return-home-s", "3"], "0 < --dead-reckon-s < --return-home-s"),
+    (["--return-home-s", "-1"], "--return-home-s must be finite and positive"),
+    (["--return-home-s", "inf"], "--return-home-s must be finite and positive"),
+    (["--margin-sigmas", "-0.5"], "--margin-sigmas must be finite and non-negative"),
+    (["--margin-sigmas", "nan"], "--margin-sigmas must be finite and non-negative"),
+    (["--margin-sigmas", "inf"], "--margin-sigmas must be finite and non-negative"),
+    (["--camera-gate", "0"], "--camera-gate must be finite and positive"),
+    (["--camera-gate", "-3"], "--camera-gate must be finite and positive"),
+    (["--camera-gate", "nan"], "--camera-gate must be finite and positive"),
+    (["--camera-gate", "inf"], "--camera-gate must be finite and positive"),
+    (["--unknown-flag"], "unrecognized arguments"),
+])
+def test_main_rejects_invalid_cli_options_without_system_exit(capsys, bad_args, expected_err):
+    assert main(["replay", *bad_args, str(EXAMPLE)]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "usage:" in err
+    assert expected_err in err
+
+
+@pytest.mark.parametrize("flags", [[], ["--json"], ["--outages"]])
+@pytest.mark.parametrize("payload", [
+    '{"ticks": [{"t": 0.0, "pose": [0, 0, 0]}]}',
+    '{"ticks": [{"t": 0.0, "pose": {"east": 0.0, "north": 0.0}}]}',
+    '{"ticks": [{"t": 0.0, "pose": {"east": true, "north": 0.0, "heading_deg": 0.0}}]}',
+    '{"ticks": [{"t": 0.0, "pose": {"east": "nan", "north": 0.0, "heading_deg": 0.0}}]}',
+    '{"ticks": [{"t": 0.0, "pose": {"east": ' + ("1" + "0" * 400) + ', "north": 0.0, "heading_deg": 0.0}}]}',
+])
+def test_main_rejects_malformed_pose_in_logs_cleanly(tmp_path, capsys, flags, payload):
+    log = tmp_path / "bad-pose.json"
+    log.write_text(payload, encoding="utf-8")
+    assert main(["replay", *flags, str(log)]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.strip() != ""
+    assert "Traceback" not in err
+
+
+def test_main_help_returns_zero_without_system_exit(capsys):
+    assert main(["replay", "--help"]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "--degraded-variance" in out
+    assert "--camera-gate" in out
+
+
+def test_trace_settings_never_adds_feed_forward_key():
+    for council in (Council(), Council(feed_forward=False, margin_sigmas=0.0)):
+        settings = trace_settings(council)
+        assert "feed_forward" not in settings
+        assert set(settings) == {
+            "gate",
+            "degraded_variance",
+            "dead_reckon_s",
+            "return_home_s",
+            "margin_sigmas",
+            "hfov_deg",
+            "vfov_deg",
+        }
