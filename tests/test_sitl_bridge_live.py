@@ -71,6 +71,12 @@ failure. Separate opt-in tests cover:
   `escalate_on_ekf_unhealthy=True` `LAND` from `GUIDED` (`mode_before_land_cmd == 4`)
   confirmed by live `HEARTBEAT` through touchdown and auto-disarm with zero fence breach
   (`--scenario health_gates`)
+- 25-message bridge serial1 parameter readback (`PARAM_REQUEST_READ` 20 / `PARAM_VALUE` 22),
+  live `VFR_HUD` (74) & `POWER_STATUS` (125) with `min_board_voltage_v` pass/clamp bracket,
+  opt-in GNSS quality gates (`SIM_GPS_NUMSATS=7`, `SIM_GPS_ACC=3.5`, live HDOP bracket),
+  local-only `SafetyDecisionRecord` / `audit_summary()` trail, RTL touchdown/auto-disarm with
+  zero fence breach, and black-box `RecordingTransport` JSON capture -> privacy strip ->
+  deterministic offline `ReplayTransport` parity (`--scenario param_audit_replay`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -1117,3 +1123,51 @@ HEALTH_GATES_REQUIRED_CHECKS = (
 
 def test_live_sitl_health_gates() -> None:
     _run_failsafe_gate("health_gates", HEALTH_GATES_REQUIRED_CHECKS)
+
+
+PARAM_AUDIT_REPLAY_REQUIRED_CHECKS = (
+    "par_params_applied",
+    "par_param_arming_check",
+    "par_param_fence_enable",
+    "par_param_fence_radius",
+    "par_param_fs_thr_enable",
+    "par_param_fs_gcs_enable",
+    "par_param_sr1_ext_stat",
+    "par_modes_available",
+    "par_interval_acks_accepted",
+    "par_ground_landed_state",
+    "par_serial1_param_audit",
+    "par_vfr_hud_live",
+    "par_power_status_and_voltage_bracket",
+    "par_checked_arm_accepted",
+    "par_in_air_landed_state",
+    "par_baseline_supervised_pass",
+    "par_gps_sats_gate",
+    "par_gps_h_acc_gate",
+    "par_gps_hdop_bracket",
+    "par_altitude_before_rtl_4m",
+    "par_rtl_ack_accepted",
+    "par_rtl_mode_confirmed",
+    "par_descended_to_touchdown",
+    "par_ext_state_landing_seen",
+    "par_ext_state_on_ground_final",
+    "par_sim_hit_ground",
+    "par_disarm_statustext_gcs",
+    "par_disarm_statustext_adapter",
+    "par_gcs_auto_disarmed",
+    "par_adapter_auto_disarmed",
+    "par_auto_disarm_time",
+    "par_no_fence_breach",
+    "par_capture_json_and_privacy_strip",
+    "par_replay_telemetry_parity",
+    "par_replay_audit_parity_exact",
+    "par_replay_framing_errors_zero",
+    "par_audit_privacy_no_lat_lon",
+    "par_adapter_framing_errors_zero",
+    "par_adapter_unknown_msgid_split",
+    "par_response_complete",
+)
+
+
+def test_live_sitl_param_audit_replay_gate() -> None:
+    _run_failsafe_gate("param_audit_replay", PARAM_AUDIT_REPLAY_REQUIRED_CHECKS)

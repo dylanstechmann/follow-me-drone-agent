@@ -5068,7 +5068,8 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     assert "gnss_land" in harness.SCENARIOS
     assert "link_recovery" in harness.SCENARIOS
     assert "health_gates" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 16
+    assert "param_audit_replay" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 17
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -8993,3 +8994,144 @@ def test_wave13_recording_capture_json_and_replay_transport() -> None:
     ext_clk.t = 1.0
     assert len(ext_replay.poll()) == 6
     assert ext_replay.exhausted is True
+
+
+def passing_param_audit_replay_observation(harness: types.ModuleType) -> object:
+    return harness.ParamAuditReplayObservation(
+        modes_available=True,
+        guided_custom_mode=4,
+        rtl_custom_mode=6,
+        interval_acks_accepted=True,
+        ground_landed_state_seen=True,
+        audited_params_ok=True,
+        audited_param_count=7,
+        param_index_read_ok=True,
+        vfr_hud_received=True,
+        vfr_hud_airborne_throttle_ok=True,
+        power_status_received=True,
+        board_voltage_v=5.0,
+        board_voltage_pass_ok=True,
+        board_voltage_clamp_ok=True,
+        checked_arm_accepted=True,
+        in_air_landed_state_seen=True,
+        baseline_supervised_pass=True,
+        sim_gps_numsats_set=True,
+        sats_low_clamped=True,
+        sats_low_observed=7,
+        sim_gps_numsats_restored=True,
+        sats_restored_passed=True,
+        sim_gps_acc_set=True,
+        h_acc_high_clamped=True,
+        h_acc_high_observed_m=3.5,
+        sim_gps_acc_restored=True,
+        h_acc_restored_passed=True,
+        live_hdop_observed=1.21,
+        hdop_pass_ok=True,
+        hdop_clamp_ok=True,
+        altitude_before_rtl_m=5.0,
+        rtl_ack_accepted=True,
+        rtl_mode_gcs=True,
+        rtl_mode_adapter=True,
+        rtl_mode_stays_rtl=True,
+        gcs_rtl_mode_exited=False,
+        min_altitude_m=0.05,
+        final_altitude_m=0.05,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        armed_last=False,
+        gcs_rearmed_after_disarm=False,
+        gcs_disarmed=True,
+        adapter_disarmed=True,
+        disarm_s=15.0,
+        no_fence_breach=True,
+        captured_frame_count=1200,
+        captured_frames_dropped=0,
+        capture_json_roundtrip_ok=True,
+        privacy_strip_ok=True,
+        replay_params_matched=True,
+        replay_vfr_and_power_matched=True,
+        replay_degraded_gnss_observed=True,
+        replay_audit_parity_exact=True,
+        replay_framing_errors=0,
+        replay_disarmed_final=True,
+        audit_privacy_no_lat_lon=True,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=25,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave13_harness_param_audit_replay_params_and_evaluator(tmp_path: Path) -> None:
+    harness = load_harness()
+    assert "param_audit_replay" in harness.SCENARIOS
+    assert harness.parse_args(["--scenario", "param_audit_replay"]).scenario == "param_audit_replay"
+    # SR1_EXTRA2 and SR1_EXTRA3 MUST stay absent/0 across ALL scenarios!
+    for sc in harness.SCENARIOS:
+        lines = harness.param_lines(sc)
+        assert not any(line.startswith("SR1_EXTRA2") for line in lines), sc
+        assert not any(line.startswith("SR1_EXTRA3") for line in lines), sc
+
+    par_lines = harness.param_lines("param_audit_replay")
+    assert any(line == "ARMING_CHECK 1" for line in par_lines)
+    assert any(line == "FENCE_ENABLE 1" for line in par_lines)
+    assert any(line == "SR1_EXT_STAT 2" for line in par_lines)
+    expected = harness.param_audit_replay_expected()
+    assert expected["FENCE_RADIUS"] == 30.0
+    assert harness.param_audit_replay_param_mismatches(dict(expected)) == []
+    bad = dict(expected)
+    bad["FENCE_RADIUS"] = 10.0
+    assert harness.param_audit_replay_param_mismatches(bad)
+
+    report = harness.Report()
+    report.scenario = "param_audit_replay"
+    report.report_path = tmp_path / "param_audit_replay_report.json"
+    obs = passing_param_audit_replay_observation(harness)
+    assert harness.evaluate_param_audit_replay_observation(report, obs) is True
+    assert all(report.checks.values())
+    assert report.non_fatal == set()
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True
+    assert payload["scenario"] == "param_audit_replay"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("audited_params_ok", False, "par_serial1_param_audit"),
+        ("param_index_read_ok", False, "par_serial1_param_audit"),
+        ("vfr_hud_received", False, "par_vfr_hud_live"),
+        ("power_status_received", False, "par_power_status_and_voltage_bracket"),
+        ("board_voltage_v", 4.0, "par_power_status_and_voltage_bracket"),
+        ("board_voltage_clamp_ok", False, "par_power_status_and_voltage_bracket"),
+        ("baseline_supervised_pass", False, "par_baseline_supervised_pass"),
+        ("sats_low_clamped", False, "par_gps_sats_gate"),
+        ("sats_low_observed", 10, "par_gps_sats_gate"),
+        ("h_acc_high_clamped", False, "par_gps_h_acc_gate"),
+        ("h_acc_high_observed_m", 0.5, "par_gps_h_acc_gate"),
+        ("hdop_clamp_ok", False, "par_gps_hdop_bracket"),
+        ("rtl_ack_accepted", False, "par_rtl_ack_accepted"),
+        ("gcs_rtl_mode_exited", True, "par_rtl_mode_confirmed"),
+        ("no_fence_breach", False, "par_no_fence_breach"),
+        ("captured_frames_dropped", 1, "par_capture_json_and_privacy_strip"),
+        ("privacy_strip_ok", False, "par_capture_json_and_privacy_strip"),
+        ("replay_params_matched", False, "par_replay_telemetry_parity"),
+        ("replay_degraded_gnss_observed", False, "par_replay_telemetry_parity"),
+        ("replay_audit_parity_exact", False, "par_replay_audit_parity_exact"),
+        ("replay_framing_errors", 1, "par_replay_framing_errors_zero"),
+        ("audit_privacy_no_lat_lon", False, "par_audit_privacy_no_lat_lon"),
+        ("adapter_framing_errors_delta", 1, "par_adapter_framing_errors_zero"),
+    ],
+)
+def test_wave13_harness_param_audit_replay_evaluation_fails_closed(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_param_audit_replay_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    assert harness.evaluate_param_audit_replay_observation(report, obs) is False
+    assert report.checks[check] is False
