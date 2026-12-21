@@ -70,7 +70,7 @@ from follow_me.sitl_bridge import (
     ReplayTransport,
     SIGNATURE_LEN,
     SIGNATURE_SECRET_KEY_LEN,
-    dumps_capture_json,
+    decode_frame,
     export_capture_dict,
     loads_capture_json,
 )
@@ -86,6 +86,7 @@ AUDIT_DIFF_SCHEMA: Final[str] = "follow-me-safety-audit-diff/1"
 MAX_CAPTURE_BYTES: Final[int] = 32 * 1024 * 1024
 MAX_AUDIT_BYTES: Final[int] = 16 * 1024 * 1024
 MAX_SCHEDULE_BYTES: Final[int] = 8 * 1024 * 1024
+MAX_JSON_DEPTH: Final[int] = 256
 MAX_STATUSTEXTS: Final[int] = 200
 MAX_SCHEDULE_STEPS: Final[int] = 100_000
 MIN_SAMPLE_HZ: Final[float] = 0.1
@@ -315,6 +316,8 @@ def _loads_strict_json(text: str, *, label: str) -> object:
         )
     except BlackboxError:
         raise
+    except RecursionError as exc:
+        raise BlackboxError(f"{label} JSON nesting depth exceeds limit") from exc
     except (json.JSONDecodeError, ValueError) as exc:
         raise BlackboxError(f"invalid {label} JSON: {exc}") from exc
 
@@ -380,10 +383,41 @@ def _read_bounded_text(path: Path | str, *, max_bytes: int, label: str) -> str:
 
 
 def _validate_output_destination(path: Path | str, *, label: str) -> Path:
-    p = Path(path)
-    _check_no_symlink_components(p, label=label)
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        raise BlackboxError(f"{label} path must be a non-empty NUL-free path")
+    raw_leaf = raw.rsplit("/", 1)[-1]
+    if os.sep != "/":
+        raw_leaf = raw_leaf.rsplit(os.sep, 1)[-1]
+    if raw_leaf in ("", ".", ".."):
+        raise BlackboxError(f"{label} destination must be a regular file, not a directory path")
+    p = Path(raw)
+    parts = p.parts
+    if not parts:
+        raise BlackboxError(f"{label} destination must be a regular file")
+    prefix: Path | None = None
+    for part in parts:
+        if part == "..":
+            if prefix is not None and not os.path.exists(prefix):
+                raise BlackboxError(
+                    f"{label} path contains '..' after a non-existent directory component"
+                )
+            prefix = Path(part) if prefix is None else prefix / part
+        else:
+            prefix = Path(part) if prefix is None else prefix / part
+        if os.path.islink(prefix):
+            raise BlackboxError(f"refusing symlink in {label} path")
+
+    norm = Path(os.path.normpath(raw))
+    if norm.name in ("", ".", ".."):
+        raise BlackboxError(f"{label} destination must be a regular file")
+    norm_prefix: Path | None = None
+    for part in norm.parts:
+        norm_prefix = Path(part) if norm_prefix is None else norm_prefix / part
+        if os.path.islink(norm_prefix):
+            raise BlackboxError(f"refusing symlink in {label} path")
     try:
-        st = os.lstat(p)
+        st = os.lstat(norm)
     except FileNotFoundError:
         st = None
     except OSError as exc:
@@ -392,8 +426,8 @@ def _validate_output_destination(path: Path | str, *, label: str) -> Path:
         ) from exc
     if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
         raise BlackboxError(f"{label} destination must be a regular file")
-    _check_no_symlink_components(p.parent, label=f"{label} parent", allow_dot=True)
-    return p
+    _check_no_symlink_components(norm.parent, label=f"{label} parent", allow_dot=True)
+    return norm
 
 
 def _atomic_write_text(path: Path | str, text: str, *, label: str) -> None:
@@ -449,45 +483,58 @@ def _atomic_write_text(path: Path | str, text: str, *, label: str) -> None:
 
 
 def _assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
-    """Recursively enforce zero forbidden geographic keys before emitting JSON."""
-    if isinstance(payload, Mapping):
-        for key, value in payload.items():
-            if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
-                raise BlackboxError(
-                    f"forbidden geographic key {key!r} detected at {_path}.{key}"
-                )
-            _assert_no_forbidden_geo_keys(value, f"{_path}.{key}")
-    elif isinstance(payload, (list, tuple)):
-        for idx, item in enumerate(payload):
-            _assert_no_forbidden_geo_keys(item, f"{_path}[{idx}]")
+    """Iteratively enforce zero forbidden geographic keys and bounded depth before emitting JSON."""
+    stack: list[tuple[object, str, int]] = [(payload, _path, 0)]
+    while stack:
+        current, cur_path, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise BlackboxError("JSON nesting depth exceeds limit")
+        if isinstance(current, Mapping):
+            for key, value in current.items():
+                if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
+                    raise BlackboxError(
+                        f"forbidden geographic key {key!r} detected at {cur_path}.{key}"
+                    )
+                stack.append((value, f"{cur_path}.{key}", depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for idx, item in enumerate(current):
+                stack.append((item, f"{cur_path}[{idx}]", depth + 1))
 
 
 def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
-    """Recursively remove any forbidden geographic keys from untrusted capture metadata."""
-    if isinstance(payload, Mapping):
-        cleaned: dict[str, object] = {}
-        removed = 0
-        for key, value in payload.items():
-            if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
-                removed += 1
-                continue
-            sub_val, sub_removed = _strip_forbidden_geo_keys(value)
-            cleaned[str(key)] = sub_val
-            removed += sub_removed
-        return cleaned, removed
-    if isinstance(payload, list):
-        out_list: list[object] = []
-        removed = 0
-        for item in payload:
-            sub_val, sub_removed = _strip_forbidden_geo_keys(item)
-            out_list.append(sub_val)
-            removed += sub_removed
-        return out_list, removed
-    if isinstance(payload, float):
-        if not math.isfinite(payload):
-            raise BlackboxError("non-finite float in JSON payload")
-        return _normalize_zero(payload), 0
-    return payload, 0
+    """Iteratively remove any forbidden geographic keys from untrusted capture metadata."""
+    removed = 0
+    root_holder: list[object] = [None]
+    stack: list[tuple[Any, Any, object, int]] = [(root_holder, 0, payload, 0)]
+    while stack:
+        container, slot, value, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise BlackboxError("JSON nesting depth exceeds limit")
+        if isinstance(value, Mapping):
+            new_dict: dict[str, object] = {}
+            container[slot] = new_dict
+            kept: list[tuple[str, object]] = []
+            for key, sub_val in value.items():
+                if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
+                    removed += 1
+                    continue
+                k_str = str(key)
+                new_dict[k_str] = None
+                kept.append((k_str, sub_val))
+            for k_str, sub_val in reversed(kept):
+                stack.append((new_dict, k_str, sub_val, depth + 1))
+        elif isinstance(value, list):
+            new_list: list[object] = [None] * len(value)
+            container[slot] = new_list
+            for idx in range(len(value) - 1, -1, -1):
+                stack.append((new_list, idx, value[idx], depth + 1))
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise BlackboxError("non-finite float in JSON payload")
+            container[slot] = _normalize_zero(value)
+        else:
+            container[slot] = value
+    return root_holder[0], removed
 
 
 def _dumps_strict_json(payload: object, *, enforce_geo_free: bool = True) -> str:
@@ -495,7 +542,7 @@ def _dumps_strict_json(payload: object, *, enforce_geo_free: bool = True) -> str
         _assert_no_forbidden_geo_keys(payload)
     try:
         return json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise BlackboxError(f"failed strict JSON serialization: {exc}") from exc
 
 
@@ -579,7 +626,7 @@ def _walk_wire_summary(frames: Sequence[CapturedFrame]) -> dict[str, Any]:
                     break
                 payload_len = data[offset + 1]
                 incompat_flags = data[offset + 2]
-                if payload_len < 1 or (incompat_flags & ~MAVLINK_IFLAG_SIGNED):
+                if incompat_flags & ~MAVLINK_IFLAG_SIGNED:
                     malformed_packets += 1
                     break
                 is_signed = bool(incompat_flags & MAVLINK_IFLAG_SIGNED)
@@ -792,6 +839,17 @@ def inspect_capture(
         prev_ekf = adapter.ekf_status()
         prev_fence = adapter.fence_status()
 
+        decoded_alt_peek = None
+        if len(frame.data) >= HEADER_LEN and frame.data[0] == MAVLINK_V2_STX:
+            peek_msgid = int.from_bytes(frame.data[7:10], "little")
+            if peek_msgid in (MSG_LOCAL_POSITION_NED, MSG_ALTITUDE):
+                try:
+                    decoded_alt_peek = decode_frame(
+                        frame.data, signing=signing, commit_signature=False
+                    )
+                except MavlinkError:
+                    decoded_alt_peek = None
+
         adapter.poll(max_datagrams=1)
 
         if adapter.frames_decoded <= prev_decoded:
@@ -799,10 +857,21 @@ def inspect_capture(
         msgid = int.from_bytes(frame.data[7:10], "little")
         if msgid == MSG_HEARTBEAT:
             heartbeat_count += 1
-        elif msgid in (MSG_LOCAL_POSITION_NED, MSG_ALTITUDE):
-            alt = adapter.altitude_m()
-            if math.isfinite(alt):
-                alt_min, alt_max = _update_bounds(alt_min, alt_max, alt)
+        elif msgid == MSG_LOCAL_POSITION_NED:
+            if decoded_alt_peek is not None and all(
+                math.isfinite(decoded_alt_peek.fields[k]) for k in ("x", "y", "z")
+            ):
+                alt = adapter.altitude_m()
+                if math.isfinite(alt):
+                    alt_min, alt_max = _update_bounds(alt_min, alt_max, alt)
+        elif msgid == MSG_ALTITUDE:
+            if decoded_alt_peek is not None and (
+                math.isfinite(decoded_alt_peek.fields["altitude_relative"])
+                or math.isfinite(decoded_alt_peek.fields["altitude_local"])
+            ):
+                alt = adapter.altitude_m()
+                if math.isfinite(alt):
+                    alt_min, alt_max = _update_bounds(alt_min, alt_max, alt)
         elif msgid == MSG_VFR_HUD:
             hud = adapter.vfr_hud()
             if hud is not None and hud is not prev_hud:
@@ -1003,18 +1072,12 @@ def strip_capture(
     )
     if exported["contains_global_position_frames"] is not False:
         raise BlackboxError("stripped capture unexpectedly reports global position frames")
+    stripped_now = int(exported["stripped_global_position_frames"])
+    total_stripped = prior_stripped + stripped_now
+    exported["stripped_global_position_frames"] = total_stripped
     _assert_no_forbidden_geo_keys(exported)
 
-    stripped_json = (
-        dumps_capture_json(
-            frames,
-            synthetic=synthetic_flag,
-            strip_global_position_frames=True,
-            metadata=clean_meta,
-            indent=2,
-        )
-        + "\n"
-    )
+    stripped_json = _dumps_strict_json(exported)
     # Round-trip validate via strict parser before touching destination.
     try:
         reloaded = loads_capture_json(stripped_json, max_frames=max_frames)
@@ -1025,7 +1088,6 @@ def strip_capture(
 
     _atomic_write_text(output_path, stripped_json, label="stripped capture")
 
-    stripped_now = int(exported["stripped_global_position_frames"])
     receipt: dict[str, Any] = {
         "schema": STRIP_SCHEMA,
         "synthetic": synthetic_flag,
@@ -1033,7 +1095,7 @@ def strip_capture(
         "input_frames": len(frames),
         "output_frames": int(exported["frame_count"]),
         "stripped_frames": stripped_now,
-        "stripped_total_including_prior": prior_stripped + stripped_now,
+        "stripped_total_including_prior": total_stripped,
         "redacted_metadata_geo_keys": redacted_meta_geo_keys,
         "contains_global_position_frames": False,
     }
@@ -1066,11 +1128,15 @@ def _validate_audit_dict(
         raise BlackboxError(f"{label}.flight_ready must be false")
     if not isinstance(obj["record_decisions"], bool):
         raise BlackboxError(f"{label}.record_decisions must be a bool")
-    _check_int(obj["max_decision_log"], f"{label}.max_decision_log", minimum=1, maximum=1_000_000)
+    max_log = _check_int(
+        obj["max_decision_log"], f"{label}.max_decision_log", minimum=1, maximum=1_000_000
+    )
 
     totals: dict[str, int] = {}
     for key in _AUDIT_TOTAL_KEYS:
         totals[key] = _check_int(obj[key], f"{label}.{key}", minimum=0)
+    if obj["record_decisions"] is False and totals["total_decisions"] != 0:
+        raise BlackboxError(f"{label} record_decisions=false contradicts total_decisions > 0")
     if totals["clamped_decisions"] + totals["passed_decisions"] != totals["total_decisions"]:
         raise BlackboxError(
             f"{label} clamped_decisions + passed_decisions != total_decisions"
@@ -1079,8 +1145,14 @@ def _validate_audit_dict(
         raise BlackboxError(
             f"{label} retained_decisions + dropped_decisions != total_decisions"
         )
-    if totals["kill_latched_decisions"] > totals["total_decisions"]:
-        raise BlackboxError(f"{label} kill_latched_decisions exceeds total_decisions")
+    if totals["retained_decisions"] > max_log:
+        raise BlackboxError(f"{label} retained_decisions exceeds max_decision_log")
+    if totals["dropped_decisions"] > 0 and totals["retained_decisions"] != max_log:
+        raise BlackboxError(
+            f"{label} dropped_decisions > 0 requires retained_decisions == max_decision_log"
+        )
+    if totals["kill_latched_decisions"] > totals["clamped_decisions"]:
+        raise BlackboxError(f"{label} kill_latched_decisions exceeds clamped_decisions")
 
     raw_reasons = obj["reason_counts"]
     if not isinstance(raw_reasons, dict):
@@ -1119,10 +1191,21 @@ def _validate_audit_dict(
             raise BlackboxError(
                 f"{label}.decisions length ({len(decs)}) != retained_decisions ({totals['retained_decisions']})"
             )
+        prev_seq: int | None = None
         for idx, item in enumerate(decs):
             if not isinstance(item, dict) or set(item.keys()) != _AUDIT_DECISION_KEYS:
                 raise BlackboxError(f"{label}.decisions[{idx}] has invalid keys")
-            _check_int(item["seq"], f"{label}.decisions[{idx}].seq", minimum=1)
+            seq_val = _check_int(
+                item["seq"],
+                f"{label}.decisions[{idx}].seq",
+                minimum=1,
+                maximum=totals["total_decisions"],
+            )
+            if prev_seq is not None and seq_val <= prev_seq:
+                raise BlackboxError(
+                    f"{label}.decisions[{idx}].seq ({seq_val}) must be strictly increasing"
+                )
+            prev_seq = seq_val
             _check_optional_finite_float(
                 item["timestamp_s"], f"{label}.decisions[{idx}].timestamp_s"
             )
@@ -1269,8 +1352,13 @@ def _build_probe_schedule(
     else:
         return [(0.0, cmd)]
 
-    span = max(0.0, end_t - start_t)
-    step_count = int(math.floor(span * hz + 1e-9)) + 1
+    span = end_t - start_t
+    if not math.isfinite(span) or span < 0.0:
+        raise BlackboxError("capture duration span must be finite and non-negative")
+    scaled = span * hz
+    if not math.isfinite(scaled) or scaled > MAX_SCHEDULE_STEPS:
+        raise BlackboxError(f"sample grid exceeds cap {MAX_SCHEDULE_STEPS}")
+    step_count = int(math.floor(scaled + 1e-9)) + 1
     if step_count > MAX_SCHEDULE_STEPS:
         raise BlackboxError(
             f"sample grid produces {step_count} steps, exceeding cap {MAX_SCHEDULE_STEPS}"
@@ -1457,9 +1545,12 @@ def _decision_snapshot(dec: Mapping[str, Any]) -> dict[str, Any]:
         "kill_latched": dec["kill_latched"],
         "reasons": list(dec["reasons"]),
         "safe_command": {
-            "yaw": dec["safe_command"]["yaw"],
-            "forward": dec["safe_command"]["forward"],
-            "climb": dec["safe_command"]["climb"],
+            axis: (
+                None
+                if dec["safe_command"][axis] is None
+                else _normalize_zero(float(dec["safe_command"][axis]))
+            )
+            for axis in ("yaw", "forward", "climb")
         },
     }
 

@@ -833,6 +833,11 @@ def test_strip_removes_v1_v2_multiframe_global_and_geo_metadata(tmp_path: Path) 
     assert receipt2["stripped_frames"] == 0
     assert receipt2["stripped_total_including_prior"] == 5
     assert bridge.loads_capture_json(out_path.read_text(encoding="utf-8")) == (frames[0], frames[1])
+    # I-4: cumulative stripped_global_position_frames must persist inside the rewritten file & inspect()!
+    raw_out2 = json.loads(out_path.read_text(encoding="utf-8"))
+    assert raw_out2["stripped_global_position_frames"] == 5
+    insp_after_restrip = blackbox.inspect_capture(out_path)
+    assert insp_after_restrip["privacy"]["stripped_global_position_frames"] == 5
 
 
 # ---- evaluate & diff tests ----
@@ -1676,3 +1681,249 @@ def test_size_caps_and_case_insensitive_geo_guard(
     for bad_obj in ({"LAT": 1.0}, {"nested": [{"Lon_Deg": -80.0}]}):
         with pytest.raises(blackbox.BlackboxError, match="forbidden geographic key"):
             blackbox._assert_no_forbidden_geo_keys(bad_obj)
+
+
+# ---- Wave 14 Round 1 adversarial review regression tests (I-2..I-6, M-1..M-3) ----
+
+
+def test_r1_i2_probe_schedule_overflow_guard_on_huge_timestamp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cap_path = _write_capture(
+        tmp_path / "huge_t.json",
+        [
+            bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0)),
+            bridge.CapturedFrame(1e308, "in", bridge.encode_heartbeat(seq=1)),
+        ],
+    )
+    rc = blackbox.main(["evaluate", str(cap_path), "--sample-hz", "10.0"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "Traceback" not in captured.err
+
+
+def test_r1_i3_deeply_nested_json_rejected_without_recursion_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    deep_text = '{"a":' * 1500 + "1" + "}" * 1500
+    deep_path = tmp_path / "deep.json"
+    deep_path.write_text(deep_text, encoding="utf-8")
+    valid_cap = _write_capture(tmp_path / "cap.json", [])
+    valid_audit = tmp_path / "audit.json"
+    valid_audit.write_text(
+        json.dumps(sup.SafetySupervisor(record_decisions=True).audit_summary(include_decisions=True)),
+        encoding="utf-8",
+    )
+
+    for argv in (
+        ["inspect", str(deep_path)],
+        ["strip", str(deep_path), "--output", str(tmp_path / "out.json")],
+        ["evaluate", str(valid_cap), "--schedule", str(deep_path)],
+        ["diff", str(valid_audit), str(deep_path)],
+    ):
+        rc = blackbox.main(argv)
+        captured = capsys.readouterr()
+        assert rc == 2, f"expected exit 2 for {argv}"
+        assert "Traceback" not in captured.err
+
+    # Also test iterative depth guard on in-memory deep Python objects
+    nested: dict[str, Any] = {"leaf": 1}
+    for _ in range(400):
+        nested = {"k": nested}
+    with pytest.raises(blackbox.BlackboxError, match="depth"):
+        blackbox._assert_no_forbidden_geo_keys(nested)
+    with pytest.raises(blackbox.BlackboxError, match="depth"):
+        blackbox._strip_forbidden_geo_keys(nested)
+
+
+def test_r1_i5_output_path_traversal_trailing_slash_and_no_bogus_mkdir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cap_path = _write_capture(tmp_path / "cap.json", [])
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(tmp_path / "real.json")
+
+    # nonexistent_sub/../sym.json must fail BEFORE creating nonexistent_sub!
+    nonexistent_sub = tmp_path / "nonexistent_sub"
+    traversal_path = f"{nonexistent_sub}/../sym.json"
+    assert blackbox.main(["strip", str(cap_path), "--output", traversal_path]) == 2
+    assert not nonexistent_sub.exists()
+    assert not (tmp_path / "real.json").exists()
+
+    assert blackbox.main(["evaluate", str(cap_path), "--output", traversal_path]) == 2
+    assert not nonexistent_sub.exists()
+
+    # Trailing slash and dot/dotdot destinations rejected cleanly
+    for bad_out in (f"{tmp_path}/trailing/", ".", "..", f"{tmp_path}/sub/.", f"{tmp_path}/sub/.."):
+        assert blackbox.main(["strip", str(cap_path), "--output", bad_out]) == 2
+        assert blackbox.main(["evaluate", str(cap_path), "--output", bad_out]) == 2
+    _ = capsys.readouterr()
+
+
+def _raw_v2_frame(msgid: int, payload: bytes, *, seq: int = 0, sysid: int = 1, compid: int = 1) -> bytes:
+    """Build a wire-valid MAVLink 2 frame (with valid CRC_EXTRA) allowing raw IEEE-754 NaN fields."""
+    trimmed = payload.rstrip(b"\x00") or b"\x00"
+    header = bytes((bridge.MAVLINK_V2_STX, len(trimmed), 0, 0, seq & 0xFF, sysid, compid))
+    header += msgid.to_bytes(3, "little")
+    crc = bridge.mavlink_crc(header[1:] + trimmed, bridge.CRC_EXTRA[msgid])
+    return header + trimmed + bytes((crc & 0xFF, crc >> 8))
+
+
+def test_r1_i6_inspect_ignores_nan_altitude_and_local_pos_frames(tmp_path: Path) -> None:
+    import struct
+
+    nan_alt = _raw_v2_frame(
+        bridge.MSG_ALTITUDE,
+        struct.pack("<Q6f", 100, 0.0, 0.0, float("nan"), float("nan"), 0.0, 0.0),
+        seq=0,
+        compid=190,
+    )
+    nan_pos = _raw_v2_frame(
+        bridge.MSG_LOCAL_POSITION_NED,
+        struct.pack("<I6f", 200, float("nan"), 0.0, -4.0, 0.0, 0.0, 0.0),
+        seq=1,
+    )
+    # Only NaN altitude/position frames -> altitude_m must remain None (not fabricated 0.0!)
+    only_nan_cap = _write_capture(
+        tmp_path / "only_nan.json",
+        [
+            bridge.CapturedFrame(0.0, "in", nan_alt),
+            bridge.CapturedFrame(0.1, "in", nan_pos),
+        ],
+    )
+    res_nan = blackbox.inspect_capture(only_nan_cap)
+    assert res_nan["telemetry_bounds"]["altitude_m"] is None
+
+    # NaN ALTITUDE followed by valid 5.0 m LOCAL_POSITION_NED -> exact {min: 5.0, max: 5.0}
+    valid_pos = bridge.encode_local_position_ned(
+        seq=2,
+        time_boot_ms=300,
+        x=1.0,
+        y=2.0,
+        z=-5.0,
+        vx=0.0,
+        vy=0.0,
+        vz=0.0,
+    )
+    mixed_cap = _write_capture(
+        tmp_path / "mixed_alt.json",
+        [
+            bridge.CapturedFrame(0.0, "in", nan_alt),
+            bridge.CapturedFrame(0.1, "in", valid_pos),
+        ],
+    )
+    res_mixed = blackbox.inspect_capture(mixed_cap)
+    assert res_mixed["telemetry_bounds"]["altitude_m"] == {
+        "min": pytest.approx(5.0),
+        "max": pytest.approx(5.0),
+    }
+
+
+def test_r1_m1_wire_summary_walks_v2_zero_length_payload_concat(tmp_path: Path) -> None:
+    # Minimal MAVLink 2 frame with payload_len == 0 (10-byte header + 2-byte CRC, msgid 0)
+    v2_len0 = bytes((bridge.MAVLINK_V2_STX, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0))
+    hb = bridge.encode_heartbeat(seq=1)
+    cap_path = _write_capture(
+        tmp_path / "v2_len0.json",
+        [bridge.CapturedFrame(0.0, "in", v2_len0 + hb)],
+    )
+    res = blackbox.inspect_capture(cap_path)
+    ws = res["wire_summary"]
+    assert ws["mavlink_v2_packets"] == 2
+    assert ws["malformed_packets"] == 0
+    assert ws["known_msgids"]["HEARTBEAT"]["count"] == 2
+
+
+def test_r1_m2_audit_validation_enforces_ring_buffer_and_seq_invariants() -> None:
+    base = sup.SafetySupervisor(record_decisions=True, max_decision_log=2).audit_summary(
+        include_decisions=True
+    )
+
+    def _dec(seq: int, *, clamped: bool = False, kill: bool = False) -> dict[str, Any]:
+        return {
+            "seq": seq,
+            "timestamp_s": float(seq),
+            "pose_en_m": {"east_m": 0.0, "north_m": 0.0, "heading_deg": 0.0},
+            "altitude_m": 5.0,
+            "raw_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0},
+            "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0},
+            "clamped": clamped,
+            "kill_latched": kill,
+            "reasons": ["telemetry_stale"] if kill else [],
+        }
+
+    bad_audits: list[dict[str, Any]] = [
+        # 1. retained_decisions > max_decision_log
+        {
+            **base,
+            "max_decision_log": 1,
+            "total_decisions": 2,
+            "retained_decisions": 2,
+            "dropped_decisions": 0,
+            "passed_decisions": 2,
+            "decisions": [_dec(1), _dec(2)],
+        },
+        # 2. dropped_decisions > 0 while retained_decisions < max_decision_log
+        {
+            **base,
+            "max_decision_log": 5,
+            "total_decisions": 3,
+            "retained_decisions": 2,
+            "dropped_decisions": 1,
+            "passed_decisions": 3,
+            "decisions": [_dec(2), _dec(3)],
+        },
+        # 3. kill_latched_decisions > clamped_decisions
+        {
+            **base,
+            "total_decisions": 1,
+            "retained_decisions": 1,
+            "clamped_decisions": 0,
+            "passed_decisions": 1,
+            "kill_latched_decisions": 1,
+            "decisions": [_dec(1)],
+        },
+        # 4. record_decisions is False with total_decisions > 0
+        {
+            **base,
+            "record_decisions": False,
+            "total_decisions": 1,
+            "retained_decisions": 1,
+            "passed_decisions": 1,
+            "decisions": [_dec(1)],
+        },
+        # 5. Non-increasing decisions[i].seq (duplicate seq)
+        {
+            **base,
+            "total_decisions": 2,
+            "retained_decisions": 2,
+            "passed_decisions": 2,
+            "decisions": [_dec(1), _dec(1)],
+        },
+        # 6. decisions[i].seq > total_decisions
+        {
+            **base,
+            "total_decisions": 1,
+            "retained_decisions": 1,
+            "passed_decisions": 1,
+            "decisions": [_dec(2)],
+        },
+    ]
+    for bad in bad_audits:
+        with pytest.raises(blackbox.BlackboxError):
+            blackbox.diff_audits(base, bad)
+
+
+def test_r1_m3_decision_snapshot_normalizes_negative_zero() -> None:
+    snap = blackbox._decision_snapshot(
+        {
+            "seq": 1,
+            "clamped": False,
+            "kill_latched": False,
+            "reasons": [],
+            "safe_command": {"yaw": -0.0, "forward": 0, "climb": None},
+        }
+    )
+    assert math.copysign(1.0, snap["safe_command"]["yaw"]) == 1.0
+    assert isinstance(snap["safe_command"]["forward"], float)
+    assert snap["safe_command"]["climb"] is None

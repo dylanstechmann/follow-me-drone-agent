@@ -486,7 +486,8 @@ Wave 14 (`agy/blackbox-audit-cli-001`, Decision D44) adds a modular pure-stdlib 
 PYTHONPATH=src python3 -m follow_me.blackbox inspect capture.json --json
 PYTHONPATH=src python3 -m follow_me.blackbox strip capture.json --output capture-stripped.json --json
 PYTHONPATH=src python3 -m follow_me.blackbox evaluate capture.json --schedule live-audit.json \
-  --max-radius-m 200 --min-altitude-m 0.5 --max-altitude-m 60 --hover-speed-mps 1.0 \
+  --max-radius-m 500 --min-altitude-m 0.5 --max-altitude-m 50 --hover-speed-mps 1.0 \
+  --component-id 190 --accept-system-id 1 --kill-channel 6 \
   --require-gps-3d-fix --min-gps-satellites 8 --max-gps-hdop 2.0 --max-gps-h-acc-m 1.5 \
   --min-board-voltage-v 4.5 --suppress-non-guided --guided-custom-mode 4 \
   --include-decisions --output replay-audit.json
