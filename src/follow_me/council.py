@@ -64,14 +64,19 @@ def forward_feed(motion: Motion | None, speed_scale_mps: float) -> float:
     if not math.isfinite(speed) or speed == 0.0:
         return 0.0
     scale_mps = float(speed_scale_mps)
-    scale = max(speed, float(motion.sigma_mps))
-    if 1e-150 <= scale <= 1e150:
+    fwd = float(motion.forward_mps)
+    sigma = float(motion.sigma_mps)
+    scale = max(speed, sigma)
+    if 1e-100 <= scale <= 1e100:
         v2 = speed**2
-        feed = motion.forward_mps * v2 / (v2 + motion.sigma_mps**2) / scale_mps
+        feed = fwd * v2 / (v2 + sigma**2) / scale_mps
     else:
         sv = speed / scale
-        ss = float(motion.sigma_mps) / scale
-        feed = (float(motion.forward_mps) / scale_mps) * (sv * sv) / (sv * sv + ss * ss)
+        ss = sigma / scale
+        weight = (sv * sv) / (sv * sv + ss * ss)
+        feed = (fwd / scale_mps) * weight
+        if not math.isfinite(feed):
+            feed = (fwd * weight) / scale_mps
     return feed if math.isfinite(feed) else 0.0
 
 

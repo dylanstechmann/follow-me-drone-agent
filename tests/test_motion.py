@@ -465,12 +465,32 @@ def test_rider_tracker_tiny_measurement_variance_avoids_zero_p00_cancellation():
     assert pred.variance > 0.0 and math.isfinite(pred.variance)
 
 
+def test_rider_tracker_update_enforces_psd_covariance_under_ill_conditioned_cancellation():
+    tracker = RiderTracker(accel_sigma_mps2=1e-10, max_gap_s=5.0, initial_speed_sigma_mps=1.0)
+    drone = Pose(0.0, 0.0, 0.0)
+    dt = 1.0 + 21 * 2.0**-31
+    tracker.step(0.0, drone, Estimate(10.0, 0.0, 1e-20))
+    tracker.step(dt, drone, Estimate(10.0, 0.0, 1e-20))
+    for axis in tracker._axes:
+        assert axis.p11 >= 0.0
+        assert abs(axis.p01) <= math.sqrt(axis.p00) * math.sqrt(axis.p11) + 1e-18
+    pred1 = tracker.predicted_estimate(dt + 1.0, drone)
+    assert pred1 is not None and pred1.variance > 0.0 and math.isfinite(pred1.variance)
+    tracker.step(dt + 1.0, drone, Estimate(10.0, 0.0, 1.0))
+    pred2 = tracker.predicted_estimate(dt + 1.0, drone)
+    assert pred2 is not None and pred2.variance > 0.0 and math.isfinite(pred2.variance)
+
+
 def test_council_forward_feed_and_closer_handle_subnormal_and_tiny_values():
     from follow_me.council import MIN_RANGE_M, closer, forward_feed
     from follow_me.motion import Motion
 
     tiny_feed = forward_feed(Motion(1e-200, 0.0, 0.0), 10.0)
     assert math.isfinite(tiny_feed) and tiny_feed == pytest.approx(1e-201)
+    assert forward_feed(Motion(1e120, 0.0, 1e120), 1e120) == pytest.approx(0.5)
+    assert forward_feed(Motion(1e-120, 0.0, 1e-120), 1e-120) == pytest.approx(0.5)
+    assert forward_feed(Motion(1e200, 0.0, 1e250), 1e-200) == pytest.approx(1e300)
+    assert forward_feed(Motion(1.0, 0.0, 0.0), 1e-309) == 0.0
 
     subnormal_closer = closer(Estimate(1e-310, 0.0, 1.0), 0.0)
     assert subnormal_closer.x == pytest.approx(MIN_RANGE_M)

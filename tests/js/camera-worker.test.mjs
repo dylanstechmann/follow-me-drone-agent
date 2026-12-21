@@ -80,6 +80,20 @@ test("validateCameraPayload allows warmup, validates pixels byte length and scal
   const cleanView = validateCameraPayload({ pixels: viewTrap, scale: 1.0 });
   assert.equal(viewLenReads, 1);
   assert.equal(cleanView.rgba.byteLength, EXPECTED_PIXEL_BYTES);
+
+  // Spoofed buffer / byteLength getters on a typed-array view must be rejected cleanly.
+  const spoofedSmallBufView = new Uint8Array(new ArrayBuffer(16));
+  Object.defineProperty(spoofedSmallBufView, "byteLength", { get: () => EXPECTED_PIXEL_BYTES });
+  assert.throws(
+    () => validateCameraPayload({ pixels: spoofedSmallBufView, scale: 1.0 }),
+    /camera frame|bytes|offset|length/i,
+  );
+  const spoofedNonBufView = new Uint8Array(new ArrayBuffer(EXPECTED_PIXEL_BYTES));
+  Object.defineProperty(spoofedNonBufView, "buffer", { get: () => ({ fake: true }) });
+  assert.throws(
+    () => validateCameraPayload({ pixels: spoofedNonBufView, scale: 1.0 }),
+    /camera frame/i,
+  );
 });
 
 test("createDetectorLoader resets only on boot failure and preserves healthy ONNX session across per-frame errors", async () => {

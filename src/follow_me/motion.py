@@ -145,6 +145,11 @@ class _Axis:
             and math.isfinite(p11_new)
         ):
             raise ValueError("tracker update state must be finite")
+        if p11_new < 0.0:
+            p11_new = 0.0
+        max_p01 = math.sqrt(p00_new) * math.sqrt(p11_new)
+        if abs(p01_new) > max_p01:
+            p01_new = math.copysign(max_p01, p01_new)
         self.pos, self.vel = pos, vel
         self.p00, self.p01, self.p11 = p00_new, p01_new, p11_new
 
