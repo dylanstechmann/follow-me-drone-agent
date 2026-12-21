@@ -100,14 +100,18 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     assert bridge.CRC_EXTRA == {
         0: 50,
         1: 124,
+        20: 214,
+        22: 220,
         24: 24,
         30: 39,
         32: 185,
         33: 104,
         65: 118,
+        74: 20,
         76: 152,
         77: 143,
         84: 143,
+        125: 203,
         132: 85,
         141: 47,
         147: 154,
@@ -123,14 +127,18 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
         1: "SYS_STATUS",
+        20: "PARAM_REQUEST_READ",
+        22: "PARAM_VALUE",
         24: "GPS_RAW_INT",
         30: "ATTITUDE",
         32: "LOCAL_POSITION_NED",
         33: "GLOBAL_POSITION_INT",
         65: "RC_CHANNELS",
+        74: "VFR_HUD",
         76: "COMMAND_LONG",
         77: "COMMAND_ACK",
         84: "SET_POSITION_TARGET_LOCAL_NED",
+        125: "POWER_STATUS",
         132: "DISTANCE_SENSOR",
         141: "ALTITUDE",
         147: "BATTERY_STATUS",
@@ -146,14 +154,18 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     assert bridge.MESSAGE_LENGTHS == {
         0: 9,
         1: 43,
+        20: 20,
+        22: 25,
         24: 52,
         30: 28,
         32: 28,
         33: 28,
         65: 42,
+        74: 20,
         76: 33,
         77: 10,
         84: 53,
+        125: 6,
         132: 39,
         141: 32,
         147: 54,
@@ -169,12 +181,16 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     for body, extra in (
         (b"", 50),
         (b"sys_status", 124),
+        (b"param_request_read", 214),
+        (b"param_value", 220),
         (b"gps_raw_int", 24),
         (b"attitude", 39),
         (bytes(range(64)), 185),
         (b"global_position_int", 104),
+        (b"vfr_hud", 20),
         (b"command_long", 152),
         (b"command_ack", 143),
+        (b"power_status", 203),
         (b"heartbeat", 47),
         (b"battery_status", 154),
         (b"fence_status", 189),
@@ -5052,7 +5068,8 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     assert "gnss_land" in harness.SCENARIOS
     assert "link_recovery" in harness.SCENARIOS
     assert "health_gates" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 16
+    assert "param_audit_replay" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 17
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -6712,10 +6729,10 @@ def test_wire_seq_gap_separates_unknown_msgids_from_rf_loss() -> None:
         [
             bridge.encode_heartbeat(seq=0, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=1, sysid=1, compid=1),
-            _unknown_v2_frame(125, seq=2, sysid=1, compid=1),
+            _unknown_v2_frame(116, seq=2, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=3, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=4, sysid=1, compid=1),
-            _unknown_v2_frame(125, seq=5, sysid=1, compid=1),
+            _unknown_v2_frame(116, seq=5, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=6, sysid=1, compid=1),
             # Filtered component unknown frame must NOT affect wire-seq tracking.
             _unknown_v2_frame(111, seq=99, sysid=1, compid=2),
@@ -8345,3 +8362,1067 @@ def test_wave10_harness_health_gates_evaluation_fails_closed(
     report = harness.Report()
     assert harness.evaluate_health_gates_observation(report, obs) is False
     assert report.checks[check] is False
+
+
+def test_wave13_encode_decode_param_vfr_power_and_pymavlink_parity() -> None:
+    assert bridge.MSG_PARAM_REQUEST_READ == 20
+    assert bridge.MSG_PARAM_VALUE == 22
+    assert bridge.MSG_VFR_HUD == 74
+    assert bridge.MSG_POWER_STATUS == 125
+    assert bridge.PARAM_ID_MAX_LEN == 16
+    assert bridge.MAV_PARAM_TYPE_UINT8 == 1
+    assert bridge.MAV_PARAM_TYPE_INT8 == 2
+    assert bridge.MAV_PARAM_TYPE_UINT16 == 3
+    assert bridge.MAV_PARAM_TYPE_INT16 == 4
+    assert bridge.MAV_PARAM_TYPE_UINT32 == 5
+    assert bridge.MAV_PARAM_TYPE_INT32 == 6
+    assert bridge.MAV_PARAM_TYPE_UINT64 == 7
+    assert bridge.MAV_PARAM_TYPE_INT64 == 8
+    assert bridge.MAV_PARAM_TYPE_REAL32 == 9
+    assert bridge.MAV_PARAM_TYPE_REAL64 == 10
+    assert bridge.MAV_POWER_STATUS_BRICK_VALID == 1
+    assert bridge.MAV_POWER_STATUS_SERVO_VALID == 2
+    assert bridge.MAV_POWER_STATUS_USB_CONNECTED == 4
+    assert bridge.MAV_POWER_STATUS_PERIPH_OVERCURRENT == 8
+    assert bridge.MAV_POWER_STATUS_PERIPH_HIPOWER_OVERCURRENT == 16
+    assert bridge.MAV_POWER_STATUS_CHANGED == 32
+
+    # Golden wire vectors verified against pymavlink==2.4.50 common dialect.
+    raw_prr_short = bridge.encode_param_request_read(
+        seq=1, target_system=1, target_component=1, param_id="ARMING_CHECK", param_index=-1
+    )
+    assert raw_prr_short.hex() == "fd100000010101140000ffff010141524d494e475f434845434b77db"
+    f_prr_short = bridge.decode_frame(raw_prr_short)
+    assert f_prr_short.msgid == bridge.MSG_PARAM_REQUEST_READ
+    assert f_prr_short.fields["param_index"] == -1
+    assert f_prr_short.fields["param_id"] == b"ARMING_CHECK\x00\x00\x00\x00"
+
+    raw_prr_16 = bridge.encode_param_request_read(
+        seq=2, target_system=1, target_component=1, param_id="SIM_GPS_NUMSATS1", param_index=-1
+    )
+    assert raw_prr_16.hex() == "fd140000020101140000ffff010153494d5f4750535f4e554d5341545331b7d0"
+    f_prr_16 = bridge.decode_frame(raw_prr_16)
+    assert f_prr_16.fields["param_id"] == b"SIM_GPS_NUMSATS1"
+
+    raw_prr_idx = bridge.encode_param_request_read(
+        seq=3, target_system=1, target_component=1, param_id="", param_index=42
+    )
+    assert raw_prr_idx.hex() == "fd0400000301011400002a00010165ab"
+    f_prr_idx = bridge.decode_frame(raw_prr_idx)
+    assert f_prr_idx.fields["param_index"] == 42
+    assert f_prr_idx.fields["param_id"] == b"\x00" * 16
+
+    # PARAM_VALUE (ArduPilot numeric float-cast convention, NOT PX4 C-union bit-packing).
+    raw_pv = bridge.encode_param_value(
+        seq=4,
+        param_id="ARMING_CHECK",
+        param_value=1.0,
+        param_type=bridge.MAV_PARAM_TYPE_INT32,
+        param_count=1200,
+        param_index=17,
+    )
+    assert raw_pv.hex() == "fd1900000401011600000000803fb004110041524d494e475f434845434b0000000006f344"
+    f_pv = bridge.decode_frame(raw_pv)
+    assert f_pv.msgid == bridge.MSG_PARAM_VALUE
+    assert f_pv.fields["param_value"] == pytest.approx(1.0)
+    assert f_pv.fields["param_type"] == bridge.MAV_PARAM_TYPE_INT32
+    assert f_pv.fields["param_count"] == 1200
+    assert f_pv.fields["param_index"] == 17
+    assert f_pv.fields["param_id"] == b"ARMING_CHECK\x00\x00\x00\x00"
+
+    raw_vfr = bridge.encode_vfr_hud(
+        seq=5, airspeed=1.5, groundspeed=2.25, heading=180, throttle=45, alt=5.5, climb=-0.25
+    )
+    assert raw_vfr.hex() == "fd1300000501014a00000000c03f000010400000b040000080beb4002d38e8"
+    f_vfr = bridge.decode_frame(raw_vfr)
+    assert f_vfr.msgid == bridge.MSG_VFR_HUD
+    assert f_vfr.fields["airspeed"] == pytest.approx(1.5)
+    assert f_vfr.fields["groundspeed"] == pytest.approx(2.25)
+    assert f_vfr.fields["heading"] == 180
+    assert f_vfr.fields["throttle"] == 45
+    assert f_vfr.fields["alt"] == pytest.approx(5.5)
+    assert f_vfr.fields["climb"] == pytest.approx(-0.25)
+
+    raw_pwr = bridge.encode_power_status(
+        seq=6, vcc=5000, vservo=0, flags=bridge.MAV_POWER_STATUS_BRICK_VALID
+    )
+    assert raw_pwr.hex() == "fd0500000601017d00008813000001f7d2"
+    f_pwr = bridge.decode_frame(raw_pwr)
+    assert f_pwr.msgid == bridge.MSG_POWER_STATUS
+    assert f_pwr.fields["Vcc"] == 5000
+    assert f_pwr.fields["Vservo"] == 0
+    assert f_pwr.fields["flags"] == bridge.MAV_POWER_STATUS_BRICK_VALID
+
+    # Signed round-trip for all 4 new messages.
+    signing = bridge.MavlinkSigning(b"\x55" * 32, link_id=4, initial_timestamp=12000)
+    verifier = signing.derive_link(4, initial_timestamp=12000)
+    for raw_signed, expected_id in (
+        (bridge.encode_param_request_read(seq=10, param_id="FENCE_RADIUS", signing=signing), 20),
+        (
+            bridge.encode_param_value(
+                seq=11,
+                param_id="FENCE_RADIUS",
+                param_value=30.0,
+                param_type=bridge.MAV_PARAM_TYPE_REAL32,
+                signing=signing,
+            ),
+            22,
+        ),
+        (bridge.encode_vfr_hud(seq=12, airspeed=0.5, groundspeed=1.0, alt=4.0, signing=signing), 74),
+        (
+            bridge.encode_power_status(
+                seq=13, vcc=5050, vservo=5100, flags=3, signing=signing
+            ),
+            125,
+        ),
+    ):
+        decoded = bridge.decode_frame(raw_signed, signing=verifier)
+        assert decoded.msgid == expected_id and decoded.signed is True
+
+    # Strict encoder validation checks.
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="", param_index=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="ARMING_CHECK", param_index=0)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="A" * 17, param_index=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="BAD\nID", param_index=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="NONASCII_\u00e9", param_index=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id=b"ABC\x00DEF", param_index=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="", param_index=-2)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="", param_index=32768)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_request_read(seq=0, param_id="", param_index=True)  # type: ignore[arg-type]
+
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="", param_value=1.0)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="A" * 17, param_value=1.0)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="TEST", param_value=float("nan"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="TEST", param_value=float("inf"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="TEST", param_value=10**400)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="TEST", param_value=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="TEST", param_value=1.0, param_type=0)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_param_value(seq=0, param_id="TEST", param_value=1.0, param_type=11)
+
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_vfr_hud(seq=0, airspeed=-0.1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_vfr_hud(seq=0, groundspeed=float("nan"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_vfr_hud(seq=0, alt=float("inf"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_vfr_hud(seq=0, climb=10**400)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_vfr_hud(seq=0, heading=40000)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_vfr_hud(seq=0, throttle=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_vfr_hud(seq=0, throttle=True)  # type: ignore[arg-type]
+
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_power_status(seq=0, vcc=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_power_status(seq=0, vcc=70000)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_power_status(seq=0, vservo=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_power_status(seq=0, flags=70000)
+
+    # Byte-exact pymavlink parity when pymavlink is installed (e.g. /tmp/sitl-venv).
+    try:
+        from pymavlink.dialects.v20 import common as m2_common
+    except ImportError:
+        return
+
+    mav = m2_common.MAVLink(None, srcSystem=1, srcComponent=1)
+    mav.seq = 1
+    assert mav.param_request_read_encode(1, 1, b"ARMING_CHECK", -1).pack(mav) == raw_prr_short
+    mav.seq = 2
+    assert mav.param_request_read_encode(1, 1, b"SIM_GPS_NUMSATS1", -1).pack(mav) == raw_prr_16
+    mav.seq = 3
+    assert mav.param_request_read_encode(1, 1, b"", 42).pack(mav) == raw_prr_idx
+    mav.seq = 4
+    assert (
+        mav.param_value_encode(
+            b"ARMING_CHECK", 1.0, m2_common.MAV_PARAM_TYPE_INT32, 1200, 17
+        ).pack(mav)
+        == raw_pv
+    )
+    mav.seq = 5
+    assert mav.vfr_hud_encode(1.5, 2.25, 180, 45, 5.5, -0.25).pack(mav) == raw_vfr
+    mav.seq = 6
+    assert (
+        mav.power_status_encode(5000, 0, m2_common.MAV_POWER_STATUS_BRICK_VALID).pack(mav)
+        == raw_pwr
+    )
+
+
+def test_wave13_adapter_param_vfr_power_snapshots_and_signing() -> None:
+    clock = Clock(50.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=clock,
+        system_id=250,
+        component_id=190,
+        target_system=1,
+        target_component=1,
+        stale_after_s=2.0,
+    )
+
+    # Outbound request_param_read validation and wire output.
+    adapter.request_param_read("ARMING_CHECK")
+    adapter.request_param_read(param_index=7)
+    assert len(transport.sent) == 2
+    f0 = bridge.decode_frame(transport.sent[0])
+    f1 = bridge.decode_frame(transport.sent[1])
+    assert f0.msgid == bridge.MSG_PARAM_REQUEST_READ
+    assert f0.sysid == 250 and f0.compid == 190
+    assert f0.fields["target_system"] == 1 and f0.fields["target_component"] == 1
+    assert f0.fields["param_index"] == -1
+    assert f0.fields["param_id"].rstrip(b"\x00") == b"ARMING_CHECK"
+    assert f1.fields["param_index"] == 7
+    assert f1.fields["param_id"] == b"\x00" * 16
+
+    with pytest.raises(bridge.FrameError):
+        adapter.request_param_read("")
+    with pytest.raises(bridge.FrameError):
+        adapter.request_param_read("ARMING_CHECK", param_index=0)
+    with pytest.raises(bridge.FrameError):
+        adapter.request_param_read("X" * 17)
+    with pytest.raises(bridge.FrameError):
+        adapter.request_param_read(param_index=True)  # type: ignore[arg-type]
+
+    # Wrong sysid/compid ignored fail-closed.
+    transport.inbox.extend(
+        [
+            bridge.encode_param_value(seq=0, param_id="ARMING_CHECK", param_value=1.0, sysid=2, compid=1),
+            bridge.encode_param_value(seq=1, param_id="ARMING_CHECK", param_value=1.0, sysid=1, compid=190),
+            bridge.encode_vfr_hud(seq=2, groundspeed=2.0, alt=5.0, sysid=2, compid=1),
+            bridge.encode_power_status(seq=3, vcc=5000, flags=1, sysid=1, compid=190),
+        ]
+    )
+    adapter.poll()
+    assert adapter.param_value("ARMING_CHECK") is None
+    assert adapter.param_values() == {}
+    assert adapter.param_value_fresh("ARMING_CHECK") is False
+    assert adapter.vfr_hud() is None
+    assert adapter.vfr_hud_fresh() is False
+    assert adapter.power_status() is None
+    assert adapter.power_status_fresh() is False
+
+    # Valid autopilot frames (including exact 16-byte non-NUL param_id).
+    transport.inbox.extend(
+        [
+            bridge.encode_param_value(
+                seq=4,
+                param_id="0123456789ABCDEF",
+                param_value=30.0,
+                param_type=bridge.MAV_PARAM_TYPE_REAL32,
+                param_count=1000,
+                param_index=12,
+            ),
+            bridge.encode_vfr_hud(
+                seq=5, airspeed=1.2, groundspeed=2.4, heading=90, throttle=52, alt=6.5, climb=0.5
+            ),
+            bridge.encode_power_status(
+                seq=6,
+                vcc=5000,
+                vservo=5150,
+                flags=(
+                    bridge.MAV_POWER_STATUS_BRICK_VALID
+                    | bridge.MAV_POWER_STATUS_SERVO_VALID
+                    | bridge.MAV_POWER_STATUS_USB_CONNECTED
+                ),
+            ),
+        ]
+    )
+    adapter.poll()
+    pv = adapter.param_value("0123456789ABCDEF")
+    assert pv is not None
+    assert pv.param_id == "0123456789ABCDEF"
+    assert pv.param_value == pytest.approx(30.0)
+    assert pv.param_type == bridge.MAV_PARAM_TYPE_REAL32
+    assert pv.param_count == 1000 and pv.param_index == 12
+    assert pv.updated_s == 50.0
+    assert adapter.param_value_fresh("0123456789ABCDEF") is True
+
+    hud = adapter.vfr_hud()
+    assert hud is not None
+    assert hud.airspeed_mps == pytest.approx(1.2, rel=1e-6)
+    assert hud.groundspeed_mps == pytest.approx(2.4, rel=1e-6)
+    assert hud.heading_deg == 90 and hud.throttle_pct == 52
+    assert hud.alt_m == pytest.approx(6.5) and hud.climb_mps == pytest.approx(0.5)
+    assert adapter.vfr_hud_fresh() is True
+
+    ps = adapter.power_status()
+    assert ps is not None
+    assert ps.vcc_mv == 5000 and ps.vcc_v == pytest.approx(5.0)
+    assert ps.vservo_mv == 5150 and ps.vservo_v == pytest.approx(5.15)
+    assert ps.brick_valid is True and ps.servo_valid is True and ps.usb_connected is True
+    assert ps.periph_overcurrent is False and ps.periph_hipower_overcurrent is False
+    assert ps.changed is False
+    assert adapter.power_status_fresh() is True
+
+    # PowerStatus vcc_v / vservo_v return None on 0 or UINT16_UNKNOWN (65535).
+    for bad_mv in (0, bridge.UINT16_UNKNOWN):
+        snap = bridge.PowerStatus(vcc_mv=bad_mv, vservo_mv=bad_mv, flags=0, updated_s=50.0)
+        assert snap.vcc_v is None and snap.vservo_v is None
+
+    # Non-finite wire PARAM_VALUE / VFR_HUD and empty param_id are rejected without clobbering.
+    clock.t = 51.0
+    bad_pv_nan = frame_with(
+        bridge.MSG_PARAM_VALUE,
+        struct.pack("<fHH16sB", float("nan"), 10, 0, b"0123456789ABCDEF", 9),
+        seq=7,
+        crc_extra=bridge.CRC_EXTRA[bridge.MSG_PARAM_VALUE],
+    )
+    bad_pv_empty = frame_with(
+        bridge.MSG_PARAM_VALUE,
+        struct.pack("<fHH16sB", 1.0, 10, 0, b"\x00" * 16, 9),
+        seq=8,
+        crc_extra=bridge.CRC_EXTRA[bridge.MSG_PARAM_VALUE],
+    )
+    bad_vfr_inf = frame_with(
+        bridge.MSG_VFR_HUD,
+        struct.pack("<ffffhH", 0.0, float("inf"), 5.0, 0.0, 0, 0),
+        seq=9,
+        crc_extra=bridge.CRC_EXTRA[bridge.MSG_VFR_HUD],
+    )
+    transport.inbox.extend([bad_pv_nan, bad_pv_empty, bad_vfr_inf])
+    adapter.poll()
+    assert adapter.param_value("0123456789ABCDEF") == pv
+    assert len(adapter.param_values()) == 1
+    assert adapter.vfr_hud() == hud
+
+    # Freshness expiration & bad max_age_s validation.
+    assert adapter.param_value_fresh("0123456789ABCDEF", max_age_s=2.0, now=52.0) is True
+    assert adapter.param_value_fresh("0123456789ABCDEF", max_age_s=2.0, now=52.01) is False
+    assert adapter.vfr_hud_fresh(max_age_s=1.0, now=51.0) is True
+    assert adapter.vfr_hud_fresh(max_age_s=1.0, now=51.01) is False
+    assert adapter.power_status_fresh(max_age_s=1.0, now=51.0) is True
+    assert adapter.power_status_fresh(max_age_s=1.0, now=51.01) is False
+    for bad_age in (0.0, -1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            adapter.param_value_fresh("0123456789ABCDEF", max_age_s=bad_age)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            adapter.vfr_hud_fresh(max_age_s=bad_age)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            adapter.power_status_fresh(max_age_s=bad_age)  # type: ignore[arg-type]
+
+    # Param cache is bounded (never grows past 4096).
+    seq = 10
+    for i in range(4110):
+        transport.inbox.append(
+            bridge.encode_param_value(
+                seq=seq % 256,
+                param_id=f"P{i:05d}",
+                param_value=float(i),
+                param_type=bridge.MAV_PARAM_TYPE_REAL32,
+                param_count=4110,
+                param_index=i,
+            )
+        )
+        seq += 1
+        if len(transport.inbox) >= 64:
+            adapter.poll()
+    if transport.inbox:
+        adapter.poll()
+    cached = adapter.param_values()
+    assert len(cached) <= 4096
+    assert "P04109" in cached
+
+    # Signing: unsigned frames rejected, signed request_param_read and telemetry accepted.
+    key = b"\x88" * 32
+    ap_sign = bridge.MavlinkSigning(key, link_id=1, initial_timestamp=30000)
+    gcs_sign = bridge.MavlinkSigning(key, link_id=2, initial_timestamp=30000)
+    t_sig = FakeTransport()
+    a_sig = bridge.MavlinkAdapter(t_sig, clock=Clock(10.0), signing=gcs_sign)
+    a_sig.request_param_read("FENCE_ENABLE")
+    assert a_sig.frames_signed_sent == 1
+    f_sent = bridge.decode_frame(t_sig.sent[0], signing=gcs_sign.derive_link(2, initial_timestamp=30000))
+    assert f_sent.msgid == bridge.MSG_PARAM_REQUEST_READ and f_sent.signed is True
+
+    t_sig.inbox.extend(
+        [
+            bridge.encode_param_value(seq=0, param_id="FENCE_ENABLE", param_value=1.0),
+            bridge.encode_vfr_hud(seq=1, alt=5.0),
+            bridge.encode_power_status(seq=2, vcc=5000, flags=1),
+        ]
+    )
+    a_sig.poll()
+    assert a_sig.signature_error_count == 3
+    assert a_sig.param_value("FENCE_ENABLE") is None
+    assert a_sig.vfr_hud() is None
+    assert a_sig.power_status() is None
+
+    t_sig.inbox.extend(
+        [
+            bridge.encode_param_value(seq=3, param_id="FENCE_ENABLE", param_value=1.0, signing=ap_sign),
+            bridge.encode_vfr_hud(seq=4, alt=5.0, signing=ap_sign),
+            bridge.encode_power_status(seq=5, vcc=5000, flags=1, signing=ap_sign),
+        ]
+    )
+    a_sig.poll()
+    assert a_sig.param_value("FENCE_ENABLE") is not None
+    assert a_sig.vfr_hud() is not None
+    assert a_sig.power_status() is not None
+
+    a_sig.close()
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        a_sig.request_param_read("FENCE_ENABLE")
+
+
+def test_wave13_recording_capture_json_and_replay_transport() -> None:
+    assert bridge.CAPTURE_SCHEMA == "follow-me-mavlink-capture/1"
+    assert bridge.DEFAULT_MAX_CAPTURED_FRAMES == 50_000
+
+    # CapturedFrame strict validation.
+    valid_hb = bridge.encode_heartbeat(seq=0)
+    cf = bridge.CapturedFrame(t_s=0.0, direction="in", data=valid_hb)
+    assert cf.t_s == 0.0 and cf.direction == "in" and cf.data == valid_hb
+    for bad_t in (-0.1, True, float("nan"), float("inf"), 10**400, "0.0"):
+        with pytest.raises(ValueError):
+            bridge.CapturedFrame(t_s=bad_t, direction="in", data=valid_hb)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        bridge.CapturedFrame(t_s=0.0, direction="rx", data=valid_hb)
+    with pytest.raises(ValueError):
+        bridge.CapturedFrame(t_s=0.0, direction="in", data=bytearray(valid_hb))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        bridge.CapturedFrame(t_s=0.0, direction="in", data=b"")
+    with pytest.raises(ValueError):
+        bridge.CapturedFrame(t_s=0.0, direction="in", data=b"\x00" * (bridge.MAX_FRAME_LEN + 1))
+
+    # RecordingTransport delegation, monotonic clamping, bounded eviction, failed-send protection.
+    class _DiagTransport(FakeTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.local_address = ("127.0.0.1", 14550)
+            self.peer: tuple[str, int] | None = ("127.0.0.1", 14551)
+            self.link_state = "peer_seen"
+            self.source_rejected = 2
+            self.transport_errors = 1
+            self.last_error: str | None = "demo"
+            self.closed = False
+            self.fail_next_send = False
+
+        def send(self, datagram: bytes) -> None:
+            if self.fail_next_send:
+                self.fail_next_send = False
+                raise OSError("simulated send error")
+            super().send(datagram)
+
+        def close(self) -> None:
+            self.closed = True
+            self.link_state = "closed"
+
+    clk = Clock(100.0)
+    inner = _DiagTransport()
+    with bridge.RecordingTransport(inner, max_frames=4, clock=clk) as rec:
+        assert rec.inner is inner
+        assert rec.local_address == ("127.0.0.1", 14550)
+        assert rec.peer == ("127.0.0.1", 14551)
+        assert rec.link_state == "peer_seen"
+        assert rec.source_rejected == 2
+        assert rec.transport_errors == 1
+        assert rec.last_error == "demo"
+
+        inner.inbox.append(bridge.encode_heartbeat(seq=0))
+        clk.t = 100.5
+        assert len(rec.poll()) == 1
+        # Clock jitter backwards clamps monotonically to previous t_s (0.5).
+        clk.t = 100.2
+        rec.send(bridge.encode_param_request_read(seq=0, param_id="ARMING_CHECK"))
+        # Failed inner send does NOT record a phantom outbound frame.
+        inner.fail_next_send = True
+        with pytest.raises(OSError):
+            rec.send(bridge.encode_param_request_read(seq=1, param_id="FENCE_ENABLE"))
+        assert rec.frame_count == 2 and rec.frames_dropped == 0
+        f_list = rec.frames()
+        assert [f.direction for f in f_list] == ["in", "out"]
+        assert f_list[0].t_s == pytest.approx(0.5)
+        assert f_list[1].t_s == pytest.approx(0.5)
+
+        # Bounded deque evicts oldest and counts frames_dropped.
+        for s in range(1, 5):
+            clk.t = 100.5 + 0.1 * s
+            inner.inbox.append(bridge.encode_heartbeat(seq=s))
+            rec.poll()
+        assert rec.frame_count == 4 and rec.frames_dropped == 2
+
+        # Non-finite clock rejected fail-closed.
+        clk.t = float("nan")
+        with pytest.raises(bridge.MavlinkError, match="finite"):
+            rec.send(bridge.encode_heartbeat(seq=9))
+        clk.t = 101.0
+        rec.clear()
+        assert rec.frame_count == 0 and rec.frames_dropped == 0
+    assert inner.closed is True and rec.link_state == "closed"
+    assert rec.poll() == []
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        rec.send(valid_hb)
+
+    # Privacy detection & stripping across GPS_RAW_INT (24), GLOBAL_POSITION_INT (33), HOME_POSITION (242).
+    sample_frames = (
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0)),
+        bridge.CapturedFrame(0.1, "in", bridge.encode_gps_raw_int(seq=1, fix_type=3, lat=-353632610, lon=1491652300, satellites_visible=10, eph=121, h_acc=300)),
+        bridge.CapturedFrame(0.2, "in", bridge.encode_global_position_int(seq=2, lat=-353632610, lon=1491652300)),
+        bridge.CapturedFrame(0.3, "in", bridge.encode_home_position(seq=3, latitude=-353632610, longitude=1491652300)),
+        bridge.CapturedFrame(0.4, "in", bridge.encode_vfr_hud(seq=4, alt=5.0, groundspeed=1.5)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_power_status(seq=5, vcc=5000, flags=1)),
+        bridge.CapturedFrame(0.6, "out", bridge.encode_param_request_read(seq=0, param_id="ARMING_CHECK")),
+        bridge.CapturedFrame(0.7, "in", bridge.encode_param_value(seq=6, param_id="ARMING_CHECK", param_value=1.0, param_type=bridge.MAV_PARAM_TYPE_INT32)),
+    )
+    exported = bridge.export_capture_dict(sample_frames, metadata={"scenario": "unit_test"})
+    assert exported["schema"] == bridge.CAPTURE_SCHEMA
+    assert exported["synthetic"] is True
+    assert exported["flight_ready"] is False
+    assert exported["frame_count"] == 8
+    assert exported["inbound_count"] == 7
+    assert exported["outbound_count"] == 1
+    assert exported["contains_global_position_frames"] is True
+    assert exported["stripped_global_position_frames"] == 0
+
+    stripped = bridge.export_capture_dict(sample_frames, strip_global_position_frames=True)
+    assert stripped["frame_count"] == 5
+    assert stripped["contains_global_position_frames"] is False
+    assert stripped["stripped_global_position_frames"] == 3
+
+    raw_json = bridge.dumps_capture_json(sample_frames, metadata={"tag": "roundtrip"})
+    reloaded = bridge.loads_capture_json(raw_json)
+    assert reloaded == sample_frames
+
+    # Strict loads_capture_json rejection cases.
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json('{"schema":"follow-me-mavlink-capture/1","t":NaN}')
+    bad_schema = dict(exported, schema="wrong/1")
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(json.dumps(bad_schema))
+    bad_flight_ready = dict(exported, flight_ready=True)
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(json.dumps(bad_flight_ready))
+    bad_count = dict(exported, frame_count=99)
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(json.dumps(bad_count))
+    bad_privacy = dict(exported, contains_global_position_frames=False)
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(json.dumps(bad_privacy))
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(raw_json, max_frames=3)
+    non_mono = copy.deepcopy(exported)
+    non_mono["frames"][1]["t_s"] = 0.05
+    non_mono["frames"][0]["t_s"] = 0.2
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(json.dumps(non_mono), strict_monotonic=True)
+    loaded_non_mono = bridge.loads_capture_json(json.dumps(non_mono), strict_monotonic=False)
+    assert len(loaded_non_mono) == 8
+    bad_hex = copy.deepcopy(exported)
+    bad_hex["frames"][0]["hex"] = "fd 09"
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(json.dumps(bad_hex))
+    bad_dir = copy.deepcopy(exported)
+    bad_dir["frames"][0]["direction"] = "sideways"
+    with pytest.raises(ValueError):
+        bridge.loads_capture_json(json.dumps(bad_dir))
+
+    # Deterministic offline ReplayTransport -> MavlinkAdapter end-to-end replay.
+    with bridge.ReplayTransport(reloaded) as replay:
+        assert replay.link_state == "no_peer"
+        assert replay.source_rejected == 0
+        assert replay.transport_errors == 0
+        assert replay.last_error is None
+        assert replay.remaining_inbound == 7
+        assert replay.exhausted is False
+        assert replay.next_inbound_t_s == pytest.approx(0.0)
+        adapter_r = bridge.MavlinkAdapter(
+            replay, clock=replay.now, heartbeat_interval_s=None, stale_after_s=2.0
+        )
+        assert adapter_r.poll() == 1  # t=0.0 heartbeat only
+        assert replay.link_state == "peer_seen"
+        assert replay.remaining_inbound == 6
+        assert replay.next_inbound_t_s == pytest.approx(0.1)
+
+        replay.advance_to(0.5)
+        assert adapter_r.poll() == 5  # GPS, GLOBAL_POS, HOME, VFR_HUD, POWER_STATUS
+        assert adapter_r.gps_raw() is not None and adapter_r.gps_raw().satellites_visible == 10
+        assert adapter_r.vfr_hud() is not None and adapter_r.vfr_hud().alt_m == pytest.approx(5.0)
+        assert adapter_r.power_status() is not None and adapter_r.power_status().vcc_v == pytest.approx(5.0)
+
+        adapter_r.request_param_read("ARMING_CHECK")
+        assert len(replay.sent_frames) == 1
+        assert replay.sent_frames[0].direction == "out"
+        assert replay.sent_frames[0].t_s == pytest.approx(0.5)
+
+        replay.step(0.25)
+        assert adapter_r.poll() == 1  # t=0.7 PARAM_VALUE
+        assert replay.exhausted is True and replay.next_inbound_t_s is None
+        pv_r = adapter_r.param_value("ARMING_CHECK")
+        assert pv_r is not None and pv_r.param_value == pytest.approx(1.0)
+        assert adapter_r.framing_error_count == 0
+
+        with pytest.raises(ValueError):
+            replay.advance_to(0.1)  # backwards
+        with pytest.raises(ValueError):
+            replay.step(-0.1)
+    assert replay.link_state == "closed"
+    assert replay.poll() == []
+    with pytest.raises(bridge.MavlinkError, match="closed"):
+        replay.send(valid_hb)
+
+    # ReplayTransport with external clock forbids manual advance_to/step.
+    ext_clk = Clock(0.0)
+    ext_replay = bridge.ReplayTransport(reloaded, clock=ext_clk)
+    with pytest.raises(bridge.MavlinkError):
+        ext_replay.advance_to(1.0)
+    with pytest.raises(bridge.MavlinkError):
+        ext_replay.step(0.5)
+    assert len(ext_replay.poll()) == 1
+    ext_clk.t = 1.0
+    assert len(ext_replay.poll()) == 6
+    assert ext_replay.exhausted is True
+
+
+def passing_param_audit_replay_observation(harness: types.ModuleType) -> object:
+    return harness.ParamAuditReplayObservation(
+        modes_available=True,
+        guided_custom_mode=4,
+        rtl_custom_mode=6,
+        interval_acks_accepted=True,
+        ground_landed_state_seen=True,
+        audited_params_ok=True,
+        audited_param_count=7,
+        param_index_read_ok=True,
+        vfr_hud_received=True,
+        vfr_hud_airborne_throttle_ok=True,
+        power_status_received=True,
+        board_voltage_v=5.0,
+        board_voltage_pass_ok=True,
+        board_voltage_clamp_ok=True,
+        checked_arm_accepted=True,
+        in_air_landed_state_seen=True,
+        baseline_supervised_pass=True,
+        sim_gps_numsats_set=True,
+        sats_low_clamped=True,
+        sats_low_observed=7,
+        sim_gps_numsats_restored=True,
+        sats_restored_passed=True,
+        sim_gps_acc_set=True,
+        h_acc_high_clamped=True,
+        h_acc_high_observed_m=3.5,
+        sim_gps_acc_restored=True,
+        h_acc_restored_passed=True,
+        live_hdop_observed=1.21,
+        hdop_pass_ok=True,
+        hdop_clamp_ok=True,
+        altitude_before_rtl_m=5.0,
+        rtl_ack_accepted=True,
+        rtl_mode_gcs=True,
+        rtl_mode_adapter=True,
+        rtl_mode_stays_rtl=True,
+        gcs_rtl_mode_exited=False,
+        min_altitude_m=0.05,
+        final_altitude_m=0.05,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        armed_last=False,
+        gcs_rearmed_after_disarm=False,
+        gcs_disarmed=True,
+        adapter_disarmed=True,
+        disarm_s=15.0,
+        no_fence_breach=True,
+        captured_frame_count=1200,
+        captured_frames_dropped=0,
+        capture_json_roundtrip_ok=True,
+        privacy_strip_ok=True,
+        replay_params_matched=True,
+        replay_vfr_and_power_matched=True,
+        replay_degraded_gnss_observed=True,
+        replay_audit_parity_exact=True,
+        replay_framing_errors=0,
+        replay_disarmed_final=True,
+        audit_privacy_no_lat_lon=True,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=25,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave13_harness_param_audit_replay_params_and_evaluator(tmp_path: Path) -> None:
+    harness = load_harness()
+    assert "param_audit_replay" in harness.SCENARIOS
+    assert harness.parse_args(["--scenario", "param_audit_replay"]).scenario == "param_audit_replay"
+    # SR1_EXTRA2 and SR1_EXTRA3 MUST stay absent/0 across ALL scenarios!
+    for sc in harness.SCENARIOS:
+        lines = harness.param_lines(sc)
+        assert not any(line.startswith("SR1_EXTRA2") for line in lines), sc
+        assert not any(line.startswith("SR1_EXTRA3") for line in lines), sc
+
+    par_lines = harness.param_lines("param_audit_replay")
+    assert any(line == "ARMING_CHECK 1" for line in par_lines)
+    assert any(line == "FENCE_ENABLE 1" for line in par_lines)
+    assert any(line == "SR1_EXT_STAT 2" for line in par_lines)
+    expected = harness.param_audit_replay_expected()
+    assert expected["FENCE_RADIUS"] == 30.0
+    assert harness.param_audit_replay_param_mismatches(dict(expected)) == []
+    bad = dict(expected)
+    bad["FENCE_RADIUS"] = 10.0
+    assert harness.param_audit_replay_param_mismatches(bad)
+
+    report = harness.Report()
+    report.scenario = "param_audit_replay"
+    report.report_path = tmp_path / "param_audit_replay_report.json"
+    obs = passing_param_audit_replay_observation(harness)
+    assert harness.evaluate_param_audit_replay_observation(report, obs) is True
+    assert all(report.checks.values())
+    assert report.non_fatal == set()
+    report.write()
+    payload = json.loads(report.report_path.read_text(encoding="utf-8"))
+    assert payload["pass"] is True
+    assert payload["scenario"] == "param_audit_replay"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "check"),
+    [
+        ("audited_params_ok", False, "par_serial1_param_audit"),
+        ("param_index_read_ok", False, "par_serial1_param_audit"),
+        ("vfr_hud_received", False, "par_vfr_hud_live"),
+        ("power_status_received", False, "par_power_status_and_voltage_bracket"),
+        ("board_voltage_v", 4.0, "par_power_status_and_voltage_bracket"),
+        ("board_voltage_clamp_ok", False, "par_power_status_and_voltage_bracket"),
+        ("baseline_supervised_pass", False, "par_baseline_supervised_pass"),
+        ("sats_low_clamped", False, "par_gps_sats_gate"),
+        ("sats_low_observed", 10, "par_gps_sats_gate"),
+        ("h_acc_high_clamped", False, "par_gps_h_acc_gate"),
+        ("h_acc_high_observed_m", 0.5, "par_gps_h_acc_gate"),
+        ("hdop_clamp_ok", False, "par_gps_hdop_bracket"),
+        ("rtl_ack_accepted", False, "par_rtl_ack_accepted"),
+        ("gcs_rtl_mode_exited", True, "par_rtl_mode_confirmed"),
+        ("no_fence_breach", False, "par_no_fence_breach"),
+        ("captured_frames_dropped", 1, "par_capture_json_and_privacy_strip"),
+        ("privacy_strip_ok", False, "par_capture_json_and_privacy_strip"),
+        ("replay_params_matched", False, "par_replay_telemetry_parity"),
+        ("replay_degraded_gnss_observed", False, "par_replay_telemetry_parity"),
+        ("replay_audit_parity_exact", False, "par_replay_audit_parity_exact"),
+        ("replay_framing_errors", 1, "par_replay_framing_errors_zero"),
+        ("audit_privacy_no_lat_lon", False, "par_audit_privacy_no_lat_lon"),
+        ("adapter_framing_errors_delta", 1, "par_adapter_framing_errors_zero"),
+    ],
+)
+def test_wave13_harness_param_audit_replay_evaluation_fails_closed(
+    field: str, value: object, check: str
+) -> None:
+    harness = load_harness()
+    obs = copy.copy(passing_param_audit_replay_observation(harness))
+    setattr(obs, field, value)
+    report = harness.Report()
+    assert harness.evaluate_param_audit_replay_observation(report, obs) is False
+    assert report.checks[check] is False
+
+
+def _mavlink_v1_frame(msgid: int, payload: bytes, *, seq: int = 0, sysid: int = 1, compid: int = 1) -> bytes:
+    """Minimal syntactically framed MAVLink 1 (0xFE) packet for capture/strip boundary tests."""
+    return bytes([0xFE, len(payload), seq & 0xFF, sysid & 0xFF, compid & 0xFF, msgid & 0xFF]) + payload + b"\x00\x00"
+
+
+def test_wave13_round1_privacy_strip_multiframe_and_mavlink_v1() -> None:
+    hb = bridge.encode_heartbeat(seq=0)
+    gps = bridge.encode_gps_raw_int(seq=1, fix_type=3, lat=374219980, lon=-1220840000)
+    gpos = bridge.encode_global_position_int(seq=2, lat=374219980, lon=-1220840000)
+    home = bridge.encode_home_position(seq=3, latitude=374219980, longitude=-1220840000)
+    signing = bridge.MavlinkSigning(b"\x33" * 32, link_id=1, initial_timestamp=5000)
+    signed_hb = bridge.encode_heartbeat(seq=4, signing=signing)
+
+    # Concatenated MAVLink 2 datagrams (non-global first, global second).
+    concat_v2_gps = hb + gps
+    concat_v2_gpos = hb + gpos
+    concat_v2_signed_home = signed_hb + home
+    # Truncated MAVLink 2 global-position frame (header present, payload cut short).
+    trunc_v2_gps = gps[: bridge.HEADER_LEN + 2]
+    # MAVLink 1 (0xFE) global-position frames (single, concatenated, and truncated) + non-global v1.
+    v1_hb = _mavlink_v1_frame(bridge.MSG_HEARTBEAT, b"\x00" * 9, seq=0)
+    v1_gps = _mavlink_v1_frame(bridge.MSG_GPS_RAW_INT, b"\x00" * 30, seq=1)
+    v1_gpos = _mavlink_v1_frame(bridge.MSG_GLOBAL_POSITION_INT, b"\x00" * 28, seq=2)
+    v1_home = _mavlink_v1_frame(bridge.MSG_HOME_POSITION, b"\x00" * 52, seq=3)
+    concat_v1 = v1_hb + v1_gps
+    trunc_v1_gpos = v1_gpos[:7]
+
+    frames = (
+        bridge.CapturedFrame(0.0, "in", hb),
+        bridge.CapturedFrame(0.1, "in", v1_hb),
+        bridge.CapturedFrame(0.2, "in", concat_v2_gps),
+        bridge.CapturedFrame(0.3, "in", concat_v2_gpos),
+        bridge.CapturedFrame(0.4, "in", concat_v2_signed_home),
+        bridge.CapturedFrame(0.5, "in", trunc_v2_gps),
+        bridge.CapturedFrame(0.6, "in", v1_gps),
+        bridge.CapturedFrame(0.7, "in", v1_gpos),
+        bridge.CapturedFrame(0.8, "in", v1_home),
+        bridge.CapturedFrame(0.9, "in", concat_v1),
+        bridge.CapturedFrame(1.0, "in", trunc_v1_gpos),
+    )
+
+    # Without stripping, every global-position variant must set contains_global_position_frames=True.
+    for risky in frames[2:]:
+        d = bridge.export_capture_dict((risky,), strip_global_position_frames=False)
+        assert d["contains_global_position_frames"] is True
+        # Lying contains_global_position_frames=False must be rejected by loads_capture_json.
+        d_lie = dict(d)
+        d_lie["contains_global_position_frames"] = False
+        with pytest.raises(ValueError, match="contains_global_position_frames"):
+            bridge.loads_capture_json(json.dumps(d_lie))
+
+    # Non-global MAVLink 1 + MAVLink 2 frames are NOT falsely flagged.
+    clean = bridge.export_capture_dict((frames[0], frames[1]), strip_global_position_frames=False)
+    assert clean["contains_global_position_frames"] is False
+
+    # Stripping removes all 9 global-position datagrams and keeps only the 2 heartbeats.
+    stripped = bridge.export_capture_dict(frames, strip_global_position_frames=True)
+    assert stripped["contains_global_position_frames"] is False
+    assert stripped["stripped_global_position_frames"] == 9
+    assert stripped["frame_count"] == 2
+    reloaded = bridge.loads_capture_json(json.dumps(stripped))
+    assert reloaded == (frames[0], frames[1])
+
+
+def test_wave13_round1_param_id_str_nul_and_request_param_read_edges() -> None:
+    # Trailing or embedded NUL in str param_id MUST be rejected everywhere.
+    with pytest.raises(bridge.FrameError, match="NUL"):
+        bridge.encode_param_request_read(seq=0, param_id="ARMING_CHECK\x00")
+    with pytest.raises(bridge.FrameError, match="NUL"):
+        bridge.encode_param_request_read(seq=0, param_id="\x00", param_index=0)
+    with pytest.raises(bridge.FrameError, match="NUL"):
+        bridge.encode_param_value(seq=0, param_id="FENCE_RADIUS\x00", param_value=30.0)
+
+    # NUL-padded wire bytes buffers remain accepted by raw encoders.
+    raw_req = bridge.encode_param_request_read(seq=0, param_id=b"FENCE_RADIUS\x00\x00\x00\x00")
+    assert bridge.decode_frame(raw_req).msgid == bridge.MSG_PARAM_REQUEST_READ
+    raw_val = bridge.encode_param_value(seq=1, param_id=b"FENCE_RADIUS\x00\x00\x00\x00", param_value=30.0)
+    assert bridge.decode_frame(raw_val).msgid == bridge.MSG_PARAM_VALUE
+
+    # Adapter cache lookup / freshness / request_param_read reject NUL str rather than silently missing.
+    t = FakeTransport()
+    clk = Clock(10.0)
+    ad = bridge.MavlinkAdapter(t, clock=clk, heartbeat_interval_s=None)
+    t.inbox.append(raw_val)
+    ad.poll()
+    assert ad.param_value("FENCE_RADIUS") is not None
+    with pytest.raises(bridge.FrameError, match="NUL"):
+        ad.param_value("FENCE_RADIUS\x00")
+    with pytest.raises(bridge.FrameError, match="NUL"):
+        ad.param_value_fresh("FENCE_RADIUS\x00")
+    with pytest.raises(bridge.FrameError, match="NUL"):
+        ad.request_param_read("FENCE_RADIUS\x00")
+    with pytest.raises(bridge.FrameError, match="NUL"):
+        ad.request_param_read("\x00", param_index=0)
+
+    # Invalid now= on request_param_read is rejected before transmitting.
+    for bad_now in (True, float("nan"), float("inf"), 10**400):
+        with pytest.raises(bridge.MavlinkError, match="now"):
+            ad.request_param_read("FENCE_RADIUS", now=bad_now)  # type: ignore[arg-type]
+    assert t.sent == []
+
+    # _seq preserved on no-peer MavlinkError and on local OSError.
+    class _FailingSendTransport:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+
+        def send(self, datagram: bytes) -> None:
+            raise self.exc
+
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            return []
+
+    ad_nopeer = bridge.MavlinkAdapter(
+        _FailingSendTransport(bridge.MavlinkError("no peer yet")),
+        clock=Clock(1.0),
+        heartbeat_interval_s=None,
+    )
+    seq_before = ad_nopeer._seq
+    with pytest.raises(bridge.MavlinkError, match="no peer"):
+        ad_nopeer.request_param_read("ARMING_CHECK")
+    assert ad_nopeer._seq == seq_before
+
+    ad_oserr = bridge.MavlinkAdapter(
+        _FailingSendTransport(OSError("network unreachable")),
+        clock=Clock(1.0),
+        heartbeat_interval_s=None,
+    )
+    seq_before_os = ad_oserr._seq
+    ad_oserr.request_param_read("ARMING_CHECK")
+    assert ad_oserr._seq == seq_before_os
+    assert ad_oserr.transport_error_count == 1
+
+
+def test_wave13_round1_replay_external_clock_and_send_type_validation() -> None:
+    hb = bridge.encode_heartbeat(seq=0)
+
+    # ReplayTransport with only outbound frames starts exhausted with no_peer.
+    rt_out_only = bridge.ReplayTransport((bridge.CapturedFrame(0.5, "out", hb),))
+    assert rt_out_only.remaining_inbound == 0
+    assert rt_out_only.exhausted is True
+    assert rt_out_only.next_inbound_t_s is None
+    assert rt_out_only.link_state == "no_peer"
+    assert rt_out_only.poll() == []
+
+    # Non-bytes datagram rejected with FrameError on BOTH ReplayTransport and RecordingTransport.
+    for bad in (5, "hello", None, [1, 2, 3]):
+        with pytest.raises(bridge.FrameError, match="bytes"):
+            rt_out_only.send(bad)  # type: ignore[arg-type]
+    assert rt_out_only.sent_frames == ()
+
+    inner = FakeTransport()
+    rec = bridge.RecordingTransport(inner, clock=Clock(0.0))
+    for bad in (5, "hello", None, [1, 2, 3]):
+        with pytest.raises(bridge.FrameError, match="bytes"):
+            rec.send(bad)  # type: ignore[arg-type]
+    assert inner.sent == []
+    assert rec.frame_count == 0
+
+    # ReplayTransport external clock: rejects negative, backward, bool, NaN, Inf, 10**400; normalizes -0.0.
+    vals = iter([-0.0, 0.5, 1.0, 0.75])
+    rt_clk = bridge.ReplayTransport((bridge.CapturedFrame(0.5, "in", hb),), clock=lambda: next(vals))
+    t0 = rt_clk.now()
+    assert t0 == 0.0 and math.copysign(1.0, t0) == 1.0
+    assert len(rt_clk.poll()) == 1  # reads 0.5
+    rt_clk.send(hb)  # reads 1.0
+    assert rt_clk.sent_frames[0].t_s == 1.0
+    with pytest.raises(bridge.MavlinkError, match="backwards"):
+        rt_clk.now()  # reads 0.75 < 1.0
+
+    for bad_val in (-0.1, float("nan"), float("inf"), True, 10**400):
+        rt_bad = bridge.ReplayTransport((), clock=lambda v=bad_val: v)  # type: ignore[misc]
+        with pytest.raises(bridge.MavlinkError):
+            rt_bad.now()
+        with pytest.raises(bridge.MavlinkError):
+            rt_bad.send(hb)
+        with pytest.raises(bridge.MavlinkError):
+            rt_bad.poll()
+
+
+def test_wave13_round1_capture_json_strict_hardening() -> None:
+    hb = bridge.encode_heartbeat(seq=0)
+
+    # -0.0 normalization in CapturedFrame and export metadata.
+    cf_neg0 = bridge.CapturedFrame(-0.0, "in", hb)
+    assert cf_neg0.t_s == 0.0 and math.copysign(1.0, cf_neg0.t_s) == 1.0
+    shared = {"tag": "ok", "zero": -0.0}
+    d_shared = bridge.export_capture_dict((cf_neg0,), metadata={"a": shared, "b": shared})
+    assert math.copysign(1.0, d_shared["metadata"]["a"]["zero"]) == 1.0  # type: ignore[index]
+
+    # export_capture_dict rejects non-finite, non-JSON, non-str keys, and circular metadata (no RecursionError).
+    for bad_meta in (
+        {"x": float("nan")},
+        {"x": float("inf")},
+        {"x": object()},
+        {"x": {1, 2}},
+        {1: "bad-key"},
+    ):
+        with pytest.raises(ValueError):
+            bridge.export_capture_dict((cf_neg0,), metadata=bad_meta)  # type: ignore[arg-type]
+
+    cyc_dict: dict[str, object] = {}
+    cyc_dict["self"] = cyc_dict
+    with pytest.raises(ValueError, match="circular"):
+        bridge.export_capture_dict((cf_neg0,), metadata=cyc_dict)
+
+    cyc_list: list[object] = []
+    cyc_list.append(cyc_list)
+    with pytest.raises(ValueError, match="circular"):
+        bridge.export_capture_dict((cf_neg0,), metadata={"cycle": cyc_list})
+
+    # loads_capture_json: reject 1e400 in metadata or t_s, 10**400 in t_s, bool t_s, duplicate keys,
+    # odd/empty/oversized hex, and contradictory stripped_global_position_frames > 0 + contains=true.
+    base_dict = bridge.export_capture_dict((cf_neg0,))
+    base_json = json.dumps(base_dict)
+
+    # 1e400 overflow float in metadata and in t_s.
+    meta_overflow = base_json.replace('"metadata": {}', '"metadata": {"x": 1e400}')
+    with pytest.raises(ValueError, match="non-finite"):
+        bridge.loads_capture_json(meta_overflow)
+    ts_overflow_f = base_json.replace('"t_s": 0.0', '"t_s": 1e400')
+    with pytest.raises(ValueError, match="non-finite"):
+        bridge.loads_capture_json(ts_overflow_f)
+    ts_overflow_i = base_json.replace('"t_s": 0.0', f'"t_s": {"1" + "0" * 400}')
+    with pytest.raises(ValueError, match="t_s"):
+        bridge.loads_capture_json(ts_overflow_i)
+    ts_bool = base_json.replace('"t_s": 0.0', '"t_s": true')
+    with pytest.raises(ValueError, match="t_s"):
+        bridge.loads_capture_json(ts_bool)
+
+    # Duplicate JSON keys (root and nested).
+    dup_root = '{"schema": "follow-me-mavlink-capture/1", ' + base_json[1:]
+    with pytest.raises(ValueError, match="duplicate"):
+        bridge.loads_capture_json(dup_root)
+    dup_meta = base_json.replace('"metadata": {}', '"metadata": {"a": 1, "a": 2}')
+    with pytest.raises(ValueError, match="duplicate"):
+        bridge.loads_capture_json(dup_meta)
+
+    # Odd-length, empty, non-hex, and oversized hex payloads.
+    for bad_hex in ("", "abc", "zzzz", "aa" * (bridge.MAX_FRAME_LEN + 1)):
+        d_bad = copy.deepcopy(base_dict)
+        d_bad["frames"][0]["hex"] = bad_hex  # type: ignore[index]
+        with pytest.raises(ValueError, match="hex"):
+            bridge.loads_capture_json(json.dumps(d_bad))
+
+    # Contradictory stripped_global_position_frames > 0 with contains_global_position_frames=True.
+    gps_frame = bridge.CapturedFrame(0.0, "in", bridge.encode_gps_raw_int(seq=1))
+    d_contradict = bridge.export_capture_dict((gps_frame,), strip_global_position_frames=False)
+    d_contradict["stripped_global_position_frames"] = 1
+    with pytest.raises(ValueError, match="contradicts"):
+        bridge.loads_capture_json(json.dumps(d_contradict))
+
+
+def test_wave13_round1_power_status_out_of_range_mv() -> None:
+    for bad_mv in (-10, -1, 0, bridge.UINT16_UNKNOWN, bridge.UINT16_UNKNOWN + 1, 100000):
+        ps = bridge.PowerStatus(vcc_mv=bad_mv, vservo_mv=bad_mv, flags=0, updated_s=1.0)
+        assert ps.vcc_v is None
+        assert ps.vservo_v is None
+    ps_ok = bridge.PowerStatus(vcc_mv=5000, vservo_mv=4950, flags=0, updated_s=1.0)
+    assert ps_ok.vcc_v == pytest.approx(5.0)
+    assert ps_ok.vservo_v == pytest.approx(4.95)
+
+
+def test_wave13_round1_harness_per_decision_parity_rejects_reordered_or_altered_steps() -> None:
+    harness = load_harness()
+    base_decisions = [
+        {"seq": 1, "clamped": False, "kill_latched": False, "reasons": [], "safe_command": {"yaw": 0.0, "forward": 0.25, "climb": 0.0}},
+        {"seq": 2, "clamped": True, "kill_latched": False, "reasons": ["gps_satellites_low"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+        {"seq": 3, "clamped": True, "kill_latched": False, "reasons": ["gps_h_acc_high"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+    ]
+    live_audit = {
+        "total_decisions": 3,
+        "clamped_decisions": 2,
+        "passed_decisions": 1,
+        "kill_latched_decisions": 0,
+        "reason_counts": {"gps_satellites_low": 1, "gps_h_acc_high": 1},
+        "decisions": base_decisions,
+    }
+    assert harness.param_audit_replay_decisions_match(live_audit, copy.deepcopy(live_audit), 3) is True
+
+    # Swapped clamp reasons across steps 2 and 3 (same aggregate counts, different per-step decisions!).
+    swapped = copy.deepcopy(live_audit)
+    swapped["decisions"][1]["reasons"] = ["gps_h_acc_high"]
+    swapped["decisions"][2]["reasons"] = ["gps_satellites_low"]
+    assert harness.param_audit_replay_decisions_match(live_audit, swapped, 3) is False
+
+    # Altered safe_command on step 1 (same aggregate counts/reasons, different output command!).
+    altered_cmd = copy.deepcopy(live_audit)
+    altered_cmd["decisions"][0]["safe_command"]["forward"] = 0.1
+    assert harness.param_audit_replay_decisions_match(live_audit, altered_cmd, 3) is False

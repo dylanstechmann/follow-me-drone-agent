@@ -4,13 +4,14 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against two pinned ArduPilot Copter SITL builds through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twenty-one
-messages (twenty `common`-dialect messages plus the bridge's first `ardupilotmega`-dialect
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twenty-five
+messages (twenty-four `common`-dialect messages plus the bridge's `ardupilotmega`-dialect
 message, `EKF_STATUS_REPORT` 193, added because ArduCopter 4.5.7 and 4.6.3 emit ID 193 and
 do not emit PX4-only `ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
 a loopback-only UDP transport, deterministic test/SITL transport wrappers
-(`AltitudeRefreshTransport`, `LinkImpairmentTransport`), and a `MavlinkAdapter` implementing
-`safety_supervisor.AutopilotAdapter`.
+(`AltitudeRefreshTransport`, `LinkImpairmentTransport`, `RecordingTransport`,
+`ReplayTransport`) with black-box JSON wire capture/replay, and a `MavlinkAdapter`
+implementing `safety_supervisor.AutopilotAdapter`.
 
 The wire definitions were transcribed from the MAVLink common and ardupilotmega message
 sets; the CRC_EXTRA seeds come from the generated dialects and are covered by reference
@@ -31,6 +32,7 @@ counted. Only genuinely older frames (modular delta above 128) are dropped.
 import hashlib
 import hmac
 import inspect
+import json
 import math
 import random
 import socket
@@ -58,14 +60,18 @@ MAX_PAYLOAD_LEN: Final[int] = 255
 
 MSG_HEARTBEAT: Final[int] = 0
 MSG_SYS_STATUS: Final[int] = 1
+MSG_PARAM_REQUEST_READ: Final[int] = 20
+MSG_PARAM_VALUE: Final[int] = 22
 MSG_GPS_RAW_INT: Final[int] = 24
 MSG_ATTITUDE: Final[int] = 30
 MSG_LOCAL_POSITION_NED: Final[int] = 32
 MSG_GLOBAL_POSITION_INT: Final[int] = 33
 MSG_RC_CHANNELS: Final[int] = 65
+MSG_VFR_HUD: Final[int] = 74
 MSG_COMMAND_LONG: Final[int] = 76
 MSG_COMMAND_ACK: Final[int] = 77
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
+MSG_POWER_STATUS: Final[int] = 125
 MSG_DISTANCE_SENSOR: Final[int] = 132
 MSG_ALTITUDE: Final[int] = 141
 MSG_BATTERY_STATUS: Final[int] = 147
@@ -85,6 +91,32 @@ SIGNATURE_TIMESTAMP_MAX: Final[int] = (1 << 48) - 1
 SIGNATURE_EPOCH_OFFSET_S: Final[int] = 1420070400  # 2015-01-01T00:00:00Z
 SIGNATURE_NEW_STREAM_WINDOW_10US: Final[int] = 6_000_000  # 60 seconds in 10 us ticks
 STATUSTEXT_MAX_LEN: Final[int] = 50
+PARAM_ID_MAX_LEN: Final[int] = 16
+_MAX_PARAM_VALUES: Final[int] = 4096
+
+MAV_PARAM_TYPE_UINT8: Final[int] = 1
+MAV_PARAM_TYPE_INT8: Final[int] = 2
+MAV_PARAM_TYPE_UINT16: Final[int] = 3
+MAV_PARAM_TYPE_INT16: Final[int] = 4
+MAV_PARAM_TYPE_UINT32: Final[int] = 5
+MAV_PARAM_TYPE_INT32: Final[int] = 6
+MAV_PARAM_TYPE_UINT64: Final[int] = 7
+MAV_PARAM_TYPE_INT64: Final[int] = 8
+MAV_PARAM_TYPE_REAL32: Final[int] = 9
+MAV_PARAM_TYPE_REAL64: Final[int] = 10
+
+MAV_POWER_STATUS_BRICK_VALID: Final[int] = 1
+MAV_POWER_STATUS_SERVO_VALID: Final[int] = 2
+MAV_POWER_STATUS_USB_CONNECTED: Final[int] = 4
+MAV_POWER_STATUS_PERIPH_OVERCURRENT: Final[int] = 8
+MAV_POWER_STATUS_PERIPH_HIPOWER_OVERCURRENT: Final[int] = 16
+MAV_POWER_STATUS_CHANGED: Final[int] = 32
+
+CAPTURE_SCHEMA: Final[str] = "follow-me-mavlink-capture/1"
+DEFAULT_MAX_CAPTURED_FRAMES: Final[int] = 50_000
+_GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
+    {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
+)
 
 MAV_FRAME_GLOBAL: Final[int] = 0
 MAV_FRAME_BODY_NED: Final[int] = 8
@@ -280,6 +312,27 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         43,
         124,
     ),
+    MSG_PARAM_REQUEST_READ: _MessageDef(
+        MSG_PARAM_REQUEST_READ,
+        "PARAM_REQUEST_READ",
+        "<hBB16s",
+        ("param_index", "target_system", "target_component", "param_id"),
+        20,
+        214,
+        bytes_fields=(("param_id", PARAM_ID_MAX_LEN),),
+    ),
+    # ArduPilot (`AP_ParamT::cast_to_float`) encodes `PARAM_VALUE.param_value` as a C
+    # numeric float-cast (NOT PX4 C-union bit-packing) while emitting
+    # `MAV_PARAM_TYPE_{INT8,INT16,INT32,REAL32}` in `param_type`.
+    MSG_PARAM_VALUE: _MessageDef(
+        MSG_PARAM_VALUE,
+        "PARAM_VALUE",
+        "<fHH16sB",
+        ("param_value", "param_count", "param_index", "param_id", "param_type"),
+        25,
+        220,
+        bytes_fields=(("param_id", PARAM_ID_MAX_LEN),),
+    ),
     # Full MAVLink 2 common dialect layout (52B, including alt_ellipsoid/accuracy/yaw
     # extension fields): Copter-4.6.3's 24B/40B zero-trimmed frames and full 52B
     # pymavlink 2.4.50 frames both decode cleanly via MAVLink 2 zero-extension.
@@ -340,6 +393,14 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         42,
         118,
     ),
+    MSG_VFR_HUD: _MessageDef(
+        MSG_VFR_HUD,
+        "VFR_HUD",
+        "<ffffhH",
+        ("airspeed", "groundspeed", "alt", "climb", "heading", "throttle"),
+        20,
+        20,
+    ),
     MSG_COMMAND_LONG: _MessageDef(
         MSG_COMMAND_LONG,
         "COMMAND_LONG",
@@ -399,6 +460,14 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         53,
         143,
+    ),
+    MSG_POWER_STATUS: _MessageDef(
+        MSG_POWER_STATUS,
+        "POWER_STATUS",
+        "<HHH",
+        ("Vcc", "Vservo", "flags"),
+        6,
+        203,
     ),
     MSG_DISTANCE_SENSOR: _MessageDef(
         MSG_DISTANCE_SENSOR,
@@ -615,15 +684,15 @@ def _check_int(value: object, name: str, minimum: int, maximum: int) -> int:
     return value
 
 
-def _check_non_negative_float32(value: object, name: str) -> float:
+def _check_finite_float32(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise FrameError(f"{name} must be a finite non-negative number")
+        raise FrameError(f"{name} must be a finite number")
     try:
         out = float(value)
     except OverflowError as exc:
-        raise FrameError(f"{name} must be a finite non-negative number") from exc
-    if not math.isfinite(out) or out < 0.0:
-        raise FrameError(f"{name} must be a finite non-negative number")
+        raise FrameError(f"{name} must be a finite number") from exc
+    if not math.isfinite(out):
+        raise FrameError(f"{name} must be a finite number")
     try:
         packed = struct.pack("<f", out)
     except OverflowError as exc:
@@ -631,6 +700,41 @@ def _check_non_negative_float32(value: object, name: str) -> float:
     if not math.isfinite(struct.unpack("<f", packed)[0]):
         raise FrameError(f"{name} overflows float32")
     return out
+
+
+def _check_non_negative_float32(value: object, name: str) -> float:
+    out = _check_finite_float32(value, name)
+    if out < 0.0:
+        raise FrameError(f"{name} must be a finite non-negative number")
+    return out
+
+
+def _encode_param_id(param_id: str | bytes | bytearray, *, allow_empty: bool) -> bytes:
+    """Validate and normalize a MAVLink 16-byte printable ASCII parameter name."""
+    if isinstance(param_id, str):
+        if "\x00" in param_id:
+            raise FrameError("param_id must not contain NUL characters")
+        try:
+            raw = param_id.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise FrameError("param_id must be printable ASCII") from exc
+    elif isinstance(param_id, (bytes, bytearray)):
+        raw = bytes(param_id)
+    else:
+        raise FrameError("param_id must be str or bytes")
+    if len(raw) > PARAM_ID_MAX_LEN:
+        raise FrameError(f"param_id length {len(raw)} exceeds {PARAM_ID_MAX_LEN}")
+    if b"\x00" in raw:
+        prefix, tail = raw.split(b"\x00", 1)
+        if any(byte != 0 for byte in tail):
+            raise FrameError("param_id must not contain non-NUL bytes after NUL terminator")
+    else:
+        prefix = raw
+    if not allow_empty and not prefix:
+        raise FrameError("param_id must be non-empty")
+    if any(byte < 0x20 or byte > 0x7E for byte in prefix):
+        raise FrameError("param_id must contain only printable ASCII characters")
+    return prefix
 
 
 def signing_timestamp_now(wall_clock_s: float | None = None) -> int:
@@ -1433,6 +1537,84 @@ class ExtendedSysState:
         return self.landed_state == MAV_LANDED_STATE_LANDING
 
 
+@dataclass(frozen=True)
+class ParamValue:
+    """Read-only PARAM_VALUE (ID 22) snapshot decoded from accepted autopilot frames.
+
+    ArduPilot (`AP_ParamT::cast_to_float`) encodes `param_value` as a C numeric
+    float-cast (NOT PX4 C-union bit-packing) while emitting
+    `MAV_PARAM_TYPE_{INT8,INT16,INT32,REAL32}` in `param_type`.
+    """
+
+    param_id: str
+    param_value: float
+    param_type: int
+    param_count: int
+    param_index: int
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class VfrHud:
+    """Read-only VFR_HUD (ID 74) snapshot decoded from accepted autopilot frames."""
+
+    airspeed_mps: float
+    groundspeed_mps: float
+    heading_deg: int
+    throttle_pct: int
+    alt_m: float
+    climb_mps: float
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class PowerStatus:
+    """Read-only POWER_STATUS (ID 125) snapshot decoded from accepted autopilot frames."""
+
+    vcc_mv: int
+    vservo_mv: int
+    flags: int
+    updated_s: float
+
+    @property
+    def vcc_v(self) -> float | None:
+        """5 V autopilot rail voltage in volts, or None when <= 0 or >= UINT16_MAX (unavailable)."""
+        if self.vcc_mv <= 0 or self.vcc_mv >= UINT16_UNKNOWN:
+            return None
+        return self.vcc_mv / 1000.0
+
+    @property
+    def vservo_v(self) -> float | None:
+        """Servo rail voltage in volts, or None when <= 0 or >= UINT16_MAX (unavailable)."""
+        if self.vservo_mv <= 0 or self.vservo_mv >= UINT16_UNKNOWN:
+            return None
+        return self.vservo_mv / 1000.0
+
+    @property
+    def brick_valid(self) -> bool:
+        return bool(self.flags & MAV_POWER_STATUS_BRICK_VALID)
+
+    @property
+    def servo_valid(self) -> bool:
+        return bool(self.flags & MAV_POWER_STATUS_SERVO_VALID)
+
+    @property
+    def usb_connected(self) -> bool:
+        return bool(self.flags & MAV_POWER_STATUS_USB_CONNECTED)
+
+    @property
+    def periph_overcurrent(self) -> bool:
+        return bool(self.flags & MAV_POWER_STATUS_PERIPH_OVERCURRENT)
+
+    @property
+    def periph_hipower_overcurrent(self) -> bool:
+        return bool(self.flags & MAV_POWER_STATUS_PERIPH_HIPOWER_OVERCURRENT)
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.flags & MAV_POWER_STATUS_CHANGED)
+
+
 def _normalize_heading_deg(rad: float) -> float:
     deg = math.degrees(rad % math.tau)
     return 0.0 if deg >= 360.0 else deg
@@ -2207,6 +2389,688 @@ class LinkImpairmentTransport:
         self.close()
 
 
+_CAPTURE_TOP_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "synthetic",
+        "flight_ready",
+        "frame_count",
+        "inbound_count",
+        "outbound_count",
+        "contains_global_position_frames",
+        "stripped_global_position_frames",
+        "metadata",
+        "frames",
+    }
+)
+_CAPTURE_FRAME_KEYS: Final[frozenset[str]] = frozenset({"t_s", "direction", "hex"})
+_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
+
+
+_MAVLINK_V1_STX: Final[int] = 0xFE
+_MAVLINK_V1_HEADER_LEN: Final[int] = 6
+
+
+def _datagram_has_global_position(data: bytes) -> bool:
+    """Return True if any MAVLink 2 (0xFD) or MAVLink 1 (0xFE) frame in `data` is global-position.
+
+    Walks all concatenated frames in a datagram (including signed MAVLink 2 frames) and
+    checks the header message ID before length-truncation checks so even truncated
+    global-position frames are detected fail-closed.
+    """
+    offset = 0
+    n = len(data)
+    while offset < n:
+        stx = data[offset]
+        if stx == MAVLINK_V2_STX:
+            if offset + HEADER_LEN > n:
+                break
+            payload_len = data[offset + 1]
+            incompat_flags = data[offset + 2]
+            msgid = int.from_bytes(data[offset + 7 : offset + 10], "little")
+            if msgid in _GLOBAL_POSITION_MSGIDS:
+                return True
+            sig_len = SIGNATURE_LEN if (incompat_flags & MAVLINK_IFLAG_SIGNED) else 0
+            frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
+            if offset + frame_len > n:
+                break
+            offset += frame_len
+        elif stx == _MAVLINK_V1_STX:
+            if offset + _MAVLINK_V1_HEADER_LEN > n:
+                break
+            payload_len = data[offset + 1]
+            msgid = data[offset + 5]
+            if msgid in _GLOBAL_POSITION_MSGIDS:
+                return True
+            frame_len = _MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
+            if offset + frame_len > n:
+                break
+            offset += frame_len
+        else:
+            break
+    return False
+
+
+def _check_non_negative_finite(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite non-negative number") from exc
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return 0.0 if out == 0.0 else out
+
+
+def _check_json_safe(
+    value: object, name: str, _seen: set[int] | None = None
+) -> object:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must contain only finite numbers")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, (list, tuple)):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError(f"{name} contains a circular reference")
+        seen.add(obj_id)
+        try:
+            return [
+                _check_json_safe(item, f"{name}[{idx}]", seen)
+                for idx, item in enumerate(value)
+            ]
+        finally:
+            seen.remove(obj_id)
+    if isinstance(value, Mapping):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError(f"{name} contains a circular reference")
+        seen.add(obj_id)
+        try:
+            out: dict[str, object] = {}
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    raise ValueError(f"{name} keys must be strings")
+                out[k] = _check_json_safe(v, f"{name}.{k}", seen)
+            return out
+        finally:
+            seen.remove(obj_id)
+    raise ValueError(f"{name} contains non-JSON-serializable value of type {type(value).__name__}")
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float {token!r} is not allowed")
+    return 0.0 if val == 0.0 else val
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r} is not allowed")
+        out[key] = value
+    return out
+
+
+@dataclass(frozen=True)
+class CapturedFrame:
+    """One timestamped inbound or outbound raw MAVLink datagram."""
+
+    t_s: float
+    direction: str
+    data: bytes
+
+    def __post_init__(self) -> None:
+        t_val = _check_non_negative_finite(self.t_s, "t_s")
+        object.__setattr__(self, "t_s", t_val)
+        if self.direction not in ("in", "out"):
+            raise ValueError("direction must be 'in' or 'out'")
+        if not isinstance(self.data, bytes):
+            raise ValueError("data must be bytes")
+        if not 1 <= len(self.data) <= MAX_FRAME_LEN:
+            raise ValueError(f"data length {len(self.data)} must be in 1..{MAX_FRAME_LEN}")
+
+
+class RecordingTransport:
+    """Thread-safe `MavlinkTransport` wrapper recording inbound and outbound wire datagrams.
+
+    Records monotonic non-decreasing timestamps relative to construction time into a
+    bounded `deque(maxlen=max_frames)` with drop accounting, delegates transport
+    diagnostics and `close()`, and fails closed on non-finite clock readings.
+    """
+
+    def __init__(
+        self,
+        transport: MavlinkTransport,
+        *,
+        max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
+        clock: Callable[[], float] = time.monotonic,
+        lock: "threading.RLock | None" = None,
+    ) -> None:
+        _check_int(max_frames, "max_frames", 1, 1_000_000)
+        if not callable(clock):
+            raise ValueError("clock must be callable")
+        self._transport = transport
+        self._clock = clock
+        self._lock = lock if lock is not None else threading.RLock()
+        self._start_s = self._read_clock()
+        self._last_t_s = 0.0
+        self._frames: deque[CapturedFrame] = deque(maxlen=max_frames)
+        self._frames_dropped = 0
+        self._closed = False
+        self._cached_poll_target: object = None
+        self._cached_poll_self: object = None
+        self._cached_poll_mode: str | None = None
+
+    def _read_clock(self) -> float:
+        raw = self._clock()
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise MavlinkError("clock must return a finite number")
+        try:
+            val = float(raw)
+        except OverflowError as exc:
+            raise MavlinkError("clock must return a finite number") from exc
+        if not math.isfinite(val):
+            raise MavlinkError("clock must return a finite number")
+        return val
+
+    def _peek_t_s(self) -> float:
+        now = self._read_clock()
+        rel = now - self._start_s
+        if not math.isfinite(rel):
+            raise MavlinkError("clock elapsed time must be finite")
+        return max(self._last_t_s, max(0.0, rel))
+
+    def _append_frame(self, t_s: float, direction: str, raw: bytes) -> None:
+        if not 1 <= len(raw) <= MAX_FRAME_LEN:
+            self._frames_dropped += 1
+            return
+        if self._frames.maxlen is not None and len(self._frames) >= self._frames.maxlen:
+            self._frames_dropped += 1
+        self._frames.append(CapturedFrame(t_s=t_s, direction=direction, data=raw))
+
+    @property
+    def inner(self) -> MavlinkTransport:
+        return self._transport
+
+    @property
+    def local_address(self) -> tuple[str, int]:
+        return getattr(self._transport, "local_address")
+
+    @property
+    def peer(self) -> tuple[str, int] | None:
+        return getattr(self._transport, "peer", None)
+
+    @property
+    def link_state(self) -> str:
+        if self._closed:
+            return "closed"
+        state = getattr(self._transport, "link_state", None)
+        return state if isinstance(state, str) else "unknown"
+
+    @property
+    def source_rejected(self) -> int:
+        value = getattr(self._transport, "source_rejected", 0)
+        return value if isinstance(value, int) else 0
+
+    @property
+    def transport_errors(self) -> int:
+        value = getattr(self._transport, "transport_errors", 0)
+        return value if isinstance(value, int) else 0
+
+    @property
+    def last_error(self) -> str | None:
+        value = getattr(self._transport, "last_error", None)
+        return value if isinstance(value, str) else None
+
+    @property
+    def frames_dropped(self) -> int:
+        with self._lock:
+            return self._frames_dropped
+
+    @property
+    def frame_count(self) -> int:
+        with self._lock:
+            return len(self._frames)
+
+    def frames(self) -> tuple[CapturedFrame, ...]:
+        """Immutable snapshot of captured wire frames in recorded order."""
+        with self._lock:
+            return tuple(self._frames)
+
+    def clear(self) -> None:
+        """Clear captured wire frames and reset dropped count."""
+        with self._lock:
+            self._frames.clear()
+            self._frames_dropped = 0
+
+    def _poll_inner(self, max_datagrams: int) -> list[bytes]:
+        poll_fn = self._transport.poll
+        target = getattr(poll_fn, "__func__", poll_fn)
+        bound_self = getattr(poll_fn, "__self__", None)
+        if (
+            self._cached_poll_mode is None
+            or target is not self._cached_poll_target
+            or bound_self is not self._cached_poll_self
+        ):
+            self._cached_poll_mode = _resolve_poll_mode(poll_fn)
+            self._cached_poll_target = target
+            self._cached_poll_self = bound_self
+        if self._cached_poll_mode == "kw":
+            return list(poll_fn(max_datagrams=max_datagrams))[:max_datagrams]
+        if self._cached_poll_mode == "pos":
+            return list(poll_fn(max_datagrams))[:max_datagrams]
+        return list(poll_fn())[:max_datagrams]
+
+    def send(self, datagram: bytes) -> None:
+        with self._lock:
+            if self._closed:
+                raise MavlinkError("transport is closed")
+            if not isinstance(datagram, (bytes, bytearray, memoryview)):
+                raise FrameError("datagram must be bytes")
+            raw = bytes(datagram)
+            t_s = self._peek_t_s()
+            self._transport.send(raw)
+            self._last_t_s = t_s
+            self._append_frame(t_s, "out", raw)
+
+    def poll(self, max_datagrams: int = 64) -> list[bytes]:
+        _check_int(max_datagrams, "max_datagrams", 1, 4096)
+        with self._lock:
+            if self._closed:
+                return []
+            datagrams = self._poll_inner(max_datagrams)
+            if datagrams:
+                t_s = self._peek_t_s()
+                self._last_t_s = t_s
+                for datagram in datagrams:
+                    self._append_frame(t_s, "in", bytes(datagram))
+            return datagrams
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            closer = getattr(self._transport, "close", None)
+            if callable(closer):
+                closer()
+
+    def __enter__(self) -> "RecordingTransport":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+
+def export_capture_dict(
+    frames: Iterable[CapturedFrame],
+    *,
+    synthetic: bool = True,
+    strip_global_position_frames: bool = False,
+    metadata: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Build a strict JSON-serializable black-box capture dict (`follow-me-mavlink-capture/1`).
+
+    Detects global-position MAVLink 2 (`0xFD`) and MAVLink 1 (`0xFE`) frames
+    (`GPS_RAW_INT` 24, `GLOBAL_POSITION_INT` 33, `HOME_POSITION` 242) across single or
+    concatenated datagrams, and optionally strips them for privacy before export.
+    """
+    if not isinstance(synthetic, bool):
+        raise ValueError("synthetic must be a bool")
+    if not isinstance(strip_global_position_frames, bool):
+        raise ValueError("strip_global_position_frames must be a bool")
+    clean_meta: dict[str, object] = {}
+    if metadata is not None:
+        if not isinstance(metadata, Mapping):
+            raise ValueError("metadata must be a mapping or None")
+        clean_meta = _check_json_safe(metadata, "metadata")  # type: ignore[assignment]
+    exported: list[dict[str, object]] = []
+    inbound_count = 0
+    outbound_count = 0
+    contains_global = False
+    stripped_count = 0
+    prev_t_s: float | None = None
+    for idx, frame in enumerate(frames):
+        if not isinstance(frame, CapturedFrame):
+            raise ValueError(f"frames[{idx}] must be a CapturedFrame")
+        if prev_t_s is not None and frame.t_s < prev_t_s:
+            raise ValueError("captured frame timestamps must be monotonic non-decreasing")
+        prev_t_s = frame.t_s
+        is_global = _datagram_has_global_position(frame.data)
+        if is_global and strip_global_position_frames:
+            stripped_count += 1
+            continue
+        if is_global:
+            contains_global = True
+        if frame.direction == "in":
+            inbound_count += 1
+        else:
+            outbound_count += 1
+        exported.append(
+            {
+                "t_s": frame.t_s,
+                "direction": frame.direction,
+                "hex": frame.data.hex(),
+            }
+        )
+    return {
+        "schema": CAPTURE_SCHEMA,
+        "synthetic": synthetic,
+        "flight_ready": False,
+        "frame_count": len(exported),
+        "inbound_count": inbound_count,
+        "outbound_count": outbound_count,
+        "contains_global_position_frames": contains_global,
+        "stripped_global_position_frames": stripped_count,
+        "metadata": clean_meta,
+        "frames": exported,
+    }
+
+
+def dumps_capture_json(
+    frames: Iterable[CapturedFrame],
+    *,
+    synthetic: bool = True,
+    strip_global_position_frames: bool = False,
+    metadata: Mapping[str, object] | None = None,
+    indent: int | None = None,
+) -> str:
+    """Serialize captured wire frames to strict JSON (`allow_nan=False`)."""
+    payload = export_capture_dict(
+        frames,
+        synthetic=synthetic,
+        strip_global_position_frames=strip_global_position_frames,
+        metadata=metadata,
+    )
+    return json.dumps(payload, allow_nan=False, indent=indent, sort_keys=True)
+
+
+def loads_capture_json(
+    text: str,
+    *,
+    max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
+    strict_monotonic: bool = True,
+) -> tuple[CapturedFrame, ...]:
+    """Strictly parse and validate a `follow-me-mavlink-capture/1` JSON string."""
+    if not isinstance(text, str):
+        raise ValueError("capture JSON must be a string")
+    _check_int(max_frames, "max_frames", 1, 1_000_000)
+    if not isinstance(strict_monotonic, bool):
+        raise ValueError("strict_monotonic must be a bool")
+    try:
+        payload = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid capture JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("capture JSON root must be an object")
+    keys = set(payload.keys())
+    missing = _CAPTURE_TOP_KEYS - keys
+    extra = keys - _CAPTURE_TOP_KEYS
+    if missing:
+        raise ValueError(f"capture JSON missing keys: {sorted(missing)}")
+    if extra:
+        raise ValueError(f"capture JSON has unexpected keys: {sorted(extra)}")
+    if payload["schema"] != CAPTURE_SCHEMA:
+        raise ValueError(f"unsupported capture schema: {payload['schema']!r}")
+    if not isinstance(payload["synthetic"], bool):
+        raise ValueError("capture synthetic flag must be a bool")
+    if payload["flight_ready"] is not False:
+        raise ValueError("capture flight_ready must be false")
+    if not isinstance(payload["metadata"], dict):
+        raise ValueError("capture metadata must be an object")
+    for count_key in (
+        "frame_count",
+        "inbound_count",
+        "outbound_count",
+        "stripped_global_position_frames",
+    ):
+        val = payload[count_key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"capture {count_key} must be a non-negative integer")
+    if not isinstance(payload["contains_global_position_frames"], bool):
+        raise ValueError("capture contains_global_position_frames must be a bool")
+    raw_frames = payload["frames"]
+    if not isinstance(raw_frames, list):
+        raise ValueError("capture frames must be a list")
+    if len(raw_frames) > max_frames:
+        raise ValueError(f"capture frame count {len(raw_frames)} exceeds max_frames {max_frames}")
+    if payload["frame_count"] != len(raw_frames):
+        raise ValueError("capture frame_count does not match frames length")
+
+    out: list[CapturedFrame] = []
+    inbound_count = 0
+    outbound_count = 0
+    contains_global = False
+    prev_t_s: float | None = None
+    for idx, item in enumerate(raw_frames):
+        if not isinstance(item, dict) or set(item.keys()) != _CAPTURE_FRAME_KEYS:
+            raise ValueError(f"capture frames[{idx}] must have exact keys t_s, direction, hex")
+        t_val = _check_non_negative_finite(item["t_s"], f"frames[{idx}].t_s")
+        if strict_monotonic and prev_t_s is not None and t_val < prev_t_s:
+            raise ValueError(
+                f"capture frames[{idx}].t_s ({t_val}) is earlier than previous ({prev_t_s})"
+            )
+        prev_t_s = t_val
+        direction = item["direction"]
+        if direction not in ("in", "out"):
+            raise ValueError(f"capture frames[{idx}].direction must be 'in' or 'out'")
+        hex_str = item["hex"]
+        if (
+            not isinstance(hex_str, str)
+            or not hex_str
+            or len(hex_str) % 2 != 0
+            or len(hex_str) > MAX_FRAME_LEN * 2
+            or any(ch not in _HEX_CHARS for ch in hex_str)
+        ):
+            raise ValueError(f"capture frames[{idx}].hex must be valid non-empty ASCII hex")
+        raw = bytes.fromhex(hex_str)
+        frame = CapturedFrame(t_s=t_val, direction=direction, data=raw)
+        if direction == "in":
+            inbound_count += 1
+        else:
+            outbound_count += 1
+        if _datagram_has_global_position(raw):
+            contains_global = True
+        out.append(frame)
+
+    if payload["inbound_count"] != inbound_count:
+        raise ValueError("capture inbound_count does not match parsed inbound frames")
+    if payload["outbound_count"] != outbound_count:
+        raise ValueError("capture outbound_count does not match parsed outbound frames")
+    if payload["contains_global_position_frames"] != contains_global:
+        raise ValueError(
+            "capture contains_global_position_frames does not match parsed MAVLink frames"
+        )
+    if (
+        payload["stripped_global_position_frames"] > 0
+        and payload["contains_global_position_frames"]
+    ):
+        raise ValueError(
+            "capture stripped_global_position_frames > 0 contradicts contains_global_position_frames=true"
+        )
+    return tuple(out)
+
+
+class ReplayTransport:
+    """Deterministic offline `MavlinkTransport` replaying captured wire datagrams.
+
+    Operates over an immutable copy of `frames` using either an external `clock` or an
+    internal manual replay clock (`now()`, `advance_to(t_s)`, `step(dt_s)`). Inbound
+    frames with `t_s <= now()` are popped in exact recorded order on `poll()`, while
+    outbound datagrams passed to `send()` are recorded in `sent_frames`.
+    """
+
+    def __init__(
+        self,
+        frames: Iterable[CapturedFrame],
+        *,
+        clock: Callable[[], float] | None = None,
+        start_t_s: float = 0.0,
+        lock: "threading.RLock | None" = None,
+    ) -> None:
+        if clock is not None and not callable(clock):
+            raise ValueError("clock must be callable or None")
+        start_val = _check_non_negative_finite(start_t_s, "start_t_s")
+        inbound: list[CapturedFrame] = []
+        prev_in_t: float | None = None
+        for idx, frame in enumerate(frames):
+            if not isinstance(frame, CapturedFrame):
+                raise ValueError(f"frames[{idx}] must be a CapturedFrame")
+            if frame.direction == "in":
+                if prev_in_t is not None and frame.t_s < prev_in_t:
+                    raise ValueError(
+                        "replay inbound frame timestamps must be monotonic non-decreasing"
+                    )
+                prev_in_t = frame.t_s
+                inbound.append(frame)
+        self._inbound: tuple[CapturedFrame, ...] = tuple(inbound)
+        self._cursor = 0
+        self._clock = clock
+        self._last_clock_t_s: float | None = None
+        self._manual_t_s = start_val
+        self._sent_frames: list[CapturedFrame] = []
+        self._lock = lock if lock is not None else threading.RLock()
+        self._closed = False
+        self._peer_seen = False
+        self.source_rejected = 0
+        self.transport_errors = 0
+        self.last_error: str | None = None
+
+    def _current_t_s(self) -> float:
+        if self._clock is None:
+            return self._manual_t_s
+        raw = self._clock()
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise MavlinkError("clock must return a finite non-negative number")
+        try:
+            val = float(raw)
+        except OverflowError as exc:
+            raise MavlinkError("clock must return a finite non-negative number") from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise MavlinkError("clock must return a finite non-negative number")
+        if val == 0.0:
+            val = 0.0
+        if self._last_clock_t_s is not None and val < self._last_clock_t_s:
+            raise MavlinkError(
+                f"external clock moved backwards ({val} < {self._last_clock_t_s})"
+            )
+        self._last_clock_t_s = val
+        return val
+
+    def now(self) -> float:
+        """Current replay clock reading in seconds."""
+        with self._lock:
+            return self._current_t_s()
+
+    def advance_to(self, t_s: float) -> float:
+        """Advance manual replay clock monotonically to `t_s`."""
+        if self._clock is not None:
+            raise MavlinkError("cannot call advance_to() when an external clock is configured")
+        target = _check_non_negative_finite(t_s, "t_s")
+        with self._lock:
+            if target < self._manual_t_s:
+                raise ValueError(
+                    f"cannot move replay clock backwards ({target} < {self._manual_t_s})"
+                )
+            self._manual_t_s = target
+            return self._manual_t_s
+
+    def step(self, dt_s: float) -> float:
+        """Advance manual replay clock by non-negative finite `dt_s` seconds."""
+        if self._clock is not None:
+            raise MavlinkError("cannot call step() when an external clock is configured")
+        delta = _check_non_negative_finite(dt_s, "dt_s")
+        with self._lock:
+            new_t = self._manual_t_s + delta
+            if not math.isfinite(new_t):
+                raise ValueError("dt_s overflows replay clock")
+            self._manual_t_s = new_t
+            return self._manual_t_s
+
+    @property
+    def link_state(self) -> str:
+        with self._lock:
+            if self._closed:
+                return "closed"
+            return "peer_seen" if self._peer_seen else "no_peer"
+
+    @property
+    def remaining_inbound(self) -> int:
+        with self._lock:
+            return len(self._inbound) - self._cursor
+
+    @property
+    def exhausted(self) -> bool:
+        with self._lock:
+            return self._cursor >= len(self._inbound)
+
+    @property
+    def next_inbound_t_s(self) -> float | None:
+        with self._lock:
+            if self._cursor >= len(self._inbound):
+                return None
+            return self._inbound[self._cursor].t_s
+
+    @property
+    def sent_frames(self) -> tuple[CapturedFrame, ...]:
+        with self._lock:
+            return tuple(self._sent_frames)
+
+    def send(self, datagram: bytes) -> None:
+        with self._lock:
+            if self._closed:
+                raise MavlinkError("transport is closed")
+            if not isinstance(datagram, (bytes, bytearray, memoryview)):
+                raise FrameError("datagram must be bytes")
+            raw = bytes(datagram)
+            t_s = self._current_t_s()
+            self._sent_frames.append(CapturedFrame(t_s=t_s, direction="out", data=raw))
+
+    def poll(self, max_datagrams: int = 64) -> list[bytes]:
+        _check_int(max_datagrams, "max_datagrams", 1, 4096)
+        with self._lock:
+            if self._closed:
+                return []
+            current = self._current_t_s()
+            out: list[bytes] = []
+            while len(out) < max_datagrams and self._cursor < len(self._inbound):
+                frame = self._inbound[self._cursor]
+                if frame.t_s > current:
+                    break
+                out.append(frame.data)
+                self._cursor += 1
+            if out:
+                self._peer_seen = True
+            return out
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+    def __enter__(self) -> "ReplayTransport":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+
 class MavlinkAdapter:
     """SITL-exercised `AutopilotAdapter` over a MAVLink transport (pre-flight, never flight-ready).
 
@@ -2235,12 +3099,15 @@ class MavlinkAdapter:
     `distance_sensor()`/`distance_sensor_fresh()`/`downward_range_m()`/`forward_obstacle_m()`,
     `home_position()`/`home_position_fresh()`,
     `battery_status()`/`battery_statuses()`/`battery_status_fresh()`,
-    `ekf_status()`/`ekf_status_fresh()`, `vibration()`/`vibration_fresh()`, and
+    `ekf_status()`/`ekf_status_fresh()`, `vibration()`/`vibration_fresh()`,
+    `param_value()`/`param_values()`/`param_value_fresh()`,
+    `vfr_hud()`/`vfr_hud_fresh()`, `power_status()`/`power_status_fresh()`, and
     `last_status_text()`/`status_texts()`
     expose autopilot telemetry without changing kill semantics. Opt-in
     `request_return_to_launch()`, `request_land()`, `request_mode()`,
     `request_message_interval()`, and `request_message()` send `COMMAND_LONG` frames,
-    opt-in `send_obstacle_distance()` transmits `OBSTACLE_DISTANCE` frames, and opt-in
+    opt-in `request_param_read()` sends `PARAM_REQUEST_READ` frames, opt-in
+    `send_obstacle_distance()` transmits `OBSTACLE_DISTANCE` frames, and opt-in
     `setup_signing()` provisions and activates MAVLink 2 SHA-256-48 signing.
     """
 
@@ -2319,6 +3186,9 @@ class MavlinkAdapter:
         self._battery_statuses: dict[int, BatteryStatus] = {}
         self._ekf_status: EkfStatusReport | None = None
         self._vibration: VibrationState | None = None
+        self._param_values: dict[str, ParamValue] = {}
+        self._vfr_hud: VfrHud | None = None
+        self._power_status: PowerStatus | None = None
         self._gps_raw: GpsRaw | None = None
         self._global_position: GlobalPosition | None = None
         self._extended_sys_state: ExtendedSysState | None = None
@@ -2977,6 +3847,70 @@ class MavlinkAdapter:
             )
             with self._lock:
                 self._vibration = vib_snap
+        elif frame.msgid == MSG_PARAM_VALUE:
+            if not self._is_autopilot_source(frame):
+                return
+            raw_id = frame.fields["param_id"]
+            if not isinstance(raw_id, bytes):
+                return
+            param_id = raw_id.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            if not param_id:
+                return
+            raw_val = frame.fields["param_value"]
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(raw_val)
+            ):
+                return
+            pv_snap = ParamValue(
+                param_id=param_id,
+                param_value=float(raw_val),
+                param_type=int(frame.fields["param_type"]),
+                param_count=int(frame.fields["param_count"]),
+                param_index=int(frame.fields["param_index"]),
+                updated_s=now,
+            )
+            with self._lock:
+                if param_id in self._param_values:
+                    del self._param_values[param_id]
+                elif len(self._param_values) >= _MAX_PARAM_VALUES:
+                    del self._param_values[next(iter(self._param_values))]
+                self._param_values[param_id] = pv_snap
+        elif frame.msgid == MSG_VFR_HUD:
+            if not self._is_autopilot_source(frame):
+                return
+            airspeed = frame.fields["airspeed"]
+            groundspeed = frame.fields["groundspeed"]
+            alt = frame.fields["alt"]
+            climb = frame.fields["climb"]
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in (airspeed, groundspeed, alt, climb)
+            ):
+                return
+            hud_snap = VfrHud(
+                airspeed_mps=float(airspeed),
+                groundspeed_mps=float(groundspeed),
+                heading_deg=int(frame.fields["heading"]),
+                throttle_pct=int(frame.fields["throttle"]),
+                alt_m=float(alt),
+                climb_mps=float(climb),
+                updated_s=now,
+            )
+            with self._lock:
+                self._vfr_hud = hud_snap
+        elif frame.msgid == MSG_POWER_STATUS:
+            if not self._is_autopilot_source(frame):
+                return
+            ps_snap = PowerStatus(
+                vcc_mv=int(frame.fields["Vcc"]),
+                vservo_mv=int(frame.fields["Vservo"]),
+                flags=int(frame.fields["flags"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._power_status = ps_snap
         elif frame.msgid == MSG_STATUSTEXT:
             if not self._is_autopilot_source(frame):
                 return
@@ -3262,6 +4196,84 @@ class MavlinkAdapter:
         with self._lock:
             vib = self._vibration
         return vib is not None and current - vib.updated_s <= limit
+
+    def param_value(self, param_id: str) -> ParamValue | None:
+        """Read-only latest PARAM_VALUE snapshot for `param_id` from accepted autopilot, or None."""
+        if not isinstance(param_id, str):
+            raise FrameError("param_id must be a str")
+        _encode_param_id(param_id, allow_empty=False)
+        with self._lock:
+            return self._param_values.get(param_id)
+
+    def param_values(self) -> dict[str, ParamValue]:
+        """Read-only shallow copy of cached PARAM_VALUE snapshots keyed by param_id."""
+        with self._lock:
+            return dict(self._param_values)
+
+    def param_value_fresh(
+        self,
+        param_id: str,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a PARAM_VALUE snapshot for `param_id` arrived within `max_age_s`."""
+        if not isinstance(param_id, str):
+            raise FrameError("param_id must be a str")
+        _encode_param_id(param_id, allow_empty=False)
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            pv = self._param_values.get(param_id)
+        return pv is not None and current - pv.updated_s <= limit
+
+    def vfr_hud(self) -> VfrHud | None:
+        """Read-only VFR_HUD snapshot from the accepted autopilot, or None."""
+        with self._lock:
+            return self._vfr_hud
+
+    def vfr_hud_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when the read-only VFR_HUD snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            hud = self._vfr_hud
+        return hud is not None and current - hud.updated_s <= limit
+
+    def power_status(self) -> PowerStatus | None:
+        """Read-only POWER_STATUS snapshot from the accepted autopilot, or None."""
+        with self._lock:
+            return self._power_status
+
+    def power_status_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when the read-only POWER_STATUS snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            ps = self._power_status
+        return ps is not None and current - ps.updated_s <= limit
 
     def last_status_text(self) -> StatusText | None:
         """Read-only latest STATUSTEXT snapshot from the accepted autopilot, or None."""
@@ -3607,6 +4619,38 @@ class MavlinkAdapter:
             param2=float(param2),
             now=now,
         )
+
+    def request_param_read(
+        self,
+        param_id: str = "",
+        *,
+        param_index: int = -1,
+        now: float | None = None,
+    ) -> None:
+        """Opt-in: send PARAM_REQUEST_READ (ID 20) by name (`param_index=-1`) or index."""
+        if self._closed:
+            raise MavlinkError("adapter is closed")
+        if not isinstance(param_id, str):
+            raise FrameError("param_id must be a str")
+        _check_int(param_index, "param_index", -1, 0x7FFF)
+        self._now(now)
+        signing = self._signing
+        datagram = encode_param_request_read(
+            seq=self._seq,
+            target_system=self._target_system,
+            target_component=self._target_component,
+            param_id=param_id,
+            param_index=param_index,
+            sysid=self._system_id,
+            compid=self._component_id,
+            signing=signing,
+        )
+        sent = self._transmit(datagram)
+        if not sent:
+            return
+        self._seq = (self._seq + 1) % 256
+        if signing is not None and signing.sign_outgoing:
+            self.frames_signed_sent += 1
 
     def send_obstacle_distance(
         self,
@@ -4534,6 +5578,123 @@ def encode_vibration(
     return encode_message(
         MSG_VIBRATION,
         (time_usec, vx, vy, vz, clipping_0, clipping_1, clipping_2),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_param_request_read(
+    *,
+    seq: int,
+    target_system: int = 1,
+    target_component: int = 1,
+    param_id: str | bytes | bytearray = "",
+    param_index: int = -1,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode PARAM_REQUEST_READ (ID 20, 20-byte MAVLink 2 common dialect layout)."""
+    _check_int(target_system, "target_system", 0, 255)
+    _check_int(target_component, "target_component", 0, 255)
+    _check_int(param_index, "param_index", -1, 0x7FFF)
+    if param_index == -1:
+        raw_id = _encode_param_id(param_id, allow_empty=False)
+    else:
+        raw_id = _encode_param_id(param_id, allow_empty=True)
+        if raw_id:
+            raise FrameError("param_id must be empty when param_index >= 0")
+    return encode_message(
+        MSG_PARAM_REQUEST_READ,
+        (param_index, target_system, target_component, raw_id),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_param_value(
+    *,
+    seq: int,
+    param_id: str | bytes | bytearray,
+    param_value: float,
+    param_type: int = MAV_PARAM_TYPE_REAL32,
+    param_count: int = 1,
+    param_index: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode PARAM_VALUE (ID 22, 25-byte MAVLink 2 common dialect layout).
+
+    Follows ArduPilot's `AP_ParamT::cast_to_float` numeric float-cast convention
+    (NOT PX4 C-union bit-packing).
+    """
+    raw_id = _encode_param_id(param_id, allow_empty=False)
+    val_f = _check_finite_float32(param_value, "param_value")
+    _check_int(param_type, "param_type", MAV_PARAM_TYPE_UINT8, MAV_PARAM_TYPE_REAL64)
+    _check_int(param_count, "param_count", 0, 0xFFFF)
+    _check_int(param_index, "param_index", 0, 0xFFFF)
+    return encode_message(
+        MSG_PARAM_VALUE,
+        (val_f, param_count, param_index, raw_id, param_type),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_vfr_hud(
+    *,
+    seq: int,
+    airspeed: float = 0.0,
+    groundspeed: float = 0.0,
+    heading: int = 0,
+    throttle: int = 0,
+    alt: float = 0.0,
+    climb: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode VFR_HUD (ID 74, 20-byte MAVLink 2 common dialect layout)."""
+    air_f = _check_non_negative_float32(airspeed, "airspeed")
+    gnd_f = _check_non_negative_float32(groundspeed, "groundspeed")
+    alt_f = _check_finite_float32(alt, "alt")
+    climb_f = _check_finite_float32(climb, "climb")
+    _check_int(heading, "heading", -0x8000, 0x7FFF)
+    _check_int(throttle, "throttle", 0, 0xFFFF)
+    return encode_message(
+        MSG_VFR_HUD,
+        (air_f, gnd_f, alt_f, climb_f, heading, throttle),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_power_status(
+    *,
+    seq: int,
+    vcc: int = 0,
+    vservo: int = 0,
+    flags: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode POWER_STATUS (ID 125, 6-byte MAVLink 2 common dialect layout)."""
+    _check_int(vcc, "vcc", 0, 0xFFFF)
+    _check_int(vservo, "vservo", 0, 0xFFFF)
+    _check_int(flags, "flags", 0, 0xFFFF)
+    return encode_message(
+        MSG_POWER_STATUS,
+        (vcc, vservo, flags),
         seq=seq,
         sysid=sysid,
         compid=compid,

@@ -2807,3 +2807,471 @@ def test_wave10_custom_adapter_health_fresh_signature_safety() -> None:
     assert "ekf_telemetry_stale" in res_bad.reasons
     assert "battery_status_stale" in res_bad.reasons
     assert "vibration_telemetry_stale" in res_bad.reasons
+
+
+def test_wave13_gnss_and_board_voltage_gate_validation() -> None:
+    # Valid bounds accepted.
+    sup = SafetySupervisor(
+        min_gps_satellites=1,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+        record_decisions=True,
+        max_decision_log=10,
+    )
+    assert sup.min_gps_satellites == 1
+    assert sup.max_gps_hdop == 2.0
+    assert sup.max_gps_h_acc_m == 1.5
+    assert sup.min_board_voltage_v == 4.5
+    assert sup.record_decisions is True
+    assert sup.max_decision_log == 10
+    assert SafetySupervisor(min_gps_satellites=254, max_decision_log=1_000_000).min_gps_satellites == 254
+
+    # Invalid min_gps_satellites (0, negative, sentinel 255, >255, bool, float).
+    for bad_sats in (0, -1, 255, 256, True, False, 8.0, "8"):
+        with pytest.raises(ValueError, match="min_gps_satellites"):
+            SafetySupervisor(min_gps_satellites=bad_sats)  # type: ignore[arg-type]
+
+    for kw in ("max_gps_hdop", "max_gps_h_acc_m", "min_board_voltage_v"):
+        for bad_f in (0.0, -0.5, float("nan"), float("inf"), 10**400, True, "1.0"):
+            with pytest.raises(ValueError, match=kw):
+                SafetySupervisor(**{kw: bad_f})  # type: ignore[arg-type]
+
+    for bad_bool in (1, 0, "true", None):
+        with pytest.raises(ValueError, match="record_decisions"):
+            SafetySupervisor(record_decisions=bad_bool)  # type: ignore[arg-type]
+
+    for bad_max in (0, -5, 1_000_001, True, 10.5, "10"):
+        with pytest.raises(ValueError, match="max_decision_log"):
+            SafetySupervisor(max_decision_log=bad_max)  # type: ignore[arg-type]
+
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.0, 0.4, 0.0)
+    with pytest.raises(ValueError, match="gps_telemetry_stale"):
+        sup.filter(cmd, pose, 5.0, False, gps_telemetry_stale=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="power_status_stale"):
+        sup.filter(cmd, pose, 5.0, False, power_status_stale="no")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="gps_satellites"):
+        sup.filter(cmd, pose, 5.0, False, gps_satellites=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="gps_satellites"):
+        sup.filter(cmd, pose, 5.0, False, gps_satellites=8.5)  # type: ignore[arg-type]
+    for kw in ("gps_hdop", "gps_h_acc_m", "board_voltage_v", "timestamp_s"):
+        with pytest.raises(ValueError, match=kw):
+            sup.filter(cmd, pose, 5.0, False, **{kw: True})  # type: ignore[arg-type]
+
+
+def test_wave13_gnss_quality_and_board_voltage_gates_fail_closed() -> None:
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.1, 0.5, 0.0)
+
+    # Direct filter() checks for each gate and sentinel/non-finite handling.
+    sup_all = SafetySupervisor(
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+    )
+    ok = sup_all.filter(
+        cmd,
+        pose,
+        5.0,
+        False,
+        gps_satellites=8,
+        gps_hdop=2.0,
+        gps_h_acc_m=1.5,
+        board_voltage_v=4.5,
+    )
+    assert ok.clamped is False and ok.command == cmd
+
+    stale_gps = sup_all.filter(
+        cmd, pose, 5.0, False, gps_telemetry_stale=True, board_voltage_v=5.0
+    )
+    assert stale_gps.clamped is True and stale_gps.command == Command(0.0, 0.0, 0.0)
+    assert stale_gps.reasons == ("gps_telemetry_stale",)
+
+    for bad_sats in (None, -1, 255, 256):
+        res = sup_all.filter(
+            cmd, pose, 5.0, False, gps_satellites=bad_sats, gps_hdop=1.2, gps_h_acc_m=0.4, board_voltage_v=5.0
+        )
+        assert res.clamped is True and res.reasons == ("gps_satellites_unavailable",)
+    res_low_sats = sup_all.filter(
+        cmd, pose, 5.0, False, gps_satellites=7, gps_hdop=1.2, gps_h_acc_m=0.4, board_voltage_v=5.0
+    )
+    assert res_low_sats.clamped is True and res_low_sats.reasons == ("gps_satellites_low",)
+
+    for bad_hdop in (None, 0.0, -0.5):
+        res = sup_all.filter(
+            cmd, pose, 5.0, False, gps_satellites=10, gps_hdop=bad_hdop, gps_h_acc_m=0.4, board_voltage_v=5.0
+        )
+        assert res.clamped is True and res.reasons == ("gps_hdop_unavailable",)
+    res_high_hdop = sup_all.filter(
+        cmd, pose, 5.0, False, gps_satellites=10, gps_hdop=2.05, gps_h_acc_m=0.4, board_voltage_v=5.0
+    )
+    assert res_high_hdop.clamped is True and res_high_hdop.reasons == ("gps_hdop_high",)
+
+    for bad_hacc in (None, 0.0, -1.0):
+        res = sup_all.filter(
+            cmd, pose, 5.0, False, gps_satellites=10, gps_hdop=1.2, gps_h_acc_m=bad_hacc, board_voltage_v=5.0
+        )
+        assert res.clamped is True and res.reasons == ("gps_h_acc_unavailable",)
+    res_high_hacc = sup_all.filter(
+        cmd, pose, 5.0, False, gps_satellites=10, gps_hdop=1.2, gps_h_acc_m=1.6, board_voltage_v=5.0
+    )
+    assert res_high_hacc.clamped is True and res_high_hacc.reasons == ("gps_h_acc_high",)
+
+    for bad_v in (None, 0.0, -0.1):
+        res = sup_all.filter(
+            cmd, pose, 5.0, False, gps_satellites=10, gps_hdop=1.2, gps_h_acc_m=0.4, board_voltage_v=bad_v
+        )
+        assert res.clamped is True and res.reasons == ("power_status_stale",)
+    res_stale_pwr = sup_all.filter(
+        cmd, pose, 5.0, False, gps_satellites=10, gps_hdop=1.2, gps_h_acc_m=0.4, board_voltage_v=5.0, power_status_stale=True
+    )
+    assert res_stale_pwr.clamped is True and res_stale_pwr.reasons == ("power_status_stale",)
+    res_low_pwr = sup_all.filter(
+        cmd, pose, 5.0, False, gps_satellites=10, gps_hdop=1.2, gps_h_acc_m=0.4, board_voltage_v=4.49
+    )
+    assert res_low_pwr.clamped is True and res_low_pwr.reasons == ("board_voltage_low",)
+
+    for kw in ("gps_hdop", "gps_h_acc_m", "board_voltage_v", "timestamp_s"):
+        for bad_nf in (float("nan"), float("inf"), float("-inf"), 10**400):
+            res_nf = sup_all.filter(cmd, pose, 5.0, False, **{kw: bad_nf})
+            assert res_nf.clamped is True and res_nf.reasons == ("non_finite_input",)
+
+    # Priority: manual_kill > LAND > RTL > GNSS/power clamping.
+    sup_prio = SafetySupervisor(
+        escalate_return_home=True,
+        min_gps_satellites=8,
+        min_board_voltage_v=4.5,
+    )
+    res_rtl = sup_prio.filter(
+        cmd, pose, 5.0, False, request_return_home=True, gps_satellites=4, board_voltage_v=3.0
+    )
+    assert res_rtl.reasons == ("mission_rtl_requested",)
+    res_kill = sup_prio.filter(
+        cmd, pose, 5.0, True, gps_satellites=4, board_voltage_v=3.0
+    )
+    assert res_kill.kill_latched is True and res_kill.reasons == ("manual_kill_latched",)
+
+    # Full step_adapter() integration with real MavlinkAdapter.
+    bridge, clk, transport, adapter, next_seq, push_fresh, _ = _make_bridge_harness(100.0)
+    sup_live = SafetySupervisor(
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+    )
+    push_fresh(custom_mode=4)
+    r0 = sup_live.step_adapter(adapter, cmd)
+    assert r0.clamped is True
+    assert "gps_telemetry_stale" in r0.reasons
+    assert "power_status_stale" in r0.reasons
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.extend(
+        [
+            bridge.encode_gps_raw_int(
+                seq=next_seq(), fix_type=3, satellites_visible=10, eph=121, h_acc=300
+            ),
+            bridge.encode_power_status(
+                seq=next_seq(), vcc=5000, vservo=0, flags=bridge.MAV_POWER_STATUS_BRICK_VALID
+            ),
+        ]
+    )
+    r_ok = sup_live.step_adapter(adapter, cmd)
+    assert r_ok.clamped is False and r_ok.command == cmd
+
+    # Sentinels on wire: satellites=255, eph=65535, h_acc=0, vcc=0/65535.
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.extend(
+        [
+            bridge.encode_gps_raw_int(
+                seq=next_seq(), fix_type=3, satellites_visible=255, eph=65535, h_acc=0
+            ),
+            bridge.encode_power_status(seq=next_seq(), vcc=0, flags=0),
+        ]
+    )
+    r_sent = sup_live.step_adapter(adapter, cmd)
+    assert r_sent.clamped is True and r_sent.command == Command(0.0, 0.0, 0.0)
+    assert set(r_sent.reasons) == {
+        "gps_satellites_unavailable",
+        "gps_hdop_unavailable",
+        "gps_h_acc_unavailable",
+        "power_status_stale",
+    }
+
+    # Degraded live values: sats=7, eph=250 (2.5), h_acc=3500 (3.5 m), vcc=4400 (4.4 V).
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.extend(
+        [
+            bridge.encode_gps_raw_int(
+                seq=next_seq(), fix_type=3, satellites_visible=7, eph=250, h_acc=3500
+            ),
+            bridge.encode_power_status(seq=next_seq(), vcc=4400, flags=1),
+        ]
+    )
+    r_deg = sup_live.step_adapter(adapter, cmd)
+    assert r_deg.clamped is True and r_deg.command == Command(0.0, 0.0, 0.0)
+    assert set(r_deg.reasons) == {
+        "gps_satellites_low",
+        "gps_hdop_high",
+        "gps_h_acc_high",
+        "board_voltage_low",
+    }
+
+    # Legacy duck-typed adapter: inert when default off, fails closed when gates enabled.
+    legacy = FakeAutopilot(pose, altitude_m=5.0)
+    assert SafetySupervisor().step_adapter(legacy, cmd).clamped is False
+    assert "gps_telemetry_stale" in SafetySupervisor(min_gps_satellites=8).step_adapter(legacy, cmd).reasons
+    assert "power_status_stale" in SafetySupervisor(min_board_voltage_v=4.5).step_adapter(legacy, cmd).reasons
+
+    # Custom adapter with non-standard freshness signatures must fail closed safely (never TypeError).
+    class _BadFreshGpsPower(FakeAutopilot):
+        def now(self) -> float:
+            return 100.0
+
+        def gps_raw(self) -> object:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(satellites_visible=10, eph_m=1.2, h_acc_m=0.3)
+
+        def gps_raw_fresh(self, a: int, b: int) -> bool:
+            return True
+
+        def power_status(self) -> object:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(vcc_v=5.0)
+
+        def power_status_fresh(self, a: int, b: int) -> bool:
+            return True
+
+    bad_custom = _BadFreshGpsPower(pose, altitude_m=5.0)
+    r_bad_custom = sup_live.step_adapter(bad_custom, cmd, now=100.0)
+    assert r_bad_custom.clamped is True
+    assert set(r_bad_custom.reasons) == {"gps_telemetry_stale", "power_status_stale"}
+
+
+def test_wave13_decision_audit_trail_bounds_sanitization_and_privacy() -> None:
+    import json
+
+    from follow_me.safety_supervisor import SAFETY_AUDIT_SCHEMA, SafetyDecisionRecord
+
+    def _collect_keys(obj: object) -> set[str]:
+        found: set[str] = set()
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                found.add(str(k))
+                found.update(_collect_keys(v))
+        elif isinstance(obj, list):
+            for item in obj:
+                found.update(_collect_keys(item))
+        return found
+
+    pose = Pose(east=3.5, north=-2.0, heading_deg=45.0)
+    cmd = Command(yaw=0.1, forward=0.5, climb=0.2)
+
+    # Default off records nothing.
+    sup_off = SafetySupervisor()
+    sup_off.filter(cmd, pose, 5.0, False, timestamp_s=1.0)
+    assert sup_off.decision_log() == ()
+    summary_off = sup_off.audit_summary(include_decisions=True)
+    assert summary_off["schema"] == SAFETY_AUDIT_SCHEMA == "follow-me-safety-audit/1"
+    assert summary_off["synthetic"] is True
+    assert summary_off["flight_ready"] is False
+    assert summary_off["record_decisions"] is False
+    assert summary_off["total_decisions"] == 0
+    assert summary_off["decisions"] == []
+
+    # Record every return path of filter() with non-finite sanitization and zero lat/lon.
+    sup = SafetySupervisor(
+        SafetyEnvelope(max_radius_m=10.0, min_altitude_m=1.5, max_altitude_m=10.0),
+        escalate_return_home=True,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+        min_gps_satellites=8,
+        record_decisions=True,
+        max_decision_log=20,
+    )
+    # 1. Normal pass
+    sup.filter(cmd, pose, 5.0, False, gps_satellites=10, timestamp_s=1.0)
+    # 2. Non-guided zero (unclamped) & non-zero (clamped)
+    sup.filter(Command(0.0, 0.0, 0.0), pose, 5.0, False, autopilot_non_guided=True, gps_satellites=10, timestamp_s=1.5)
+    sup.filter(cmd, pose, 5.0, False, autopilot_non_guided=True, gps_satellites=10, timestamp_s=2.0)
+    # 3. Health clamp (low sats)
+    sup.filter(cmd, pose, 5.0, False, gps_satellites=6, timestamp_s=2.5)
+    # 4. Geofence clamp
+    sup.filter(Command(0.0, 1.0, 0.0), Pose(east=12.0, north=0.0, heading_deg=90.0), 5.0, False, gps_satellites=10, timestamp_s=3.0)
+    # 5. Non-finite input (must sanitize NaN/Inf/overflow to None for allow_nan=False!)
+    from types import SimpleNamespace
+
+    sup.filter(
+        SimpleNamespace(yaw=float("nan"), forward=0.5, climb=float("inf")),  # type: ignore[arg-type]
+        SimpleNamespace(east=float("nan"), north=1.0, heading_deg=0.0),  # type: ignore[arg-type]
+        float("inf"),
+        False,
+        gps_satellites=10,
+        timestamp_s=float("nan"),
+    )
+    # 6. Escalation (RTL)
+    sup.filter(cmd, pose, 5.0, False, request_return_home=True, gps_satellites=10, timestamp_s=4.0)
+    # 7. Manual kill latch (with non-finite duck-typed pose/command while kill triggers)
+    sup.filter(
+        SimpleNamespace(yaw=0.1, forward=float("nan"), climb=0.0),  # type: ignore[arg-type]
+        SimpleNamespace(east=float("inf"), north=0.0, heading_deg=0.0),  # type: ignore[arg-type]
+        5.0,
+        True,
+        timestamp_s=4.5,
+    )
+
+    log = sup.decision_log()
+    assert len(log) == 8
+    assert all(isinstance(rec, SafetyDecisionRecord) for rec in log)
+    assert [rec.seq for rec in log] == list(range(1, 9))
+    assert log[0].clamped is False and log[0].reasons == ()
+    assert log[1].clamped is False and log[1].reasons == ()
+    assert log[2].clamped is True and log[2].reasons == ("autopilot_non_guided",)
+    assert log[3].clamped is True and log[3].reasons == ("gps_satellites_low",)
+    assert log[4].clamped is True and "geofence_radius" in log[4].reasons
+    assert log[5].clamped is True and log[5].reasons == ("non_finite_input",)
+    assert log[5].raw_yaw is None and log[5].raw_climb is None and log[5].altitude_m is None and log[5].timestamp_s is None
+    assert log[6].clamped is True and "mission_rtl_requested" in log[6].reasons
+    assert log[7].kill_latched is True and log[7].raw_forward is None and log[7].pose_east_m is None
+
+    summary = sup.audit_summary(include_decisions=True)
+    # Strict allow_nan=False JSON serialization must always succeed.
+    encoded = json.dumps(summary, allow_nan=False)
+    decoded = json.loads(encoded)
+    assert decoded["total_decisions"] == 8
+    assert decoded["retained_decisions"] == 8
+    assert decoded["dropped_decisions"] == 0
+    assert decoded["clamped_decisions"] == 6
+    assert decoded["passed_decisions"] == 2
+    assert decoded["kill_latched_decisions"] == 1
+    assert decoded["reason_counts"]["gps_satellites_low"] == 1
+    assert decoded["reason_counts"]["non_finite_input"] == 1
+    assert decoded["reason_counts"]["manual_kill_latched"] == 1
+    assert list(decoded["reason_counts"].keys()) == sorted(decoded["reason_counts"].keys())
+    assert decoded["escalation"]["kill_latched"] is True
+    assert decoded["escalation"]["rtl_requested"] is True
+    # Privacy invariant: ZERO lat/lon keys anywhere in audit trail or summary.
+    all_keys = _collect_keys(decoded)
+    assert not (all_keys & {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"})
+
+    # Bounded eviction and clear_decision_log().
+    sup_small = SafetySupervisor(record_decisions=True, max_decision_log=3)
+    for i in range(5):
+        sup_small.filter(cmd, pose, 5.0, False, timestamp_s=float(i))
+    small_log = sup_small.decision_log()
+    assert [r.seq for r in small_log] == [3, 4, 5]
+    small_sum = sup_small.audit_summary()
+    assert small_sum["total_decisions"] == 5
+    assert small_sum["retained_decisions"] == 3
+    assert small_sum["dropped_decisions"] == 2
+    assert "decisions" not in small_sum
+
+    sup_small.clear_decision_log()
+    assert sup_small.decision_log() == ()
+    cleared_sum = sup_small.audit_summary()
+    assert cleared_sum["total_decisions"] == 0
+    assert cleared_sum["retained_decisions"] == 0
+    assert cleared_sum["dropped_decisions"] == 0
+    assert cleared_sum["reason_counts"] == {}
+
+
+def test_wave13_round1_land_escalation_outranks_gnss_and_power_gates() -> None:
+    pose = Pose(east=0.0, north=0.0, heading_deg=0.0)
+    cmd = Command(0.0, 0.5, 0.0)
+
+    # 1. GPS-loss LAND escalation fires even when low sats / high HDOP / high h_acc / low board voltage
+    # are simultaneously active; manual kill still outranks LAND escalation.
+    bridge_mod, _, _, ad_gps, _, push_gps, _ = _make_bridge_harness(200.0)
+    push_gps(custom_mode=4)
+    ad_gps._transport.inbox.append(
+        bridge_mod.encode_gps_raw_int(
+            seq=10, fix_type=1, satellites_visible=4, eph=500, h_acc=6000
+        )
+    )
+    ad_gps._transport.inbox.append(bridge_mod.encode_power_status(seq=11, vcc=4100))
+    ad_gps.poll(now=200.0)
+
+    sup_gps = SafetySupervisor(
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+        record_decisions=True,
+    )
+    res_gps = sup_gps.step_adapter(ad_gps, cmd, now=200.1)
+    assert res_gps.clamped is True
+    assert res_gps.command == Command(0.0, 0.0, 0.0)
+    assert "gps_loss_land_requested" in res_gps.reasons
+    assert sup_gps.land_requested is True
+    land_frames = [
+        bridge_mod.decode_frame(d)
+        for d in ad_gps._transport.sent
+        if bridge_mod.decode_frame(d).msgid == bridge_mod.MSG_COMMAND_LONG
+        and bridge_mod.decode_frame(d).fields["command"] == bridge_mod.MAV_CMD_NAV_LAND
+    ]
+    assert len(land_frames) == 1
+
+    # 2. EKF-unhealthy LAND escalation fires even when GNSS quality + board voltage gates also fail.
+    _, _, _, ad_ekf, _, push_ekf, _ = _make_bridge_harness(300.0)
+    push_ekf(custom_mode=4)
+    ad_ekf._transport.inbox.append(
+        bridge_mod.encode_ekf_status_report(seq=12, flags=0, velocity_variance=1.5)
+    )
+    ad_ekf._transport.inbox.append(
+        bridge_mod.encode_gps_raw_int(
+            seq=13, fix_type=3, satellites_visible=5, eph=400, h_acc=4000
+        )
+    )
+    ad_ekf._transport.inbox.append(bridge_mod.encode_power_status(seq=14, vcc=4000))
+    ad_ekf.poll(now=300.0)
+
+    sup_ekf = SafetySupervisor(
+        require_ekf_healthy=True,
+        escalate_on_ekf_unhealthy=True,
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+        record_decisions=True,
+    )
+    res_ekf = sup_ekf.step_adapter(ad_ekf, cmd, now=300.1)
+    assert res_ekf.clamped is True
+    assert res_ekf.command == Command(0.0, 0.0, 0.0)
+    assert "ekf_unhealthy_land_requested" in res_ekf.reasons
+    assert sup_ekf.land_requested is True
+    ekf_land_frames = [
+        bridge_mod.decode_frame(d)
+        for d in ad_ekf._transport.sent
+        if bridge_mod.decode_frame(d).msgid == bridge_mod.MSG_COMMAND_LONG
+        and bridge_mod.decode_frame(d).fields["command"] == bridge_mod.MAV_CMD_NAV_LAND
+    ]
+    assert len(ekf_land_frames) == 1
+
+    # 3. Direct filter(): manual kill outranks LAND escalation AND all new GNSS/power gates.
+    sup_kill = SafetySupervisor(
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        min_gps_satellites=8,
+        min_board_voltage_v=4.5,
+    )
+    res_kill = sup_kill.filter(
+        cmd,
+        pose,
+        5.0,
+        True,
+        gps_unhealthy=True,
+        gps_satellites=3,
+        board_voltage_v=3.5,
+    )
+    assert res_kill.kill_latched is True
+    assert res_kill.reasons == ("manual_kill_latched",)
+    assert sup_kill.land_requested is False

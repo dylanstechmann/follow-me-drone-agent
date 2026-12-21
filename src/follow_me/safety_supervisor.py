@@ -12,6 +12,7 @@ altering sim.py's 2D defaults.
 
 import inspect
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Final, Protocol
 
@@ -33,6 +34,8 @@ from follow_me.sitl_bridge import (
 # Retained legacy name; the module is SITL-exercised but pre-flight only.
 SYNTHETIC_PRE_SITL: Final[bool] = True
 FLIGHT_READY: Final[bool] = False
+SAFETY_AUDIT_SCHEMA: Final[str] = "follow-me-safety-audit/1"
+DEFAULT_MAX_DECISION_LOG: Final[int] = 10_000
 _EDGE_TOL: Final[float] = 1e-9
 _EPS: Final[float] = 1e-9
 
@@ -44,6 +47,14 @@ def _is_finite_number(value: object) -> bool:
         return math.isfinite(float(value))
     except OverflowError:
         return False
+
+
+def _sanitize_finite(value: object) -> float | None:
+    """Return finite float(value) or None so audit records serialize cleanly with allow_nan=False."""
+    if not _is_finite_number(value):
+        return None
+    out = float(value)
+    return 0.0 if out == 0.0 else out
 
 
 def _check_finite(value: float, name: str) -> float:
@@ -476,6 +487,57 @@ class SafeCommand:
     reasons: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class SafetyDecisionRecord:
+    """One recorded SafetySupervisor.filter() decision (local EN & normalized commands only).
+
+    Never records raw global latitude/longitude coordinates; non-finite input fields are
+    sanitized to `None` so `to_dict()` always serializes under `json.dumps(..., allow_nan=False)`.
+    """
+
+    seq: int
+    timestamp_s: float | None
+    pose_east_m: float | None
+    pose_north_m: float | None
+    heading_deg: float | None
+    altitude_m: float | None
+    raw_yaw: float | None
+    raw_forward: float | None
+    raw_climb: float | None
+    safe_yaw: float
+    safe_forward: float
+    safe_climb: float
+    clamped: bool
+    kill_latched: bool
+    reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to a plain JSON-safe dict with strictly local EN coordinates (zero lat/lon)."""
+        return {
+            "seq": self.seq,
+            "timestamp_s": _sanitize_finite(self.timestamp_s),
+            "pose_en_m": {
+                "east_m": _sanitize_finite(self.pose_east_m),
+                "north_m": _sanitize_finite(self.pose_north_m),
+                "heading_deg": _sanitize_finite(self.heading_deg),
+            },
+            "altitude_m": _sanitize_finite(self.altitude_m),
+            "raw_command": {
+                "yaw": _sanitize_finite(self.raw_yaw),
+                "forward": _sanitize_finite(self.raw_forward),
+                "climb": _sanitize_finite(self.raw_climb),
+            },
+            "safe_command": {
+                "yaw": _sanitize_finite(self.safe_yaw),
+                "forward": _sanitize_finite(self.safe_forward),
+                "climb": _sanitize_finite(self.safe_climb),
+            },
+            "clamped": self.clamped,
+            "kill_latched": self.kill_latched,
+            "reasons": list(self.reasons),
+        }
+
+
 class SafetySupervisor:
     """SITL-exercised command filter enforcing geofence, altitude bounds, and latching manual kill."""
 
@@ -505,6 +567,12 @@ class SafetySupervisor:
         require_battery_ok: bool = False,
         min_battery_remaining_pct: int | None = None,
         max_vibration_mps2: float | None = None,
+        min_gps_satellites: int | None = None,
+        max_gps_hdop: float | None = None,
+        max_gps_h_acc_m: float | None = None,
+        min_board_voltage_v: float | None = None,
+        record_decisions: bool = False,
+        max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
     ) -> None:
         self.envelope = envelope or SafetyEnvelope()
         self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
@@ -600,6 +668,28 @@ class SafetySupervisor:
             max_vibration_mps2 = _check_finite_positive(
                 max_vibration_mps2, "max_vibration_mps2"
             )
+        if min_gps_satellites is not None and (
+            isinstance(min_gps_satellites, bool)
+            or not isinstance(min_gps_satellites, int)
+            or not 1 <= min_gps_satellites <= 254
+        ):
+            raise ValueError("min_gps_satellites must be an integer in 1..254")
+        if max_gps_hdop is not None:
+            max_gps_hdop = _check_finite_positive(max_gps_hdop, "max_gps_hdop")
+        if max_gps_h_acc_m is not None:
+            max_gps_h_acc_m = _check_finite_positive(max_gps_h_acc_m, "max_gps_h_acc_m")
+        if min_board_voltage_v is not None:
+            min_board_voltage_v = _check_finite_positive(
+                min_board_voltage_v, "min_board_voltage_v"
+            )
+        if not isinstance(record_decisions, bool):
+            raise ValueError("record_decisions must be a bool")
+        if (
+            isinstance(max_decision_log, bool)
+            or not isinstance(max_decision_log, int)
+            or not 1 <= max_decision_log <= 1_000_000
+        ):
+            raise ValueError("max_decision_log must be an integer in 1..1000000")
         self.escalate_return_home = escalate_return_home
         self.escalate_action = escalate_action
         self.suppress_non_guided = suppress_non_guided
@@ -621,6 +711,18 @@ class SafetySupervisor:
         self.require_battery_ok = require_battery_ok
         self.min_battery_remaining_pct = min_battery_remaining_pct
         self.max_vibration_mps2 = max_vibration_mps2
+        self.min_gps_satellites = min_gps_satellites
+        self.max_gps_hdop = max_gps_hdop
+        self.max_gps_h_acc_m = max_gps_h_acc_m
+        self.min_board_voltage_v = min_board_voltage_v
+        self.record_decisions = record_decisions
+        self.max_decision_log = max_decision_log
+        self._decision_log: deque[SafetyDecisionRecord] = deque(maxlen=max_decision_log)
+        self._decision_seq: int = 0
+        self._decisions_dropped: int = 0
+        self._decisions_clamped_total: int = 0
+        self._decisions_kill_latched_total: int = 0
+        self._reason_counts: dict[str, int] = {}
         self._kill_latched = False
         self._kill_cause: str | None = None
         self._rtl_requested = False
@@ -715,6 +817,95 @@ class SafetySupervisor:
             # A real RC kill outranks an earlier stale-telemetry latch.
             self._kill_cause = cause
 
+    def _record_decision(
+        self,
+        safe: SafeCommand,
+        *,
+        command: Command,
+        pose: Pose,
+        altitude_m: float,
+        timestamp_s: float | None,
+    ) -> SafeCommand:
+        if not self.record_decisions:
+            return safe
+        self._decision_seq += 1
+        if safe.clamped:
+            self._decisions_clamped_total += 1
+        if safe.kill_latched:
+            self._decisions_kill_latched_total += 1
+        for reason in safe.reasons:
+            self._reason_counts[reason] = self._reason_counts.get(reason, 0) + 1
+        if (
+            self._decision_log.maxlen is not None
+            and len(self._decision_log) >= self._decision_log.maxlen
+        ):
+            self._decisions_dropped += 1
+        self._decision_log.append(
+            SafetyDecisionRecord(
+                seq=self._decision_seq,
+                timestamp_s=_sanitize_finite(timestamp_s),
+                pose_east_m=_sanitize_finite(pose.east),
+                pose_north_m=_sanitize_finite(pose.north),
+                heading_deg=_sanitize_finite(pose.heading_deg),
+                altitude_m=_sanitize_finite(altitude_m),
+                raw_yaw=_sanitize_finite(command.yaw),
+                raw_forward=_sanitize_finite(command.forward),
+                raw_climb=_sanitize_finite(command.climb),
+                safe_yaw=safe.command.yaw,
+                safe_forward=safe.command.forward,
+                safe_climb=safe.command.climb,
+                clamped=safe.clamped,
+                kill_latched=safe.kill_latched,
+                reasons=safe.reasons,
+            )
+        )
+        return safe
+
+    def decision_log(self) -> tuple[SafetyDecisionRecord, ...]:
+        """Immutable snapshot of bounded recorded SafetySupervisor.filter() decisions."""
+        return tuple(self._decision_log)
+
+    def clear_decision_log(self) -> None:
+        """Clear bounded decision log and reset decision audit counters."""
+        self._decision_log.clear()
+        self._decision_seq = 0
+        self._decisions_dropped = 0
+        self._decisions_clamped_total = 0
+        self._decisions_kill_latched_total = 0
+        self._reason_counts.clear()
+
+    def audit_summary(self, *, include_decisions: bool = False) -> dict[str, object]:
+        """Structured local-only safety audit summary (`follow-me-safety-audit/1`, zero lat/lon)."""
+        if not isinstance(include_decisions, bool):
+            raise ValueError("include_decisions must be a bool")
+        summary: dict[str, object] = {
+            "schema": SAFETY_AUDIT_SCHEMA,
+            "synthetic": True,
+            "flight_ready": False,
+            "record_decisions": self.record_decisions,
+            "max_decision_log": self.max_decision_log,
+            "total_decisions": self._decision_seq,
+            "retained_decisions": len(self._decision_log),
+            "dropped_decisions": self._decisions_dropped,
+            "clamped_decisions": self._decisions_clamped_total,
+            "passed_decisions": self._decision_seq - self._decisions_clamped_total,
+            "kill_latched_decisions": self._decisions_kill_latched_total,
+            "reason_counts": dict(sorted(self._reason_counts.items())),
+            "escalation": {
+                "kill_latched": self._kill_latched,
+                "kill_cause": self._kill_cause,
+                "rtl_requested": self._rtl_requested,
+                "land_requested": self.land_requested,
+                "escalation_attempts": self._escalation_attempts,
+                "escalation_confirmed": self._escalation_confirmed,
+                "escalation_exhausted": self.escalation_exhausted,
+                "escalation_last_ack_result": self._escalation_last_ack_result,
+            },
+        }
+        if include_decisions:
+            summary["decisions"] = [rec.to_dict() for rec in self._decision_log]
+        return summary
+
     def filter(
         self,
         command: Command,
@@ -749,6 +940,13 @@ class SafetySupervisor:
         battery_remaining_pct: int | None = None,
         vibration_mps2: float | None = None,
         vibration_telemetry_stale: bool = False,
+        gps_telemetry_stale: bool = False,
+        gps_satellites: int | None = None,
+        gps_hdop: float | None = None,
+        gps_h_acc_m: float | None = None,
+        board_voltage_v: float | None = None,
+        power_status_stale: bool = False,
+        timestamp_s: float | None = None,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
 
@@ -803,17 +1001,29 @@ class SafetySupervisor:
             raise ValueError("battery_status_stale must be a bool")
         if not isinstance(vibration_telemetry_stale, bool):
             raise ValueError("vibration_telemetry_stale must be a bool")
+        if not isinstance(gps_telemetry_stale, bool):
+            raise ValueError("gps_telemetry_stale must be a bool")
+        if not isinstance(power_status_stale, bool):
+            raise ValueError("power_status_stale must be a bool")
         if battery_remaining_pct is not None and (
             isinstance(battery_remaining_pct, bool)
             or not isinstance(battery_remaining_pct, int)
         ):
             raise ValueError("battery_remaining_pct must be an integer or None")
+        if gps_satellites is not None and (
+            isinstance(gps_satellites, bool) or not isinstance(gps_satellites, int)
+        ):
+            raise ValueError("gps_satellites must be an integer or None")
         for opt_name, opt_val in (
             ("forward_obstacle_m", forward_obstacle_m),
             ("ground_clearance_m", ground_clearance_m),
             ("tilt_deg", tilt_deg),
             ("ekf_variance", ekf_variance),
             ("vibration_mps2", vibration_mps2),
+            ("gps_hdop", gps_hdop),
+            ("gps_h_acc_m", gps_h_acc_m),
+            ("board_voltage_v", board_voltage_v),
+            ("timestamp_s", timestamp_s),
         ):
             if opt_val is not None and (
                 isinstance(opt_val, bool) or not isinstance(opt_val, (int, float))
@@ -822,11 +1032,17 @@ class SafetySupervisor:
         if manual_kill:
             self._latch_kill(kill_reason)
         if self._kill_latched:
-            return SafeCommand(
-                command=Command(0.0, 0.0, 0.0),
-                clamped=True,
-                kill_latched=True,
-                reasons=(self._kill_cause or "manual_kill_latched",),
+            return self._record_decision(
+                SafeCommand(
+                    command=Command(0.0, 0.0, 0.0),
+                    clamped=True,
+                    kill_latched=True,
+                    reasons=(self._kill_cause or "manual_kill_latched",),
+                ),
+                command=command,
+                pose=pose,
+                altitude_m=altitude_m,
+                timestamp_s=timestamp_s,
             )
 
         if self.escalate_return_home and (
@@ -875,11 +1091,17 @@ class SafetySupervisor:
                 esc_reasons.append("ekf_unhealthy_land_requested")
             if self.suppress_non_guided and autopilot_non_guided:
                 esc_reasons.append("autopilot_non_guided")
-            return SafeCommand(
-                command=Command(0.0, 0.0, 0.0),
-                clamped=True,
-                kill_latched=False,
-                reasons=tuple(esc_reasons),
+            return self._record_decision(
+                SafeCommand(
+                    command=Command(0.0, 0.0, 0.0),
+                    clamped=True,
+                    kill_latched=False,
+                    reasons=tuple(esc_reasons),
+                ),
+                command=command,
+                pose=pose,
+                altitude_m=altitude_m,
+                timestamp_s=timestamp_s,
             )
 
         numeric_values = (
@@ -901,15 +1123,25 @@ class SafetySupervisor:
             tilt_deg,
             ekf_variance,
             vibration_mps2,
+            gps_hdop,
+            gps_h_acc_m,
+            board_voltage_v,
+            timestamp_s,
         )
         if any(not _is_finite_number(v) for v in numeric_values) or any(
             v is not None and not _is_finite_number(v) for v in optional_limits
         ):
-            return SafeCommand(
-                command=Command(0.0, 0.0, 0.0),
-                clamped=True,
-                kill_latched=False,
-                reasons=("non_finite_input",),
+            return self._record_decision(
+                SafeCommand(
+                    command=Command(0.0, 0.0, 0.0),
+                    clamped=True,
+                    kill_latched=False,
+                    reasons=("non_finite_input",),
+                ),
+                command=command,
+                pose=pose,
+                altitude_m=altitude_m,
+                timestamp_s=timestamp_s,
             )
         for name, val in (
             ("dt", dt),
@@ -968,29 +1200,76 @@ class SafetySupervisor:
                 health_reasons.append("vibration_telemetry_stale")
             elif float(vibration_mps2) > self.max_vibration_mps2 + _EDGE_TOL:
                 health_reasons.append("excessive_vibration")
+        gps_quality_gate = (
+            self.min_gps_satellites is not None
+            or self.max_gps_hdop is not None
+            or self.max_gps_h_acc_m is not None
+        )
+        if gps_quality_gate:
+            if gps_telemetry_stale:
+                health_reasons.append("gps_telemetry_stale")
+            else:
+                if self.min_gps_satellites is not None:
+                    if gps_satellites is None or gps_satellites < 0 or gps_satellites >= 255:
+                        health_reasons.append("gps_satellites_unavailable")
+                    elif gps_satellites < self.min_gps_satellites:
+                        health_reasons.append("gps_satellites_low")
+                if self.max_gps_hdop is not None:
+                    if gps_hdop is None or float(gps_hdop) <= 0.0:
+                        health_reasons.append("gps_hdop_unavailable")
+                    elif float(gps_hdop) > self.max_gps_hdop + _EDGE_TOL:
+                        health_reasons.append("gps_hdop_high")
+                if self.max_gps_h_acc_m is not None:
+                    if gps_h_acc_m is None or float(gps_h_acc_m) <= 0.0:
+                        health_reasons.append("gps_h_acc_unavailable")
+                    elif float(gps_h_acc_m) > self.max_gps_h_acc_m + _EDGE_TOL:
+                        health_reasons.append("gps_h_acc_high")
+        if self.min_board_voltage_v is not None:
+            if power_status_stale or board_voltage_v is None or float(board_voltage_v) <= 0.0:
+                health_reasons.append("power_status_stale")
+            elif float(board_voltage_v) < self.min_board_voltage_v - _EDGE_TOL:
+                health_reasons.append("board_voltage_low")
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
-            return SafeCommand(
-                command=Command(0.0, 0.0, 0.0),
-                clamped=True,
-                kill_latched=False,
-                reasons=tuple(health_reasons),
+            return self._record_decision(
+                SafeCommand(
+                    command=Command(0.0, 0.0, 0.0),
+                    clamped=True,
+                    kill_latched=False,
+                    reasons=tuple(health_reasons),
+                ),
+                command=command,
+                pose=pose,
+                altitude_m=altitude_m,
+                timestamp_s=timestamp_s,
             )
 
         if self.suppress_non_guided and autopilot_non_guided:
             if command.yaw != 0.0 or command.forward != 0.0 or command.climb != 0.0:
-                return SafeCommand(
-                    command=Command(0.0, 0.0, 0.0),
-                    clamped=True,
-                    kill_latched=False,
-                    reasons=("autopilot_non_guided",),
+                return self._record_decision(
+                    SafeCommand(
+                        command=Command(0.0, 0.0, 0.0),
+                        clamped=True,
+                        kill_latched=False,
+                        reasons=("autopilot_non_guided",),
+                    ),
+                    command=command,
+                    pose=pose,
+                    altitude_m=altitude_m,
+                    timestamp_s=timestamp_s,
                 )
-            return SafeCommand(
-                command=Command(0.0, 0.0, 0.0),
-                clamped=False,
-                kill_latched=False,
-                reasons=(),
+            return self._record_decision(
+                SafeCommand(
+                    command=Command(0.0, 0.0, 0.0),
+                    clamped=False,
+                    kill_latched=False,
+                    reasons=(),
+                ),
+                command=command,
+                pose=pose,
+                altitude_m=altitude_m,
+                timestamp_s=timestamp_s,
             )
 
         reasons: list[str] = []
@@ -1181,11 +1460,17 @@ class SafetySupervisor:
                 climb = 0.0
                 reasons.append("ground_clearance_floor")
 
-        return SafeCommand(
-            command=Command(yaw=yaw, forward=forward, climb=climb),
-            clamped=bool(reasons),
-            kill_latched=False,
-            reasons=tuple(reasons),
+        return self._record_decision(
+            SafeCommand(
+                command=Command(yaw=yaw, forward=forward, climb=climb),
+                clamped=bool(reasons),
+                kill_latched=False,
+                reasons=tuple(reasons),
+            ),
+            command=command,
+            pose=pose,
+            altitude_m=altitude_m,
+            timestamp_s=timestamp_s,
         )
 
     def step_adapter(
@@ -1566,6 +1851,63 @@ class SafetySupervisor:
                 else:
                     vibration_mps2 = float(raw_vib)
 
+        gps_telemetry_stale = False
+        gps_satellites: int | None = None
+        gps_hdop: float | None = None
+        gps_h_acc_m: float | None = None
+        if (
+            self.min_gps_satellites is not None
+            or self.max_gps_hdop is not None
+            or self.max_gps_h_acc_m is not None
+        ):
+            gps_getter = getattr(adapter, "gps_raw", None)
+            gps = gps_getter() if callable(gps_getter) else None
+            if gps is None:
+                gps_telemetry_stale = True
+            else:
+                gps_fresh_getter = getattr(adapter, "gps_raw_fresh", None)
+                if callable(gps_fresh_getter):
+                    gps_fresh = _call_health_fresh(gps_fresh_getter, current)
+                else:
+                    gps_fresh = True
+                if gps_fresh is not True:
+                    gps_telemetry_stale = True
+                else:
+                    if self.min_gps_satellites is not None:
+                        raw_sats = getattr(gps, "satellites_visible", None)
+                        if not isinstance(raw_sats, bool) and isinstance(raw_sats, int):
+                            gps_satellites = raw_sats
+                    if self.max_gps_hdop is not None:
+                        raw_hdop = getattr(gps, "eph_m", None)
+                        if _is_finite_number(raw_hdop):
+                            gps_hdop = float(raw_hdop)
+                    if self.max_gps_h_acc_m is not None:
+                        raw_hacc = getattr(gps, "h_acc_m", None)
+                        if _is_finite_number(raw_hacc) and float(raw_hacc) > 0.0:
+                            gps_h_acc_m = float(raw_hacc)
+
+        board_voltage_v: float | None = None
+        power_status_stale = False
+        if self.min_board_voltage_v is not None:
+            ps_getter = getattr(adapter, "power_status", None)
+            ps = ps_getter() if callable(ps_getter) else None
+            if ps is None:
+                power_status_stale = True
+            else:
+                ps_fresh_getter = getattr(adapter, "power_status_fresh", None)
+                if callable(ps_fresh_getter):
+                    ps_fresh = _call_health_fresh(ps_fresh_getter, current)
+                else:
+                    ps_fresh = True
+                if ps_fresh is not True:
+                    power_status_stale = True
+                else:
+                    raw_vcc = getattr(ps, "vcc_v", None)
+                    if _is_finite_number(raw_vcc) and float(raw_vcc) > 0.0:
+                        board_voltage_v = float(raw_vcc)
+                    else:
+                        power_status_stale = True
+
         kill_getter = adapter.manual_kill_active
         manual_kill = (
             kill_getter(now=current)
@@ -1604,6 +1946,13 @@ class SafetySupervisor:
             battery_remaining_pct=battery_remaining_pct,
             vibration_mps2=vibration_mps2,
             vibration_telemetry_stale=vibration_telemetry_stale,
+            gps_telemetry_stale=gps_telemetry_stale,
+            gps_satellites=gps_satellites,
+            gps_hdop=gps_hdop,
+            gps_h_acc_m=gps_h_acc_m,
+            board_voltage_v=board_voltage_v,
+            power_status_stale=power_status_stale,
+            timestamp_s=current,
         )
         if self._land_requested and not safe.kill_latched:
             self._dispatch_escalation(

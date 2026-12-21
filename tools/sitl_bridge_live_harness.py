@@ -231,6 +231,10 @@ from follow_me.sitl_bridge import (  # noqa: E402
     MAV_CMD_REQUEST_MESSAGE,
     MAV_CMD_SET_MESSAGE_INTERVAL,
     MAV_FRAME_BODY_FRD,
+    MAV_PARAM_TYPE_INT16,
+    MAV_PARAM_TYPE_INT32,
+    MAV_PARAM_TYPE_INT8,
+    MAV_PARAM_TYPE_REAL32,
     MAV_SENSOR_ROTATION_PITCH_270,
     MAV_SYS_STATUS_SENSOR_PROXIMITY,
     MavlinkAdapter,
@@ -248,22 +252,31 @@ from follow_me.sitl_bridge import (  # noqa: E402
     MSG_GPS_RAW_INT,
     MSG_HOME_POSITION,
     MSG_OBSTACLE_DISTANCE,
+    MSG_PARAM_REQUEST_READ,
+    MSG_PARAM_VALUE,
+    MSG_POWER_STATUS,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
     MSG_SETUP_SIGNING,
     MSG_STATUSTEXT,
     MSG_SYS_STATUS,
+    MSG_VFR_HUD,
     MSG_VIBRATION,
     OBSTACLE_DISTANCE_BINS,
     OBSTACLE_DISTANCE_UNKNOWN_CM,
+    RecordingTransport,
+    ReplayTransport,
     SYNTHETIC_ALTITUDE_COMPID,
     TYPE_MASK_VELOCITY_YAW_RATE,
     UdpTransport,
     decode_frame,
+    dumps_capture_json,
     encode_command_long,
     encode_heartbeat,
     encode_local_position_ned,
     encode_setup_signing,
     encode_statustext,
+    export_capture_dict,
+    loads_capture_json,
 )
 
 @dataclass(frozen=True)
@@ -333,6 +346,7 @@ SCENARIOS = (
     "gps_land_escalation",
     "impaired_escalation",
     "health_gates",
+    "param_audit_replay",
 )
 
 FENCE_RADIUS_M = 30.0
@@ -535,6 +549,29 @@ HEALTH_GATES_BATT_INTERVAL_US = 500_000
 HEALTH_GATES_EKF_INTERVAL_US = 200_000
 HEALTH_GATES_VIB_INTERVAL_US = 200_000
 HEALTH_GATES_DISARM_LIMIT_S = 45.0
+
+PARAM_AUDIT_REPLAY_VFR_INTERVAL_US = 200_000
+PARAM_AUDIT_REPLAY_PWR_INTERVAL_US = 500_000
+PARAM_AUDIT_REPLAY_DISARM_LIMIT_S = 45.0
+PARAM_AUDIT_REPLAY_LOW_SATS = 7
+PARAM_AUDIT_REPLAY_NOMINAL_SATS = 10
+PARAM_AUDIT_REPLAY_HIGH_ACC_M = 3.5
+PARAM_AUDIT_REPLAY_NOMINAL_ACC_M = 0.3
+PARAM_AUDIT_REPLAY_AUDIT_NAMES = (
+    "ARMING_CHECK",
+    "FENCE_ENABLE",
+    "FENCE_RADIUS",
+    "FS_THR_ENABLE",
+    "FS_GCS_ENABLE",
+    "SIM_GPS_NUMSATS",
+    "SIM_GPS_ACC",
+)
+PARAM_AUDIT_REPLAY_VALID_TYPES = (
+    MAV_PARAM_TYPE_INT8,
+    MAV_PARAM_TYPE_INT16,
+    MAV_PARAM_TYPE_INT32,
+    MAV_PARAM_TYPE_REAL32,
+)
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -905,6 +942,39 @@ HEALTH_GATES_PARAM_LINES = (
     )
 )
 
+# Param audit, GNSS/board-voltage gates, decision audit trail & black-box wire capture/replay
+# scenario: keeps SR1_EXTRA2 and SR1_EXTRA3 absent/0 across ALL scenarios and requests
+# VFR_HUD (74), POWER_STATUS (125), and EXTENDED_SYS_STATE (245) explicitly on serial1.
+PARAM_AUDIT_REPLAY_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line not in ("ARMING_CHECK 0", "FS_THR_ENABLE 0", "FS_GCS_ENABLE 0", "FENCE_ENABLE 0")
+    )
+    + (
+        f"ARMING_CHECK {ARMING_CHECK_ALL}",
+        "FENCE_ENABLE 1",
+        f"FENCE_TYPE {FENCE_TYPE_ALT_AND_CIRCLE}",
+        f"FENCE_ACTION {FENCE_ACTION_RTL_AND_LAND}",
+        f"FENCE_RADIUS {FENCE_RADIUS_M:.0f}",
+        f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+        f"FENCE_ALT_MAX {FENCE_ALT_MAX_M:.0f}",
+        "FENCE_AUTOENABLE 0",
+        f"AVOID_ENABLE {FENCE_AVOID_ENABLE}",
+        f"RTL_ALT {FENCE_RTL_ALT_CM}",
+        f"RTL_ALT_FINAL {COMBINED_RTL_ALT_FINAL_CM}",
+        f"RTL_LOIT_TIME {COMBINED_RTL_LOIT_TIME_MS}",
+        f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+        f"RTL_CONE_SLOPE {FENCE_RTL_CONE_SLOPE}",
+        f"FS_THR_ENABLE {FS_THR_ENABLE_RTL}",
+        f"FS_THR_VALUE {FS_THR_VALUE}",
+        f"RC_FS_TIMEOUT {RC_FS_TIMEOUT_S:g}",
+        f"FS_GCS_ENABLE {FS_GCS_ENABLE_RTL}",
+        f"FS_GCS_TIMEOUT {FS_GCS_TIMEOUT_S:g}",
+        f"SR1_EXT_STAT {SR1_EXT_STAT_HZ}",
+    )
+)
+
 
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
@@ -1180,6 +1250,31 @@ def health_gates_expected() -> dict[str, float]:
     return expected
 
 
+def param_audit_replay_expected() -> dict[str, float]:
+    return {
+        "ARMING_CHECK": float(ARMING_CHECK_ALL),
+        "FENCE_ENABLE": 1.0,
+        "FENCE_TYPE": float(FENCE_TYPE_ALT_AND_CIRCLE),
+        "FENCE_ACTION": float(FENCE_ACTION_RTL_AND_LAND),
+        "FENCE_RADIUS": FENCE_RADIUS_M,
+        "FENCE_MARGIN": FENCE_MARGIN_M,
+        "FENCE_ALT_MAX": FENCE_ALT_MAX_M,
+        "FENCE_AUTOENABLE": 0.0,
+        "AVOID_ENABLE": float(FENCE_AVOID_ENABLE),
+        "RTL_ALT": float(FENCE_RTL_ALT_CM),
+        "RTL_ALT_FINAL": float(COMBINED_RTL_ALT_FINAL_CM),
+        "RTL_LOIT_TIME": float(COMBINED_RTL_LOIT_TIME_MS),
+        "RTL_SPEED": float(FENCE_RTL_SPEED_CM_S),
+        "RTL_CONE_SLOPE": float(FENCE_RTL_CONE_SLOPE),
+        "FS_THR_ENABLE": float(FS_THR_ENABLE_RTL),
+        "FS_THR_VALUE": float(FS_THR_VALUE),
+        "RC_FS_TIMEOUT": RC_FS_TIMEOUT_S,
+        "FS_GCS_ENABLE": float(FS_GCS_ENABLE_RTL),
+        "FS_GCS_TIMEOUT": FS_GCS_TIMEOUT_S,
+        "SR1_EXT_STAT": float(SR1_EXT_STAT_HZ),
+    }
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
@@ -1205,6 +1300,8 @@ def param_lines(scenario: str) -> tuple[str, ...]:
         return IMPAIRED_ESCALATION_PARAM_LINES
     if scenario == "health_gates":
         return HEALTH_GATES_PARAM_LINES
+    if scenario == "param_audit_replay":
+        return PARAM_AUDIT_REPLAY_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -1348,6 +1445,10 @@ def impaired_escalation_param_mismatches(values: dict[str, float | None]) -> lis
 
 def health_gates_param_mismatches(values: dict[str, float | None]) -> list[str]:
     return param_mismatches(values, health_gates_expected())
+
+
+def param_audit_replay_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, param_audit_replay_expected())
 
 
 def is_proximity_prearm_text(text: str) -> bool:
@@ -4060,6 +4161,251 @@ def evaluate_health_gates_observation(report: Report, obs: HealthGatesObservatio
     return all(results)
 
 
+@dataclass
+class ParamAuditReplayObservation:
+    """Observed live param-audit, GNSS/board-voltage gating, decision audit & offline replay outcomes."""
+
+    modes_available: bool = False
+    guided_custom_mode: int | None = None
+    rtl_custom_mode: int | None = None
+    interval_acks_accepted: bool = False
+    ground_landed_state_seen: bool = False
+    audited_params_ok: bool = False
+    audited_param_count: int = 0
+    param_index_read_ok: bool = False
+    vfr_hud_received: bool = False
+    vfr_hud_airborne_throttle_ok: bool = False
+    power_status_received: bool = False
+    board_voltage_v: float | None = None
+    board_voltage_pass_ok: bool = False
+    board_voltage_clamp_ok: bool = False
+    checked_arm_accepted: bool = False
+    in_air_landed_state_seen: bool = False
+    baseline_supervised_pass: bool = False
+    sim_gps_numsats_set: bool = False
+    sats_low_clamped: bool = False
+    sats_low_observed: int | None = None
+    sim_gps_numsats_restored: bool = False
+    sats_restored_passed: bool = False
+    sim_gps_acc_set: bool = False
+    h_acc_high_clamped: bool = False
+    h_acc_high_observed_m: float | None = None
+    sim_gps_acc_restored: bool = False
+    h_acc_restored_passed: bool = False
+    live_hdop_observed: float | None = None
+    hdop_pass_ok: bool = False
+    hdop_clamp_ok: bool = False
+    altitude_before_rtl_m: float = 0.0
+    rtl_ack_accepted: bool = False
+    rtl_mode_gcs: bool = False
+    rtl_mode_adapter: bool = False
+    rtl_mode_stays_rtl: bool = False
+    gcs_rtl_mode_exited: bool = False
+    min_altitude_m: float = float("inf")
+    final_altitude_m: float = float("inf")
+    ext_state_landing_seen: bool = False
+    ext_state_on_ground_final: bool = False
+    sim_hit_ground: bool = False
+    disarm_statustext_gcs: bool = False
+    disarm_statustext_adapter: bool = False
+    armed_last: bool = True
+    gcs_rearmed_after_disarm: bool = False
+    gcs_disarmed: bool = False
+    adapter_disarmed: bool = False
+    disarm_s: float | None = None
+    no_fence_breach: bool = True
+    captured_frame_count: int = 0
+    captured_frames_dropped: int = 0
+    capture_json_roundtrip_ok: bool = False
+    privacy_strip_ok: bool = False
+    replay_params_matched: bool = False
+    replay_vfr_and_power_matched: bool = False
+    replay_degraded_gnss_observed: bool = False
+    replay_audit_parity_exact: bool = False
+    replay_framing_errors: int = 0
+    replay_disarmed_final: bool = False
+    audit_privacy_no_lat_lon: bool = False
+    adapter_framing_errors_delta: int = 0
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    adapter_statustexts: list[str] = field(default_factory=list)
+
+
+def param_audit_replay_decisions_match(
+    live_audit: dict[str, object],
+    replay_audit: dict[str, object],
+    expected_count: int,
+) -> bool:
+    """Verify aggregate AND step-by-step per-decision parity between live and replay audits."""
+    live_reasons = live_audit.get("reason_counts")
+    replay_reasons = replay_audit.get("reason_counts")
+    if not isinstance(live_reasons, dict) or not isinstance(replay_reasons, dict):
+        return False
+    live_decisions = live_audit.get("decisions")
+    replay_decisions = replay_audit.get("decisions")
+    if not isinstance(live_decisions, list) or not isinstance(replay_decisions, list):
+        return False
+    if len(live_decisions) != expected_count or len(replay_decisions) != expected_count:
+        return False
+    return (
+        live_audit.get("total_decisions") == replay_audit.get("total_decisions") == expected_count
+        and live_audit.get("clamped_decisions") == replay_audit.get("clamped_decisions")
+        and live_audit.get("passed_decisions") == replay_audit.get("passed_decisions")
+        and live_audit.get("kill_latched_decisions") == replay_audit.get("kill_latched_decisions")
+        and live_reasons == replay_reasons
+        and int(live_reasons.get("gps_satellites_low", 0)) >= 1
+        and int(live_reasons.get("gps_h_acc_high", 0)) >= 1
+        and all(
+            isinstance(ld, dict)
+            and isinstance(rd, dict)
+            and ld.get("seq") == rd.get("seq")
+            and ld.get("clamped") == rd.get("clamped")
+            and ld.get("kill_latched") == rd.get("kill_latched")
+            and ld.get("reasons") == rd.get("reasons")
+            and ld.get("safe_command") == rd.get("safe_command")
+            for ld, rd in zip(live_decisions, replay_decisions)
+        )
+    )
+
+
+def evaluate_param_audit_replay_observation(
+    report: Report, obs: ParamAuditReplayObservation
+) -> bool:
+    """Record every live param_audit_replay check fail-closed and return overall pass."""
+    results = [
+        report.check("par_modes_available", obs.modes_available),
+        report.check("par_interval_acks_accepted", obs.interval_acks_accepted),
+        report.check("par_ground_landed_state", obs.ground_landed_state_seen),
+        report.check(
+            "par_serial1_param_audit",
+            obs.audited_params_ok
+            and obs.audited_param_count == len(PARAM_AUDIT_REPLAY_AUDIT_NAMES)
+            and obs.param_index_read_ok,
+            f"count={obs.audited_param_count} idx_ok={obs.param_index_read_ok}",
+        ),
+        report.check(
+            "par_vfr_hud_live",
+            obs.vfr_hud_received and obs.vfr_hud_airborne_throttle_ok,
+        ),
+        report.check(
+            "par_power_status_and_voltage_bracket",
+            obs.power_status_received
+            and obs.board_voltage_v is not None
+            and math.isfinite(obs.board_voltage_v)
+            and abs(obs.board_voltage_v - 5.0) <= 0.15
+            and obs.board_voltage_pass_ok
+            and obs.board_voltage_clamp_ok,
+            f"vcc={obs.board_voltage_v!r} pass={obs.board_voltage_pass_ok} clamp={obs.board_voltage_clamp_ok}",
+        ),
+        report.check("par_checked_arm_accepted", obs.checked_arm_accepted),
+        report.check("par_in_air_landed_state", obs.in_air_landed_state_seen),
+        report.check("par_baseline_supervised_pass", obs.baseline_supervised_pass),
+        report.check(
+            "par_gps_sats_gate",
+            obs.sim_gps_numsats_set
+            and obs.sats_low_clamped
+            and obs.sats_low_observed is not None
+            and obs.sats_low_observed <= PARAM_AUDIT_REPLAY_LOW_SATS
+            and obs.sim_gps_numsats_restored
+            and obs.sats_restored_passed,
+            f"obs_sats={obs.sats_low_observed!r}",
+        ),
+        report.check(
+            "par_gps_h_acc_gate",
+            obs.sim_gps_acc_set
+            and obs.h_acc_high_clamped
+            and obs.h_acc_high_observed_m is not None
+            and math.isfinite(obs.h_acc_high_observed_m)
+            and obs.h_acc_high_observed_m >= 2.0
+            and obs.sim_gps_acc_restored
+            and obs.h_acc_restored_passed,
+            f"obs_h_acc={obs.h_acc_high_observed_m!r}",
+        ),
+        report.check(
+            "par_gps_hdop_bracket",
+            obs.live_hdop_observed is not None
+            and math.isfinite(obs.live_hdop_observed)
+            and 1.0 < obs.live_hdop_observed < 2.0
+            and obs.hdop_pass_ok
+            and obs.hdop_clamp_ok,
+            f"hdop={obs.live_hdop_observed!r}",
+        ),
+        report.check(
+            "par_altitude_before_rtl_4m",
+            math.isfinite(obs.altitude_before_rtl_m) and obs.altitude_before_rtl_m >= 4.0,
+            round(obs.altitude_before_rtl_m, 3) if math.isfinite(obs.altitude_before_rtl_m) else None,
+        ),
+        report.check("par_rtl_ack_accepted", obs.rtl_ack_accepted),
+        report.check(
+            "par_rtl_mode_confirmed",
+            obs.rtl_mode_gcs
+            and obs.rtl_mode_adapter
+            and obs.rtl_mode_stays_rtl
+            and not obs.gcs_rtl_mode_exited,
+        ),
+        report.check(
+            "par_descended_to_touchdown",
+            math.isfinite(obs.min_altitude_m)
+            and math.isfinite(obs.final_altitude_m)
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.min_altitude_m <= 0.6
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.final_altitude_m <= 0.6,
+            f"min={obs.min_altitude_m:.2f} final={obs.final_altitude_m:.2f}"
+            if math.isfinite(obs.min_altitude_m) and math.isfinite(obs.final_altitude_m)
+            else None,
+        ),
+        report.check("par_ext_state_landing_seen", obs.ext_state_landing_seen),
+        report.check("par_ext_state_on_ground_final", obs.ext_state_on_ground_final),
+        report.check("par_sim_hit_ground", obs.sim_hit_ground),
+        report.check("par_disarm_statustext_gcs", obs.disarm_statustext_gcs),
+        report.check("par_disarm_statustext_adapter", obs.disarm_statustext_adapter),
+        report.check(
+            "par_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm and not obs.armed_last,
+        ),
+        report.check("par_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check(
+            "par_auto_disarm_time",
+            obs.disarm_s is not None and 0.0 < obs.disarm_s <= PARAM_AUDIT_REPLAY_DISARM_LIMIT_S,
+            obs.disarm_s,
+        ),
+        report.check("par_no_fence_breach", obs.no_fence_breach),
+        report.check(
+            "par_capture_json_and_privacy_strip",
+            obs.captured_frame_count > 0
+            and obs.captured_frames_dropped == 0
+            and obs.capture_json_roundtrip_ok
+            and obs.privacy_strip_ok,
+            f"frames={obs.captured_frame_count} dropped={obs.captured_frames_dropped}",
+        ),
+        report.check(
+            "par_replay_telemetry_parity",
+            obs.replay_params_matched
+            and obs.replay_vfr_and_power_matched
+            and obs.replay_degraded_gnss_observed
+            and obs.replay_disarmed_final,
+        ),
+        report.check("par_replay_audit_parity_exact", obs.replay_audit_parity_exact),
+        report.check(
+            "par_replay_framing_errors_zero",
+            obs.replay_framing_errors == 0,
+            obs.replay_framing_errors,
+        ),
+        report.check("par_audit_privacy_no_lat_lon", obs.audit_privacy_no_lat_lon),
+        report.check(
+            "par_adapter_framing_errors_zero",
+            obs.adapter_framing_errors_delta == 0,
+            obs.adapter_framing_errors_delta,
+        ),
+        report.check(
+            "par_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+    ]
+    return all(results)
+
+
 class SelectiveDropTransport:
     """Test/SITL transport wrapper selectively dropping targeted COMMAND_LONG or COMMAND_ACK frames."""
 
@@ -5296,6 +5642,23 @@ class Runner:
                 f"health_gates_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}"
             )
         report.require("health_gates_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def param_audit_replay_params(self, report: Report) -> dict[str, float | None]:
+        expected = param_audit_replay_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("param_audit_replay_params", values)
+        mismatches = param_audit_replay_param_mismatches(values)
+        for name, want in expected.items():
+            ok = (
+                values[name] is not None
+                and math.isfinite(values[name])
+                and abs(values[name] - want) <= 0.01
+            )
+            report.check(
+                f"par_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}"
+            )
+        report.require("par_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
     def ingest_failsafe(
@@ -12258,6 +12621,671 @@ def run_health_gates_phase(
     )
 
 
+def _collect_dict_keys(obj: object) -> set[str]:
+    found: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            found.add(str(k))
+            found.update(_collect_dict_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.update(_collect_dict_keys(item))
+    return found
+
+
+def _record_par_fence_status(
+    obs: ParamAuditReplayObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    fence_status: object | None = None,
+) -> None:
+    for msg in messages:
+        if msg.get_type() == "FENCE_STATUS" and _is_autopilot_msg(msg, target_system):
+            fields = fence_status_fields(msg)
+            if fields["breach_status"] or fields["breach_count"] > 0:
+                obs.no_fence_breach = False
+    if fence_status is not None and (
+        getattr(fence_status, "breach_status", 0) != 0
+        or getattr(fence_status, "breach_count", 0) > 0
+    ):
+        obs.no_fence_breach = False
+
+
+def _ingest_par_messages(
+    obs: ParamAuditReplayObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+    t0: float,
+) -> None:
+    for msg in messages:
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS" and _is_autopilot_msg(msg, target_system):
+            fields = fence_status_fields(msg)
+            if fields["breach_status"] or fields["breach_count"] > 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            text = str(getattr(msg, "text", ""))
+            obs.statustexts.append(text)
+            if "sim hit ground" in text.lower():
+                obs.sim_hit_ground = True
+            if is_disarming_text(text):
+                obs.disarm_statustext_gcs = True
+        elif kind == "HEARTBEAT":
+            if not _is_autopilot_msg(msg, target_system):
+                continue
+            custom_mode = int(getattr(msg, "custom_mode", -1))
+            obs.armed_last = bool(int(getattr(msg, "base_mode", 0)) & MAV_MODE_FLAG_SAFETY_ARMED)
+            if custom_mode == rtl_custom_mode:
+                obs.rtl_mode_gcs = True
+            elif obs.rtl_mode_gcs:
+                obs.gcs_rtl_mode_exited = True
+            if obs.rtl_mode_gcs and not obs.armed_last and custom_mode == rtl_custom_mode:
+                if not obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm:
+                    obs.disarm_s = time.monotonic() - t0
+                obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+            elif obs.gcs_disarmed and obs.armed_last:
+                obs.gcs_rearmed_after_disarm = True
+                obs.gcs_disarmed = False
+
+
+def run_param_audit_replay_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    recorder: RecordingTransport,
+    master,
+    rc: RcSender,
+    *,
+    framing_errors_before: int,
+) -> None:
+    """Exercise serial1 param readback, VFR_HUD/POWER_STATUS, GNSS/power gates, audit trail & offline replay."""
+    obs = ParamAuditReplayObservation()
+    modes = master.mode_mapping()
+    guided_mode = modes.get("GUIDED")
+    rtl_mode = modes.get("RTL")
+    obs.modes_available = guided_mode is not None and rtl_mode is not None
+    report.require("par_modes_available", obs.modes_available, str(modes))
+    assert guided_mode is not None and rtl_mode is not None
+    obs.guided_custom_mode = guided_mode
+    obs.rtl_custom_mode = rtl_mode
+
+    # Clear startup boot fragments from recorder so the black-box capture starts cleanly
+    # after EKF ready and startup_fresh with zero framing errors.
+    with runner.lock:
+        recorder.clear()
+
+    # Phase 0: Request VFR_HUD (74), POWER_STATUS (125), and EXTENDED_SYS_STATE (245) on serial1
+    # while keeping SR1_EXTRA2 and SR1_EXTRA3 absent/0 across all scenarios.
+    all_acks = True
+    for msgid, interval_us in (
+        (MSG_VFR_HUD, PARAM_AUDIT_REPLAY_VFR_INTERVAL_US),
+        (MSG_POWER_STATUS, PARAM_AUDIT_REPLAY_PWR_INTERVAL_US),
+        (MSG_EXTENDED_SYS_STATE, EXTENDED_SYS_STATE_INTERVAL_US),
+    ):
+        with runner.lock:
+            t_req = adapter_a.now()
+            adapter_a.request_message_interval(msgid, interval_us)
+        acked = False
+        ack_deadline = time.monotonic() + 4.0
+        while time.monotonic() < ack_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                ack = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
+            if (
+                ack is not None
+                and ack.result == MAV_RESULT_ACCEPTED
+                and ack.target_system in (0, 1)
+                and ack.target_component in (0, 190)
+                and ack.updated_s >= t_req
+            ):
+                acked = True
+                break
+            _record_par_fence_status(
+                obs, _drain_messages(master), target_system=master.target_system
+            )
+            time.sleep(0.05)
+        if not acked:
+            all_acks = False
+    obs.interval_acks_accepted = all_acks
+
+    # Phase 1: Pure-stdlib serial1 PARAM_REQUEST_READ / PARAM_VALUE readback of safety & SIM_GPS params.
+    audited_expected: dict[str, tuple[float, float]] = {
+        "ARMING_CHECK": (1.0, 1.0),
+        "FENCE_ENABLE": (1.0, 1.0),
+        "FENCE_RADIUS": (FENCE_RADIUS_M - 0.1, FENCE_RADIUS_M + 0.1),
+        "FS_THR_ENABLE": (1.0, 1.0),
+        "FS_GCS_ENABLE": (1.0, 1.0),
+        "SIM_GPS_NUMSATS": (8.0, 20.0),
+        "SIM_GPS_ACC": (0.05, 1.0),
+    }
+    audited_live: dict[str, dict[str, object]] = {}
+    all_params_ok = True
+    for pname in PARAM_AUDIT_REPLAY_AUDIT_NAMES:
+        pv = None
+        for attempt in range(2):
+            with runner.lock:
+                adapter_a.request_param_read(pname)
+            p_deadline = time.monotonic() + 2.5
+            while time.monotonic() < p_deadline:
+                with runner.lock:
+                    adapter_a.poll()
+                    cand = adapter_a.param_value(pname)
+                if cand is not None:
+                    pv = cand
+                    break
+                time.sleep(0.05)
+            if pv is not None:
+                break
+        lo, hi = audited_expected[pname]
+        ok = (
+            pv is not None
+            and pv.param_type in PARAM_AUDIT_REPLAY_VALID_TYPES
+            and pv.param_count > 0
+            and lo <= pv.param_value <= hi
+        )
+        if ok and pv is not None:
+            audited_live[pname] = {
+                "value": round(pv.param_value, 4),
+                "type": pv.param_type,
+                "index": pv.param_index,
+                "count": pv.param_count,
+            }
+        else:
+            all_params_ok = False
+    obs.audited_param_count = len(audited_live)
+    obs.audited_params_ok = all_params_ok and len(audited_live) == len(
+        PARAM_AUDIT_REPLAY_AUDIT_NAMES
+    )
+
+    # Also verify index-based PARAM_REQUEST_READ(param_index=0) on serial1.
+    with runner.lock:
+        adapter_a.request_param_read(param_index=0)
+    idx_deadline = time.monotonic() + 3.0
+    while time.monotonic() < idx_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            pvals = adapter_a.param_values()
+        if any(p.param_index == 0 for p in pvals.values()):
+            obs.param_index_read_ok = True
+            break
+        time.sleep(0.05)
+
+    # Phase 2: Wait for fresh ground VFR_HUD, POWER_STATUS, and ON_GROUND EXTENDED_SYS_STATE.
+    base_deadline = time.monotonic() + 10.0
+    while time.monotonic() < base_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            hud = adapter_a.vfr_hud()
+            hud_fresh = adapter_a.vfr_hud_fresh()
+            ps = adapter_a.power_status()
+            ps_fresh = adapter_a.power_status_fresh()
+            ext = adapter_a.extended_sys_state()
+            fs = adapter_a.fence_status()
+        if ext is not None and ext.is_on_ground:
+            obs.ground_landed_state_seen = True
+        if hud is not None and hud_fresh:
+            obs.vfr_hud_received = True
+        if ps is not None and ps_fresh and ps.vcc_v is not None:
+            obs.power_status_received = True
+            obs.board_voltage_v = ps.vcc_v
+        _record_par_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if obs.ground_landed_state_seen and obs.vfr_hud_received and obs.power_status_received:
+            break
+        time.sleep(0.1)
+
+    # Phase 3: Checked arming + GUIDED takeoff to ~5 m hover.
+    runner.guided()
+    rc.neutral = True
+    rc_wait = time.monotonic() + 5.0
+    while time.monotonic() < rc_wait:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    arm_obs = FailsafeObservation(marker="param_audit_replay")
+    arm_ack, armed_ok = runner.arm_checked(obs=arm_obs, phase="clear", timeout=15.0)
+    rc.neutral = False
+    obs.checked_arm_accepted = arm_ack == MAV_RESULT_ACCEPTED and armed_ok
+    report.require("par_checked_arm_required", obs.checked_arm_accepted, f"ack={arm_ack}")
+    runner.takeoff()
+
+    in_air_deadline = time.monotonic() + 10.0
+    while time.monotonic() < in_air_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ext = adapter_a.extended_sys_state()
+            hud = adapter_a.vfr_hud()
+            fs = adapter_a.fence_status()
+        _record_par_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if hud is not None and hud.throttle_pct > 0 and 0 <= hud.heading_deg <= 360:
+            obs.vfr_hud_airborne_throttle_ok = True
+        if ext is not None and ext.is_in_air:
+            obs.in_air_landed_state_seen = True
+        if obs.in_air_landed_state_seen and obs.vfr_hud_airborne_throttle_ok:
+            break
+        time.sleep(0.1)
+
+    with runner.lock:
+        home_pose = adapter_a.pose()
+        adapter_a.hover_speed_mps = 1.0
+    wide_env = SafetyEnvelope(
+        max_radius_m=500.0,
+        min_altitude_m=0.5,
+        max_altitude_m=50.0,
+        home_en=(home_pose.east, home_pose.north),
+    )
+
+    main_sup = SafetySupervisor(
+        wide_env,
+        require_gps_3d_fix=True,
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+        record_decisions=True,
+    )
+    live_step_schedule: list[tuple[float, Command]] = []
+
+    def _supervised_step(cmd: Command) -> tuple[object, list[tuple[float, bytes, dict[str, object]]]]:
+        with runner.lock:
+            mark = len(transport.sent_log)
+            safe = main_sup.step_adapter(adapter_a, cmd, now=adapter_a.now())
+            frames_out = runner.id84_since(mark)
+            snap = recorder.frames()
+            step_t = snap[-1].t_s if snap else 0.0
+            live_step_schedule.append((step_t, cmd))
+            # Guarantee strictly larger capture timestamp for any later background Poller batch.
+            time.sleep(0.002)
+            return safe, frames_out
+
+    # Baseline healthy pass + board-voltage bracket (4.5 V pass vs 5.2 V clamp -> board_voltage_low).
+    safe_base, base_frames = _supervised_step(Command(0.0, 0.4, 0.0))
+    if (
+        not safe_base.clamped
+        and not safe_base.kill_latched
+        and abs(safe_base.command.forward - 0.4) <= 1e-6
+        and bool(base_frames)
+        and any(f["vx"] > 0.1 for _s, _d, f in base_frames)
+    ):
+        obs.baseline_supervised_pass = True
+
+    with runner.lock:
+        pwr_pass_sup = SafetySupervisor(wide_env, min_board_voltage_v=4.5)
+        pwr_clamp_sup = SafetySupervisor(wide_env, min_board_voltage_v=5.2)
+        s_pp = pwr_pass_sup.step_adapter(adapter_a, Command(0.0, 0.3, 0.0), now=adapter_a.now())
+        mark_pc = len(transport.sent_log)
+        s_pc = pwr_clamp_sup.step_adapter(adapter_a, Command(0.0, 0.4, 0.0), now=adapter_a.now())
+        pc_frames = runner.id84_since(mark_pc)
+        if not s_pp.clamped and abs(s_pp.command.forward - 0.3) <= 1e-6:
+            obs.board_voltage_pass_ok = True
+        if (
+            s_pc.clamped
+            and s_pc.command == Command(0.0, 0.0, 0.0)
+            and "board_voltage_low" in s_pc.reasons
+            and bool(pc_frames)
+            and all(runner.all_zero(f) for _s, _d, f in pc_frames)
+        ):
+            obs.board_voltage_clamp_ok = True
+
+    # Phase 4A: Live SIM_GPS_NUMSATS=7 probe (keeps EKF3 healthy >= 6 while triggering min_gps_satellites=8).
+    sats_low_val = runner.set_param(
+        "SIM_GPS_NUMSATS", float(PARAM_AUDIT_REPLAY_LOW_SATS), PARAM_TYPE_INT8
+    )
+    obs.sim_gps_numsats_set = (
+        sats_low_val is not None and abs(sats_low_val - PARAM_AUDIT_REPLAY_LOW_SATS) <= 0.1
+    )
+    sats_deadline = time.monotonic() + 8.0
+    while time.monotonic() < sats_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            gps_now = adapter_a.gps_raw()
+            fs = adapter_a.fence_status()
+        _record_par_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if gps_now is not None and gps_now.satellites_visible <= PARAM_AUDIT_REPLAY_LOW_SATS:
+            obs.sats_low_observed = gps_now.satellites_visible
+            break
+        time.sleep(0.1)
+    s_sats_low, sats_low_frames = _supervised_step(Command(0.1, 0.5, 0.0))
+    if (
+        s_sats_low.clamped
+        and s_sats_low.command == Command(0.0, 0.0, 0.0)
+        and "gps_satellites_low" in s_sats_low.reasons
+        and bool(sats_low_frames)
+        and all(runner.all_zero(f) for _s, _d, f in sats_low_frames)
+    ):
+        obs.sats_low_clamped = True
+
+    sats_rest_val = runner.set_param(
+        "SIM_GPS_NUMSATS", float(PARAM_AUDIT_REPLAY_NOMINAL_SATS), PARAM_TYPE_INT8
+    )
+    obs.sim_gps_numsats_restored = (
+        sats_rest_val is not None and abs(sats_rest_val - PARAM_AUDIT_REPLAY_NOMINAL_SATS) <= 0.1
+    )
+    sats_ok_deadline = time.monotonic() + 8.0
+    while time.monotonic() < sats_ok_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            gps_now = adapter_a.gps_raw()
+            fs = adapter_a.fence_status()
+        _record_par_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if gps_now is not None and gps_now.satellites_visible >= PARAM_AUDIT_REPLAY_NOMINAL_SATS:
+            break
+        time.sleep(0.1)
+    s_sats_ok, _ = _supervised_step(Command(0.0, 0.3, 0.0))
+    if not s_sats_ok.clamped and abs(s_sats_ok.command.forward - 0.3) <= 1e-6:
+        obs.sats_restored_passed = True
+
+    # Phase 4B: Live SIM_GPS_ACC=3.5 probe (triggers max_gps_h_acc_m=1.5 -> gps_h_acc_high).
+    acc_high_val = runner.set_param(
+        "SIM_GPS_ACC", PARAM_AUDIT_REPLAY_HIGH_ACC_M, PARAM_TYPE_REAL32
+    )
+    obs.sim_gps_acc_set = (
+        acc_high_val is not None and abs(acc_high_val - PARAM_AUDIT_REPLAY_HIGH_ACC_M) <= 0.1
+    )
+    acc_deadline = time.monotonic() + 8.0
+    while time.monotonic() < acc_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            gps_now = adapter_a.gps_raw()
+            fs = adapter_a.fence_status()
+        _record_par_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if gps_now is not None and gps_now.h_acc_m >= 2.0:
+            obs.h_acc_high_observed_m = gps_now.h_acc_m
+            break
+        time.sleep(0.1)
+    s_acc_high, acc_high_frames = _supervised_step(Command(0.1, 0.5, 0.0))
+    if (
+        s_acc_high.clamped
+        and s_acc_high.command == Command(0.0, 0.0, 0.0)
+        and "gps_h_acc_high" in s_acc_high.reasons
+        and bool(acc_high_frames)
+        and all(runner.all_zero(f) for _s, _d, f in acc_high_frames)
+    ):
+        obs.h_acc_high_clamped = True
+
+    acc_rest_val = runner.set_param(
+        "SIM_GPS_ACC", PARAM_AUDIT_REPLAY_NOMINAL_ACC_M, PARAM_TYPE_REAL32
+    )
+    obs.sim_gps_acc_restored = (
+        acc_rest_val is not None and abs(acc_rest_val - PARAM_AUDIT_REPLAY_NOMINAL_ACC_M) <= 0.05
+    )
+    acc_ok_deadline = time.monotonic() + 8.0
+    while time.monotonic() < acc_ok_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            gps_now = adapter_a.gps_raw()
+            fs = adapter_a.fence_status()
+        _record_par_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if gps_now is not None and 0.0 < gps_now.h_acc_m <= 1.0:
+            break
+        time.sleep(0.1)
+    s_acc_ok, _ = _supervised_step(Command(0.0, 0.3, 0.0))
+    if not s_acc_ok.clamped and abs(s_acc_ok.command.forward - 0.3) <= 1e-6:
+        obs.h_acc_restored_passed = True
+
+    # Phase 4C: Live HDOP threshold bracket (2.0 passes, 1.0 clamps with gps_hdop_high against live ~1.21).
+    with runner.lock:
+        adapter_a.poll()
+        gps_hdop_snap = adapter_a.gps_raw()
+        obs.live_hdop_observed = None if gps_hdop_snap is None else gps_hdop_snap.eph_m
+        hdop_pass_sup = SafetySupervisor(wide_env, max_gps_hdop=2.0)
+        hdop_clamp_sup = SafetySupervisor(wide_env, max_gps_hdop=1.0)
+        s_hp = hdop_pass_sup.step_adapter(adapter_a, Command(0.0, 0.3, 0.0), now=adapter_a.now())
+        mark_hc = len(transport.sent_log)
+        s_hc = hdop_clamp_sup.step_adapter(adapter_a, Command(0.0, 0.4, 0.0), now=adapter_a.now())
+        hc_frames = runner.id84_since(mark_hc)
+        if not s_hp.clamped and abs(s_hp.command.forward - 0.3) <= 1e-6:
+            obs.hdop_pass_ok = True
+        if (
+            s_hc.clamped
+            and s_hc.command == Command(0.0, 0.0, 0.0)
+            and "gps_hdop_high" in s_hc.reasons
+            and bool(hc_frames)
+            and all(runner.all_zero(f) for _s, _d, f in hc_frames)
+        ):
+            obs.hdop_clamp_ok = True
+
+    # Phase 5: RTL touchdown & persistent auto-disarm with zero fence breach.
+    with runner.lock:
+        obs.altitude_before_rtl_m = adapter_a.altitude_m()
+        t_rtl_req = adapter_a.now()
+        adapter_a.request_return_to_launch()
+    t_rtl_wall = time.monotonic()
+    rtl_deadline = t_rtl_wall + PARAM_AUDIT_REPLAY_DISARM_LIMIT_S + 15.0
+    disarm_hold_until: float | None = None
+    while time.monotonic() < rtl_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_rtl = adapter_a.last_command_ack(command=MAV_CMD_NAV_RETURN_TO_LAUNCH)
+            ap = adapter_a.autopilot_state()
+            alt = adapter_a.altitude_m()
+            ext = adapter_a.extended_sys_state()
+            fs = adapter_a.fence_status()
+            ap_texts = [st.text for st in adapter_a.status_texts()]
+        if (
+            ack_rtl is not None
+            and ack_rtl.result == MAV_RESULT_ACCEPTED
+            and ack_rtl.updated_s >= t_rtl_req
+        ):
+            obs.rtl_ack_accepted = True
+        if ap is not None and ap.custom_mode == rtl_mode:
+            obs.rtl_mode_adapter = True
+        if ap is not None and obs.rtl_mode_adapter and not ap.armed:
+            obs.adapter_disarmed = True
+        if math.isfinite(alt):
+            obs.min_altitude_m = min(obs.min_altitude_m, alt)
+            obs.final_altitude_m = alt
+        if ext is not None and ext.is_landing:
+            obs.ext_state_landing_seen = True
+        if ext is not None and ext.is_on_ground and obs.gcs_disarmed:
+            obs.ext_state_on_ground_final = True
+        for txt in ap_texts:
+            if is_disarming_text(txt):
+                obs.disarm_statustext_adapter = True
+        _ingest_par_messages(
+            obs,
+            _drain_messages(master),
+            target_system=master.target_system,
+            rtl_custom_mode=rtl_mode,
+            t0=t_rtl_wall,
+        )
+        _record_par_fence_status(obs, [], target_system=master.target_system, fence_status=fs)
+        if obs.gcs_disarmed and obs.adapter_disarmed and disarm_hold_until is None:
+            disarm_hold_until = time.monotonic() + 1.5
+        if disarm_hold_until is not None and time.monotonic() >= disarm_hold_until:
+            break
+        time.sleep(0.1)
+
+    obs.rtl_mode_stays_rtl = obs.rtl_mode_gcs and not obs.gcs_rtl_mode_exited
+    with runner.lock:
+        adapter_a.poll()
+        ext_final = adapter_a.extended_sys_state()
+        if ext_final is not None and ext_final.is_on_ground:
+            obs.ext_state_on_ground_final = True
+        obs.adapter_statustexts = [st.text for st in adapter_a.status_texts()]
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count
+            + adapter_a.framing_error_count
+            + adapter_a.signature_error_count
+        )
+        live_param_snapshots = adapter_a.param_values()
+        captured_frames = recorder.frames()
+        obs.captured_frame_count = len(captured_frames)
+        obs.captured_frames_dropped = recorder.frames_dropped
+
+    # Phase 6: Black-box JSON capture export, privacy stripping, strict reload & deterministic
+    # offline ReplayTransport -> MavlinkAdapter -> SafetySupervisor parity verification.
+    capture_json = dumps_capture_json(
+        captured_frames,
+        synthetic=True,
+        metadata={"scenario": "param_audit_replay", "profile": report.profile},
+    )
+    reloaded_frames = loads_capture_json(capture_json)
+    obs.capture_json_roundtrip_ok = reloaded_frames == captured_frames
+
+    stripped_dict = export_capture_dict(
+        captured_frames,
+        synthetic=True,
+        strip_global_position_frames=True,
+    )
+    obs.privacy_strip_ok = (
+        stripped_dict["contains_global_position_frames"] is False
+        and isinstance(stripped_dict["stripped_global_position_frames"], int)
+        and stripped_dict["stripped_global_position_frames"] > 0
+        and isinstance(stripped_dict["frame_count"], int)
+        and stripped_dict["frame_count"] < len(captured_frames)
+    )
+
+    replay_transport = ReplayTransport(reloaded_frames)
+    replay_args = dict(adapter_arguments())
+    replay_args["clock"] = replay_transport.now
+    replay_args["heartbeat_interval_s"] = None
+    replay_adapter = MavlinkAdapter(replay_transport, **replay_args)
+    replay_adapter.hover_speed_mps = 1.0
+    replay_sup = SafetySupervisor(
+        wide_env,
+        require_gps_3d_fix=True,
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+        record_decisions=True,
+    )
+
+    replay_min_sats: int | None = None
+    replay_max_h_acc: float | None = None
+    replay_saw_vfr = False
+    replay_saw_pwr_5v = False
+
+    def _observe_replay_state() -> None:
+        nonlocal replay_min_sats, replay_max_h_acc, replay_saw_vfr, replay_saw_pwr_5v
+        g = replay_adapter.gps_raw()
+        if g is not None:
+            if g.satellites_visible < 255:
+                replay_min_sats = (
+                    g.satellites_visible
+                    if replay_min_sats is None
+                    else min(replay_min_sats, g.satellites_visible)
+                )
+            if g.h_acc_m > 0.0:
+                replay_max_h_acc = (
+                    g.h_acc_m
+                    if replay_max_h_acc is None
+                    else max(replay_max_h_acc, g.h_acc_m)
+                )
+        if replay_adapter.vfr_hud() is not None:
+            replay_saw_vfr = True
+        p = replay_adapter.power_status()
+        if p is not None and p.vcc_v is not None and abs(p.vcc_v - 5.0) <= 0.15:
+            replay_saw_pwr_5v = True
+
+    for step_t, cmd in live_step_schedule:
+        while (
+            replay_transport.next_inbound_t_s is not None
+            and replay_transport.next_inbound_t_s <= step_t
+        ):
+            replay_transport.advance_to(replay_transport.next_inbound_t_s)
+            replay_adapter.poll(max_datagrams=4096)
+            _observe_replay_state()
+        if step_t > replay_transport.now():
+            replay_transport.advance_to(step_t)
+        replay_sup.step_adapter(replay_adapter, cmd, now=replay_transport.now())
+        _observe_replay_state()
+
+    while not replay_transport.exhausted:
+        nxt = replay_transport.next_inbound_t_s
+        assert nxt is not None
+        if nxt > replay_transport.now():
+            replay_transport.advance_to(nxt)
+        replay_adapter.poll(max_datagrams=4096)
+        _observe_replay_state()
+
+    replay_param_snapshots = replay_adapter.param_values()
+    obs.replay_params_matched = all(
+        pname in live_param_snapshots
+        and pname in replay_param_snapshots
+        and abs(
+            replay_param_snapshots[pname].param_value - live_param_snapshots[pname].param_value
+        )
+        <= 1e-5
+        and replay_param_snapshots[pname].param_type == live_param_snapshots[pname].param_type
+        for pname in PARAM_AUDIT_REPLAY_AUDIT_NAMES
+    )
+    obs.replay_vfr_and_power_matched = replay_saw_vfr and replay_saw_pwr_5v
+    obs.replay_degraded_gnss_observed = (
+        replay_min_sats is not None
+        and replay_min_sats <= PARAM_AUDIT_REPLAY_LOW_SATS
+        and replay_max_h_acc is not None
+        and replay_max_h_acc >= 2.0
+    )
+    obs.replay_framing_errors = replay_adapter.framing_error_count
+    replay_ap = replay_adapter.autopilot_state()
+    obs.replay_disarmed_final = replay_ap is not None and not replay_ap.armed
+
+    live_audit = main_sup.audit_summary(include_decisions=True)
+    replay_audit = replay_sup.audit_summary(include_decisions=True)
+    # Strict allow_nan=False serialization and zero-lat/lon privacy invariant on both audits.
+    json.dumps(live_audit, allow_nan=False)
+    json.dumps(replay_audit, allow_nan=False)
+    forbidden_keys = {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
+    obs.audit_privacy_no_lat_lon = not (
+        (_collect_dict_keys(live_audit) | _collect_dict_keys(replay_audit)) & forbidden_keys
+    )
+    obs.replay_audit_parity_exact = param_audit_replay_decisions_match(
+        live_audit, replay_audit, len(live_step_schedule)
+    )
+
+    if obs.disarm_s is not None:
+        report.timing("par_auto_disarm_s", obs.disarm_s)
+    report.metric("par_audited_params", audited_live)
+    report.metric("par_board_voltage_v", obs.board_voltage_v)
+    report.metric("par_sats_low_observed", obs.sats_low_observed)
+    report.metric("par_h_acc_high_observed_m", obs.h_acc_high_observed_m)
+    report.metric("par_live_hdop_observed", obs.live_hdop_observed)
+    report.metric("par_captured_frame_count", obs.captured_frame_count)
+    report.metric("par_captured_frames_dropped", obs.captured_frames_dropped)
+    report.metric("par_stripped_global_pos_frames", stripped_dict["stripped_global_position_frames"])
+    report.metric("par_live_audit_summary", main_sup.audit_summary(include_decisions=False))
+    report.metric("par_replay_audit_summary", replay_sup.audit_summary(include_decisions=False))
+    report.metric("par_replay_min_sats", replay_min_sats)
+    report.metric("par_replay_max_h_acc_m", replay_max_h_acc)
+    report.metric("par_replay_framing_errors", obs.replay_framing_errors)
+    report.metric("par_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("par_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("par_statustexts", obs.statustexts[-25:])
+    report.metric("par_adapter_statustexts", obs.adapter_statustexts[-25:])
+    report.require(
+        "par_response_complete", evaluate_param_audit_replay_observation(report, obs)
+    )
+
+
 def finish_adapter_a(
     report: Report, poller: Poller, adapter: MavlinkAdapter, transport: AltitudeRefreshTransport
 ) -> None:
@@ -12487,21 +13515,28 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
 
         impaired: LinkImpairmentTransport | None = None
         selective_drop: SelectiveDropTransport | None = None
+        recorder: RecordingTransport | None = None
         udp_transport = UdpTransport(local_port=ports["bridge"])
         if args.scenario == "link_recovery":
             impaired = LinkImpairmentTransport(
                 udp_transport, seed=LINK_RECOVERY_SEED, lock=lock
             )
             transport = AltitudeRefreshTransport(impaired, lock=lock)
+            adapter_a = MavlinkAdapter(transport, **adapter_arguments())
         elif args.scenario == "impaired_escalation":
             impaired = LinkImpairmentTransport(
                 udp_transport, seed=IMPAIRED_ESC_SEED, lock=lock
             )
             selective_drop = SelectiveDropTransport(impaired, lock=lock)
             transport = AltitudeRefreshTransport(selective_drop, lock=lock)
+            adapter_a = MavlinkAdapter(transport, **adapter_arguments())
+        elif args.scenario == "param_audit_replay":
+            transport = AltitudeRefreshTransport(udp_transport, lock=lock)
+            recorder = RecordingTransport(transport, lock=lock)
+            adapter_a = MavlinkAdapter(recorder, **adapter_arguments())
         else:
             transport = AltitudeRefreshTransport(udp_transport, lock=lock)
-        adapter_a = MavlinkAdapter(transport, **adapter_arguments())
+            adapter_a = MavlinkAdapter(transport, **adapter_arguments())
         poller_a = Poller(adapter_a, lock)
         poller_a.start()
 
@@ -12537,6 +13572,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             "gps_land_escalation",
             "impaired_escalation",
             "health_gates",
+            "param_audit_replay",
         ):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
@@ -12600,6 +13636,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.impaired_escalation_params(report)
         elif args.scenario == "health_gates":
             runner.health_gates_params(report)
+        elif args.scenario == "param_audit_replay":
+            runner.param_audit_replay_params(report)
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
             finish_adapter_a(report, poller_a, adapter_a, transport)
@@ -12727,6 +13765,20 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 report,
                 adapter_a,
                 transport,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "param_audit_replay":
+            assert recorder is not None
+            run_param_audit_replay_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                recorder,
                 master,
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
