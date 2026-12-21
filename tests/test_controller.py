@@ -1,6 +1,8 @@
+import math
+
 import pytest
 
-from follow_me.controller import Command, Detection, FollowController
+from follow_me.controller import Command, Detection, FollowController, _clamp
 
 
 def test_centered_and_at_distance_gives_no_command():
@@ -93,3 +95,89 @@ def test_approaching_feed_fades_out_across_the_band_but_backing_off_does_not():
 
 def test_feed_forward_never_acts_without_a_detection():
     assert FollowController().update(None, forward_feed=0.5) == Command(0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("cx, cy, height", [
+    (float("nan"), 0.5, 0.35),
+    (0.5, float("inf"), 0.35),
+    (0.5, 0.5, float("nan")),
+    (0.5, 0.5, float("inf")),
+    (0.5, 0.5, -0.01),
+    (True, 0.5, 0.35),
+    (0.5, False, 0.35),
+    (0.5, 0.5, True),
+    (10**400, 0.5, 0.35),
+])
+def test_detection_rejects_invalid_values(cx, cy, height):
+    with pytest.raises(ValueError):
+        Detection(cx=cx, cy=cy, height=height)
+
+
+def test_detection_allows_zero_height_and_off_frame_finite_coordinates():
+    det = Detection(cx=-1.5, cy=2.5, height=0.0)
+    assert det.cx == -1.5 and det.cy == 2.5 and det.height == 0.0
+
+
+@pytest.mark.parametrize("yaw, forward, climb", [
+    (float("nan"), 0.0, 0.0),
+    (0.0, float("inf"), 0.0),
+    (0.0, 0.0, float("-inf")),
+    (True, 0.0, 0.0),
+    (0.0, False, 0.0),
+    (0.0, 0.0, True),
+])
+def test_command_rejects_nonfinite_or_bool_values(yaw, forward, climb):
+    with pytest.raises(ValueError):
+        Command(yaw=yaw, forward=forward, climb=climb)
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_clamp_fails_closed_to_zero_on_nonfinite_or_bool(bad_value):
+    assert _clamp(bad_value, 1.0) == 0.0
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"target_height": 0.0},
+    {"target_height": -0.2},
+    {"target_height": float("nan")},
+    {"target_height": True},
+    {"target_cy": float("nan")},
+    {"target_cy": False},
+    {"deadband": -0.01},
+    {"deadband": float("inf")},
+    {"deadband": True},
+    {"gain": -1.0},
+    {"gain": float("nan")},
+    {"gain": True},
+    {"max_command": 0.0},
+    {"max_command": -1.0},
+    {"max_command": float("inf")},
+    {"max_command": True},
+    {"lost_frames_before_stop": -1},
+    {"lost_frames_before_stop": True},
+    {"lost_frames_before_stop": 1.5},
+])
+def test_follow_controller_rejects_invalid_settings(kwargs):
+    with pytest.raises(ValueError):
+        FollowController(**kwargs)
+
+
+@pytest.mark.parametrize("bad_feed", [float("nan"), float("inf"), float("-inf"), True, False, 10**400])
+def test_follow_controller_rejects_invalid_forward_feed_even_without_detection(bad_feed):
+    ctrl = FollowController()
+    with pytest.raises(ValueError, match="forward_feed"):
+        ctrl.update(None, forward_feed=bad_feed)
+    assert ctrl._lost_frames == 0
+    with pytest.raises(ValueError, match="forward_feed"):
+        ctrl.update(Detection(cx=0.5, cy=0.5, height=0.2), forward_feed=bad_feed)
+
+
+def test_follow_controller_zero_deadband_handles_positive_feed_without_zero_division():
+    ctrl = FollowController(target_height=0.35, deadband=0.0, gain=0.0)
+    far = ctrl.update(Detection(cx=0.5, cy=0.5, height=0.2), forward_feed=0.4)
+    at_target = ctrl.update(Detection(cx=0.5, cy=0.5, height=0.35), forward_feed=0.4)
+    near = ctrl.update(Detection(cx=0.5, cy=0.5, height=0.5), forward_feed=0.4)
+    assert far.forward == pytest.approx(0.4)
+    assert at_target.forward == pytest.approx(0.0)
+    assert near.forward == pytest.approx(0.0)
+    assert all(math.isfinite(v) for v in (far.yaw, far.forward, far.climb))

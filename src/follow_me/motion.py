@@ -17,6 +17,15 @@ from dataclasses import dataclass
 from follow_me.fusion import Estimate
 
 
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class Pose:
     """The drone in a local frame: meters east and north, heading clockwise from north."""
@@ -24,6 +33,14 @@ class Pose:
     east: float
     north: float
     heading_deg: float
+
+    def __post_init__(self) -> None:
+        if not (
+            _is_finite_number(self.east)
+            and _is_finite_number(self.north)
+            and _is_finite_number(self.heading_deg)
+        ):
+            raise ValueError("pose coordinates and heading must be finite")
 
 
 @dataclass(frozen=True)
@@ -33,6 +50,12 @@ class Motion:
     forward_mps: float
     left_mps: float
     sigma_mps: float  # one-sigma uncertainty of each component
+
+    def __post_init__(self) -> None:
+        if not (_is_finite_number(self.forward_mps) and _is_finite_number(self.left_mps)):
+            raise ValueError("motion velocity components must be finite")
+        if not _is_finite_number(self.sigma_mps) or self.sigma_mps < 0.0:
+            raise ValueError("motion sigma_mps must be finite and non-negative")
 
     @property
     def speed_mps(self) -> float:
@@ -51,6 +74,8 @@ def to_local(pose: Pose, est: Estimate) -> tuple[float, float]:
 
 def to_body(pose: Pose, east: float, north: float) -> tuple[float, float]:
     """An east and north vector, such as a velocity, as forward and left of the pose's nose."""
+    if not (_is_finite_number(east) and _is_finite_number(north)):
+        raise ValueError("east and north components must be finite")
     h = math.radians(pose.heading_deg)
     return east * math.sin(h) + north * math.cos(h), -east * math.cos(h) + north * math.sin(h)
 
@@ -91,11 +116,25 @@ class RiderTracker:
         max_gap_s: float = 5.0,
         initial_speed_sigma_mps: float = 5.0,
     ) -> None:
-        if accel_sigma_mps2 <= 0 or max_gap_s <= 0 or initial_speed_sigma_mps <= 0:
+        if (
+            not _is_finite_number(accel_sigma_mps2)
+            or not _is_finite_number(max_gap_s)
+            or not _is_finite_number(initial_speed_sigma_mps)
+            or accel_sigma_mps2 <= 0
+            or max_gap_s <= 0
+            or initial_speed_sigma_mps <= 0
+        ):
             raise ValueError("tracker settings must be positive")
-        self.q = accel_sigma_mps2**2
+        try:
+            q = float(accel_sigma_mps2) ** 2
+            initial_vel_var = float(initial_speed_sigma_mps) ** 2
+        except OverflowError as exc:
+            raise ValueError("tracker settings must have finite squared variances") from exc
+        if not (math.isfinite(q) and math.isfinite(initial_vel_var)):
+            raise ValueError("tracker settings must have finite squared variances")
+        self.q = q
         self.max_gap_s = max_gap_s
-        self.initial_vel_var = initial_speed_sigma_mps**2
+        self.initial_vel_var = initial_vel_var
         self._axes: tuple[_Axis, _Axis] | None = None
         self._now: float | None = None
         self._measured: float | None = None  # when the last measurement used was taken
@@ -110,6 +149,10 @@ class RiderTracker:
         The same measurement seen again, such as a 1 Hz phone fix on a 2 Hz loop, adds
         nothing. The estimate must be relative to the drone at `pose`, as the council's are.
         """
+        if not _is_finite_number(now):
+            raise ValueError("tick time must be finite")
+        if measured_at is not None and not _is_finite_number(measured_at):
+            raise ValueError("measured_at must be finite")
         if self._now is not None and now < self._now:
             raise ValueError("tick times must not go backwards")
         self._now = now
@@ -132,7 +175,11 @@ class RiderTracker:
         e, n = self._axes
         forward, left = to_body(pose, e.vel, n.vel)
         # The velocity is carried forward unchanged; its uncertainty grows until the next measurement.
-        return Motion(forward, left, math.sqrt(max(e.p11, n.p11) + self.q * (now - self._measured)))
+        dt_since = max(0.0, now - self._measured)
+        vel_var = max(0.0, max(e.p11, n.p11)) + self.q * dt_since
+        if not math.isfinite(vel_var):
+            raise ValueError("velocity variance must be finite")
+        return Motion(forward, left, math.sqrt(vel_var))
 
     def predicted_estimate(self, now: float, pose: Pose) -> Estimate | None:
         """Read-only Kalman-predicted body-frame position estimate at `now`.
@@ -141,7 +188,7 @@ class RiderTracker:
         mutating internal filter state, then projects back to the drone's body frame
         via to_body. Returns None before the first measurement or after max_gap_s.
         """
-        if isinstance(now, bool) or not math.isfinite(now):
+        if not _is_finite_number(now):
             raise ValueError("prediction time must be finite")
         if self._axes is None or self._measured is None:
             return None

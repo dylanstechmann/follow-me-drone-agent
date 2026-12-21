@@ -192,3 +192,49 @@ def test_fuse_report_handles_extreme_finite_coordinates_and_precisions_without_o
     assert kept.estimate.x == pytest.approx(1e200)
     assert kept.estimate.y == pytest.approx(-1e200)
     assert kept.age_s == pytest.approx(1e200)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"hfov_rad": 0.0, "vfov_rad": 1.0},
+    {"hfov_rad": math.pi, "vfov_rad": 1.0},
+    {"hfov_rad": float("nan"), "vfov_rad": 1.0},
+    {"hfov_rad": True, "vfov_rad": 1.0},
+    {"hfov_rad": 1.0, "vfov_rad": 0.0},
+    {"hfov_rad": 1.0, "vfov_rad": math.pi},
+    {"hfov_rad": 1.0, "vfov_rad": float("inf")},
+    {"hfov_rad": 1.0, "vfov_rad": False},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "person_height_m": 0.0},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "person_height_m": float("nan")},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "person_height_m": True},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "bearing_sigma_rad": -0.01},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "bearing_sigma_rad": float("nan")},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "bearing_sigma_rad": True},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "range_sigma_frac": -0.01},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "range_sigma_frac": float("inf")},
+    {"hfov_rad": 1.0, "vfov_rad": 1.0, "range_sigma_frac": False},
+])
+def test_camera_estimate_rejects_invalid_parameters(kwargs):
+    with pytest.raises(ValueError):
+        camera_estimate(Detection(0.5, 0.5, 0.3), **kwargs)
+
+
+def test_camera_estimate_rejects_overflowing_range_or_variance():
+    with pytest.raises(ValueError):
+        camera_estimate(Detection(0.5, 0.5, 1e-308), 1.0, 1.0)
+    with pytest.raises(ValueError):
+        camera_estimate(Detection(0.5, 0.5, 1e-160), 1.0, 1.0)
+
+
+def test_estimate_to_detection_rejects_zero_range_and_invalid_camera_params():
+    from follow_me.sources import estimate_to_detection
+
+    with pytest.raises(ValueError, match="estimate range must be positive"):
+        estimate_to_detection(Estimate(0.0, 0.0, 1.0), 1.5, 1.0)
+    for bad in (0.0, math.pi, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError):
+            estimate_to_detection(Estimate(5.0, 0.0, 1.0), bad, 1.0)
+        with pytest.raises(ValueError):
+            estimate_to_detection(Estimate(5.0, 0.0, 1.0), 1.0, bad)
+    for bad_h in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            estimate_to_detection(Estimate(5.0, 0.0, 1.0), 1.0, 1.0, person_height_m=bad_h)

@@ -8,10 +8,20 @@ Losses are timed in seconds from each tick's timestamp, so the fallback timing d
 not depend on how often the loop runs.
 """
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 
 from follow_me.fusion import Estimate
+
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 class Mode(Enum):
@@ -44,7 +54,13 @@ class ModeMachine:
         dead_reckon_s: float = 5.0,
         return_home_s: float = 50.0,
     ) -> None:
-        if not 0 < dead_reckon_s < return_home_s:
+        if not _is_finite_number(degraded_variance) or degraded_variance < 0.0:
+            raise ValueError("degraded_variance must be finite and non-negative")
+        if (
+            not _is_finite_number(dead_reckon_s)
+            or not _is_finite_number(return_home_s)
+            or not 0 < dead_reckon_s < return_home_s
+        ):
             raise ValueError("need 0 < dead_reckon_s < return_home_s")
         self.degraded_variance = degraded_variance
         self.dead_reckon_s = dead_reckon_s
@@ -54,6 +70,8 @@ class ModeMachine:
 
     def step(self, estimate: Estimate | None, now: float) -> Status:
         """One tick at time `now`, in seconds on any clock that does not go backwards."""
+        if not _is_finite_number(now):
+            raise ValueError("tick time must be finite")
         if self._last_now is not None and now < self._last_now:
             raise ValueError("tick times must not go backwards")
         self._last_now = now

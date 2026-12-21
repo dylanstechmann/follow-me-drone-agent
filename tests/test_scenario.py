@@ -444,3 +444,9 @@ def test_main_output_io_error_returns_two(tmp_path, capsys):
     assert out == ""
     assert "scenario:" in err
     assert not missing_dir.exists()
+
+
+def test_vec3_length_handles_huge_finite_int_coordinates_without_overflow():
+    big = Vec3(10**200, 0, 0)
+    assert big.length == pytest.approx(1e200)
+    assert big.normalized() == Vec3(1.0, 0.0, 0.0)

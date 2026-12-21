@@ -73,7 +73,11 @@ class Vec3:
     @property
     def length(self) -> float:
         sq = self.dot(self)
-        return math.sqrt(sq) if math.isfinite(sq) else math.hypot(self.x, self.y, self.z)
+        try:
+            finite = math.isfinite(sq)
+        except OverflowError:
+            finite = False
+        return math.sqrt(sq) if finite else math.hypot(self.x, self.y, self.z)
 
     def distance(self, other: "Vec3") -> float:
         return (self - other).length

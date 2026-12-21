@@ -25,11 +25,24 @@ DEFAULT_MARGIN_SIGMAS = 2.5
 MIN_RANGE_M = 0.25  # the closest the controller is ever told the rider is
 
 
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def closer(est: Estimate, margin_m: float) -> Estimate:
     """The estimate moved margin_m toward the drone along its bearing, but not past MIN_RANGE_M."""
+    if not _is_finite_number(margin_m) or margin_m < 0.0:
+        raise ValueError("margin_m must be finite and non-negative")
     r = est.range
     if r == 0.0:
         return Estimate(MIN_RANGE_M, 0.0, est.variance)
+    if not math.isfinite(r):
+        raise ValueError("estimate range must be finite")
     s = max(r - margin_m, MIN_RANGE_M) / r
     return Estimate(est.x * s, est.y * s, est.variance)
 
@@ -40,12 +53,22 @@ def forward_feed(motion: Motion | None, speed_scale_mps: float) -> float:
     It shrinks toward zero when the speed estimate is uncertain compared with the
     speed itself, so a standing rider seen through noisy fixes does not pull the drone.
     """
+    if not _is_finite_number(speed_scale_mps) or speed_scale_mps <= 0.0:
+        raise ValueError("speed_scale_mps must be finite and positive")
     if motion is None:
         return 0.0
-    v2 = motion.speed_mps**2
-    if v2 == 0.0:
+    speed = motion.speed_mps
+    if not math.isfinite(speed) or speed == 0.0:
         return 0.0
-    return motion.forward_mps * v2 / (v2 + motion.sigma_mps**2) / speed_scale_mps
+    if max(speed, motion.sigma_mps) <= 1e150:
+        v2 = speed**2
+        feed = motion.forward_mps * v2 / (v2 + motion.sigma_mps**2) / speed_scale_mps
+    else:
+        scale = max(speed, motion.sigma_mps)
+        sv = speed / scale
+        ss = motion.sigma_mps / scale
+        feed = motion.forward_mps * (sv * sv) / (sv * sv + ss * ss) / speed_scale_mps
+    return feed if math.isfinite(feed) else 0.0
 
 
 @dataclass(frozen=True)
@@ -84,23 +107,23 @@ class Council:
     ) -> None:
         self.controller = controller or FollowController()
         self.machine = machine or ModeMachine()
+        if not _is_finite_number(hfov_rad) or not 0.0 < hfov_rad < math.pi:
+            raise ValueError("hfov_rad must be finite and in (0, pi)")
+        if not _is_finite_number(vfov_rad) or not 0.0 < vfov_rad < math.pi:
+            raise ValueError("vfov_rad must be finite and in (0, pi)")
         self.hfov_rad = hfov_rad
         self.vfov_rad = vfov_rad
         self.tracker = tracker or RiderTracker()
-        if speed_scale_mps <= 0:
+        if not _is_finite_number(speed_scale_mps) or speed_scale_mps <= 0.0:
             raise ValueError("speed_scale_mps must be positive")
         self.speed_scale_mps = speed_scale_mps
         self.feed_forward = feed_forward
-        if margin_sigmas < 0:
+        if not _is_finite_number(margin_sigmas) or margin_sigmas < 0.0:
             raise ValueError("margin_sigmas must not be negative")
         self.margin_sigmas = margin_sigmas
         self.follow_filtered = bool(follow_filtered)
         if close_approach_camera_gate_m is not None:
-            if (
-                isinstance(close_approach_camera_gate_m, bool)
-                or not math.isfinite(close_approach_camera_gate_m)
-                or close_approach_camera_gate_m <= 0
-            ):
+            if not _is_finite_number(close_approach_camera_gate_m) or close_approach_camera_gate_m <= 0.0:
                 raise ValueError("close_approach_camera_gate_m must be finite and positive")
         self.close_approach_camera_gate_m = close_approach_camera_gate_m
 

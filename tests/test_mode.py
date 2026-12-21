@@ -91,3 +91,31 @@ def test_tick_times_must_not_go_backwards():
 def test_thresholds_must_be_ordered(dead_reckon_s, return_home_s):
     with pytest.raises(ValueError):
         ModeMachine(dead_reckon_s=dead_reckon_s, return_home_s=return_home_s)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"degraded_variance": -1.0},
+    {"degraded_variance": float("nan")},
+    {"degraded_variance": float("inf")},
+    {"degraded_variance": True},
+    {"dead_reckon_s": float("nan"), "return_home_s": 50.0},
+    {"dead_reckon_s": True, "return_home_s": 50.0},
+    {"dead_reckon_s": 5.0, "return_home_s": float("inf")},
+    {"dead_reckon_s": 5.0, "return_home_s": float("nan")},
+    {"dead_reckon_s": 0.5, "return_home_s": True},
+])
+def test_mode_machine_rejects_invalid_settings(kwargs):
+    with pytest.raises(ValueError):
+        ModeMachine(**kwargs)
+
+
+@pytest.mark.parametrize("bad_now", [float("nan"), float("inf"), float("-inf"), True, False, 10**400])
+def test_mode_machine_step_rejects_nonfinite_or_bool_now_without_mutating_state(bad_now):
+    m = ModeMachine(dead_reckon_s=2.0, return_home_s=5.0)
+    m.step(good(), now=10.0)
+    with pytest.raises(ValueError, match="finite"):
+        m.step(None, now=bad_now)
+    # _last_now must stay 10.0 so backwards timestamps are still caught and valid ticks continue.
+    with pytest.raises(ValueError, match="backwards"):
+        m.step(None, now=9.0)
+    assert m.step(None, now=11.0).mode is Mode.DEAD_RECKONING

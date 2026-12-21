@@ -106,3 +106,89 @@ def test_example_file_loads_with_fake_coordinates():
     places = load_places(example)
     assert len(places) == 2
     assert all(abs(p.lat) < 1 and abs(p.lon) < 1 for p in places)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), True, False, 10**400])
+def test_geo_helpers_reject_nonfinite_or_bool_inputs(bad):
+    with pytest.raises(ValueError):
+        haversine_m(bad, 0.0, 0.0, 0.0)
+    with pytest.raises(ValueError):
+        enu_offset_m(0.0, bad, 0.0, 0.0)
+    with pytest.raises(ValueError):
+        bearing_deg(0.0, 0.0, bad, 0.0)
+    with pytest.raises(ValueError):
+        angle_diff_deg(bad, 0.0)
+    with pytest.raises(ValueError):
+        angle_diff_deg(0.0, bad)
+
+
+def test_haversine_handles_antipodal_points_without_domain_error():
+    d = haversine_m(0.0, 0.0, 0.0, 180.0)
+    assert math.isfinite(d)
+    assert d == pytest.approx(math.pi * 6371008.8, rel=1e-9)
+    # Near-antipodal pair that can trigger a = 1.0 + 1e-16 without clamping.
+    d2 = haversine_m(12.3456789, -98.7654321, -12.3456789, 81.2345679)
+    assert math.isfinite(d2)
+    assert d2 == pytest.approx(math.pi * 6371008.8, rel=1e-9)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"name": "", "lat": 0.0, "lon": 0.0},
+    {"name": "   ", "lat": 0.0, "lon": 0.0},
+    {"name": 123, "lat": 0.0, "lon": 0.0},
+    {"name": "a", "lat": 91.0, "lon": 0.0},
+    {"name": "a", "lat": float("nan"), "lon": 0.0},
+    {"name": "a", "lat": True, "lon": 0.0},
+    {"name": "a", "lat": 0.0, "lon": -181.0},
+    {"name": "a", "lat": 0.0, "lon": float("inf")},
+    {"name": "a", "lat": 0.0, "lon": False},
+    {"name": "a", "lat": 0.0, "lon": 0.0, "radius_m": -1.0},
+    {"name": "a", "lat": 0.0, "lon": 0.0, "radius_m": float("nan")},
+    {"name": "a", "lat": 0.0, "lon": 0.0, "radius_m": True},
+    {"name": "a", "lat": 0.0, "lon": 0.0, "attention": {"camera": float("nan")}},
+    {"name": "a", "lat": 0.0, "lon": 0.0, "attention": {"camera": True}},
+    {"name": "a", "lat": 0.0, "lon": 0.0, "attention": ["bad"]},
+    {"name": "a", "lat": 0.0, "lon": 0.0, "note": 42},
+])
+def test_place_rejects_invalid_fields(kwargs):
+    with pytest.raises(ValueError):
+        Place(**kwargs)
+
+
+@pytest.mark.parametrize("payload", [
+    [],
+    {"places": "not-a-list"},
+    {"places": ["not-a-dict"]},
+    {"places": [{"name": "a", "lat": True, "lon": 0.0}]},
+    {"places": [{"name": "a", "lat": 0.0, "lon": False}]},
+    {"places": [{"name": "a", "lat": 0.0, "lon": 0.0, "radius_m": True}]},
+    {"places": [{"name": "a", "lat": 0.0, "lon": 0.0, "attention": {"camera": True}}]},
+    {"places": [{"name": "a", "lat": 0.0, "lon": 0.0, "attention": "bad"}]},
+    {"places": [{"name": "a", "lat": 0.0, "lon": 0.0, "note": None}]},
+    {"places": [{"name": "a", "lat": 95.0, "lon": 0.0}]},
+])
+def test_load_places_rejects_malformed_json_structures_and_booleans(tmp_path, payload):
+    path = tmp_path / "bad_places.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_places(path)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"lat": 91.0, "lon": 0.0, "heading_deg": 0.0},
+    {"lat": 0.0, "lon": 181.0, "heading_deg": 0.0},
+    {"lat": float("nan"), "lon": 0.0, "heading_deg": 0.0},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": float("nan")},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": True},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": 0.0, "lookahead_m": -1.0},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": 0.0, "lookahead_m": float("inf")},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": 0.0, "lookahead_m": True},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": 0.0, "cone_deg": -1.0},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": 0.0, "cone_deg": 181.0},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": 0.0, "cone_deg": float("nan")},
+    {"lat": 0.0, "lon": 0.0, "heading_deg": 0.0, "cone_deg": True},
+])
+def test_is_approaching_rejects_invalid_inputs(kwargs):
+    place = Place("shed", 0.0, 0.0, radius_m=40.0)
+    with pytest.raises(ValueError):
+        is_approaching(place, **kwargs)

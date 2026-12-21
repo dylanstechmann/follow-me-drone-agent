@@ -5,7 +5,17 @@ normalized to [-1, 1] so a later adapter can map them to real units (m/s, deg/s)
 with limits set by the autopilot, not by this code alone.
 """
 
+import math
 from dataclasses import dataclass
+
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -16,6 +26,12 @@ class Detection:
     cy: float  # box center y
     height: float  # box height as a fraction of frame height (distance proxy)
 
+    def __post_init__(self) -> None:
+        if not (_is_finite_number(self.cx) and _is_finite_number(self.cy)):
+            raise ValueError("detection coordinates must be finite")
+        if not _is_finite_number(self.height) or self.height < 0.0:
+            raise ValueError("detection height must be finite and non-negative")
+
 
 @dataclass(frozen=True)
 class Command:
@@ -23,8 +39,18 @@ class Command:
     forward: float  # approach (+) / back off (-)
     climb: float  # climb (+) / descend (-) to keep target framed
 
+    def __post_init__(self) -> None:
+        if not (
+            _is_finite_number(self.yaw)
+            and _is_finite_number(self.forward)
+            and _is_finite_number(self.climb)
+        ):
+            raise ValueError("command components must be finite")
+
 
 def _clamp(value: float, limit: float) -> float:
+    if not _is_finite_number(value) or not _is_finite_number(limit) or limit <= 0.0:
+        return 0.0
     return max(-limit, min(limit, value))
 
 
@@ -38,6 +64,22 @@ class FollowController:
         max_command: float = 1.0,
         lost_frames_before_stop: int = 15,
     ) -> None:
+        if not _is_finite_number(target_height) or target_height <= 0.0:
+            raise ValueError("target_height must be finite and positive")
+        if not _is_finite_number(target_cy):
+            raise ValueError("target_cy must be finite")
+        if not _is_finite_number(deadband) or deadband < 0.0:
+            raise ValueError("deadband must be finite and non-negative")
+        if not _is_finite_number(gain) or gain < 0.0:
+            raise ValueError("gain must be finite and non-negative")
+        if not _is_finite_number(max_command) or max_command <= 0.0:
+            raise ValueError("max_command must be finite and positive")
+        if (
+            isinstance(lost_frames_before_stop, bool)
+            or not isinstance(lost_frames_before_stop, int)
+            or lost_frames_before_stop < 0
+        ):
+            raise ValueError("lost_frames_before_stop must be a non-negative integer")
         self.target_height = target_height
         self.target_cy = target_cy
         self.deadband = deadband
@@ -60,6 +102,8 @@ class FollowController:
         the drone keeps pace with a moving rider instead of trailing until the box is
         small enough to ask for that speed.
         """
+        if not _is_finite_number(forward_feed):
+            raise ValueError("forward_feed must be finite")
         if detection is None:
             # Never chase a stale box: hold still on any loss. The counter is kept
             # so a later layer can escalate (e.g. return-to-home) after a long loss.
@@ -81,7 +125,13 @@ class FollowController:
             # who comes toward the drone keeps its full strength.
             far_edge = self.target_height - self.deadband
             near_edge = self.target_height + self.deadband
-            forward_feed *= min(1.0, max(0.0, (near_edge - detection.height) / (near_edge - far_edge)))
+            band = near_edge - far_edge
+            if not math.isfinite(band) or band <= 0.0:
+                fade = 1.0 if detection.height < self.target_height else 0.0
+            else:
+                ratio = (near_edge - detection.height) / band
+                fade = min(1.0, max(0.0, ratio)) if math.isfinite(ratio) else 0.0
+            forward_feed *= fade
 
         return Command(
             yaw=_clamp(self.gain * yaw_err, self.max_command),

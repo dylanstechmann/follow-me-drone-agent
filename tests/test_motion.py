@@ -302,3 +302,118 @@ def test_camera_false_positive_bystander_injection_is_opt_in_and_rejected_by_fus
     assert all(s == "rejected" for s in cam_statuses)
     # Drone stays aligned with the consenting rider along east ~= 0 (does not chase bystander at +y).
     assert abs(ticks[-1].drone.east) < 1.0
+
+
+@pytest.mark.parametrize("east, north, heading", [
+    (float("nan"), 0.0, 0.0),
+    (0.0, float("inf"), 0.0),
+    (0.0, 0.0, float("-inf")),
+    (True, 0.0, 0.0),
+    (0.0, False, 0.0),
+    (0.0, 0.0, True),
+])
+def test_pose_rejects_invalid_values(east, north, heading):
+    with pytest.raises(ValueError):
+        Pose(east, north, heading)
+
+
+@pytest.mark.parametrize("fwd, left, sigma", [
+    (float("nan"), 0.0, 1.0),
+    (0.0, float("inf"), 1.0),
+    (0.0, 0.0, -0.1),
+    (0.0, 0.0, float("nan")),
+    (0.0, 0.0, float("inf")),
+    (True, 0.0, 1.0),
+    (0.0, 0.0, True),
+])
+def test_motion_rejects_invalid_values(fwd, left, sigma):
+    from follow_me.motion import Motion
+
+    with pytest.raises(ValueError):
+        Motion(fwd, left, sigma)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"accel_sigma_mps2": float("nan")},
+    {"accel_sigma_mps2": float("inf")},
+    {"accel_sigma_mps2": True},
+    {"accel_sigma_mps2": 1e200},
+    {"max_gap_s": 0.0},
+    {"max_gap_s": float("nan")},
+    {"max_gap_s": float("inf")},
+    {"max_gap_s": True},
+    {"initial_speed_sigma_mps": 0.0},
+    {"initial_speed_sigma_mps": float("nan")},
+    {"initial_speed_sigma_mps": True},
+    {"initial_speed_sigma_mps": 1e200},
+])
+def test_rider_tracker_rejects_nonfinite_bool_or_overflowing_settings(kwargs):
+    with pytest.raises(ValueError):
+        RiderTracker(**kwargs)
+
+
+@pytest.mark.parametrize("bad_t", [float("nan"), float("inf"), float("-inf"), True, False, 10**400])
+def test_rider_tracker_step_rejects_invalid_now_and_measured_at_without_mutating_state(bad_t):
+    tracker, drone = RiderTracker(), Pose(0.0, 0.0, 0.0)
+    est = seen_from(drone, 0.0, 10.0)
+    tracker.step(10.0, drone, est)
+    before_now = tracker._now
+    before_measured = tracker._measured
+    with pytest.raises(ValueError):
+        tracker.step(bad_t, drone, est)
+    assert tracker._now == before_now and tracker._measured == before_measured
+    with pytest.raises(ValueError):
+        tracker.step(11.0, drone, est, measured_at=bad_t)
+    assert tracker._now == before_now and tracker._measured == before_measured
+    # Also reject invalid measured_at even when estimate is None without mutating _now.
+    with pytest.raises(ValueError):
+        tracker.step(11.0, drone, None, measured_at=bad_t)
+    assert tracker._now == before_now and tracker._measured == before_measured
+
+
+def test_rider_tracker_clamps_nonnegative_variance_before_sqrt():
+    tracker, drone = RiderTracker(), Pose(0.0, 0.0, 0.0)
+    tracker.step(1.0, drone, seen_from(drone, 0.0, 10.0))
+    # Simulate tiny negative numerical drift in p11 and future measured_at > now.
+    tracker._axes[0].p11 = -1e-18
+    tracker._axes[1].p11 = -1e-18
+    motion = tracker.step(1.0, drone, None)
+    assert motion is not None
+    assert motion.sigma_mps >= 0.0 and math.isfinite(motion.sigma_mps)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"hfov_rad": 0.0},
+    {"hfov_rad": math.pi},
+    {"hfov_rad": float("nan")},
+    {"hfov_rad": True},
+    {"vfov_rad": 0.0},
+    {"vfov_rad": math.pi},
+    {"vfov_rad": float("inf")},
+    {"vfov_rad": False},
+    {"speed_scale_mps": 0.0},
+    {"speed_scale_mps": float("nan")},
+    {"speed_scale_mps": float("inf")},
+    {"speed_scale_mps": True},
+    {"margin_sigmas": -0.5},
+    {"margin_sigmas": float("nan")},
+    {"margin_sigmas": float("inf")},
+    {"margin_sigmas": True},
+])
+def test_council_rejects_invalid_settings(kwargs):
+    with pytest.raises(ValueError):
+        Council(**kwargs)
+
+
+def test_council_closer_and_forward_feed_reject_invalid_inputs():
+    from follow_me.council import closer, forward_feed
+    from follow_me.motion import Motion
+
+    for bad_margin in (-0.1, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError):
+            closer(Estimate(10.0, 0.0, 1.0), bad_margin)
+    for bad_scale in (0.0, -5.0, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError):
+            forward_feed(Motion(2.0, 0.0, 0.5), bad_scale)
+        with pytest.raises(ValueError):
+            forward_feed(None, bad_scale)
