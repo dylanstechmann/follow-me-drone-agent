@@ -311,6 +311,14 @@ function render() {
   renderDrones();
 }
 
+function safeHashId() {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+
 function selectPass(id) {
   state.pass = state.data.passes.find((p) => p.id === id) || state.data.passes[0];
   $("pass-select").value = state.pass.id;
@@ -340,12 +348,12 @@ async function main() {
   renderKpis();
   renderFreshness();
   renderDependency();
-  const fromHash = decodeURIComponent(location.hash.slice(1));
+  const fromHash = safeHashId();
   const flying = data.passes.filter((p) => p.flying);
   const cheapest = flying.reduce((best, p) => (!best || p.core[0] < best.core[0] ? p : best), null);
   selectPass(data.passes.some((p) => p.id === fromHash) ? fromHash : (cheapest || data.passes[0]).id);
   window.addEventListener("hashchange", () => {
-    const id = decodeURIComponent(location.hash.slice(1));
+    const id = safeHashId();
     if (data.passes.some((p) => p.id === id) && id !== state.pass.id) selectPass(id);
   });
 }

@@ -134,3 +134,64 @@ def test_council_passes_on_the_dead_reckoning_hold():
     council = Council()
     assert council.tick([Reading("phone_gnss", companion_estimate(fix_at(north_m=10), ORIGIN, now=10.5))], Conditions(), now=0.0).hold_last_command is False
     assert council.tick([], Conditions(), now=0.5).hold_last_command is True
+
+
+@pytest.mark.parametrize("lat, lon, heading", [
+    (90.1, 0.0, 0.0),
+    (-90.1, 0.0, 0.0),
+    (0.0, 180.1, 0.0),
+    (0.0, -180.1, 0.0),
+    (float("nan"), 0.0, 0.0),
+    (0.0, float("inf"), 0.0),
+    (0.0, 0.0, float("nan")),
+    (True, 0.0, 0.0),
+    (0.0, False, 0.0),
+    (0.0, 0.0, True),
+])
+def test_drone_pose_rejects_invalid_values(lat, lon, heading):
+    with pytest.raises(ValueError):
+        DronePose(lat, lon, heading)
+
+
+@pytest.mark.parametrize("lat, lon, acc, t", [
+    (91.0, 0.0, 2.0, 10.0),
+    (0.0, -181.0, 2.0, 10.0),
+    (0.0, 0.0, 0.0, 10.0),
+    (0.0, 0.0, -1.0, 10.0),
+    (0.0, 0.0, float("nan"), 10.0),
+    (0.0, 0.0, float("inf"), 10.0),
+    (0.0, 0.0, True, 10.0),
+    (0.0, 0.0, 2.0, float("nan")),
+    (0.0, 0.0, 2.0, float("inf")),
+    (0.0, 0.0, 2.0, True),
+])
+def test_companion_fix_rejects_invalid_values(lat, lon, acc, t):
+    with pytest.raises(ValueError):
+        CompanionFix(lat, lon, acc, t)
+
+
+def test_companion_and_offset_estimate_reject_nonfinite_or_bool_parameters():
+    from follow_me.companion import offset_estimate
+
+    fix = fix_at(north_m=10, t=10.0)
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError):
+            companion_estimate(fix, ORIGIN, now=bad)
+        with pytest.raises(ValueError):
+            companion_estimate(fix, ORIGIN, now=10.5, max_age_s=bad)
+        with pytest.raises(ValueError):
+            companion_estimate(fix, ORIGIN, now=10.5, heading_sigma_rad=bad)
+        with pytest.raises(ValueError):
+            offset_estimate(bad, 0.0, 2.0, 0.0)
+        with pytest.raises(ValueError):
+            offset_estimate(0.0, bad, 2.0, 0.0)
+        with pytest.raises(ValueError):
+            offset_estimate(0.0, 0.0, 2.0, bad)
+        with pytest.raises(ValueError):
+            offset_estimate(0.0, 0.0, 2.0, 0.0, heading_sigma_rad=bad)
+    with pytest.raises(ValueError):
+        companion_estimate(fix, ORIGIN, now=10.5, max_age_s=-0.1)
+    with pytest.raises(ValueError):
+        offset_estimate(0.0, 0.0, 1e200, 0.0)
+    with pytest.raises(ValueError):
+        offset_estimate(1.0, 0.0, 2.0, 0.0, heading_sigma_rad=-0.1)

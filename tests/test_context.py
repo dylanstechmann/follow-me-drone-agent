@@ -6,6 +6,7 @@ from follow_me.context import (
     OpenMeteoProvider,
     WeatherCache,
     WeatherReport,
+    _clamp01,
     apply_attention,
     attention,
 )
@@ -137,3 +138,60 @@ def test_cache_keeps_last_good_report_after_failure():
     clock.t = 120
     assert cache.get(0, 0) == CLEAR
     assert provider.calls == 2  # a failed refresh counts as an attempt; no retry until the TTL passes
+
+
+@pytest.mark.parametrize("precip, wind, fog", [
+    (-0.1, 1.0, False),
+    (float("nan"), 1.0, False),
+    (float("inf"), 1.0, False),
+    (True, 1.0, False),
+    (0.0, -1.0, False),
+    (0.0, float("nan"), False),
+    (0.0, float("inf"), False),
+    (0.0, False, False),
+    (0.0, 1.0, 1),
+    (0.0, 1.0, "yes"),
+])
+def test_weather_report_rejects_invalid_fields(precip, wind, fog):
+    with pytest.raises(ValueError):
+        WeatherReport(precipitation_mm=precip, wind_mps=wind, fog=fog)
+
+
+def test_cache_keeps_last_good_report_when_openmeteo_returns_corrupt_weather():
+    clock = FakeClock()
+    responses = [
+        {"current": {"precipitation": 0.0, "wind_speed_10m": 2.0, "weather_code": 0}},
+        {"current": {"precipitation": float("nan"), "wind_speed_10m": 2.0, "weather_code": 0}},
+    ]
+    provider = OpenMeteoProvider(fetch=lambda _url: responses.pop(0))
+    cache = WeatherCache(provider, ttl_s=60, clock=clock)
+    assert cache.get(0, 0) == CLEAR
+    clock.t = 120
+    assert cache.get(0, 0) == CLEAR
+
+
+@pytest.mark.parametrize("bad_v", [float("nan"), float("inf"), float("-inf"), True, False, 10**400])
+def test_clamp01_and_attention_reject_nonfinite_or_bool_inputs(bad_v):
+    with pytest.raises(ValueError):
+        _clamp01(bad_v)
+    with pytest.raises(ValueError):
+        attention(Conditions(weather=CLEAR, link_quality={"phone_gnss": bad_v}))
+    with pytest.raises(ValueError):
+        attention(Conditions(weather=CLEAR, gnss_quality={"tag_gnss": bad_v}))
+    with pytest.raises(ValueError):
+        attention(Conditions(weather=CLEAR), overrides={"camera": bad_v})
+    with pytest.raises(ValueError):
+        attention(Conditions(weather=CLEAR), overrides={"unknown_source": bad_v})
+
+
+@pytest.mark.parametrize("bad_weight", [-0.1, float("nan"), float("inf"), True, False])
+def test_apply_attention_rejects_invalid_weights(bad_weight):
+    readings = [Reading("camera", Estimate(10, 0, 1.0), reliability=1.0)]
+    with pytest.raises(ValueError):
+        apply_attention(readings, {"camera": bad_weight})
+
+
+@pytest.mark.parametrize("bad_ttl", [-1.0, float("nan"), float("inf"), True, False])
+def test_weather_cache_rejects_invalid_ttl(bad_ttl):
+    with pytest.raises(ValueError):
+        WeatherCache(CountingProvider(), ttl_s=bad_ttl, clock=FakeClock())

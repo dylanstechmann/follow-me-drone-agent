@@ -302,3 +302,197 @@ def test_camera_false_positive_bystander_injection_is_opt_in_and_rejected_by_fus
     assert all(s == "rejected" for s in cam_statuses)
     # Drone stays aligned with the consenting rider along east ~= 0 (does not chase bystander at +y).
     assert abs(ticks[-1].drone.east) < 1.0
+
+
+@pytest.mark.parametrize("east, north, heading", [
+    (float("nan"), 0.0, 0.0),
+    (0.0, float("inf"), 0.0),
+    (0.0, 0.0, float("-inf")),
+    (True, 0.0, 0.0),
+    (0.0, False, 0.0),
+    (0.0, 0.0, True),
+])
+def test_pose_rejects_invalid_values(east, north, heading):
+    with pytest.raises(ValueError):
+        Pose(east, north, heading)
+
+
+@pytest.mark.parametrize("fwd, left, sigma", [
+    (float("nan"), 0.0, 1.0),
+    (0.0, float("inf"), 1.0),
+    (0.0, 0.0, -0.1),
+    (0.0, 0.0, float("nan")),
+    (0.0, 0.0, float("inf")),
+    (True, 0.0, 1.0),
+    (0.0, 0.0, True),
+])
+def test_motion_rejects_invalid_values(fwd, left, sigma):
+    from follow_me.motion import Motion
+
+    with pytest.raises(ValueError):
+        Motion(fwd, left, sigma)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"accel_sigma_mps2": float("nan")},
+    {"accel_sigma_mps2": float("inf")},
+    {"accel_sigma_mps2": True},
+    {"accel_sigma_mps2": 1e200},
+    {"max_gap_s": 0.0},
+    {"max_gap_s": float("nan")},
+    {"max_gap_s": float("inf")},
+    {"max_gap_s": True},
+    {"initial_speed_sigma_mps": 0.0},
+    {"initial_speed_sigma_mps": float("nan")},
+    {"initial_speed_sigma_mps": True},
+    {"initial_speed_sigma_mps": 1e200},
+])
+def test_rider_tracker_rejects_nonfinite_bool_or_overflowing_settings(kwargs):
+    with pytest.raises(ValueError):
+        RiderTracker(**kwargs)
+
+
+@pytest.mark.parametrize("bad_t", [float("nan"), float("inf"), float("-inf"), True, False, 10**400])
+def test_rider_tracker_step_rejects_invalid_now_and_measured_at_without_mutating_state(bad_t):
+    tracker, drone = RiderTracker(), Pose(0.0, 0.0, 0.0)
+    est = seen_from(drone, 0.0, 10.0)
+    tracker.step(10.0, drone, est)
+    before_now = tracker._now
+    before_measured = tracker._measured
+    with pytest.raises(ValueError):
+        tracker.step(bad_t, drone, est)
+    assert tracker._now == before_now and tracker._measured == before_measured
+    with pytest.raises(ValueError):
+        tracker.step(11.0, drone, est, measured_at=bad_t)
+    assert tracker._now == before_now and tracker._measured == before_measured
+    # Also reject invalid measured_at even when estimate is None without mutating _now.
+    with pytest.raises(ValueError):
+        tracker.step(11.0, drone, None, measured_at=bad_t)
+    assert tracker._now == before_now and tracker._measured == before_measured
+
+
+def test_rider_tracker_clamps_nonnegative_variance_before_sqrt():
+    tracker, drone = RiderTracker(), Pose(0.0, 0.0, 0.0)
+    tracker.step(1.0, drone, seen_from(drone, 0.0, 10.0))
+    # Simulate tiny negative numerical drift in p11 and future measured_at > now.
+    tracker._axes[0].p11 = -1e-18
+    tracker._axes[1].p11 = -1e-18
+    motion = tracker.step(1.0, drone, None)
+    assert motion is not None
+    assert motion.sigma_mps >= 0.0 and math.isfinite(motion.sigma_mps)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"hfov_rad": 0.0},
+    {"hfov_rad": math.pi},
+    {"hfov_rad": float("nan")},
+    {"hfov_rad": True},
+    {"vfov_rad": 0.0},
+    {"vfov_rad": math.pi},
+    {"vfov_rad": float("inf")},
+    {"vfov_rad": False},
+    {"speed_scale_mps": 0.0},
+    {"speed_scale_mps": float("nan")},
+    {"speed_scale_mps": float("inf")},
+    {"speed_scale_mps": True},
+    {"margin_sigmas": -0.5},
+    {"margin_sigmas": float("nan")},
+    {"margin_sigmas": float("inf")},
+    {"margin_sigmas": True},
+])
+def test_council_rejects_invalid_settings(kwargs):
+    with pytest.raises(ValueError):
+        Council(**kwargs)
+
+
+def test_council_closer_and_forward_feed_reject_invalid_inputs():
+    from follow_me.council import closer, forward_feed
+    from follow_me.motion import Motion
+
+    for bad_margin in (-0.1, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError):
+            closer(Estimate(10.0, 0.0, 1.0), bad_margin)
+    for bad_scale in (0.0, -5.0, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError):
+            forward_feed(Motion(2.0, 0.0, 0.5), bad_scale)
+        with pytest.raises(ValueError):
+            forward_feed(None, bad_scale)
+
+
+def test_to_local_and_to_body_reject_overflowing_outputs():
+    with pytest.raises(ValueError, match="finite"):
+        to_local(Pose(1e308, 0.0, 90.0), Estimate(1e308, 0.0, 1.0))
+    with pytest.raises(ValueError, match="finite"):
+        to_body(Pose(0.0, 0.0, 45.0), 1.5e308, 1.5e308)
+
+
+def test_rider_tracker_step_and_predicted_estimate_reject_overflow_atomically():
+    # Huge max_gap_s + huge dt triggers dt**3 OverflowError unless guarded; state must stay untouched.
+    tracker = RiderTracker(max_gap_s=1e200)
+    drone = Pose(0.0, 0.0, 0.0)
+    tracker.step(0.0, drone, Estimate(10.0, 0.0, 1.0))
+    before_axes = [(a.pos, a.vel, a.p00, a.p01, a.p11) for a in tracker._axes]
+    before_meta = (tracker._now, tracker._measured)
+
+    with pytest.raises(ValueError):
+        tracker.step(1e150, drone, Estimate(10.0, 0.0, 1.0))
+    assert [(a.pos, a.vel, a.p00, a.p01, a.p11) for a in tracker._axes] == before_axes
+    assert (tracker._now, tracker._measured) == before_meta
+
+    with pytest.raises(ValueError):
+        tracker.predicted_estimate(1e150, drone)
+    assert [(a.pos, a.vel, a.p00, a.p01, a.p11) for a in tracker._axes] == before_axes
+    assert (tracker._now, tracker._measured) == before_meta
+
+    # Innovation variance overflow (p00 + r -> inf) must raise ValueError without mutating state.
+    t2 = RiderTracker(max_gap_s=10.0)
+    t2.step(0.0, drone, Estimate(10.0, 0.0, 1e308))
+    b2_axes = [(a.pos, a.vel, a.p00, a.p01, a.p11) for a in t2._axes]
+    b2_meta = (t2._now, t2._measured)
+    with pytest.raises(ValueError):
+        t2.step(1.0, drone, Estimate(10.0, 0.0, 1e308))
+    assert [(a.pos, a.vel, a.p00, a.p01, a.p11) for a in t2._axes] == b2_axes
+    assert (t2._now, t2._measured) == b2_meta
+
+
+def test_rider_tracker_tiny_measurement_variance_avoids_zero_p00_cancellation():
+    tracker = RiderTracker()
+    drone = Pose(0.0, 0.0, 0.0)
+    tracker.step(0.0, drone, Estimate(10.0, 0.0, 1.0))
+    tracker.step(1.0, drone, Estimate(10.0, 0.0, 1e-20))
+    pred = tracker.predicted_estimate(1.0, drone)
+    assert pred is not None
+    assert pred.variance > 0.0 and math.isfinite(pred.variance)
+
+
+def test_rider_tracker_update_enforces_psd_covariance_under_ill_conditioned_cancellation():
+    tracker = RiderTracker(accel_sigma_mps2=1e-10, max_gap_s=5.0, initial_speed_sigma_mps=1.0)
+    drone = Pose(0.0, 0.0, 0.0)
+    dt = 1.0 + 21 * 2.0**-31
+    tracker.step(0.0, drone, Estimate(10.0, 0.0, 1e-20))
+    tracker.step(dt, drone, Estimate(10.0, 0.0, 1e-20))
+    for axis in tracker._axes:
+        assert axis.p11 >= 0.0
+        assert abs(axis.p01) <= math.sqrt(axis.p00) * math.sqrt(axis.p11) + 1e-18
+    pred1 = tracker.predicted_estimate(dt + 1.0, drone)
+    assert pred1 is not None and pred1.variance > 0.0 and math.isfinite(pred1.variance)
+    tracker.step(dt + 1.0, drone, Estimate(10.0, 0.0, 1.0))
+    pred2 = tracker.predicted_estimate(dt + 1.0, drone)
+    assert pred2 is not None and pred2.variance > 0.0 and math.isfinite(pred2.variance)
+
+
+def test_council_forward_feed_and_closer_handle_subnormal_and_tiny_values():
+    from follow_me.council import MIN_RANGE_M, closer, forward_feed
+    from follow_me.motion import Motion
+
+    tiny_feed = forward_feed(Motion(1e-200, 0.0, 0.0), 10.0)
+    assert math.isfinite(tiny_feed) and tiny_feed == pytest.approx(1e-201)
+    assert forward_feed(Motion(1e120, 0.0, 1e120), 1e120) == pytest.approx(0.5)
+    assert forward_feed(Motion(1e-120, 0.0, 1e-120), 1e-120) == pytest.approx(0.5)
+    assert forward_feed(Motion(1e200, 0.0, 1e250), 1e-200) == pytest.approx(1e300)
+    assert forward_feed(Motion(1.0, 0.0, 0.0), 1e-309) == 0.0
+
+    subnormal_closer = closer(Estimate(1e-310, 0.0, 1.0), 0.0)
+    assert subnormal_closer.x == pytest.approx(MIN_RANGE_M)
+    assert subnormal_closer.y == pytest.approx(0.0)
+    assert subnormal_closer.variance == 1.0
