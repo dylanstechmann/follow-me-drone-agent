@@ -393,14 +393,18 @@ def test_local_position_ned_non_finite_fields_do_not_poison_pose_or_freshness():
         )
     )
     assert adapter.poll(now=100.0) == 1
-    assert adapter.pose() == bridge.Pose(east=4.0, north=3.0, heading_deg=pytest.approx(90.0))
+    pose = adapter.pose()
+    assert pose is not None
+    assert (pose.east, pose.north, pose.heading_deg) == (4.0, 3.0, pytest.approx(90.0))
     assert adapter.altitude_m() == pytest.approx(5.0)
 
     # Non-finite vx/vy (nan, inf -> hypot=inf, atan2=nan) must keep previous finite heading.
     bad_vel = struct.pack("<I6f", 100, 6.0, 7.0, -8.0, float("nan"), float("inf"), 0.0)
     transport.inbox.append(frame_with(bridge.MSG_LOCAL_POSITION_NED, bad_vel, seq=1, crc_extra=185))
     assert adapter.poll(now=100.5) == 1
-    assert adapter.pose() == bridge.Pose(east=7.0, north=6.0, heading_deg=pytest.approx(90.0))
+    pose = adapter.pose()
+    assert pose is not None
+    assert (pose.east, pose.north, pose.heading_deg) == (7.0, 6.0, pytest.approx(90.0))
     assert adapter.altitude_m() == pytest.approx(8.0)
     assert adapter._last_position_s == 100.5
 
@@ -413,7 +417,9 @@ def test_local_position_ned_non_finite_fields_do_not_poison_pose_or_freshness():
         bad_pos = struct.pack("<I6f", seq * 100, coords[0], coords[1], coords[2], 1.0, 0.0, 0.0)
         transport.inbox.append(frame_with(bridge.MSG_LOCAL_POSITION_NED, bad_pos, seq=seq, crc_extra=185))
     assert adapter.poll(now=101.5) == 3
-    assert adapter.pose() == bridge.Pose(east=7.0, north=6.0, heading_deg=pytest.approx(90.0))
+    pose = adapter.pose()
+    assert pose is not None
+    assert (pose.east, pose.north, pose.heading_deg) == (7.0, 6.0, pytest.approx(90.0))
     assert adapter.altitude_m() == pytest.approx(8.0)
     assert adapter._last_position_s == 100.5
 
@@ -1178,8 +1184,12 @@ def test_send_clamps_encodes_velocity_yaw_rate_and_increments_seq():
     adapter.send(Command(0.0, 0.0, 0.0))
     assert bridge.decode_frame(transport.sent[1]).seq == 1
 
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="finite"):
+        Command(float("nan"), 0.0, 0.0)
     with pytest.raises(bridge.MavlinkError, match="finite"):
-        adapter.send(Command(float("nan"), 0.0, 0.0))
+        adapter.send(SimpleNamespace(yaw=float("nan"), forward=0.0, climb=0.0))
     assert len(transport.sent) == 2
 
 

@@ -231,14 +231,30 @@ def test_manual_kill_latches_and_requires_explicit_disarm_reset():
 
 
 def test_nonfinite_inputs_fail_closed_and_adapter_protocol_integrates():
+    from types import SimpleNamespace
+
     sup = SafetySupervisor()
-    bad = sup.filter(Command(float("nan"), 0.5, 0.0), Pose(0.0, 0.0, 0.0), altitude_m=5.0, manual_kill=False)
+    with pytest.raises(ValueError, match="finite"):
+        Command(float("nan"), 0.5, 0.0)
+    with pytest.raises(ValueError, match="finite"):
+        Pose(float("nan"), 0.0, 0.0)
+    bad = sup.filter(
+        SimpleNamespace(yaw=float("nan"), forward=0.5, climb=0.0),
+        Pose(0.0, 0.0, 0.0),
+        altitude_m=5.0,
+        manual_kill=False,
+    )
     assert bad.clamped is True
     assert bad.command == Command(0.0, 0.0, 0.0)
     assert bad.reasons == ("non_finite_input",)
 
-    # Manual kill still latches even if pose has NaN.
-    kill_nan = sup.filter(Command(0.1, 0.1, 0.1), Pose(float("nan"), 0.0, 0.0), altitude_m=5.0, manual_kill=True)
+    # Manual kill still latches even if a forged pose carries NaN.
+    kill_nan = sup.filter(
+        Command(0.1, 0.1, 0.1),
+        SimpleNamespace(east=float("nan"), north=0.0, heading_deg=0.0),
+        altitude_m=5.0,
+        manual_kill=True,
+    )
     assert kill_nan.kill_latched is True
     assert sup.kill_latched is True
 
