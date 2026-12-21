@@ -4232,6 +4232,43 @@ class ParamAuditReplayObservation:
     adapter_statustexts: list[str] = field(default_factory=list)
 
 
+def param_audit_replay_decisions_match(
+    live_audit: dict[str, object],
+    replay_audit: dict[str, object],
+    expected_count: int,
+) -> bool:
+    """Verify aggregate AND step-by-step per-decision parity between live and replay audits."""
+    live_reasons = live_audit.get("reason_counts")
+    replay_reasons = replay_audit.get("reason_counts")
+    if not isinstance(live_reasons, dict) or not isinstance(replay_reasons, dict):
+        return False
+    live_decisions = live_audit.get("decisions")
+    replay_decisions = replay_audit.get("decisions")
+    if not isinstance(live_decisions, list) or not isinstance(replay_decisions, list):
+        return False
+    if len(live_decisions) != expected_count or len(replay_decisions) != expected_count:
+        return False
+    return (
+        live_audit.get("total_decisions") == replay_audit.get("total_decisions") == expected_count
+        and live_audit.get("clamped_decisions") == replay_audit.get("clamped_decisions")
+        and live_audit.get("passed_decisions") == replay_audit.get("passed_decisions")
+        and live_audit.get("kill_latched_decisions") == replay_audit.get("kill_latched_decisions")
+        and live_reasons == replay_reasons
+        and int(live_reasons.get("gps_satellites_low", 0)) >= 1
+        and int(live_reasons.get("gps_h_acc_high", 0)) >= 1
+        and all(
+            isinstance(ld, dict)
+            and isinstance(rd, dict)
+            and ld.get("seq") == rd.get("seq")
+            and ld.get("clamped") == rd.get("clamped")
+            and ld.get("kill_latched") == rd.get("kill_latched")
+            and ld.get("reasons") == rd.get("reasons")
+            and ld.get("safe_command") == rd.get("safe_command")
+            for ld, rd in zip(live_decisions, replay_decisions)
+        )
+    )
+
+
 def evaluate_param_audit_replay_observation(
     report: Report, obs: ParamAuditReplayObservation
 ) -> bool:
@@ -13221,14 +13258,8 @@ def run_param_audit_replay_phase(
     obs.audit_privacy_no_lat_lon = not (
         (_collect_dict_keys(live_audit) | _collect_dict_keys(replay_audit)) & forbidden_keys
     )
-    obs.replay_audit_parity_exact = (
-        live_audit["total_decisions"] == replay_audit["total_decisions"] == len(live_step_schedule)
-        and live_audit["clamped_decisions"] == replay_audit["clamped_decisions"]
-        and live_audit["passed_decisions"] == replay_audit["passed_decisions"]
-        and live_audit["kill_latched_decisions"] == replay_audit["kill_latched_decisions"]
-        and live_audit["reason_counts"] == replay_audit["reason_counts"]
-        and live_audit["reason_counts"].get("gps_satellites_low", 0) >= 1
-        and live_audit["reason_counts"].get("gps_h_acc_high", 0) >= 1
+    obs.replay_audit_parity_exact = param_audit_replay_decisions_match(
+        live_audit, replay_audit, len(live_step_schedule)
     )
 
     if obs.disarm_s is not None:

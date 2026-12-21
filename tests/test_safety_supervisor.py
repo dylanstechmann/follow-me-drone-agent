@@ -3180,3 +3180,98 @@ def test_wave13_decision_audit_trail_bounds_sanitization_and_privacy() -> None:
     assert cleared_sum["retained_decisions"] == 0
     assert cleared_sum["dropped_decisions"] == 0
     assert cleared_sum["reason_counts"] == {}
+
+
+def test_wave13_round1_land_escalation_outranks_gnss_and_power_gates() -> None:
+    pose = Pose(east=0.0, north=0.0, heading_deg=0.0)
+    cmd = Command(0.0, 0.5, 0.0)
+
+    # 1. GPS-loss LAND escalation fires even when low sats / high HDOP / high h_acc / low board voltage
+    # are simultaneously active; manual kill still outranks LAND escalation.
+    bridge_mod, _, _, ad_gps, _, push_gps, _ = _make_bridge_harness(200.0)
+    push_gps(custom_mode=4)
+    ad_gps._transport.inbox.append(
+        bridge_mod.encode_gps_raw_int(
+            seq=10, fix_type=1, satellites_visible=4, eph=500, h_acc=6000
+        )
+    )
+    ad_gps._transport.inbox.append(bridge_mod.encode_power_status(seq=11, vcc=4100))
+    ad_gps.poll(now=200.0)
+
+    sup_gps = SafetySupervisor(
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+        record_decisions=True,
+    )
+    res_gps = sup_gps.step_adapter(ad_gps, cmd, now=200.1)
+    assert res_gps.clamped is True
+    assert res_gps.command == Command(0.0, 0.0, 0.0)
+    assert "gps_loss_land_requested" in res_gps.reasons
+    assert sup_gps.land_requested is True
+    land_frames = [
+        bridge_mod.decode_frame(d)
+        for d in ad_gps._transport.sent
+        if bridge_mod.decode_frame(d).msgid == bridge_mod.MSG_COMMAND_LONG
+        and bridge_mod.decode_frame(d).fields["command"] == bridge_mod.MAV_CMD_NAV_LAND
+    ]
+    assert len(land_frames) == 1
+
+    # 2. EKF-unhealthy LAND escalation fires even when GNSS quality + board voltage gates also fail.
+    _, _, _, ad_ekf, _, push_ekf, _ = _make_bridge_harness(300.0)
+    push_ekf(custom_mode=4)
+    ad_ekf._transport.inbox.append(
+        bridge_mod.encode_ekf_status_report(seq=12, flags=0, velocity_variance=1.5)
+    )
+    ad_ekf._transport.inbox.append(
+        bridge_mod.encode_gps_raw_int(
+            seq=13, fix_type=3, satellites_visible=5, eph=400, h_acc=4000
+        )
+    )
+    ad_ekf._transport.inbox.append(bridge_mod.encode_power_status(seq=14, vcc=4000))
+    ad_ekf.poll(now=300.0)
+
+    sup_ekf = SafetySupervisor(
+        require_ekf_healthy=True,
+        escalate_on_ekf_unhealthy=True,
+        min_gps_satellites=8,
+        max_gps_hdop=2.0,
+        max_gps_h_acc_m=1.5,
+        min_board_voltage_v=4.5,
+        record_decisions=True,
+    )
+    res_ekf = sup_ekf.step_adapter(ad_ekf, cmd, now=300.1)
+    assert res_ekf.clamped is True
+    assert res_ekf.command == Command(0.0, 0.0, 0.0)
+    assert "ekf_unhealthy_land_requested" in res_ekf.reasons
+    assert sup_ekf.land_requested is True
+    ekf_land_frames = [
+        bridge_mod.decode_frame(d)
+        for d in ad_ekf._transport.sent
+        if bridge_mod.decode_frame(d).msgid == bridge_mod.MSG_COMMAND_LONG
+        and bridge_mod.decode_frame(d).fields["command"] == bridge_mod.MAV_CMD_NAV_LAND
+    ]
+    assert len(ekf_land_frames) == 1
+
+    # 3. Direct filter(): manual kill outranks LAND escalation AND all new GNSS/power gates.
+    sup_kill = SafetySupervisor(
+        require_gps_3d_fix=True,
+        escalate_on_gps_loss=True,
+        min_gps_satellites=8,
+        min_board_voltage_v=4.5,
+    )
+    res_kill = sup_kill.filter(
+        cmd,
+        pose,
+        5.0,
+        True,
+        gps_unhealthy=True,
+        gps_satellites=3,
+        board_voltage_v=3.5,
+    )
+    assert res_kill.kill_latched is True
+    assert res_kill.reasons == ("manual_kill_latched",)
+    assert sup_kill.land_requested is False

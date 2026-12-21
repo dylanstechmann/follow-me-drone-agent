@@ -712,6 +712,8 @@ def _check_non_negative_float32(value: object, name: str) -> float:
 def _encode_param_id(param_id: str | bytes | bytearray, *, allow_empty: bool) -> bytes:
     """Validate and normalize a MAVLink 16-byte printable ASCII parameter name."""
     if isinstance(param_id, str):
+        if "\x00" in param_id:
+            raise FrameError("param_id must not contain NUL characters")
         try:
             raw = param_id.encode("ascii")
         except UnicodeEncodeError as exc:
@@ -1576,15 +1578,15 @@ class PowerStatus:
 
     @property
     def vcc_v(self) -> float | None:
-        """5 V autopilot rail voltage in volts, or None when 0 or UINT16_MAX (unavailable)."""
-        if self.vcc_mv == 0 or self.vcc_mv == UINT16_UNKNOWN:
+        """5 V autopilot rail voltage in volts, or None when <= 0 or >= UINT16_MAX (unavailable)."""
+        if self.vcc_mv <= 0 or self.vcc_mv >= UINT16_UNKNOWN:
             return None
         return self.vcc_mv / 1000.0
 
     @property
     def vservo_v(self) -> float | None:
-        """Servo rail voltage in volts, or None when 0 or UINT16_MAX (unavailable)."""
-        if self.vservo_mv == 0 or self.vservo_mv == UINT16_UNKNOWN:
+        """Servo rail voltage in volts, or None when <= 0 or >= UINT16_MAX (unavailable)."""
+        if self.vservo_mv <= 0 or self.vservo_mv >= UINT16_UNKNOWN:
             return None
         return self.vservo_mv / 1000.0
 
@@ -2405,11 +2407,48 @@ _CAPTURE_FRAME_KEYS: Final[frozenset[str]] = frozenset({"t_s", "direction", "hex
 _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
 
 
-def _datagram_msgid(data: bytes) -> int | None:
-    """Return the 24-bit MAVLink 2 message ID from raw frame header bytes, or None."""
-    if len(data) >= HEADER_LEN and data[0] == MAVLINK_V2_STX:
-        return int.from_bytes(data[7:10], "little")
-    return None
+_MAVLINK_V1_STX: Final[int] = 0xFE
+_MAVLINK_V1_HEADER_LEN: Final[int] = 6
+
+
+def _datagram_has_global_position(data: bytes) -> bool:
+    """Return True if any MAVLink 2 (0xFD) or MAVLink 1 (0xFE) frame in `data` is global-position.
+
+    Walks all concatenated frames in a datagram (including signed MAVLink 2 frames) and
+    checks the header message ID before length-truncation checks so even truncated
+    global-position frames are detected fail-closed.
+    """
+    offset = 0
+    n = len(data)
+    while offset < n:
+        stx = data[offset]
+        if stx == MAVLINK_V2_STX:
+            if offset + HEADER_LEN > n:
+                break
+            payload_len = data[offset + 1]
+            incompat_flags = data[offset + 2]
+            msgid = int.from_bytes(data[offset + 7 : offset + 10], "little")
+            if msgid in _GLOBAL_POSITION_MSGIDS:
+                return True
+            sig_len = SIGNATURE_LEN if (incompat_flags & MAVLINK_IFLAG_SIGNED) else 0
+            frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
+            if offset + frame_len > n:
+                break
+            offset += frame_len
+        elif stx == _MAVLINK_V1_STX:
+            if offset + _MAVLINK_V1_HEADER_LEN > n:
+                break
+            payload_len = data[offset + 1]
+            msgid = data[offset + 5]
+            if msgid in _GLOBAL_POSITION_MSGIDS:
+                return True
+            frame_len = _MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
+            if offset + frame_len > n:
+                break
+            offset += frame_len
+        else:
+            break
+    return False
 
 
 def _check_non_negative_finite(value: object, name: str) -> float:
@@ -2421,30 +2460,67 @@ def _check_non_negative_finite(value: object, name: str) -> float:
         raise ValueError(f"{name} must be a finite non-negative number") from exc
     if not math.isfinite(out) or out < 0.0:
         raise ValueError(f"{name} must be a finite non-negative number")
-    return out
+    return 0.0 if out == 0.0 else out
 
 
-def _check_json_safe(value: object, name: str) -> object:
+def _check_json_safe(
+    value: object, name: str, _seen: set[int] | None = None
+) -> object:
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"{name} must contain only finite numbers")
-        return value
+        return 0.0 if value == 0.0 else value
     if isinstance(value, (list, tuple)):
-        return [_check_json_safe(item, f"{name}[{idx}]") for idx, item in enumerate(value)]
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError(f"{name} contains a circular reference")
+        seen.add(obj_id)
+        try:
+            return [
+                _check_json_safe(item, f"{name}[{idx}]", seen)
+                for idx, item in enumerate(value)
+            ]
+        finally:
+            seen.remove(obj_id)
     if isinstance(value, Mapping):
-        out: dict[str, object] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise ValueError(f"{name} keys must be strings")
-            out[k] = _check_json_safe(v, f"{name}.{k}")
-        return out
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError(f"{name} contains a circular reference")
+        seen.add(obj_id)
+        try:
+            out: dict[str, object] = {}
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    raise ValueError(f"{name} keys must be strings")
+                out[k] = _check_json_safe(v, f"{name}.{k}", seen)
+            return out
+        finally:
+            seen.remove(obj_id)
     raise ValueError(f"{name} contains non-JSON-serializable value of type {type(value).__name__}")
 
 
 def _reject_json_constant(token: str) -> object:
     raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float {token!r} is not allowed")
+    return 0.0 if val == 0.0 else val
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r} is not allowed")
+        out[key] = value
+    return out
 
 
 @dataclass(frozen=True)
@@ -2601,10 +2677,13 @@ class RecordingTransport:
         with self._lock:
             if self._closed:
                 raise MavlinkError("transport is closed")
+            if not isinstance(datagram, (bytes, bytearray, memoryview)):
+                raise FrameError("datagram must be bytes")
+            raw = bytes(datagram)
             t_s = self._peek_t_s()
-            self._transport.send(datagram)
+            self._transport.send(raw)
             self._last_t_s = t_s
-            self._append_frame(t_s, "out", bytes(datagram))
+            self._append_frame(t_s, "out", raw)
 
     def poll(self, max_datagrams: int = 64) -> list[bytes]:
         _check_int(max_datagrams, "max_datagrams", 1, 4096)
@@ -2644,9 +2723,9 @@ def export_capture_dict(
 ) -> dict[str, object]:
     """Build a strict JSON-serializable black-box capture dict (`follow-me-mavlink-capture/1`).
 
-    Detects global-position MAVLink 2 frames (`GPS_RAW_INT` 24, `GLOBAL_POSITION_INT` 33,
-    `HOME_POSITION` 242) via magic byte `0xFD` and header msgid bytes `[7:10]`, and
-    optionally strips them for privacy before export.
+    Detects global-position MAVLink 2 (`0xFD`) and MAVLink 1 (`0xFE`) frames
+    (`GPS_RAW_INT` 24, `GLOBAL_POSITION_INT` 33, `HOME_POSITION` 242) across single or
+    concatenated datagrams, and optionally strips them for privacy before export.
     """
     if not isinstance(synthetic, bool):
         raise ValueError("synthetic must be a bool")
@@ -2669,7 +2748,7 @@ def export_capture_dict(
         if prev_t_s is not None and frame.t_s < prev_t_s:
             raise ValueError("captured frame timestamps must be monotonic non-decreasing")
         prev_t_s = frame.t_s
-        is_global = _datagram_msgid(frame.data) in _GLOBAL_POSITION_MSGIDS
+        is_global = _datagram_has_global_position(frame.data)
         if is_global and strip_global_position_frames:
             stripped_count += 1
             continue
@@ -2731,7 +2810,12 @@ def loads_capture_json(
     if not isinstance(strict_monotonic, bool):
         raise ValueError("strict_monotonic must be a bool")
     try:
-        payload = json.loads(text, parse_constant=_reject_json_constant)
+        payload = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid capture JSON: {exc}") from exc
     if not isinstance(payload, dict):
@@ -2802,7 +2886,7 @@ def loads_capture_json(
             inbound_count += 1
         else:
             outbound_count += 1
-        if _datagram_msgid(raw) in _GLOBAL_POSITION_MSGIDS:
+        if _datagram_has_global_position(raw):
             contains_global = True
         out.append(frame)
 
@@ -2812,7 +2896,14 @@ def loads_capture_json(
         raise ValueError("capture outbound_count does not match parsed outbound frames")
     if payload["contains_global_position_frames"] != contains_global:
         raise ValueError(
-            "capture contains_global_position_frames does not match parsed MAVLink 2 frames"
+            "capture contains_global_position_frames does not match parsed MAVLink frames"
+        )
+    if (
+        payload["stripped_global_position_frames"] > 0
+        and payload["contains_global_position_frames"]
+    ):
+        raise ValueError(
+            "capture stripped_global_position_frames > 0 contradicts contains_global_position_frames=true"
         )
     return tuple(out)
 
@@ -2852,6 +2943,7 @@ class ReplayTransport:
         self._inbound: tuple[CapturedFrame, ...] = tuple(inbound)
         self._cursor = 0
         self._clock = clock
+        self._last_clock_t_s: float | None = None
         self._manual_t_s = start_val
         self._sent_frames: list[CapturedFrame] = []
         self._lock = lock if lock is not None else threading.RLock()
@@ -2866,13 +2958,20 @@ class ReplayTransport:
             return self._manual_t_s
         raw = self._clock()
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            raise MavlinkError("clock must return a finite number")
+            raise MavlinkError("clock must return a finite non-negative number")
         try:
             val = float(raw)
         except OverflowError as exc:
-            raise MavlinkError("clock must return a finite number") from exc
-        if not math.isfinite(val):
-            raise MavlinkError("clock must return a finite number")
+            raise MavlinkError("clock must return a finite non-negative number") from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise MavlinkError("clock must return a finite non-negative number")
+        if val == 0.0:
+            val = 0.0
+        if self._last_clock_t_s is not None and val < self._last_clock_t_s:
+            raise MavlinkError(
+                f"external clock moved backwards ({val} < {self._last_clock_t_s})"
+            )
+        self._last_clock_t_s = val
         return val
 
     def now(self) -> float:
@@ -2938,8 +3037,11 @@ class ReplayTransport:
         with self._lock:
             if self._closed:
                 raise MavlinkError("transport is closed")
-            t_s = max(0.0, self._current_t_s())
-            self._sent_frames.append(CapturedFrame(t_s=t_s, direction="out", data=bytes(datagram)))
+            if not isinstance(datagram, (bytes, bytearray, memoryview)):
+                raise FrameError("datagram must be bytes")
+            raw = bytes(datagram)
+            t_s = self._current_t_s()
+            self._sent_frames.append(CapturedFrame(t_s=t_s, direction="out", data=raw))
 
     def poll(self, max_datagrams: int = 64) -> list[bytes]:
         _check_int(max_datagrams, "max_datagrams", 1, 4096)
