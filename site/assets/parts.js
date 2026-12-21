@@ -3,6 +3,7 @@
 // R0-R5 fabrication readiness + slicer estimates alongside catalog estimates, and
 // builds downloadable local-only R3/R4 measurement JSON files (nothing uploaded).
 import { clear, fetchJSON, fixed, h, initPage } from "./common.js";
+import { askWorker } from "./python.js";
 import { analyzeMesh } from "./stl.js";
 import { buildMeasurementRecord, previewHoleSuggestions, readinessBadge } from "./parts-readiness.js";
 
@@ -227,19 +228,17 @@ async function sourceOf(part) {
   return state.sources[part.id];
 }
 
+function resetWorker() {
+  if (state.worker) {
+    state.worker.terminate();
+    state.worker = null;
+  }
+}
+
 function renderInBrowser(source, changed) {
   if (!state.worker) state.worker = new Worker(new URL("./parts-worker.js", import.meta.url), { type: "module" });
   const id = ++state.renderId;
-  return new Promise((resolve, reject) => {
-    const onMessage = (event) => {
-      if (event.data.id !== id) return;
-      state.worker.removeEventListener("message", onMessage);
-      if (event.data.error) reject(new Error(event.data.error));
-      else resolve({ ...event.data, id });
-    };
-    state.worker.addEventListener("message", onMessage);
-    state.worker.postMessage({ id, source, overrides: changed });
-  });
+  return askWorker(state.worker, { id, source, overrides: changed }, [], { onFatal: resetWorker });
 }
 
 function setStatus(text, isError = false) {
@@ -281,13 +280,19 @@ async function rerender(refit = false) {
     return;
   }
   setStatus("Rendering in your browser…");
+  let expectedId = null;
   try {
-    const result = await renderInBrowser(await sourceOf(part), changed);
+    const source = await sourceOf(part);
+    if (part !== state.part) return;
+    const pending = renderInBrowser(source, changed);
+    expectedId = state.renderId;
+    const result = await pending;
     if (result.id !== state.renderId || part !== state.part) return;
     const note = result.warnings.length ? ` OpenSCAD warned: ${result.warnings.join(" ")}` : "";
     setStatus(`Rendered in your browser in ${fixed(result.ms / 1000, 1)} s.${note}`, Boolean(result.warnings.length));
     showBytes(new Uint8Array(result.buffer), refit);
   } catch (error) {
+    if (part !== state.part || (expectedId !== null && expectedId !== state.renderId)) return;
     setStatus(`OpenSCAD could not render these settings: ${error.message}`, true);
   }
 }
@@ -896,7 +901,18 @@ function renderSpcSummary() {
   section.hidden = false;
 }
 
+function safeHashId() {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+
 function selectPart(id) {
+  clearTimeout(state.timer);
+  state.timer = null;
+  state.renderId += 1;
   const part = state.data.parts.find((p) => p.id === id) || state.data.parts[0];
   state.part = part;
   state.values = Object.fromEntries(part.params.map((p) => [p.name, p.default]));
@@ -953,10 +969,11 @@ async function main() {
   $("reset-view").addEventListener("click", () => state.viewer && state.viewer.frame());
   $("reset-params").addEventListener("click", () => selectPart(state.part.id));
   window.addEventListener("hashchange", () => {
-    const id = location.hash.slice(1);
+    const id = safeHashId();
     if (id !== state.part.id && state.data.parts.some((p) => p.id === id)) selectPart(id);
   });
-  selectPart(location.hash.slice(1));
+  window.addEventListener("pagehide", resetWorker);
+  selectPart(safeHashId());
 }
 
 main();

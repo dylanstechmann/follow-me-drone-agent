@@ -17,7 +17,7 @@ const small = document.createElement("canvas"); // the picture shrunk, for the b
 square.width = square.height = INPUT;
 const state = {
   stream: null, video: null, running: false, rider: null, ready: false,
-  detectMs: 0, frames: 0, crop: null, session: 0,
+  detectMs: 0, frames: 0, crop: null, session: 0, photo: null, cameraAvailable: true,
 };
 let markers = null; // js-aruco2's detector
 let detector = null; // camera-worker.js
@@ -259,10 +259,11 @@ async function start() {
 function stop() {
   state.session += 1;
   state.running = false;
+  state.photo = null;
   if (state.stream) state.stream.getTracks().forEach((track) => track.stop());
   state.stream = null;
   if (state.video) state.video.srcObject = null;
-  els.start.disabled = false;
+  els.start.disabled = !state.cameraAvailable;
   els.stop.disabled = true;
 }
 
@@ -275,17 +276,28 @@ async function usePhoto(file) {
     img.src = url;
     await img.decode();
     if (session !== state.session) return;
+    if (
+      !Number.isFinite(img.width) || !Number.isFinite(img.height) ||
+      img.width < 1 || img.height < 1
+    ) {
+      throw new Error("the image has invalid dimensions");
+    }
     const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
     const width = Math.round(img.width * scale);
     const height = Math.round(img.height * scale);
+    const aspect = width / height;
+    if (width < 1 || height < 1 || !Number.isFinite(aspect) || aspect <= 0) {
+      throw new Error("the image dimensions or aspect ratio are out of range");
+    }
     frame.width = width;
     frame.height = height;
     frame.getContext("2d", { willReadFrequently: true }).drawImage(img, 0, 0, width, height);
-    await setUp(width / height);
+    await setUp(aspect);
     if (session !== state.session) return;
     state.rider = null;
     await work(width, height, session);
     if (session !== state.session) return;
+    state.photo = { width, height, aspect, name: file.name };
     say(`Your photo, ${file.name}, worked on in this tab. It was not uploaded.`);
   } catch (error) {
     if (session !== state.session) return;
@@ -318,16 +330,37 @@ function wire() {
     els.photo.value = "";
   });
   els.fov.addEventListener("change", () => {
-    if (!state.ready || !state.video || !state.running || !follower) return;
-    const session = state.session;
-    const aspect = (state.video.videoWidth && state.video.videoHeight
-      ? state.video.videoWidth / state.video.videoHeight
-      : 0) || 4 / 3;
-    ask(follower, { kind: "setup", hfov: Number(els.fov.value), aspect }).catch((error) => {
-      if (session !== state.session || !state.running) return;
-      say(`Could not update the field of view: ${error.message}`, true);
-      stop();
-    });
+    if (!state.ready || !follower) return;
+    if (state.running && state.video) {
+      const session = state.session;
+      const aspect = (state.video.videoWidth && state.video.videoHeight
+        ? state.video.videoWidth / state.video.videoHeight
+        : 0) || 4 / 3;
+      ask(follower, { kind: "setup", hfov: Number(els.fov.value), aspect }).catch((error) => {
+        if (session !== state.session || !state.running) return;
+        say(`Could not update the field of view: ${error.message}`, true);
+        stop();
+      });
+      return;
+    }
+    if (state.photo && !state.running && detector) {
+      const photo = state.photo;
+      const session = ++state.session;
+      ask(follower, { kind: "setup", hfov: Number(els.fov.value), aspect: photo.aspect })
+        .then(() => {
+          if (session !== state.session || state.running || state.photo !== photo) return;
+          state.rider = null;
+          return work(photo.width, photo.height, session);
+        })
+        .then(() => {
+          if (session !== state.session || state.running || state.photo !== photo) return;
+          say(`Your photo, ${photo.name}, worked on in this tab (${els.fov.value}° field of view). It was not uploaded.`);
+        })
+        .catch((error) => {
+          if (session !== state.session || state.running) return;
+          say(`Could not update the field of view: ${error.message}`, true);
+        });
+    }
   });
   els.print.addEventListener("click", () => {
     document.body.classList.add("printing-marker");
@@ -354,7 +387,15 @@ async function main() {
   try {
     const build = await fetchJSON("data/build.json");
     if (!build.camera) {
+      state.cameraAvailable = false;
       els.start.disabled = true;
+      els.photo.disabled = true;
+      const fileBtn = els.photo.closest(".file-btn");
+      if (fileBtn) {
+        fileBtn.classList.add("disabled");
+        fileBtn.setAttribute("aria-disabled", "true");
+      }
+      els.fov.disabled = true;
       say("This build of the site has no detector. The published site has one.", true);
     }
   } catch (error) {

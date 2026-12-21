@@ -500,3 +500,36 @@ def test_camera_page_and_follow_worker_are_hardened(site):
     assert "clearPyodideGlobals" in follow_js
     assert "createPyodideLoader" in follow_js
     assert "allow_nan=False" in follow_js
+
+    # Wave 12 camera page and camera-worker hardening invariants.
+    assert "els.photo.disabled = true" in camera_js
+    assert "els.fov.disabled = true" in camera_js
+    assert 'aria-disabled' in camera_js
+    assert "state.photo" in camera_js and "state.photo" in fov_block
+
+    cam_worker = (site / "assets" / "camera-worker.js").read_text(encoding="utf-8")
+    assert "createDetectorLoader" in cam_worker
+    assert "validateCameraPayload" in cam_worker
+    assert "handleCameraMessage" in cam_worker
+    assert "typeof self !== \"undefined\"" in cam_worker
+
+
+def test_parts_and_costs_pages_and_parts_worker_are_hardened(site):
+    parts_js = (site / "assets" / "parts.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in parts_js
+    assert 'from "./python.js"' in parts_js and "askWorker" in parts_js
+    assert "resetWorker" in parts_js and '"pagehide"' in parts_js
+    select_body = parts_js[parts_js.index("function selectPart("):parts_js.index("async function main(")]
+    assert "clearTimeout(state.timer)" in select_body
+    assert "state.renderId += 1" in select_body
+    assert "safeHashId" in parts_js
+
+    parts_worker = (site / "assets" / "parts-worker.js").read_text(encoding="utf-8")
+    assert "createOpenScadLoader" in parts_worker
+    assert "validatePartsPayload" in parts_worker
+    assert "handlePartsMessage" in parts_worker
+    assert "typeof self !== \"undefined\"" in parts_worker
+
+    costs_js = (site / "assets" / "costs.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in costs_js
+    assert "safeHashId" in costs_js and "catch" in costs_js[costs_js.index("function safeHashId"):]
