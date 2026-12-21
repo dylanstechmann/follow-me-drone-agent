@@ -192,3 +192,17 @@ def test_is_approaching_rejects_invalid_inputs(kwargs):
     place = Place("shed", 0.0, 0.0, radius_m=40.0)
     with pytest.raises(ValueError):
         is_approaching(place, **kwargs)
+
+
+def test_geo_handles_huge_finite_python_ints_without_overflow_error():
+    diff = angle_diff_deg(10**308, -10**308)
+    assert math.isfinite(diff) and 0.0 <= diff <= 180.0
+    with pytest.raises(ValueError, match="finite"):
+        enu_offset_m(0, -10**308, 0, 10**308)
+
+
+def test_combined_attention_rejects_overflowing_product():
+    a = Place("a", 0.0, 0.0, attention={"camera": 1e200})
+    b = Place("b", 0.0, 0.0, attention={"camera": 1e200})
+    with pytest.raises(ValueError, match="finite"):
+        combined_attention([a, b])

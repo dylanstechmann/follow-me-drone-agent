@@ -506,12 +506,15 @@ def test_camera_page_and_follow_worker_are_hardened(site):
     assert "els.fov.disabled = true" in camera_js
     assert 'aria-disabled' in camera_js
     assert "state.photo" in camera_js and "state.photo" in fov_block
+    assert "state.photo = null;" in start_body
+    assert "els.start.disabled = false;" not in camera_js
 
     cam_worker = (site / "assets" / "camera-worker.js").read_text(encoding="utf-8")
     assert "createDetectorLoader" in cam_worker
     assert "validateCameraPayload" in cam_worker
     assert "handleCameraMessage" in cam_worker
     assert "typeof self !== \"undefined\"" in cam_worker
+    assert "Number.isFinite(INPUT / scale)" in cam_worker
 
 
 def test_parts_and_costs_pages_and_parts_worker_are_hardened(site):
@@ -519,6 +522,12 @@ def test_parts_and_costs_pages_and_parts_worker_are_hardened(site):
     assert "innerHTML" not in parts_js
     assert 'from "./python.js"' in parts_js and "askWorker" in parts_js
     assert "resetWorker" in parts_js and '"pagehide"' in parts_js
+    render_in_browser_body = parts_js[parts_js.index("function renderInBrowser("):parts_js.index("function setStatus(")]
+    assert "state.worker === worker" in render_in_browser_body
+    rerender_body = parts_js[parts_js.index("async function rerender("):parts_js.index("async function loadPrebuilt(")]
+    load_prebuilt_body = parts_js[parts_js.index("async function loadPrebuilt("):parts_js.index("function makeBadgeElement(")]
+    assert "const id = ++state.renderId;" in rerender_body and "id !== state.renderId" in rerender_body
+    assert "const id = ++state.renderId;" in load_prebuilt_body and "id !== state.renderId" in load_prebuilt_body
     select_body = parts_js[parts_js.index("function selectPart("):parts_js.index("async function main(")]
     assert "clearTimeout(state.timer)" in select_body
     assert "state.renderId += 1" in select_body

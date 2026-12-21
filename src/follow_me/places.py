@@ -145,5 +145,8 @@ def combined_attention(places: list[Place]) -> dict[str, float]:
     out: dict[str, float] = {}
     for p in places:
         for source, factor in p.attention.items():
-            out[source] = out.get(source, 1.0) * factor
+            product = out.get(source, 1.0) * float(factor)
+            if not math.isfinite(product):
+                raise ValueError(f"combined attention multiplier for {source!r} must be finite")
+            out[source] = product
     return out

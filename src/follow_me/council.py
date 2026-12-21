@@ -43,7 +43,10 @@ def closer(est: Estimate, margin_m: float) -> Estimate:
         return Estimate(MIN_RANGE_M, 0.0, est.variance)
     if not math.isfinite(r):
         raise ValueError("estimate range must be finite")
-    s = max(r - margin_m, MIN_RANGE_M) / r
+    target = max(r - float(margin_m), MIN_RANGE_M)
+    s = target / r
+    if not math.isfinite(s):
+        return Estimate((est.x / r) * target, (est.y / r) * target, est.variance)
     return Estimate(est.x * s, est.y * s, est.variance)
 
 
@@ -60,14 +63,15 @@ def forward_feed(motion: Motion | None, speed_scale_mps: float) -> float:
     speed = motion.speed_mps
     if not math.isfinite(speed) or speed == 0.0:
         return 0.0
-    if max(speed, motion.sigma_mps) <= 1e150:
+    scale_mps = float(speed_scale_mps)
+    scale = max(speed, float(motion.sigma_mps))
+    if 1e-150 <= scale <= 1e150:
         v2 = speed**2
-        feed = motion.forward_mps * v2 / (v2 + motion.sigma_mps**2) / speed_scale_mps
+        feed = motion.forward_mps * v2 / (v2 + motion.sigma_mps**2) / scale_mps
     else:
-        scale = max(speed, motion.sigma_mps)
         sv = speed / scale
-        ss = motion.sigma_mps / scale
-        feed = motion.forward_mps * (sv * sv) / (sv * sv + ss * ss) / speed_scale_mps
+        ss = float(motion.sigma_mps) / scale
+        feed = (float(motion.forward_mps) / scale_mps) * (sv * sv) / (sv * sv + ss * ss)
     return feed if math.isfinite(feed) else 0.0
 
 

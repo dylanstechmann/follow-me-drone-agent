@@ -181,3 +181,11 @@ def test_follow_controller_zero_deadband_handles_positive_feed_without_zero_divi
     assert at_target.forward == pytest.approx(0.0)
     assert near.forward == pytest.approx(0.0)
     assert all(math.isfinite(v) for v in (far.yaw, far.forward, far.climb))
+
+
+def test_follow_controller_handles_huge_finite_python_int_inputs_without_overflow():
+    ctrl = FollowController(target_height=10**308, deadband=10**308, gain=10**200)
+    cmd = ctrl.update(Detection(10**308, 0.5, 0.35), forward_feed=10**308)
+    assert all(math.isfinite(v) for v in (cmd.yaw, cmd.forward, cmd.climb))
+    cmd2 = FollowController(gain=10**308).update(Detection(10**200, 0.5, 0.35), forward_feed=10**308)
+    assert all(math.isfinite(v) for v in (cmd2.yaw, cmd2.forward, cmd2.climb))

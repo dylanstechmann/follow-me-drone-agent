@@ -31,6 +31,9 @@ class Detection:
             raise ValueError("detection coordinates must be finite")
         if not _is_finite_number(self.height) or self.height < 0.0:
             raise ValueError("detection height must be finite and non-negative")
+        object.__setattr__(self, "cx", float(self.cx))
+        object.__setattr__(self, "cy", float(self.cy))
+        object.__setattr__(self, "height", float(self.height))
 
 
 @dataclass(frozen=True)
@@ -46,12 +49,16 @@ class Command:
             and _is_finite_number(self.climb)
         ):
             raise ValueError("command components must be finite")
+        object.__setattr__(self, "yaw", float(self.yaw))
+        object.__setattr__(self, "forward", float(self.forward))
+        object.__setattr__(self, "climb", float(self.climb))
 
 
 def _clamp(value: float, limit: float) -> float:
     if not _is_finite_number(value) or not _is_finite_number(limit) or limit <= 0.0:
         return 0.0
-    return max(-limit, min(limit, value))
+    lim = float(limit)
+    return max(-lim, min(lim, float(value)))
 
 
 class FollowController:
@@ -80,11 +87,11 @@ class FollowController:
             or lost_frames_before_stop < 0
         ):
             raise ValueError("lost_frames_before_stop must be a non-negative integer")
-        self.target_height = target_height
-        self.target_cy = target_cy
-        self.deadband = deadband
-        self.gain = gain
-        self.max_command = max_command
+        self.target_height = float(target_height)
+        self.target_cy = float(target_cy)
+        self.deadband = float(deadband)
+        self.gain = float(gain)
+        self.max_command = float(max_command)
         self.lost_frames_before_stop = lost_frames_before_stop
         self._lost_frames = 0
 
@@ -104,6 +111,7 @@ class FollowController:
         """
         if not _is_finite_number(forward_feed):
             raise ValueError("forward_feed must be finite")
+        forward_feed = float(forward_feed)
         if detection is None:
             # Never chase a stale box: hold still on any loss. The counter is kept
             # so a later layer can escalate (e.g. return-to-home) after a long loss.

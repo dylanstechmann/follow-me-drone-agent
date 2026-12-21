@@ -207,13 +207,14 @@ async function start() {
     return;
   }
   const session = ++state.session;
+  state.photo = null;
   els.start.disabled = true;
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
   } catch (error) {
     if (session !== state.session) return;
-    els.start.disabled = false;
+    els.start.disabled = !state.cameraAvailable;
     say(`The camera did not start: ${error.message}. Try a photo instead.`, true);
     return;
   }

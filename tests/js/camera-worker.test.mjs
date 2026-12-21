@@ -39,6 +39,8 @@ test("validateCameraPayload allows warmup, validates pixels byte length and scal
     { pixels: new Uint8Array(12), scale: 1.0 },
     { pixels: new ArrayBuffer(EXPECTED_PIXEL_BYTES), scale: 0 },
     { pixels: new ArrayBuffer(EXPECTED_PIXEL_BYTES), scale: -0.5 },
+    { pixels: new ArrayBuffer(EXPECTED_PIXEL_BYTES), scale: 1e-309 },
+    { pixels: new ArrayBuffer(EXPECTED_PIXEL_BYTES), scale: 1e-307 },
     { pixels: new ArrayBuffer(EXPECTED_PIXEL_BYTES), scale: NaN },
     { pixels: new ArrayBuffer(EXPECTED_PIXEL_BYTES), scale: Infinity },
     { pixels: new ArrayBuffer(EXPECTED_PIXEL_BYTES), scale: "1.0" },
@@ -48,7 +50,7 @@ test("validateCameraPayload allows warmup, validates pixels byte length and scal
     assert.throws(() => validateCameraPayload(bad), /camera frame/i, String(bad));
   }
 
-  // Single-read copy closes getter TOCTOU traps.
+  // Single-read copy closes getter TOCTOU traps on payload and typed-array view byteLength.
   let pixelReads = 0;
   let scaleReads = 0;
   const trap = {
@@ -66,6 +68,18 @@ test("validateCameraPayload allows warmup, validates pixels byte length and scal
   assert.equal(scaleReads, 1);
   assert.equal(clean.scale, 0.5);
   assert.equal(clean.rgba.byteLength, EXPECTED_PIXEL_BYTES);
+
+  let viewLenReads = 0;
+  const viewTrap = new Uint8Array(new ArrayBuffer(EXPECTED_PIXEL_BYTES));
+  Object.defineProperty(viewTrap, "byteLength", {
+    get() {
+      viewLenReads += 1;
+      return viewLenReads === 1 ? EXPECTED_PIXEL_BYTES : 0;
+    },
+  });
+  const cleanView = validateCameraPayload({ pixels: viewTrap, scale: 1.0 });
+  assert.equal(viewLenReads, 1);
+  assert.equal(cleanView.rgba.byteLength, EXPECTED_PIXEL_BYTES);
 });
 
 test("createDetectorLoader resets only on boot failure and preserves healthy ONNX session across per-frame errors", async () => {

@@ -56,15 +56,21 @@ export function validateCameraPayload(data) {
     }
     rgba = new Uint8ClampedArray(pixels);
   } else if (ArrayBuffer.isView(pixels)) {
-    if (pixels.byteLength !== EXPECTED_PIXEL_BYTES) {
+    const { buffer, byteOffset, byteLength } = pixels;
+    if (byteLength !== EXPECTED_PIXEL_BYTES) {
       throw new Error(`Camera frame pixels must be exactly ${EXPECTED_PIXEL_BYTES} bytes.`);
     }
-    rgba = new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+    rgba = new Uint8ClampedArray(buffer, byteOffset, EXPECTED_PIXEL_BYTES);
   } else {
     throw new Error("Camera frame pixels must be an ArrayBuffer or typed-array view.");
   }
   const scale = data.scale;
-  if (typeof scale !== "number" || !Number.isFinite(scale) || scale <= 0) {
+  if (
+    typeof scale !== "number" ||
+    !Number.isFinite(scale) ||
+    scale <= 0 ||
+    !Number.isFinite(INPUT / scale)
+  ) {
     throw new Error("Camera frame scale must be a finite positive number.");
   }
   return { warmup: false, rgba, scale };

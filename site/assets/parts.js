@@ -235,10 +235,14 @@ function resetWorker() {
   }
 }
 
-function renderInBrowser(source, changed) {
+function renderInBrowser(id, source, changed) {
   if (!state.worker) state.worker = new Worker(new URL("./parts-worker.js", import.meta.url), { type: "module" });
-  const id = ++state.renderId;
-  return askWorker(state.worker, { id, source, overrides: changed }, [], { onFatal: resetWorker });
+  const worker = state.worker;
+  return askWorker(worker, { id, source, overrides: changed }, [], {
+    onFatal: () => {
+      if (state.worker === worker) resetWorker();
+    },
+  });
 }
 
 function setStatus(text, isError = false) {
@@ -279,34 +283,35 @@ async function rerender(refit = false) {
     setStatus("This build of the site cannot render in the browser. Download the OpenSCAD source and open it in OpenSCAD.");
     return;
   }
+  const id = ++state.renderId;
   setStatus("Rendering in your browser…");
-  let expectedId = null;
   try {
     const source = await sourceOf(part);
-    if (part !== state.part) return;
-    const pending = renderInBrowser(source, changed);
-    expectedId = state.renderId;
-    const result = await pending;
-    if (result.id !== state.renderId || part !== state.part) return;
+    if (id !== state.renderId || part !== state.part) return;
+    const result = await renderInBrowser(id, source, changed);
+    if (result.id !== state.renderId || id !== state.renderId || part !== state.part) return;
     const note = result.warnings.length ? ` OpenSCAD warned: ${result.warnings.join(" ")}` : "";
     setStatus(`Rendered in your browser in ${fixed(result.ms / 1000, 1)} s.${note}`, Boolean(result.warnings.length));
     showBytes(new Uint8Array(result.buffer), refit);
   } catch (error) {
-    if (part !== state.part || (expectedId !== null && expectedId !== state.renderId)) return;
+    if (id !== state.renderId || part !== state.part) return;
     setStatus(`OpenSCAD could not render these settings: ${error.message}`, true);
   }
 }
 
 async function loadPrebuilt(part, refit) {
+  const id = ++state.renderId;
   setStatus("Loading…");
   try {
     const response = await fetch(part.stl);
+    if (id !== state.renderId || part !== state.part) return;
     if (!response.ok) throw new Error(`${part.stl}: ${response.status}`);
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if (part !== state.part) return;
+    if (id !== state.renderId || part !== state.part) return;
     setStatus("Default settings, rendered when the site was built.");
     showBytes(bytes, refit);
   } catch (error) {
+    if (id !== state.renderId || part !== state.part) return;
     setStatus(`Could not load the STL: ${error.message}`, true);
   }
 }
