@@ -9642,3 +9642,73 @@ def test_wave14_r1_harness_fail_closed_export_audit_and_path_guards(tmp_path: Pa
             capture_out=same,
             audit_out=same,
         )
+
+
+def test_wave14_r2_harness_path_atomic_preflight_and_audit_edges(tmp_path: Path) -> None:
+    harness = load_harness()
+    from follow_me import safety_supervisor as sup
+
+    env = sup.SafetyEnvelope(max_radius_m=200.0, min_altitude_m=0.5, max_altitude_m=60.0)
+    main_sup = sup.SafetySupervisor(env, record_decisions=True)
+    pose = bridge.Pose(0.0, 0.0, 0.0)
+    main_sup.filter(bridge.Command(0.0, 0.4, 0.0), pose, 5.0, False, timestamp_s=100.0)
+    main_sup.filter(bridge.Command(0.0, 0.3, 0.0), pose, 5.0, False, timestamp_s=101.0)
+    live_audit = main_sup.audit_summary(include_decisions=True)
+    good_sched = [(0.5, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))]
+
+    # M-R2-1: existing_regular_file/../out.json rejected in parse_args and write_param_audit_replay_exports
+    reg = tmp_path / "existing.txt"
+    reg.write_text("hi", encoding="utf-8")
+    bad_path = f"{reg}/../out.json"
+    for flag in ("--capture-out", "--audit-out"):
+        with pytest.raises(SystemExit) as exc_info:
+            harness.parse_args(["--scenario", "param_audit_replay", flag, bad_path])
+        assert exc_info.value.code == 2
+    with pytest.raises(ValueError, match="non-directory"):
+        harness.write_param_audit_replay_exports(
+            captured_frames=(),
+            live_audit=live_audit,
+            live_step_schedule=good_sched,
+            profile="copter-4.6.3",
+            capture_out=Path(bad_path),
+        )
+    assert not (tmp_path / "out.json").exists()
+
+    # M-R2-2: if audit validation fails, capture_out must NOT be written to disk
+    cap_out = tmp_path / "no_partial_capture.json"
+    aud_out = tmp_path / "no_partial_audit.json"
+    frames = (bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0)),)
+    with pytest.raises(ValueError, match="dropped_decisions"):
+        harness.write_param_audit_replay_exports(
+            captured_frames=frames,
+            live_audit={**live_audit, "dropped_decisions": 1},
+            live_step_schedule=good_sched,
+            profile="copter-4.6.3",
+            capture_out=cap_out,
+            audit_out=aud_out,
+        )
+    assert not cap_out.exists()
+    assert not aud_out.exists()
+
+    # M-R2-4: dropped_decisions=False / 0.0, step_t=inf / -inf, non-dict decisions, and step_t=-0.0 normalization
+    for bad_dropped in (False, 0.0):
+        with pytest.raises(ValueError, match="dropped_decisions"):
+            harness.build_exportable_live_audit({**live_audit, "dropped_decisions": bad_dropped}, good_sched)
+
+    for bad_t in (float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            harness.build_exportable_live_audit(
+                live_audit,
+                [(bad_t, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))],
+            )
+
+    with pytest.raises(ValueError, match="decisions\\[0\\]"):
+        harness.build_exportable_live_audit(
+            {**live_audit, "decisions": [123, live_audit["decisions"][1]]},
+            good_sched,
+        )
+
+    neg_zero_sched = [(-0.0, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))]
+    exported = harness.build_exportable_live_audit(live_audit, neg_zero_sched)
+    assert exported["decisions"][0]["timestamp_s"] == 0.0
+    assert math.copysign(1.0, exported["decisions"][0]["timestamp_s"]) == 1.0

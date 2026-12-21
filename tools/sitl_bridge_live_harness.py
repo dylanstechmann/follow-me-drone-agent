@@ -1358,9 +1358,9 @@ def _validate_export_path(raw: str | Path, flag_name: str) -> Path:
     prefix: Path | None = None
     for part in parts:
         if part == "..":
-            if prefix is not None and not os.path.exists(prefix):
+            if prefix is not None and not os.path.isdir(prefix):
                 raise ValueError(
-                    f"{flag_name} path contains '..' after a non-existent directory component"
+                    f"{flag_name} path contains '..' after a non-directory component"
                 )
             prefix = Path(part) if prefix is None else prefix / part
         else:
@@ -1504,6 +1504,7 @@ def write_param_audit_replay_exports(
     )
     if validated_cap is not None and validated_aud is not None:
         _check_distinct_export_paths(validated_cap, validated_aud)
+    cap_text: str | None = None
     if validated_cap is not None:
         cap_text = (
             dumps_capture_json(
@@ -1515,10 +1516,13 @@ def write_param_audit_replay_exports(
             )
             + "\n"
         )
-        _atomic_write_export_text(validated_cap, cap_text, "--capture-out")
+    audit_text: str | None = None
     if validated_aud is not None:
         exported_audit = build_exportable_live_audit(live_audit, live_step_schedule)
         audit_text = json.dumps(exported_audit, allow_nan=False, indent=2, sort_keys=True) + "\n"
+    if validated_cap is not None and cap_text is not None:
+        _atomic_write_export_text(validated_cap, cap_text, "--capture-out")
+    if validated_aud is not None and audit_text is not None:
         _atomic_write_export_text(validated_aud, audit_text, "--audit-out")
 
 

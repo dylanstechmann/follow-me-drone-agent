@@ -398,9 +398,9 @@ def _validate_output_destination(path: Path | str, *, label: str) -> Path:
     prefix: Path | None = None
     for part in parts:
         if part == "..":
-            if prefix is not None and not os.path.exists(prefix):
+            if prefix is not None and not os.path.isdir(prefix):
                 raise BlackboxError(
-                    f"{label} path contains '..' after a non-existent directory component"
+                    f"{label} path contains '..' after a non-directory component"
                 )
             prefix = Path(part) if prefix is None else prefix / part
         else:
@@ -482,23 +482,53 @@ def _atomic_write_text(path: Path | str, text: str, *, label: str) -> None:
                 pass
 
 
+def _format_geo_path(node: tuple[Any, str, object] | None) -> str:
+    """Lazily materialize a dotted/indexed path from an O(1) linked parent chain."""
+    parts: list[str] = []
+    cur = node
+    while cur is not None:
+        parent, sep, seg = cur
+        if sep == "[":
+            parts.append(f"[{seg}]")
+        elif sep:
+            parts.append(f"{sep}{seg}")
+        else:
+            parts.append(str(seg))
+        cur = parent
+    parts.reverse()
+    return "".join(parts)
+
+
 def _assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
     """Iteratively enforce zero forbidden geographic keys and bounded depth before emitting JSON."""
-    stack: list[tuple[object, str, int]] = [(payload, _path, 0)]
+    if not isinstance(payload, (Mapping, list, tuple)):
+        return
+    stack: list[tuple[object, tuple[Any, str, object], int]] = [
+        (payload, (None, "", _path), 0)
+    ]
     while stack:
-        current, cur_path, depth = stack.pop()
+        current, node, depth = stack.pop()
         if depth > MAX_JSON_DEPTH:
             raise BlackboxError("JSON nesting depth exceeds limit")
         if isinstance(current, Mapping):
+            child_depth = depth + 1
             for key, value in current.items():
                 if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
+                    full_path = _format_geo_path((node, ".", key))
                     raise BlackboxError(
-                        f"forbidden geographic key {key!r} detected at {cur_path}.{key}"
+                        f"forbidden geographic key {key!r} detected at {full_path}"
                     )
-                stack.append((value, f"{cur_path}.{key}", depth + 1))
+                if child_depth > MAX_JSON_DEPTH:
+                    raise BlackboxError("JSON nesting depth exceeds limit")
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append((value, (node, ".", key), child_depth))
         elif isinstance(current, (list, tuple)):
+            child_depth = depth + 1
             for idx, item in enumerate(current):
-                stack.append((item, f"{cur_path}[{idx}]", depth + 1))
+                if child_depth > MAX_JSON_DEPTH:
+                    raise BlackboxError("JSON nesting depth exceeds limit")
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, (node, "[", idx), child_depth))
 
 
 def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:

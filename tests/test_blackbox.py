@@ -1927,3 +1927,131 @@ def test_r1_m3_decision_snapshot_normalizes_negative_zero() -> None:
     assert math.copysign(1.0, snap["safe_command"]["yaw"]) == 1.0
     assert isinstance(snap["safe_command"]["forward"], float)
     assert snap["safe_command"]["climb"] is None
+
+
+# ---- Wave 14 Round 2 adversarial review regression tests (I-R2-1, M-R2-1, M-R2-4) ----
+
+
+def test_r2_i1_forbidden_geo_guard_no_quadratic_memory_and_exact_nested_path() -> None:
+    import time
+    import tracemalloc
+
+    # Nested forbidden key still reports the exact formatted path.
+    with pytest.raises(blackbox.BlackboxError, match=r"root\.a\[1\]\.lat"):
+        blackbox._assert_no_forbidden_geo_keys({"a": [{"ok": 1}, {"lat": 1.0}]})
+    with pytest.raises(blackbox.BlackboxError, match=r"root\.lat"):
+        blackbox._assert_no_forbidden_geo_keys({"lat": 1.0})
+    with pytest.raises(blackbox.BlackboxError, match=r"root\[0\]\.lon"):
+        blackbox._assert_no_forbidden_geo_keys([{"lon": -80.0}])
+
+    # Leaf primitive at depth MAX_JSON_DEPTH + 1 is rejected; empty container at MAX_JSON_DEPTH passes.
+    at_limit_empty: dict[str, Any] = {}
+    for _ in range(blackbox.MAX_JSON_DEPTH):
+        at_limit_empty = {"k": at_limit_empty}
+    blackbox._assert_no_forbidden_geo_keys(at_limit_empty)
+
+    over_limit_leaf: dict[str, Any] = {"leaf": 1}
+    for _ in range(blackbox.MAX_JSON_DEPTH):
+        over_limit_leaf = {"k": over_limit_leaf}
+    with pytest.raises(blackbox.BlackboxError, match="depth"):
+        blackbox._assert_no_forbidden_geo_keys(over_limit_leaf)
+
+    # Wide containers under a 100 KB key must finish fast with negligible memory (O(N), not O(width * key_len)).
+    wide_ints: dict[str, Any] = {"x" * 100_000: [0] * 20_000}
+    wide_dicts: dict[str, Any] = {"x" * 100_000: [{} for _ in range(10_000)]}
+
+    for label, payload in (("wide_ints", wide_ints), ("wide_dicts", wide_dicts)):
+        tracemalloc.start()
+        try:
+            t0 = time.monotonic()
+            blackbox._assert_no_forbidden_geo_keys(payload)
+            elapsed = time.monotonic() - t0
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 10 * 1024 * 1024, f"{label} allocated {peak} bytes"
+        assert elapsed < 2.0, f"{label} took {elapsed:.3f}s"
+
+
+def test_r2_m1_reject_dotdot_after_existing_regular_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cap_path = _write_capture(tmp_path / "cap.json", [])
+    reg = tmp_path / "existing.txt"
+    reg.write_text("hi", encoding="utf-8")
+    bad_out = f"{reg}/../out.json"
+
+    assert blackbox.main(["strip", str(cap_path), "--output", bad_out]) == 2
+    assert not (tmp_path / "out.json").exists()
+    assert blackbox.main(["evaluate", str(cap_path), "--output", bad_out]) == 2
+    assert not (tmp_path / "out.json").exists()
+    _ = capsys.readouterr()
+
+
+def test_r2_m4_strip_geo_preserves_order_and_neg_zero_and_depth_300_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw_meta = {
+        "z_first": [-0.0, {"b": 2, "lat": 10.0, "a": -0.0}, "tail"],
+        "LON": 20.0,
+        "a_second": {"nested": [1, -0.0, {"latitude": 3.0, "keep": "yes"}]},
+    }
+    cleaned, removed = blackbox._strip_forbidden_geo_keys(raw_meta)
+    assert removed == 3
+    assert isinstance(cleaned, dict)
+    assert list(cleaned.keys()) == ["z_first", "a_second"]
+    z_first = cleaned["z_first"]
+    assert isinstance(z_first, list)
+    assert z_first[0] == 0.0 and math.copysign(1.0, z_first[0]) == 1.0
+    assert isinstance(z_first[1], dict)
+    assert list(z_first[1].keys()) == ["b", "a"]
+    assert z_first[1]["b"] == 2
+    assert z_first[1]["a"] == 0.0 and math.copysign(1.0, z_first[1]["a"]) == 1.0
+    assert z_first[2] == "tail"
+    a_second = cleaned["a_second"]
+    assert isinstance(a_second, dict)
+    nested = a_second["nested"]
+    assert nested == [1, 0.0, {"keep": "yes"}]
+    assert math.copysign(1.0, nested[1]) == 1.0
+
+    # Depth-300 JSON sits between MAX_JSON_DEPTH (256) and Python's ~1000 recursion limit.
+    depth300 = '{"a":' * 300 + "1" + "}" * 300
+    depth300_path = tmp_path / "depth300.json"
+    depth300_path.write_text(depth300, encoding="utf-8")
+
+    # Capture with valid outer schema whose metadata alone has depth 300.
+    cap_depth300 = tmp_path / "cap_depth300.json"
+    base_cap_json = bridge.dumps_capture_json([])
+    cap_depth300.write_text(
+        base_cap_json.replace('"metadata": {}', f'"metadata": {depth300}'),
+        encoding="utf-8",
+    )
+
+    valid_cap = _write_capture(tmp_path / "cap.json", [])
+    valid_audit = tmp_path / "audit.json"
+    valid_audit.write_text(
+        json.dumps(sup.SafetySupervisor(record_decisions=True).audit_summary(include_decisions=True)),
+        encoding="utf-8",
+    )
+
+    # Audit JSON with depth-300 nested payload in an extra field.
+    audit_depth300 = tmp_path / "audit_depth300.json"
+    base_audit_json = valid_audit.read_text(encoding="utf-8")
+    audit_depth300.write_text(
+        base_audit_json[:-1] + f', "extra": {depth300}}}',
+        encoding="utf-8",
+    )
+
+    for argv in (
+        ["inspect", str(depth300_path)],
+        ["inspect", str(cap_depth300)],
+        ["strip", str(depth300_path), "--output", str(tmp_path / "out1.json")],
+        ["strip", str(cap_depth300), "--output", str(tmp_path / "out2.json")],
+        ["evaluate", str(valid_cap), "--schedule", str(depth300_path)],
+        ["diff", str(valid_audit), str(depth300_path)],
+        ["diff", str(valid_audit), str(audit_depth300)],
+    ):
+        rc = blackbox.main(argv)
+        captured = capsys.readouterr()
+        assert rc == 2, f"expected exit 2 for {argv}"
+        assert "Traceback" not in captured.err
