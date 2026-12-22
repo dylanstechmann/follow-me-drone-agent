@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Safety-audit inspector · Follow-me drone</title>
+  <meta name="description" content="Zero-upload offline inspector for follow_me.blackbox safety audits, MAVLink capture summaries, counterfactual diffs, and CI policy-gate reports. Synthetic pre-flight only; nothing has flown.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+  <script type="module" src="assets/audit.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="bar">
+      <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">Follow-me drone</a>
+      <nav class="site-nav" aria-label="Pages">
+        <a href="index.html">Overview</a>
+        <a href="replay.html">Replay</a>
+        <a href="camera.html">Camera</a>
+        <a href="scenario.html">Scenario</a>
+        <a href="audit.html" aria-current="page">Audit</a>
+        <a href="costs.html">Costs</a>
+        <a href="parts.html">Parts</a>
+        <a href="https://github.com/dylanstechmann/follow-me-drone-agent">GitHub</a>
+      </nav>
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="Theme: auto">◐ Auto</button>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <p class="eyebrow">Personal hobby and learning project · Synthetic / pre-flight only</p>
+      <h1>Safety-audit &amp; black-box inspector</h1>
+      <p class="lede">Inspect Python-generated <code>follow_me.blackbox</code> JSON files offline in your browser: per-step <code>SafetySupervisor</code> audit trails, 29-message wire and health capture summaries, counterfactual policy diffs, and CI policy-gate reports.</p>
+      <div class="notice" role="note">
+        <p><strong>Nothing has flown and nothing is uploaded.</strong> This page is a read-only offline viewer for synthetic/pre-flight JSON files produced by <code>python3 -m follow_me.blackbox</code>. Files you open stay in this tab, make zero network requests, and are rejected fail-closed if they contain global coordinates (<code>lat</code>/<code>lon</code>), hardware UIDs (<code>uid</code>/<code>uid2</code>), or Unix wall-clock timestamps (<code>time_unix_usec</code>).</p>
+      </div>
+    </section>
+
+    <section class="card audit-controls-card drop-hint" id="audit-dropzone">
+      <div class="audit-toolbar">
+        <div class="audit-pills" role="group" aria-label="Prebuilt synthetic examples">
+          <button class="btn" type="button" id="btn-ex-baseline" aria-pressed="true">Safety Audit</button>
+          <button class="btn" type="button" id="btn-ex-inspect" aria-pressed="false">Black-Box Inspect</button>
+          <button class="btn" type="button" id="btn-ex-diff" aria-pressed="false">Counterfactual Diff</button>
+        </div>
+        <div class="audit-file-actions">
+          <span class="btn file-btn">Open 1–2 audit JSON files…<input id="audit-file-input" type="file" accept=".json,application/json" multiple aria-label="Open one or two JSON audit files"></span>
+          <button class="btn" type="button" id="forget-audit" hidden>Forget local files</button>
+        </div>
+      </div>
+      <p class="small muted audit-drop-note">Drop 1 local JSON file (<code>follow-me-safety-audit/1</code>, <code>follow-me-mavlink-inspect/1</code>, <code>follow-me-safety-audit-diff/1</code>, or <code>follow-me-blackbox-gate/1</code>) or 2 <code>follow-me-safety-audit/1</code> files to compare side by side. Max 16 MB per file.</p>
+      <p class="message" id="audit-status" role="status"></p>
+    </section>
+
+    <section id="audit-view" class="audit-view" aria-live="polite"></section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h2>Generate files with <code>follow_me.blackbox</code></h2>
+        <p class="small muted">The browser never re-implements MAVLink decoding or <code>SafetySupervisor</code> logic (keeping the Pyodide bundle at 16 modules). Run the pure-stdlib Python CLI locally and open the resulting JSON above:</p>
+        <pre>PYTHONPATH=src python3 -m follow_me.blackbox inspect CAP.json --json &gt; inspect.json
+PYTHONPATH=src python3 -m follow_me.blackbox evaluate CAP.json --envelope-file ENV.json --include-decisions --output audit.json
+PYTHONPATH=src python3 -m follow_me.blackbox diff audit_a.json audit_b.json --fail-on-diff --json &gt; diff.json
+PYTHONPATH=src python3 -m follow_me.blackbox gate SUITE.json --output gate.json --json</pre>
+        <p class="small muted">Download the three deterministic synthetic examples built from the repo: <a href="data/audit-example-baseline.json" download>Safety Audit JSON</a>, <a href="data/audit-example-inspect.json" download>Black-Box Inspect JSON</a>, or <a href="data/audit-example-diff.json" download>Counterfactual Diff JSON</a>.</p>
+      </div>
+      <div class="card">
+        <h2>Privacy &amp; validation rules</h2>
+        <ul class="small muted audit-rules-list">
+          <li><strong>Local EN &amp; health only:</strong> Every loaded file is scanned iteratively up to depth 256 and rejected if any nested key matches <code>lat</code>, <code>lon</code>, <code>latitude</code>, <code>longitude</code>, <code>lat_deg</code>, <code>lon_deg</code>, <code>uid</code>, <code>uid2</code>, or <code>time_unix_usec</code>.</li>
+          <li><strong>Fail-closed invariants:</strong> Requires <code>flight_ready: false</code>, strict integer counts, ring-buffer conservation (<code>total = passed + clamped = retained + dropped</code>), strictly increasing decision sequences, and finite local coordinates.</li>
+          <li><strong>Zero uploads &amp; clean reset:</strong> Clicking <strong>Forget local files</strong> clears in-memory data, resets the file picker, cancels pending reads, and restores the clean prebuilt synthetic view.</li>
+          <li><strong>Scope boundary:</strong> Synthetic / pre-flight offline analysis only. Full bridge and SITL boundaries live in <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/sitl-bridge.md">docs/sitl-bridge.md</a> and <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/safety.md">docs/safety.md</a>.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>A personal hobby and learning project. The code, tests, docs and this site were written by AI coding agents (Claude Code) at the owner's direction. No review of the code by the owner is recorded.</p>
+    <p>Built-in audit examples are deterministic synthetic pre-flight data. Local files never leave this tab. Nothing here has flown, and nothing here claims the drone is safe, autonomous or ready to fly.</p>
+    <p><a href="https://github.com/dylanstechmann/follow-me-drone-agent">Source and docs on GitHub</a>. <span data-build></span></p>
+  </footer>
+</body>
+</html>

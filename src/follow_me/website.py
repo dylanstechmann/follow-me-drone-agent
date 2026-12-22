@@ -32,13 +32,14 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from follow_me import bom, parts
+from follow_me import blackbox, bom, parts, sitl_bridge
 from follow_me.council import Council
 from follow_me.replay import trace
 from follow_me.sim import EXAMPLE_NOTE, Camera, example_track, trace_track
@@ -259,6 +260,267 @@ def scenario_catalog() -> list[dict]:
         }
         for preset_id, config in preset_catalog().items()
     ]
+
+
+def audit_examples_data() -> dict[str, dict]:
+    """Build three deterministic synthetic black-box audit example JSONs at site-build time.
+
+    Exercises the real pure-stdlib `sitl_bridge` + `safety_supervisor` + `blackbox` pipeline
+    over a synthetic 29-message-capable capture (nominal GUIDED hover -> pilot LOITER takeover
+    -> moderate motor/rail dip -> motor saturation spike -> recovery), emitting strictly local
+    EN / health data with `synthetic: True`, `flight_ready: False`, and zero geo/privacy keys.
+    """
+    seq = 0
+
+    def next_seq() -> int:
+        nonlocal seq
+        out_seq = seq & 0xFF
+        seq += 1
+        return out_seq
+
+    frames: list[sitl_bridge.CapturedFrame] = []
+
+    def add(t_s: float, raw: bytes) -> None:
+        frames.append(sitl_bridge.CapturedFrame(t_s, "in", raw))
+
+    req_caps = (
+        sitl_bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2
+        | sitl_bridge.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+        | sitl_bridge.MAV_PROTOCOL_CAPABILITY_COMMAND_INT
+        | sitl_bridge.MAV_PROTOCOL_CAPABILITY_MISSION_FENCE
+    )
+    add(
+        0.0,
+        sitl_bridge.encode_autopilot_version(
+            seq=next_seq(),
+            capabilities=req_caps,
+            flight_sw_version=(4 << 24) | (6 << 16) | (3 << 8) | 255,
+            flight_custom_version=b"sitl-syn",
+            uid=0,
+            uid2=b"\x00" * 18,
+        ),
+    )
+    params = (
+        ("FENCE_ENABLE", 1.0),
+        ("FENCE_RADIUS", 30.0),
+        ("FLTMODE_CH", 5.0),
+        ("BATT_LOW_VOLT", 14.4),
+        ("EK3_ENABLE", 1.0),
+    )
+    for idx, (pname, pval) in enumerate(params):
+        add(
+            0.0,
+            sitl_bridge.encode_param_value(
+                seq=next_seq(),
+                param_id=pname,
+                param_value=pval,
+                param_count=len(params),
+                param_index=idx,
+            ),
+        )
+    add(0.0, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Synthetic 29-msg hover started (GUIDED)"))
+
+    ekf_healthy_flags = (
+        sitl_bridge.EKF_ATTITUDE
+        | sitl_bridge.EKF_VELOCITY_HORIZ
+        | sitl_bridge.EKF_VELOCITY_VERT
+        | sitl_bridge.EKF_POS_HORIZ_REL
+        | sitl_bridge.EKF_POS_HORIZ_ABS
+        | sitl_bridge.EKF_POS_VERT_ABS
+    )
+    # 21 deterministic steps (0.0 s .. 10.0 s at 2 Hz):
+    # - Steps 0..6: nominal GUIDED follow along a smooth local EN arc
+    # - Steps 7..11: pilot RC LOITER takeover (autopilot_non_guided clamp)
+    # - Steps 12..14: GUIDED resumed with moderate motor load (1790 us) & slight rail dip (4.93 V)
+    # - Steps 15..17: synthetic motor-1 saturation spike (1940 us -> servo_output_saturated clamp)
+    # - Steps 18..20: clean recovery to nominal GUIDED hover
+    for k in range(21):
+        t_s = k * 0.5
+        boot_ms = 1000 + k * 500
+        east_m = round(0.8 * k if k <= 14 else 11.2 - 0.3 * (k - 14), 2)
+        north_m = round(0.45 * k + (0.6 if k >= 7 else 0.0), 2)
+        alt_m = round(5.0 + 0.35 * min(k, 10) - 0.18 * max(0, k - 12), 2)
+        in_loiter = 7 <= k <= 11
+        custom_mode = 5 if in_loiter else 4
+        base_mode = 0x81 if in_loiter else 0x89
+
+        if 15 <= k <= 17:
+            servos = (1940, 1885, 1560, 1545)
+            vcc_mv = 4910
+            vib_z = 6.2
+        elif 12 <= k <= 14:
+            servos = (1790, 1740, 1550, 1530)
+            vcc_mv = 4930
+            vib_z = 4.1
+        else:
+            servos = (1525 + (k % 3) * 10, 1520, 1515, 1510)
+            vcc_mv = 5020 - (k % 2) * 10
+            vib_z = 2.4
+
+        batt_mv = 16020 - k * 14
+        batt_pct = max(80, 92 - k // 2)
+        cell_mv = batt_mv // 4
+        cells = (cell_mv, cell_mv, cell_mv, cell_mv, 65535, 65535, 65535, 65535, 65535, 65535)
+
+        add(t_s, sitl_bridge.encode_heartbeat(seq=next_seq(), custom_mode=custom_mode, base_mode=base_mode))
+        add(
+            t_s,
+            sitl_bridge.encode_local_position_ned(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                x=north_m,
+                y=east_m,
+                z=-alt_m,
+                vx=0.9 if not in_loiter else 0.0,
+                vy=1.2 if not in_loiter else 0.0,
+                vz=0.0,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_altitude(
+                seq=next_seq(),
+                time_usec=boot_ms * 1000,
+                altitude_relative=alt_m,
+                altitude_local=alt_m,
+                compid=190,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_attitude(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                roll=0.05 if not in_loiter else 0.01,
+                pitch=-0.06 if not in_loiter else 0.0,
+                yaw=0.52,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_sys_status(
+                seq=next_seq(),
+                voltage_battery=batt_mv,
+                battery_remaining=batt_pct,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_battery_status(
+                seq=next_seq(),
+                voltages=cells,
+                battery_remaining=batt_pct,
+                charge_state=sitl_bridge.MAV_BATTERY_CHARGE_STATE_OK,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_ekf_status_report(
+                seq=next_seq(),
+                flags=ekf_healthy_flags,
+                velocity_variance=0.07,
+                pos_horiz_variance=0.11,
+                pos_vert_variance=0.09,
+                compass_variance=0.05,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_vibration(
+                seq=next_seq(),
+                time_usec=boot_ms * 1000,
+                vibration_x=1.4,
+                vibration_y=1.6,
+                vibration_z=vib_z,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_vfr_hud(
+                seq=next_seq(),
+                airspeed=1.5 if not in_loiter else 0.1,
+                groundspeed=1.5 if not in_loiter else 0.0,
+                heading=30,
+                throttle=48 if k < 15 else 78,
+                alt=alt_m,
+                climb=0.2 if k < 10 else 0.0,
+            ),
+        )
+        add(t_s, sitl_bridge.encode_power_status(seq=next_seq(), vcc=vcc_mv, vservo=5000, flags=1))
+        add(t_s, sitl_bridge.encode_servo_output_raw(seq=next_seq(), time_usec=boot_ms * 1000, servos=servos))
+        add(
+            t_s,
+            sitl_bridge.encode_nav_controller_output(
+                seq=next_seq(),
+                nav_bearing=30,
+                target_bearing=32,
+                wp_dist=6,
+                alt_error=0.15,
+                xtrack_error=0.35 if k < 15 else 0.85,
+            ),
+        )
+        add(t_s, sitl_bridge.encode_system_time(seq=next_seq(), time_unix_usec=0, time_boot_ms=boot_ms))
+
+        if k == 7:
+            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=5, text="Pilot RC mode switch: GUIDED -> LOITER"))
+        elif k == 12:
+            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Pilot RC mode switch: LOITER -> GUIDED"))
+        elif k == 15:
+            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=4, text="Synthetic motor-1 saturation spike (1940 us)"))
+        elif k == 18:
+            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Synthetic motor load recovered; nominal hover"))
+
+    capture_json = sitl_bridge.dumps_capture_json(
+        frames,
+        synthetic=True,
+        metadata={
+            "scenario": "synthetic_audit_example",
+            "note": "Deterministic synthetic 29-message pre-flight example; nothing has flown.",
+        },
+    )
+    with tempfile.TemporaryDirectory(prefix="follow-me-audit-ex-") as tmpdir:
+        cap_path = Path(tmpdir) / "example_capture.json"
+        cap_path.write_text(capture_json, encoding="utf-8")
+        inspect_report = blackbox.inspect_capture(cap_path, guided_custom_mode=4)
+        baseline_audit = blackbox.evaluate_capture(
+            cap_path,
+            sample_hz=2.0,
+            probe_forward=0.5,
+            suppress_non_guided=True,
+            guided_custom_mode=4,
+            max_servo_saturation_us=1900,
+            min_board_voltage_v=4.85,
+            require_ekf_healthy=True,
+            require_battery_ok=True,
+            require_firmware_capabilities=req_caps,
+            max_system_time_rollback_ms=0,
+            include_decisions=True,
+        )
+        tighter_audit = blackbox.evaluate_capture(
+            cap_path,
+            sample_hz=2.0,
+            probe_forward=0.5,
+            suppress_non_guided=True,
+            guided_custom_mode=4,
+            max_servo_saturation_us=1750,
+            min_board_voltage_v=4.95,
+            require_ekf_healthy=True,
+            require_battery_ok=True,
+            require_firmware_capabilities=req_caps,
+            max_system_time_rollback_ms=0,
+            include_decisions=True,
+        )
+        diff_report = blackbox.diff_audits(baseline_audit, tighter_audit)
+
+    for payload in (inspect_report, baseline_audit, diff_report):
+        blackbox.assert_no_forbidden_geo_keys(payload)
+        blackbox._assert_no_forbidden_privacy_keys(payload)
+
+    return {
+        "inspect": inspect_report,
+        "baseline": baseline_audit,
+        "diff": diff_report,
+    }
 
 
 def _catalog_grams(item: bom.Item | None) -> dict | None:
@@ -603,6 +865,10 @@ def build(
     for preset_id in PRESET_IDS:
         _write_json(out / "data" / f"scenario-{preset_id}.json", scenario_data(preset_id))
     _write_json(out / "data" / "scenario-catalog.json", {"presets": scenario_catalog()})
+    audit_examples = audit_examples_data()
+    _write_json(out / "data" / "audit-example-inspect.json", audit_examples["inspect"])
+    _write_json(out / "data" / "audit-example-baseline.json", audit_examples["baseline"])
+    _write_json(out / "data" / "audit-example-diff.json", audit_examples["diff"])
     shutil.copy2(root / "examples" / "replay.example.json", out / "data" / "replay.example.json")
     package = out / "py" / "follow_me"
     package.mkdir(parents=True)
