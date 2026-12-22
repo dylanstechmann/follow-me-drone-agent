@@ -9426,3 +9426,351 @@ def test_wave13_round1_harness_per_decision_parity_rejects_reordered_or_altered_
     altered_cmd = copy.deepcopy(live_audit)
     altered_cmd["decisions"][0]["safe_command"]["forward"] = 0.1
     assert harness.param_audit_replay_decisions_match(live_audit, altered_cmd, 3) is False
+
+
+def test_wave14_harness_export_flags_parse_args_and_fail_closed(tmp_path: Path) -> None:
+    harness = load_harness()
+    cap_out = tmp_path / "capture.json"
+    audit_out = tmp_path / "live-audit.json"
+
+    # Valid combinations on param_audit_replay
+    args_all = harness.parse_args(
+        [
+            "--scenario",
+            "param_audit_replay",
+            "--capture-out",
+            str(cap_out),
+            "--capture-strip-global",
+            "--audit-out",
+            str(audit_out),
+        ]
+    )
+    assert args_all.capture_out == str(cap_out)
+    assert args_all.capture_strip_global is True
+    assert args_all.audit_out == str(audit_out)
+
+    args_default_flags = harness.parse_args(["--scenario", "param_audit_replay"])
+    assert args_default_flags.capture_out is None
+    assert args_default_flags.capture_strip_global is False
+    assert args_default_flags.audit_out is None
+
+    # Rejected on non-param_audit_replay scenarios (exit 2)
+    for bad_argv in (
+        ["--scenario", "default", "--capture-out", str(cap_out)],
+        ["--scenario", "health_gates", "--audit-out", str(audit_out)],
+        ["--scenario", "default", "--capture-strip-global"],
+        # --capture-strip-global requires --capture-out
+        ["--scenario", "param_audit_replay", "--capture-strip-global"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            harness.parse_args(bad_argv)
+        assert exc_info.value.code == 2
+
+    # Symlink target, symlink parent, and directory targets rejected (exit 2)
+    sym_target = tmp_path / "sym.json"
+    sym_target.symlink_to(tmp_path / "real.json")
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir, target_is_directory=True)
+    for bad_path in (sym_target, sym_dir / "nested.json", real_dir):
+        for flag in ("--capture-out", "--audit-out"):
+            with pytest.raises(SystemExit) as exc_info:
+                harness.parse_args(["--scenario", "param_audit_replay", flag, str(bad_path)])
+            assert exc_info.value.code == 2
+
+
+def test_wave14_harness_export_helpers_align_timestamps_and_write_atomically(tmp_path: Path) -> None:
+    harness = load_harness()
+    from follow_me import blackbox
+    from follow_me import safety_supervisor as sup
+
+    # Build a tiny live supervisor audit whose timestamps use raw monotonic offsets (e.g. 50000.0)
+    # while captured frames use capture-relative t_s (0.5, 1.0).
+    env = sup.SafetyEnvelope(max_radius_m=200.0, min_altitude_m=0.5, max_altitude_m=60.0)
+    main_sup = sup.SafetySupervisor(env, record_decisions=True)
+    pose = bridge.Pose(0.0, 0.0, 0.0)
+    main_sup.filter(bridge.Command(0.0, 0.4, 0.0), pose, 5.0, False, timestamp_s=50_000.5)
+    main_sup.filter(bridge.Command(0.0, 0.3, 0.0), pose, 5.0, False, timestamp_s=50_001.0)
+    live_audit = main_sup.audit_summary(include_decisions=True)
+    schedule = [(0.5, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))]
+
+    exported_audit = harness.build_exportable_live_audit(live_audit, schedule)
+    # Original live_audit is NOT mutated
+    assert live_audit["decisions"][0]["timestamp_s"] == pytest.approx(50_000.5)
+    assert exported_audit["decisions"][0]["timestamp_s"] == pytest.approx(0.5)
+    assert exported_audit["decisions"][1]["timestamp_s"] == pytest.approx(1.0)
+    assert exported_audit["total_decisions"] == 2
+    assert exported_audit["passed_decisions"] == 2
+    assert exported_audit["decisions"][0]["safe_command"] == live_audit["decisions"][0]["safe_command"]
+    assert exported_audit["decisions"][1]["safe_command"] == live_audit["decisions"][1]["safe_command"]
+
+    frames = (
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_local_position_ned(seq=1, time_boot_ms=0, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=5.0, compid=190)),
+        bridge.CapturedFrame(0.1, "in", bridge.encode_gps_raw_int(seq=3, fix_type=3, lat=263700000, lon=-801000000, satellites_visible=10)),
+    )
+    cap_raw = tmp_path / "cap_raw.json"
+    cap_stripped = tmp_path / "cap_stripped.json"
+    audit_path = tmp_path / "live_audit.json"
+
+    harness.write_param_audit_replay_exports(
+        captured_frames=frames,
+        live_audit=live_audit,
+        live_step_schedule=schedule,
+        profile="copter-4.6.3",
+        capture_out=cap_raw,
+        capture_strip_global=False,
+        audit_out=audit_path,
+    )
+    harness.write_param_audit_replay_exports(
+        captured_frames=frames,
+        live_audit=live_audit,
+        live_step_schedule=schedule,
+        profile="copter-4.6.3",
+        capture_out=cap_stripped,
+        capture_strip_global=True,
+        audit_out=None,
+    )
+
+    # Raw capture keeps GPS frame; stripped capture removes it and reloads cleanly.
+    raw_loaded = bridge.loads_capture_json(cap_raw.read_text(encoding="utf-8"))
+    assert len(raw_loaded) == 4
+    stripped_obj = json.loads(cap_stripped.read_text(encoding="utf-8"))
+    assert stripped_obj["contains_global_position_frames"] is False
+    assert stripped_obj["stripped_global_position_frames"] == 1
+    assert len(bridge.loads_capture_json(cap_stripped.read_text(encoding="utf-8"))) == 3
+
+    # Exported audit replays identically through blackbox evaluate + diff!
+    replay_audit = blackbox.evaluate_capture(
+        cap_raw,
+        schedule_path=audit_path,
+        max_radius_m=200.0,
+        min_altitude_m=0.5,
+        max_altitude_m=60.0,
+        hover_speed_mps=1.0,
+        include_decisions=True,
+    )
+    diff = blackbox.diff_audits(json.loads(audit_path.read_text(encoding="utf-8")), replay_audit)
+    assert diff["identical"] is True
+
+    # Symlink rejection inside write_param_audit_replay_exports itself
+    sym_out = tmp_path / "sym_cap.json"
+    sym_out.symlink_to(tmp_path / "other.json")
+    with pytest.raises(ValueError, match="symlink"):
+        harness.write_param_audit_replay_exports(
+            captured_frames=frames,
+            live_audit=live_audit,
+            live_step_schedule=schedule,
+            profile="copter-4.6.3",
+            capture_out=sym_out,
+        )
+
+    # Verify SR1_EXTRA2 / SR1_EXTRA3 remain absent across all scenarios.
+    for sc in harness.SCENARIOS:
+        lines = harness.param_lines(sc)
+        assert not any(line.startswith("SR1_EXTRA2") for line in lines), sc
+        assert not any(line.startswith("SR1_EXTRA3") for line in lines), sc
+
+
+def test_wave14_harness_fail_closed_export_audit_and_path_guards(tmp_path: Path) -> None:
+    harness = load_harness()
+    from follow_me import safety_supervisor as sup
+
+    env = sup.SafetyEnvelope(max_radius_m=200.0, min_altitude_m=0.5, max_altitude_m=60.0)
+    main_sup = sup.SafetySupervisor(env, record_decisions=True)
+    pose = bridge.Pose(0.0, 0.0, 0.0)
+    main_sup.filter(bridge.Command(0.0, 0.4, 0.0), pose, 5.0, False, timestamp_s=100.0)
+    main_sup.filter(bridge.Command(0.0, 0.3, 0.0), pose, 5.0, False, timestamp_s=101.0)
+    live_audit = main_sup.audit_summary(include_decisions=True)
+    good_sched = [(0.5, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))]
+
+    # Missing decisions, non-list decisions, dropped_decisions > 0 / bool, length mismatch
+    no_dec = dict(live_audit)
+    del no_dec["decisions"]
+    with pytest.raises(ValueError, match="decisions"):
+        harness.build_exportable_live_audit(no_dec, good_sched)
+
+    with pytest.raises(ValueError, match="decisions"):
+        harness.build_exportable_live_audit({**live_audit, "decisions": "not-a-list"}, good_sched)
+
+    for bad_dropped in (1, True, "0"):
+        with pytest.raises(ValueError, match="dropped_decisions"):
+            harness.build_exportable_live_audit({**live_audit, "dropped_decisions": bad_dropped}, good_sched)
+
+    with pytest.raises(ValueError, match="length"):
+        harness.build_exportable_live_audit(live_audit, good_sched[:1])
+
+    # Forbidden geo keys (top-level case-insensitive LAT and nested lon_deg) rejected fail-closed
+    with pytest.raises(ValueError, match="forbidden geographic key"):
+        harness.build_exportable_live_audit({**live_audit, "LAT": 26.37}, good_sched)
+    with pytest.raises(ValueError, match="forbidden geographic key"):
+        harness.build_exportable_live_audit(
+            {**live_audit, "nested": {"lon_deg": -80.1}}, good_sched
+        )
+
+    # bool step_t, huge int 10**400, negative, NaN, and non-monotonic step_t
+    for bad_sched in (
+        [(True, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))],
+        [(0.5, bridge.Command(0.0, 0.4, 0.0)), (10**400, bridge.Command(0.0, 0.3, 0.0))],
+        [(-0.1, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))],
+        [(float("nan"), bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))],
+        [(1.5, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))],
+    ):
+        with pytest.raises(ValueError):
+            harness.build_exportable_live_audit(live_audit, bad_sched)
+
+    # nonexistent_sub/../sym.json must not create nonexistent_sub; trailing slash; collisions; empty string on non-par
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(tmp_path / "real.json")
+    nonexistent_sub = tmp_path / "nonexistent_sub"
+    traversal = f"{nonexistent_sub}/../sym.json"
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir()
+    alias_a = tmp_path / "same.json"
+    alias_b = f"{real_sub}/../same.json"
+    hard_a = tmp_path / "hard_a.json"
+    hard_b = tmp_path / "hard_b.json"
+    hard_a.write_text("{}", encoding="utf-8")
+    os.link(hard_a, hard_b)
+    for bad_argv in (
+        ["--scenario", "param_audit_replay", "--capture-out", traversal],
+        ["--scenario", "param_audit_replay", "--audit-out", f"{tmp_path}/trailing/"],
+        ["--scenario", "param_audit_replay", "--audit-out", f"{tmp_path}/sub/."],
+        ["--scenario", "param_audit_replay", "--capture-out", str(alias_a), "--audit-out", str(alias_a)],
+        ["--scenario", "param_audit_replay", "--capture-out", str(alias_a), "--audit-out", alias_b],
+        ["--scenario", "param_audit_replay", "--capture-out", str(hard_a), "--audit-out", str(hard_b)],
+        ["--scenario", "default", "--capture-out", ""],
+        ["--scenario", "default", "--audit-out", ""],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            harness.parse_args(bad_argv)
+        assert exc_info.value.code == 2
+    assert not nonexistent_sub.exists()
+
+    # Collisions (identical, alias, hardlink) and orphan capture_strip_global rejected directly
+    same = tmp_path / "colliding.json"
+    for cap_p, aud_p in ((same, same), (alias_a, Path(alias_b)), (hard_a, hard_b)):
+        with pytest.raises(ValueError, match="different"):
+            harness.write_param_audit_replay_exports(
+                captured_frames=(),
+                live_audit=live_audit,
+                live_step_schedule=good_sched,
+                profile="copter-4.6.3",
+                capture_out=cap_p,
+                audit_out=aud_p,
+            )
+
+    with pytest.raises(ValueError, match="--capture-strip-global requires --capture-out"):
+        harness.write_param_audit_replay_exports(
+            captured_frames=(),
+            live_audit=live_audit,
+            live_step_schedule=good_sched,
+            profile="copter-4.6.3",
+            capture_out=None,
+            capture_strip_global=True,
+        )
+
+
+def test_wave14_harness_path_atomic_preflight_strip_allowlist_and_audit_edges(tmp_path: Path) -> None:
+    harness = load_harness()
+    from follow_me import safety_supervisor as sup
+
+    env = sup.SafetyEnvelope(max_radius_m=200.0, min_altitude_m=0.5, max_altitude_m=60.0)
+    main_sup = sup.SafetySupervisor(env, record_decisions=True)
+    pose = bridge.Pose(0.0, 0.0, 0.0)
+    main_sup.filter(bridge.Command(0.0, 0.4, 0.0), pose, 5.0, False, timestamp_s=100.0)
+    main_sup.filter(bridge.Command(0.0, 0.3, 0.0), pose, 5.0, False, timestamp_s=101.0)
+    live_audit = main_sup.audit_summary(include_decisions=True)
+    good_sched = [(0.5, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))]
+
+    # existing_regular_file/../out.json rejected in parse_args and write_param_audit_replay_exports
+    reg = tmp_path / "existing.txt"
+    reg.write_text("hi", encoding="utf-8")
+    bad_path = f"{reg}/../out.json"
+    for flag in ("--capture-out", "--audit-out"):
+        with pytest.raises(SystemExit) as exc_info:
+            harness.parse_args(["--scenario", "param_audit_replay", flag, bad_path])
+        assert exc_info.value.code == 2
+    with pytest.raises(ValueError, match="non-directory"):
+        harness.write_param_audit_replay_exports(
+            captured_frames=(),
+            live_audit=live_audit,
+            live_step_schedule=good_sched,
+            profile="copter-4.6.3",
+            capture_out=Path(bad_path),
+        )
+    assert not (tmp_path / "out.json").exists()
+
+    # If audit validation fails, capture_out must NOT be written to disk
+    cap_out = tmp_path / "no_partial_capture.json"
+    aud_out = tmp_path / "no_partial_audit.json"
+    frames = (bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0)),)
+    with pytest.raises(ValueError, match="dropped_decisions"):
+        harness.write_param_audit_replay_exports(
+            captured_frames=frames,
+            live_audit={**live_audit, "dropped_decisions": 1},
+            live_step_schedule=good_sched,
+            profile="copter-4.6.3",
+            capture_out=cap_out,
+            audit_out=aud_out,
+        )
+    assert not cap_out.exists()
+    assert not aud_out.exists()
+
+    # capture_strip_global=True uses the fail-closed allowlist (drops AHRS2/SIMSTATE/GPS_GLOBAL_ORIGIN/SETUP_SIGNING/malformed)
+    secret_key = b"\x55" * 32
+    hb = bridge.encode_heartbeat(seq=0)
+    gps = bridge.encode_gps_raw_int(seq=1, fix_type=3, lat=263700000, lon=-801000000)
+    setup_sig = bridge.encode_setup_signing(seq=2, secret_key=secret_key, initial_timestamp=99)
+    ahrs2 = bytes((bridge.MAVLINK_V2_STX, 4, 0, 0, 3, 1, 1, 178, 0, 0)) + b"\x01\x02\x03\x04\x00\x00"
+    simstate = bytes((bridge.MAVLINK_V2_STX, 4, 0, 0, 4, 1, 1, 164, 0, 0)) + b"\x01\x02\x03\x04\x00\x00"
+    gps_origin = bytes((bridge.MAVLINK_V2_STX, 4, 0, 0, 5, 1, 1, 49, 0, 0)) + b"\x01\x02\x03\x04\x00\x00"
+    garbage_gps = b"\x00\x01" + gps
+    strip_cap_out = tmp_path / "harness_stripped.json"
+    harness.write_param_audit_replay_exports(
+        captured_frames=(
+            bridge.CapturedFrame(0.0, "in", hb),
+            bridge.CapturedFrame(0.1, "in", gps),
+            bridge.CapturedFrame(0.2, "out", setup_sig),
+            bridge.CapturedFrame(0.3, "in", ahrs2),
+            bridge.CapturedFrame(0.4, "in", simstate),
+            bridge.CapturedFrame(0.5, "in", gps_origin),
+            bridge.CapturedFrame(0.6, "in", garbage_gps),
+        ),
+        live_audit=live_audit,
+        live_step_schedule=good_sched,
+        profile="copter-4.6.3",
+        capture_out=strip_cap_out,
+        capture_strip_global=True,
+    )
+    stripped_text = strip_cap_out.read_text(encoding="utf-8")
+    assert secret_key.hex() not in stripped_text.lower()
+    reloaded = bridge.loads_capture_json(stripped_text)
+    assert len(reloaded) == 1
+    assert reloaded[0].data == hb
+    assert json.loads(stripped_text)["stripped_global_position_frames"] == 1
+
+    # dropped_decisions=False / 0.0, step_t=inf / -inf, non-dict decisions, and step_t=-0.0 normalization
+    for bad_dropped in (False, 0.0):
+        with pytest.raises(ValueError, match="dropped_decisions"):
+            harness.build_exportable_live_audit({**live_audit, "dropped_decisions": bad_dropped}, good_sched)
+
+    for bad_t in (float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            harness.build_exportable_live_audit(
+                live_audit,
+                [(bad_t, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))],
+            )
+
+    with pytest.raises(ValueError, match="decisions\\[0\\]"):
+        harness.build_exportable_live_audit(
+            {**live_audit, "decisions": [123, live_audit["decisions"][1]]},
+            good_sched,
+        )
+
+    neg_zero_sched = [(-0.0, bridge.Command(0.0, 0.4, 0.0)), (1.0, bridge.Command(0.0, 0.3, 0.0))]
+    exported = harness.build_exportable_live_audit(live_audit, neg_zero_sched)
+    assert exported["decisions"][0]["timestamp_s"] == 0.0
+    assert math.copysign(1.0, exported["decisions"][0]["timestamp_s"]) == 1.0

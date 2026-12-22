@@ -170,7 +170,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -206,6 +206,13 @@ SRC = REPO_ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from follow_me.blackbox import (  # noqa: E402
+    assert_no_forbidden_geo_keys,
+    atomic_write_pairs,
+    check_distinct_output_paths,
+    filter_capture_frames_for_strip,
+    validate_output_destination,
+)
 from follow_me.companion import CompanionFix, companion_estimate, offset_estimate  # noqa: E402
 from follow_me.context import Conditions, WeatherReport  # noqa: E402
 from follow_me.controller import Command, Detection  # noqa: E402
@@ -1341,6 +1348,123 @@ def resolve_sitl_paths(
     return root, venv, ardupilot_root, binary
 
 
+def build_exportable_live_audit(
+    live_audit: Mapping[str, object],
+    live_step_schedule: Sequence[tuple[float, Command]],
+) -> dict[str, object]:
+    """Return a JSON-safe copy of `live_audit` with capture-relative decision timestamps.
+
+    Live `MavlinkAdapter` uses host `time.monotonic()` while `RecordingTransport`
+    stores capture-relative `t_s >= 0`. Aligning exported `decisions[i].timestamp_s`
+    to `live_step_schedule[i][0]` avoids leaking host uptime and guarantees exact
+    offline replay parity via `follow_me.blackbox evaluate --schedule live-audit.json`.
+    Fails closed if decisions are missing, truncated (`dropped_decisions != 0`),
+    length-mismatched, or contain non-finite/negative/non-monotonic timestamps.
+    """
+    exported: dict[str, object] = json.loads(json.dumps(live_audit, allow_nan=False))
+    if not isinstance(exported, dict):
+        raise ValueError("live_audit must be a mapping")
+    dropped = exported.get("dropped_decisions")
+    if isinstance(dropped, bool) or not isinstance(dropped, int) or dropped != 0:
+        raise ValueError("cannot align live_audit timestamps when dropped_decisions != 0")
+    decisions = exported.get("decisions")
+    if not isinstance(decisions, list):
+        raise ValueError("live_audit must include a 'decisions' list")
+    if len(decisions) != len(live_step_schedule):
+        raise ValueError(
+            f"live_audit decisions length ({len(decisions)}) != "
+            f"live_step_schedule length ({len(live_step_schedule)})"
+        )
+    prev_t: float | None = None
+    for idx, (dec, entry) in enumerate(zip(decisions, live_step_schedule)):
+        if not isinstance(dec, dict):
+            raise ValueError(f"live_audit decisions[{idx}] must be an object")
+        step_t, _cmd = entry
+        if isinstance(step_t, bool) or not isinstance(step_t, (int, float)):
+            raise ValueError(f"live_step_schedule[{idx}] timestamp must be a finite number")
+        try:
+            t_val = float(step_t)
+        except OverflowError as exc:
+            raise ValueError(f"live_step_schedule[{idx}] timestamp overflows float") from exc
+        if not math.isfinite(t_val) or t_val < 0.0:
+            raise ValueError("capture step timestamp must be finite and non-negative")
+        t_val = 0.0 if t_val == 0.0 else t_val
+        if prev_t is not None and t_val < prev_t:
+            raise ValueError(
+                f"capture step timestamp {t_val} at index {idx} is earlier than previous {prev_t}"
+            )
+        prev_t = t_val
+        dec["timestamp_s"] = t_val
+    assert_no_forbidden_geo_keys(exported, _path="live_audit")
+    return exported
+
+
+def write_param_audit_replay_exports(
+    *,
+    captured_frames: Iterable[object],
+    live_audit: Mapping[str, object],
+    live_step_schedule: Sequence[tuple[float, Command]],
+    profile: str,
+    capture_out: Path | None = None,
+    capture_strip_global: bool = False,
+    audit_out: Path | None = None,
+) -> None:
+    """Atomically write optional `param_audit_replay` capture and safety-audit JSON files."""
+    if capture_strip_global and capture_out is None:
+        raise ValueError("--capture-strip-global requires --capture-out")
+    validated_cap = (
+        validate_output_destination(capture_out, label="--capture-out")
+        if capture_out is not None
+        else None
+    )
+    validated_aud = (
+        validate_output_destination(audit_out, label="--audit-out")
+        if audit_out is not None
+        else None
+    )
+    if validated_cap is not None and validated_aud is not None:
+        check_distinct_output_paths(
+            validated_cap,
+            validated_aud,
+            label_a="--capture-out",
+            label_b="--audit-out",
+        )
+    writes: list[tuple[Path, str, str]] = []
+    if validated_cap is not None:
+        frames_tuple = tuple(captured_frames)
+        if capture_strip_global:
+            filtered = filter_capture_frames_for_strip(frames_tuple)  # type: ignore[arg-type]
+            exported_cap = export_capture_dict(
+                filtered.kept_frames,
+                synthetic=True,
+                strip_global_position_frames=True,
+                metadata={"scenario": "param_audit_replay", "profile": profile},
+            )
+            exported_cap["stripped_global_position_frames"] = (
+                filtered.stripped_global_position_frames
+            )
+            cap_text = json.dumps(exported_cap, allow_nan=False, indent=2, sort_keys=True) + "\n"
+            loads_capture_json(cap_text, max_frames=max(50_000, len(filtered.kept_frames)))
+        else:
+            cap_text = (
+                dumps_capture_json(
+                    frames_tuple,  # type: ignore[arg-type]
+                    synthetic=True,
+                    strip_global_position_frames=False,
+                    metadata={"scenario": "param_audit_replay", "profile": profile},
+                    indent=2,
+                )
+                + "\n"
+            )
+        writes.append((validated_cap, cap_text, "--capture-out"))
+    if validated_aud is not None:
+        exported_audit = build_exportable_live_audit(live_audit, live_step_schedule)
+        audit_text = json.dumps(exported_audit, allow_nan=False, indent=2, sort_keys=True) + "\n"
+        writes.append((validated_aud, audit_text, "--audit-out"))
+    if writes:
+        atomic_write_pairs(writes)
+
+
 def parse_args(
     argv: list[str],
     env: Mapping[str, str] | None = None,
@@ -1357,12 +1481,71 @@ def parse_args(
             f"default: {DEFAULT_PROFILE})"
         ),
     )
+    parser.add_argument(
+        "--capture-out",
+        default=None,
+        help=(
+            "export follow-me-mavlink-capture/1 JSON (only with --scenario param_audit_replay; "
+            "must be a non-symlink regular file distinct from --audit-out)"
+        ),
+    )
+    parser.add_argument(
+        "--capture-strip-global",
+        action="store_true",
+        help=(
+            "apply fail-closed privacy/secret allowlist when writing --capture-out "
+            "(strips 24/33/242, SETUP_SIGNING 256, unknown/dialect & malformed frames; "
+            "WARNING: stripping ID 24 GPS_RAW_INT removes GNSS telemetry required for "
+            "GNSS-gated blackbox evaluate parity)"
+        ),
+    )
+    parser.add_argument(
+        "--audit-out",
+        default=None,
+        help=(
+            "export follow-me-safety-audit/1 JSON (only with --scenario param_audit_replay; "
+            "must be a non-symlink regular file distinct from --capture-out)"
+        ),
+    )
     args = parser.parse_args(argv)
     try:
         profile = resolve_profile(args.profile, env=env)
     except ValueError as exc:
         parser.error(str(exc))
     args.profile = profile.name
+    if (
+        args.capture_out is not None
+        or args.capture_strip_global
+        or args.audit_out is not None
+    ) and args.scenario != "param_audit_replay":
+        parser.error(
+            "--capture-out, --capture-strip-global, and --audit-out are only supported "
+            "with --scenario param_audit_replay"
+        )
+    if args.capture_strip_global and args.capture_out is None:
+        parser.error("--capture-strip-global requires --capture-out")
+    validated_cap: Path | None = None
+    validated_aud: Path | None = None
+    if args.capture_out is not None:
+        try:
+            validated_cap = validate_output_destination(args.capture_out, label="--capture-out")
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.audit_out is not None:
+        try:
+            validated_aud = validate_output_destination(args.audit_out, label="--audit-out")
+        except ValueError as exc:
+            parser.error(str(exc))
+    if validated_cap is not None and validated_aud is not None:
+        try:
+            check_distinct_output_paths(
+                validated_cap,
+                validated_aud,
+                label_a="--capture-out",
+                label_b="--audit-out",
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     return args
 
 
@@ -12703,6 +12886,9 @@ def run_param_audit_replay_phase(
     rc: RcSender,
     *,
     framing_errors_before: int,
+    capture_out: Path | None = None,
+    capture_strip_global: bool = False,
+    audit_out: Path | None = None,
 ) -> None:
     """Exercise serial1 param readback, VFR_HUD/POWER_STATUS, GNSS/power gates, audit trail & offline replay."""
     obs = ParamAuditReplayObservation()
@@ -13261,7 +13447,6 @@ def run_param_audit_replay_phase(
     obs.replay_audit_parity_exact = param_audit_replay_decisions_match(
         live_audit, replay_audit, len(live_step_schedule)
     )
-
     if obs.disarm_s is not None:
         report.timing("par_auto_disarm_s", obs.disarm_s)
     report.metric("par_audited_params", audited_live)
@@ -13281,6 +13466,20 @@ def run_param_audit_replay_phase(
     report.metric("par_unknown_msgid_count", obs.adapter_unknown_msgid_count)
     report.metric("par_statustexts", obs.statustexts[-25:])
     report.metric("par_adapter_statustexts", obs.adapter_statustexts[-25:])
+    if capture_out is not None or audit_out is not None:
+        write_param_audit_replay_exports(
+            captured_frames=captured_frames,
+            live_audit=live_audit,
+            live_step_schedule=live_step_schedule,
+            profile=report.profile,
+            capture_out=capture_out,
+            capture_strip_global=capture_strip_global,
+            audit_out=audit_out,
+        )
+        if capture_out is not None:
+            report.paths["capture_out"] = str(Path(capture_out).resolve())
+        if audit_out is not None:
+            report.paths["audit_out"] = str(Path(audit_out).resolve())
     report.require(
         "par_response_complete", evaluate_param_audit_replay_observation(report, obs)
     )
@@ -13782,6 +13981,17 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 master,
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
+                capture_out=(
+                    Path(args.capture_out)
+                    if getattr(args, "capture_out", None) is not None
+                    else None
+                ),
+                capture_strip_global=bool(getattr(args, "capture_strip_global", False)),
+                audit_out=(
+                    Path(args.audit_out)
+                    if getattr(args, "audit_out", None) is not None
+                    else None
+                ),
             )
             finish_adapter_a(report, poller_a, adapter_a, transport)
             return
