@@ -1600,7 +1600,9 @@ def parse_args(
             "apply fail-closed privacy/secret allowlist when writing --capture-out "
             "(strips 24/33/242, SETUP_SIGNING 256, AUTOPILOT_VERSION 148, SYSTEM_TIME 2, "
             "unknown/dialect & malformed frames; WARNING: stripping ID 24 GPS_RAW_INT removes "
-            "GNSS telemetry required for GNSS-gated blackbox evaluate parity)"
+            "GNSS telemetry, and stripping ID 148 AUTOPILOT_VERSION and ID 2 SYSTEM_TIME removes "
+            "telemetry required for --require-firmware-capabilities and "
+            "--max-system-time-rollback-ms in blackbox evaluate)"
         ),
     )
     parser.add_argument(
@@ -5577,7 +5579,7 @@ class RcSender(threading.Thread):
         while not self._stop_event.is_set():
             values = [1500] * 16
             values[2] = 1000 if self.neutral else 1500
-            values[4] = self.mode_pwm
+            values[4] = max(1000, min(2000, int(self.mode_pwm)))
             values[5] = 1800 if self.kill else 1000
             try:
                 self._sock.sendto(struct.pack("<16H", *values), ("127.0.0.1", self.port))
@@ -14003,6 +14005,7 @@ def run_pilot_takeover_actuator_phase(
         (MSG_EXTENDED_SYS_STATE, EXTENDED_SYS_STATE_INTERVAL_US),
     ):
         with runner.lock:
+            prev_ack = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
             t_req = adapter_a.now()
             adapter_a.request_message_interval(msgid, interval_us)
         acked = False
@@ -14013,6 +14016,7 @@ def run_pilot_takeover_actuator_phase(
                 ack = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
             if (
                 ack is not None
+                and ack is not prev_ack
                 and ack.result == MAV_RESULT_ACCEPTED
                 and ack.target_system in (0, 1)
                 and ack.target_component in (0, 190)
@@ -14169,6 +14173,7 @@ def run_pilot_takeover_actuator_phase(
                 fs = adapter_a.fence_status()
             if ap_now is not None and ap_now.custom_mode == loiter_mode:
                 obs.pilot_loiter_mode_adapter = True
+            other_msgs: list[object] = []
             for msg in _drain_messages(master):
                 if (
                     msg.get_type() == "HEARTBEAT"
@@ -14177,9 +14182,10 @@ def run_pilot_takeover_actuator_phase(
                 ):
                     obs.pilot_loiter_mode_gcs = True
                 else:
-                    _record_pta_fence_status(
-                        obs, [msg], target_system=master.target_system, fence_status=fs
-                    )
+                    other_msgs.append(msg)
+            _record_pta_fence_status(
+                obs, other_msgs, target_system=master.target_system, fence_status=fs
+            )
             if obs.pilot_loiter_mode_adapter and obs.pilot_loiter_mode_gcs:
                 break
             time.sleep(0.05)

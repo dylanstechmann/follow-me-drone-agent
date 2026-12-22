@@ -136,6 +136,7 @@ MAV_POWER_STATUS_CHANGED: Final[int] = 32
 
 CAPTURE_SCHEMA: Final[str] = "follow-me-mavlink-capture/1"
 DEFAULT_MAX_CAPTURED_FRAMES: Final[int] = 50_000
+_MAX_CAPTURE_JSON_DEPTH: Final[int] = 256
 _GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
     {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
 )
@@ -2633,14 +2634,17 @@ class WirePacket:
 def iter_wire_packets(data: bytes) -> Iterator[WirePacket]:
     """Walk single or concatenated MAVLink 2 (0xFD) and MAVLink 1 (0xFE) packets fail-closed.
 
-    Surfaces header `msgid` even on truncated frames or frames with unsupported
-    `incompat_flags` (marking `malformed=True`) before halting iteration, so
-    privacy/security scanners classify truncated geo or secret frames fail-closed.
+    Surfaces header `msgid` even on truncated frames, zero-length MAVLink 2 payloads,
+    or frames with unsupported `incompat_flags` (marking `malformed=True`) before halting
+    iteration, so privacy/security scanners classify malformed geo or secret frames fail-closed.
     """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise FrameError("data must be bytes")
+    raw = bytes(data)
     offset = 0
-    n = len(data)
+    n = len(raw)
     while offset < n:
-        stx = data[offset]
+        stx = raw[offset]
         if stx == MAVLINK_V2_STX:
             if offset + HEADER_LEN > n:
                 yield WirePacket(
@@ -2657,17 +2661,17 @@ def iter_wire_packets(data: bytes) -> Iterator[WirePacket]:
                     truncated=True,
                 )
                 return
-            payload_len = data[offset + 1]
-            incompat_flags = data[offset + 2]
-            seq = data[offset + 4]
-            sysid = data[offset + 5]
-            compid = data[offset + 6]
-            msgid = int.from_bytes(data[offset + 7 : offset + 10], "little")
+            payload_len = raw[offset + 1]
+            incompat_flags = raw[offset + 2]
+            seq = raw[offset + 4]
+            sysid = raw[offset + 5]
+            compid = raw[offset + 6]
+            msgid = int.from_bytes(raw[offset + 7 : offset + 10], "little")
             is_signed = bool(incompat_flags & MAVLINK_IFLAG_SIGNED)
             sig_len = SIGNATURE_LEN if is_signed else 0
             frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
             is_truncated = offset + frame_len > n
-            if (incompat_flags & ~MAVLINK_IFLAG_SIGNED) or is_truncated:
+            if payload_len < 1 or (incompat_flags & ~MAVLINK_IFLAG_SIGNED) or is_truncated:
                 yield WirePacket(
                     version=2,
                     msgid=msgid,
@@ -2682,7 +2686,7 @@ def iter_wire_packets(data: bytes) -> Iterator[WirePacket]:
                     truncated=is_truncated,
                 )
                 return
-            payload = data[offset + HEADER_LEN : offset + HEADER_LEN + payload_len]
+            payload = raw[offset + HEADER_LEN : offset + HEADER_LEN + payload_len]
             yield WirePacket(
                 version=2,
                 msgid=msgid,
@@ -2713,11 +2717,11 @@ def iter_wire_packets(data: bytes) -> Iterator[WirePacket]:
                     truncated=True,
                 )
                 return
-            payload_len = data[offset + 1]
-            seq = data[offset + 2]
-            sysid = data[offset + 3]
-            compid = data[offset + 4]
-            msgid = data[offset + 5]
+            payload_len = raw[offset + 1]
+            seq = raw[offset + 2]
+            sysid = raw[offset + 3]
+            compid = raw[offset + 4]
+            msgid = raw[offset + 5]
             frame_len = MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
             if offset + frame_len > n:
                 yield WirePacket(
@@ -2734,7 +2738,7 @@ def iter_wire_packets(data: bytes) -> Iterator[WirePacket]:
                     truncated=True,
                 )
                 return
-            payload = data[
+            payload = raw[
                 offset + MAVLINK_V1_HEADER_LEN : offset + MAVLINK_V1_HEADER_LEN + payload_len
             ]
             yield WirePacket(
@@ -2789,9 +2793,38 @@ def _check_non_negative_finite(value: object, name: str) -> float:
     return 0.0 if out == 0.0 else out
 
 
+def _check_capture_json_depth(
+    value: object, *, max_depth: int = _MAX_CAPTURE_JSON_DEPTH
+) -> None:
+    """Iteratively verify JSON container nesting does not exceed `max_depth`."""
+    if not isinstance(value, (Mapping, list, tuple)):
+        return
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("capture JSON nesting depth exceeds limit")
+        if isinstance(cur, Mapping):
+            child_depth = depth + 1
+            for item in cur.values():
+                if child_depth > max_depth:
+                    raise ValueError("capture JSON nesting depth exceeds limit")
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, child_depth))
+        elif isinstance(cur, (list, tuple)):
+            child_depth = depth + 1
+            for item in cur:
+                if child_depth > max_depth:
+                    raise ValueError("capture JSON nesting depth exceeds limit")
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, child_depth))
+
+
 def _check_json_safe(
-    value: object, name: str, _seen: set[int] | None = None
+    value: object, name: str, _seen: set[int] | None = None, _depth: int = 0
 ) -> object:
+    if _depth > _MAX_CAPTURE_JSON_DEPTH:
+        raise ValueError("capture JSON nesting depth exceeds limit")
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
@@ -2806,7 +2839,7 @@ def _check_json_safe(
         seen.add(obj_id)
         try:
             return [
-                _check_json_safe(item, f"{name}[{idx}]", seen)
+                _check_json_safe(item, f"{name}[{idx}]", seen, _depth + 1)
                 for idx, item in enumerate(value)
             ]
         finally:
@@ -2822,7 +2855,7 @@ def _check_json_safe(
             for k, v in value.items():
                 if not isinstance(k, str):
                     raise ValueError(f"{name} keys must be strings")
-                out[k] = _check_json_safe(v, f"{name}.{k}", seen)
+                out[k] = _check_json_safe(v, f"{name}.{k}", seen, _depth + 1)
             return out
         finally:
             seen.remove(obj_id)
@@ -3153,8 +3186,11 @@ def loads_capture_envelope(
             parse_float=_parse_finite_json_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+    except RecursionError as exc:
+        raise ValueError("capture JSON nesting depth exceeds limit") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid capture JSON: {exc}") from exc
+    _check_capture_json_depth(payload)
     if not isinstance(payload, dict):
         raise ValueError("capture JSON root must be an object")
     keys = set(payload.keys())
@@ -4025,11 +4061,12 @@ class MavlinkAdapter:
                 north=x,
                 heading_deg=heading_deg,
             )
-            self._altitude_m = -z
+            alt_val = 0.0 if z == 0.0 else float(-z)
+            self._altitude_m = alt_val
             self._last_position_s = now
             with self._lock:
                 self._altitude_snapshot = AltitudeSnapshot(
-                    altitude_m=-z,
+                    altitude_m=alt_val,
                     source="local_position_ned",
                     updated_s=now,
                 )
@@ -4038,9 +4075,9 @@ class MavlinkAdapter:
             relative = frame.fields["altitude_relative"]
             local = frame.fields["altitude_local"]
             if math.isfinite(relative):
-                alt_val = float(relative)
+                alt_val = 0.0 if relative == 0.0 else float(relative)
             elif math.isfinite(local):
-                alt_val = float(local)
+                alt_val = 0.0 if local == 0.0 else float(local)
             else:
                 return
             self._altitude_m = alt_val
@@ -4753,6 +4790,11 @@ class MavlinkAdapter:
         _check_int(port, "port", 0, 255)
         with self._lock:
             return self._servo_outputs.get(port)
+
+    def servo_outputs(self) -> dict[int, ServoOutputRaw]:
+        """Shallow copy of all per-port SERVO_OUTPUT_RAW snapshots from accepted autopilot."""
+        with self._lock:
+            return dict(self._servo_outputs)
 
     def servo_output_raw_fresh(
         self,

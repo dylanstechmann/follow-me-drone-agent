@@ -35,7 +35,6 @@ from typing import Any, Final
 from follow_me.controller import Command
 from follow_me.safety_supervisor import (
     DEFAULT_MAX_DECISION_LOG,
-    SAFETY_AUDIT_SCHEMA,
     SafetyEnvelope,
     SafetySupervisor,
     validate_safety_audit,
@@ -49,8 +48,6 @@ from follow_me.sitl_bridge import (
     DEFAULT_STALE_AFTER_S,
     DEFAULT_YAW_RATE_DPS,
     KILL_THRESHOLD_US,
-    MAVLINK_V1_HEADER_LEN,
-    MAVLINK_V1_STX,
     MAV_CMD_DO_SET_MODE,
     MAV_CMD_NAV_LAND,
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
@@ -61,7 +58,6 @@ from follow_me.sitl_bridge import (
     MESSAGE_NAMES,
     MSG_ALTITUDE,
     MSG_ATTITUDE,
-    MSG_AUTOPILOT_VERSION,
     MSG_BATTERY_STATUS,
     MSG_COMMAND_ACK,
     MSG_COMMAND_LONG,
@@ -125,6 +121,18 @@ _UNSET: Final[object] = object()
 
 FORBIDDEN_GEO_KEYS: Final[frozenset[str]] = frozenset(
     {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
+)
+_FORBIDDEN_PRIVACY_METADATA_KEYS: Final[frozenset[str]] = frozenset(
+    {"uid", "uid2", "time_unix_usec"}
+)
+_IGNORED_DIR_FSYNC_ERRNOS: Final[frozenset[int]] = frozenset(
+    {
+        errno.EINVAL,
+        errno.EROFS,
+        errno.EBADF,
+        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+        getattr(errno, "ENOTSUP", errno.EINVAL),
+    }
 )
 
 # Fail-closed privacy & secret stripping sets:
@@ -656,7 +664,7 @@ def atomic_write_pairs(items: Sequence[tuple[Path | str, str, str]]) -> None:
                 try:
                     os.fsync(entry.dir_fd)
                 except OSError as exc:
-                    if exc.errno not in (errno.EINVAL, errno.EROFS):
+                    if exc.errno not in _IGNORED_DIR_FSYNC_ERRNOS:
                         raise
         except BlackboxError:
             raise
@@ -776,8 +784,14 @@ def _format_geo_path(node: tuple[Any, str, object] | None) -> str:
     return "".join(parts)
 
 
-def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
-    """Iteratively enforce zero forbidden geographic keys and bounded depth before emitting JSON."""
+def _assert_no_forbidden_keys(
+    payload: object,
+    forbidden_keys: frozenset[str],
+    *,
+    kind_label: str,
+    _path: str = "root",
+) -> None:
+    """Iteratively enforce zero forbidden keys and bounded depth before emitting JSON."""
     if not isinstance(payload, (Mapping, list, tuple)):
         return
     stack: list[tuple[object, tuple[Any, str, object], int]] = [
@@ -790,10 +804,10 @@ def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
         if isinstance(current, Mapping):
             child_depth = depth + 1
             for key, value in current.items():
-                if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
+                if isinstance(key, str) and key.lower() in forbidden_keys:
                     full_path = _format_geo_path((node, ".", key))
                     raise BlackboxError(
-                        f"forbidden geographic key {_escape_path_segment(key)!r} detected at {full_path}"
+                        f"forbidden {kind_label} key {_escape_path_segment(key)!r} detected at {full_path}"
                     )
                 if child_depth > MAX_JSON_DEPTH:
                     raise BlackboxError("JSON nesting depth exceeds limit")
@@ -808,11 +822,32 @@ def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
                     stack.append((item, (node, "[", idx), child_depth))
 
 
+def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
+    """Iteratively enforce zero forbidden geographic keys and bounded depth before emitting JSON."""
+    _assert_no_forbidden_keys(
+        payload, FORBIDDEN_GEO_KEYS, kind_label="geographic", _path=_path
+    )
+
+
+def _assert_no_forbidden_privacy_keys(payload: object, _path: str = "root") -> None:
+    """Iteratively enforce zero forbidden hardware/wall-clock privacy keys before emitting JSON."""
+    _assert_no_forbidden_keys(
+        payload,
+        _FORBIDDEN_PRIVACY_METADATA_KEYS,
+        kind_label="privacy",
+        _path=_path,
+    )
+
+
 _assert_no_forbidden_geo_keys = assert_no_forbidden_geo_keys
 
 
 def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
-    """Iteratively remove any forbidden geographic keys from untrusted capture metadata."""
+    """Iteratively remove forbidden geo and hardware/wall-clock privacy keys from capture metadata.
+
+    Returns `(cleaned, removed_geo_count)` so `redacted_metadata_geo_keys` retains its exact
+    geographic-key count semantics while `uid`/`uid2`/`time_unix_usec` are also scrubbed.
+    """
     removed = 0
     root_holder: list[object] = [None]
     stack: list[tuple[Any, Any, object, int]] = [(root_holder, 0, payload, 0)]
@@ -825,9 +860,13 @@ def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
             container[slot] = new_dict
             kept: list[tuple[str, object]] = []
             for key, sub_val in value.items():
-                if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
-                    removed += 1
-                    continue
+                if isinstance(key, str):
+                    low = key.lower()
+                    if low in FORBIDDEN_GEO_KEYS:
+                        removed += 1
+                        continue
+                    if low in _FORBIDDEN_PRIVACY_METADATA_KEYS:
+                        continue
                 k_str = str(key)
                 new_dict[k_str] = None
                 kept.append((k_str, sub_val))
@@ -936,8 +975,6 @@ def _load_capture_file(
     text = _read_bounded_text(path, max_bytes=MAX_CAPTURE_BYTES, label="capture file")
     try:
         return loads_capture_envelope(text, max_frames=max_frames)
-    except RecursionError as exc:
-        raise BlackboxError("capture JSON nesting depth exceeds limit") from exc
     except ValueError as exc:
         raise BlackboxError(str(exc)) from exc
 
@@ -979,17 +1016,21 @@ def filter_capture_frames_for_strip(
         for pkt in iter_wire_packets(frame.data):
             if pkt.msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
                 saw_global = True
-            elif pkt.msgid == MSG_SETUP_SIGNING:
+                if pkt.malformed:
+                    break
+                packets += 1
+                continue
+            if pkt.msgid == MSG_SETUP_SIGNING:
                 saw_secret = True
+                if pkt.malformed:
+                    break
+                packets += 1
+                continue
             if pkt.malformed:
                 saw_unallowlisted = True
                 break
             packets += 1
-            if pkt.msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
-                saw_global = True
-            elif pkt.msgid == MSG_SETUP_SIGNING:
-                saw_secret = True
-            elif pkt.msgid == MSG_COMMAND_LONG:
+            if pkt.msgid == MSG_COMMAND_LONG:
                 if not _is_safe_command_long_payload(pkt.payload):
                     saw_unallowlisted = True
             elif pkt.msgid in _STRIP_SAFE_MSGIDS:
@@ -1256,7 +1297,7 @@ def inspect_capture(
         elif peek_msgid == MSG_FENCE_STATUS:
             prev_snapshot = adapter.fence_status()
         elif peek_msgid == MSG_SERVO_OUTPUT_RAW:
-            prev_snapshot = adapter.servo_output_raw()
+            prev_snapshot = adapter.servo_outputs()
         elif peek_msgid == MSG_NAV_CONTROLLER_OUTPUT:
             prev_snapshot = adapter.nav_controller_output()
         elif peek_msgid == MSG_SYSTEM_TIME:
@@ -1348,8 +1389,10 @@ def inspect_capture(
             if fs is not None and fs is not prev_snapshot and fs.breach_status != 0:
                 fence_breach_samples += 1
         elif peek_msgid == MSG_SERVO_OUTPUT_RAW:
-            so = adapter.servo_output_raw()
-            if so is not None and so is not prev_snapshot:
+            prev_so = prev_snapshot
+            for port, so in adapter.servo_outputs().items():
+                if so is prev_so.get(port):
+                    continue
                 peak_us = so.max_servo_raw_us
                 max_servo_raw_us = (
                     peak_us if max_servo_raw_us is None else max(max_servo_raw_us, peak_us)
@@ -1479,6 +1522,7 @@ def inspect_capture(
         },
     }
     assert_no_forbidden_geo_keys(report)
+    _assert_no_forbidden_privacy_keys(report)
     return report
 
 
@@ -1513,6 +1557,8 @@ def strip_capture(
         raise BlackboxError("stripped capture unexpectedly reports global position frames")
     total_global_stripped = prior_stripped + filtered.stripped_global_position_frames
     exported["stripped_global_position_frames"] = total_global_stripped
+    assert_no_forbidden_geo_keys(exported)
+    _assert_no_forbidden_privacy_keys(exported)
 
     stripped_json = _dumps_bounded_json(
         exported, max_bytes=MAX_CAPTURE_BYTES, label="stripped capture"
@@ -1544,6 +1590,7 @@ def strip_capture(
         "contains_global_position_frames": False,
     }
     assert_no_forbidden_geo_keys(receipt)
+    _assert_no_forbidden_privacy_keys(receipt)
     return receipt
 
 
@@ -2536,7 +2583,9 @@ def build_parser() -> _BlackboxParser:
             "forbidden geo metadata keys using a fail-closed allowlist, writing atomically "
             "(safe when --output equals input) and emitting follow-me-mavlink-strip/1 "
             "(flight_ready=false). WARNING: stripping ID 24 (GPS_RAW_INT) removes GNSS "
-            "fix/satellite/HDOP/h_acc telemetry, so GNSS-gated `evaluate` parity requires the "
+            "fix/satellite/HDOP/h_acc telemetry, and stripping ID 148 (AUTOPILOT_VERSION) and "
+            "ID 2 (SYSTEM_TIME) removes telemetry required for --require-firmware-capabilities "
+            "and --max-system-time-rollback-ms, so gated `evaluate` parity requires the "
             "unstripped capture. Exit codes: 0 ok, 2 usage/validation/I/O error."
         ),
         formatter_class=fmt,

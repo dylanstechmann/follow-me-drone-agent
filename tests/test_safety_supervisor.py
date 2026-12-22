@@ -3517,3 +3517,16 @@ def test_wave15_servo_firmware_clock_gates_fail_closed_and_step_adapter() -> Non
         "autopilot_version_missing",
         "system_time_stale",
     }
+
+
+def test_wave15_r1_validate_safety_audit_require_decisions_checks() -> None:
+    """TDD coverage for Wave 15 Round 1 finding M-1."""
+    from follow_me.safety_supervisor import validate_safety_audit
+
+    base_audit = SafetySupervisor(record_decisions=True).audit_summary(include_decisions=False)
+    for bad in (1, 0, "yes", None):
+        with pytest.raises(ValueError, match="require_decisions must be a bool"):
+            validate_safety_audit(base_audit, require_decisions=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError) as exc_info:
+        validate_safety_audit(base_audit, label="my_audit", require_decisions=True)
+    assert str(exc_info.value) == "my_audit must include 'decisions'"

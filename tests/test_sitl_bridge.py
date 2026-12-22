@@ -1,8 +1,10 @@
 """Offline MAVLink 2 bridge tests: synthetic fixtures only; the live SITL gate is separate and opt-in."""
 
+import contextlib
 import copy
 import functools
 import importlib.util
+import io
 import json
 import math
 import os
@@ -10417,3 +10419,134 @@ def test_wave15_harness_pilot_takeover_actuator_params_rc_and_evaluator(tmp_path
         rep = harness.Report()
         assert harness.evaluate_pilot_takeover_actuator_observation(rep, mutated) is False
         assert rep.checks[check_name] is False
+
+
+def test_wave15_r1_review_hardening_bridge_and_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TDD coverage for Wave 15 Round 1 findings I-1, I-2, I-3, M-4, M-5."""
+    # I-1: loads_capture_envelope() & dumps_capture_json() enforce depth <= 256 without RecursionError.
+    depth300 = '{"a":' * 300 + "1" + "}" * 300
+    base_cap = bridge.dumps_capture_json([])
+    cap_depth300 = base_cap.replace('"metadata": {}', f'"metadata": {depth300}')
+    with pytest.raises(ValueError, match="depth"):
+        bridge.loads_capture_envelope(cap_depth300)
+
+    depth1500 = '{"a":' * 1500 + "1" + "}" * 1500
+    with pytest.raises(ValueError, match="depth"):
+        bridge.loads_capture_envelope(depth1500)
+
+    def _boom_recursion(*_a: object, **_kw: object) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(bridge.json, "loads", _boom_recursion)
+    with pytest.raises(ValueError, match="depth"):
+        bridge.loads_capture_envelope("{}")
+    monkeypatch.undo()
+
+    nested: dict[str, object] = {}
+    cur = nested
+    for _ in range(300):
+        nxt: dict[str, object] = {}
+        cur["a"] = nxt
+        cur = nxt
+    cur["a"] = 1
+    with pytest.raises(ValueError, match="depth"):
+        bridge.dumps_capture_json([], metadata=nested)
+
+    # I-2: iter_wire_packets() rejects non-bytes (FrameError), returns immutable bytes payloads,
+    # and marks payload_len==0 MAVLink 2 frames as malformed=True while surfacing msgid.
+    with pytest.raises(bridge.FrameError, match="bytes"):
+        list(bridge.iter_wire_packets("not-bytes"))  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="bytes"):
+        list(bridge.iter_wire_packets(12345))  # type: ignore[arg-type]
+
+    hb_ba = bytearray(bridge.encode_heartbeat(seq=1))
+    pkts_ba = list(bridge.iter_wire_packets(hb_ba))
+    assert len(pkts_ba) == 1
+    assert isinstance(pkts_ba[0].payload, bytes) and not isinstance(pkts_ba[0].payload, bytearray)
+
+    # Build zero-length MAVLink 2 frames for msgid=0 and msgid=24 (10B header + 0B payload + 2B CRC).
+    z0 = bytes([bridge.MAVLINK_V2_STX, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0])
+    pkts_z0 = list(bridge.iter_wire_packets(z0))
+    assert len(pkts_z0) == 1
+    assert pkts_z0[0].version == 2
+    assert pkts_z0[0].msgid == 0
+    assert pkts_z0[0].payload_len == 0
+    assert pkts_z0[0].malformed is True
+    assert pkts_z0[0].truncated is False
+
+    z24 = bytes([bridge.MAVLINK_V2_STX, 0, 0, 0, 2, 1, 1, 24, 0, 0, 0, 0])
+    pkts_z24 = list(bridge.iter_wire_packets(z24))
+    assert len(pkts_z24) == 1
+    assert pkts_z24[0].msgid == bridge.MSG_GPS_RAW_INT
+    assert pkts_z24[0].malformed is True
+    assert bridge._datagram_has_global_position(z24) is True
+
+    # I-3: adapter.servo_outputs() returns a shallow copy of all ports.
+    tr = FakeTransport()
+    ad = bridge.MavlinkAdapter(tr, clock=lambda: 10.0, heartbeat_interval_s=None)
+    tr.inbox.append(bridge.encode_servo_output_raw(seq=1, port=0, servos=(1500, 1510, 1520, 1530)))
+    tr.inbox.append(bridge.encode_servo_output_raw(seq=2, port=1, servos=(1925, 1500, 1500, 1500)))
+    ad.poll()
+    outputs = ad.servo_outputs()
+    assert set(outputs.keys()) == {0, 1}
+    assert outputs[0].servos[0] == 1500
+    assert outputs[1].servos[0] == 1925
+    outputs.clear()
+    assert set(ad.servo_outputs().keys()) == {0, 1}
+
+    # M-4: AltitudeSnapshot normalizes -0.0 when LOCAL_POSITION_NED has z == 0.0.
+    tr.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=3, time_boot_ms=100, x=1.0, y=2.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+        )
+    )
+    ad.poll()
+    snap = ad.altitude_snapshot()
+    assert snap is not None
+    assert snap.altitude_m == 0.0
+    assert math.copysign(1.0, snap.altitude_m) == 1.0
+
+    # M-5: RcSender clamps out-of-range mode_pwm to [1000, 2000] without struct.error.
+    harness = load_harness()
+    sent_packets: list[bytes] = []
+
+    class _FakeSock:
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+            sent_packets.append(data)
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    rc = harness.RcSender(port=19999)
+    try:
+        rc._sock.close()
+        rc._sock = _FakeSock()
+        for bad_pwm, want_pwm in ((-50, 1000), (99999, 2000)):
+            sent_packets.clear()
+            rc.mode_pwm = bad_pwm
+            rc._stop_event.clear()
+
+            def _stop_after_one(_timeout: float, _rc=rc) -> bool:
+                _rc._stop_event.set()
+                return True
+
+            monkeypatch.setattr(rc._stop_event, "wait", _stop_after_one)
+            rc.run()
+            assert len(sent_packets) == 1
+            vals = struct.unpack("<16H", sent_packets[0])
+            assert vals[4] == want_pwm
+    finally:
+        rc.stop()
+
+    # M-3: harness --capture-strip-global --help notes IDs 148 & 2 affect evaluate gates.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        with pytest.raises(SystemExit):
+            harness.parse_args(["--help"])
+    # Collapse argparse hyphen-wrapping at terminal width boundaries.
+    import re as _re
+
+    help_text = _re.sub(r"-\s+", "-", buf.getvalue())
+    assert "--require-firmware-capabilities" in help_text
+    assert "--max-system-time-rollback-ms" in help_text

@@ -696,6 +696,8 @@ def validate_safety_audit(
     `decisions[i].seq`, finite/null floats, and recursive zero `lat`/`lon` keys.
     Raises `ValueError` on any violation.
     """
+    if not isinstance(require_decisions, bool):
+        raise ValueError("require_decisions must be a bool")
     if not isinstance(obj, dict):
         raise ValueError(f"{label} root must be a JSON object")
     _assert_audit_no_geo_keys(obj, label)
@@ -821,7 +823,7 @@ def validate_safety_audit(
                     f"{label}.decisions[{idx}].reasons must be a list of non-empty strings"
                 )
     elif require_decisions:
-        raise ValueError(f"{label} must include non-empty 'decisions' for schedule replay")
+        raise ValueError(f"{label} must include 'decisions'")
 
     return obj
 
