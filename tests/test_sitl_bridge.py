@@ -5085,7 +5085,8 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     assert "link_recovery" in harness.SCENARIOS
     assert "health_gates" in harness.SCENARIOS
     assert "param_audit_replay" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 17
+    assert "pilot_takeover_actuator" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 18
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -10266,3 +10267,153 @@ def test_wave15_upstream_contracts_capture_envelope_wire_packets_and_altitude_sn
     snap2 = adapter.altitude_snapshot()
     assert snap2 == bridge.AltitudeSnapshot(altitude_m=8.25, source="altitude", updated_s=23.0)
 
+
+def passing_pilot_takeover_observation(harness: object) -> object:
+    return harness.PilotTakeoverActuatorObservation(
+        modes_available=True,
+        guided_custom_mode=4,
+        loiter_custom_mode=5,
+        rtl_custom_mode=6,
+        autopilot_version_received=True,
+        firmware_version_matched=True,
+        firmware_custom_hash_matched=True,
+        firmware_capabilities_ok=True,
+        interval_acks_accepted=True,
+        nav_controller_output_received=True,
+        system_time_received=True,
+        system_time_monotonic_ok=True,
+        system_time_rollback_count=0,
+        system_time_max_rollback_ms=0,
+        servo_output_raw_received=True,
+        ground_landed_state_seen=True,
+        checked_arm_accepted=True,
+        in_air_landed_state_seen=True,
+        baseline_guided_follow_pass=True,
+        nominal_hover_max_motor_us=1560,
+        pilot_loiter_mode_adapter=True,
+        pilot_loiter_mode_gcs=True,
+        pilot_takeover_clamped_zero=True,
+        pilot_takeover_zero_fighting=True,
+        pilot_return_guided_ok=True,
+        post_takeover_follow_resumed=True,
+        sim_engine_fail_set=True,
+        sim_engine_mul_set=True,
+        saturated_motor1_peak_us=1940,
+        servo_saturation_clamped=True,
+        sim_engine_mul_restored=True,
+        post_recovery_motor1_us=1550,
+        post_recovery_follow_passed=True,
+        altitude_before_rtl_m=5.1,
+        rtl_ack_accepted=True,
+        rtl_mode_gcs=True,
+        rtl_mode_adapter=True,
+        rtl_mode_stays_rtl=True,
+        gcs_rtl_mode_exited=False,
+        min_altitude_m=0.05,
+        final_altitude_m=0.06,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        armed_last=False,
+        gcs_rearmed_after_disarm=False,
+        gcs_disarmed=True,
+        adapter_disarmed=True,
+        disarm_s=14.0,
+        no_fence_breach=True,
+        captured_frame_count=1200,
+        captured_frames_dropped=0,
+        capture_envelope_roundtrip_ok=True,
+        privacy_strip_policy_ok=True,
+        replay_telemetry_parity_ok=True,
+        replay_audit_parity_exact=True,
+        replay_framing_errors=0,
+        replay_disarmed_final=True,
+        audit_privacy_clean=True,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=18,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave15_harness_pilot_takeover_actuator_params_rc_and_evaluator(tmp_path: Path) -> None:
+    harness = load_harness()
+    assert "pilot_takeover_actuator" in harness.SCENARIOS
+    assert (
+        harness.parse_args(["--scenario", "pilot_takeover_actuator"]).scenario
+        == "pilot_takeover_actuator"
+    )
+    cap_path = tmp_path / "pta_cap.json"
+    aud_path = tmp_path / "pta_aud.json"
+    parsed = harness.parse_args(
+        [
+            "--scenario",
+            "pilot_takeover_actuator",
+            "--capture-out",
+            str(cap_path),
+            "--capture-strip-global",
+            "--audit-out",
+            str(aud_path),
+        ]
+    )
+    assert parsed.scenario == "pilot_takeover_actuator"
+    assert parsed.capture_out == str(cap_path)
+    assert parsed.capture_strip_global is True
+    assert parsed.audit_out == str(aud_path)
+
+    # RcSender defaults mode_pwm to 1500 (preserving all 17 prior scenarios).
+    rc = harness.RcSender(0)
+    try:
+        assert rc.mode_pwm == 1500
+    finally:
+        rc.stop()
+
+    # Parameter lines configure FLTMODE_CH 5 / FLTMODE1 5 / FLTMODE4 4 with zero SR1_EXTRA2/3.
+    pta_lines = harness.param_lines("pilot_takeover_actuator")
+    assert "FLTMODE_CH 5" in pta_lines
+    assert "FLTMODE1 5" in pta_lines
+    assert "FLTMODE4 4" in pta_lines
+    assert "SR1_RC_CHAN 10" in pta_lines
+    assert "SR1_EXT_STAT 2" in pta_lines
+    assert "ARMING_CHECK 1" in pta_lines
+    assert not any(line.startswith("SR1_EXTRA2") for line in pta_lines)
+    assert not any(line.startswith("SR1_EXTRA3") for line in pta_lines)
+    assert not any(line == "FLTMODE_CH 0" for line in pta_lines)
+
+    expected = harness.pilot_takeover_actuator_expected()
+    assert expected["FLTMODE_CH"] == 5.0
+    assert expected["FLTMODE1"] == 5.0
+    assert expected["FLTMODE4"] == 4.0
+    assert harness.pilot_takeover_actuator_param_mismatches(dict(expected)) == []
+    bad_exp = dict(expected)
+    bad_exp["FLTMODE_CH"] = 0.0
+    assert harness.pilot_takeover_actuator_param_mismatches(bad_exp)
+
+    report = harness.Report()
+    report.scenario = "pilot_takeover_actuator"
+    report.report_path = tmp_path / "pta_report.json"
+    obs = passing_pilot_takeover_observation(harness)
+    assert harness.evaluate_pilot_takeover_actuator_observation(report, obs) is True
+    assert all(report.checks.values())
+    assert report.non_fatal == set()
+
+    # Fail-closed checks on individual regressions.
+    for field, bad_val, check_name in (
+        ("firmware_version_matched", False, "pta_autopilot_version_and_capabilities"),
+        ("firmware_capabilities_ok", False, "pta_autopilot_version_and_capabilities"),
+        ("system_time_rollback_count", 1, "pta_system_time_monotonic"),
+        ("pilot_takeover_clamped_zero", False, "pta_pilot_takeover_clamped"),
+        ("pilot_return_guided_ok", False, "pta_pilot_return_guided_resumed"),
+        ("servo_saturation_clamped", False, "pta_motor_saturation_gate"),
+        ("post_recovery_follow_passed", False, "pta_motor_recovery_resumed"),
+        ("privacy_strip_policy_ok", False, "pta_capture_envelope_and_privacy_strip"),
+        ("replay_audit_parity_exact", False, "pta_replay_audit_parity_exact"),
+        ("audit_privacy_clean", False, "pta_audit_privacy_clean"),
+        ("adapter_framing_errors_delta", 1, "pta_adapter_framing_errors_zero"),
+    ):
+        mutated = copy.copy(obs)
+        setattr(mutated, field, bad_val)
+        rep = harness.Report()
+        assert harness.evaluate_pilot_takeover_actuator_observation(rep, mutated) is False
+        assert rep.checks[check_name] is False
