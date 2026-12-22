@@ -11,8 +11,9 @@ in any `inspect`, `evaluate`, or `diff` JSON output.
 Usage:
   PYTHONPATH=src python3 -m follow_me.blackbox inspect <capture.json> [--json]
   PYTHONPATH=src python3 -m follow_me.blackbox strip <capture.json> --output <clean.json> [--json]
-  PYTHONPATH=src python3 -m follow_me.blackbox evaluate <capture.json> [--schedule <file.json> | --sample-hz HZ] [gates...] [--output <audit.json>] [--json]
+  PYTHONPATH=src python3 -m follow_me.blackbox evaluate <capture.json> [--schedule <file.json> | --sample-hz HZ] [--envelope-file <env.json>] [gates...] [--output <audit.json>] [--json]
   PYTHONPATH=src python3 -m follow_me.blackbox diff <audit_a.json> <audit_b.json> [--fail-on-diff] [--json]
+  PYTHONPATH=src python3 -m follow_me.blackbox gate <suite.json> [--output <report.json>] [--json] [--max-frames N]
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import errno
 import json
 import math
 import os
+import re
 import secrets
 import stat
 import struct
@@ -97,12 +99,20 @@ from follow_me.sitl_bridge import (
 INSPECT_SCHEMA: Final[str] = "follow-me-mavlink-inspect/1"
 STRIP_SCHEMA: Final[str] = "follow-me-mavlink-strip/1"
 AUDIT_DIFF_SCHEMA: Final[str] = "follow-me-safety-audit-diff/1"
+ENVELOPE_SCHEMA: Final[str] = "follow-me-safety-envelope/1"
+GATE_SCHEMA: Final[str] = "follow-me-blackbox-gate/1"
+GATE_SUITE_SCHEMA: Final[str] = "follow-me-blackbox-gate-suite/1"
 
 MAX_CAPTURE_BYTES: Final[int] = 32 * 1024 * 1024
 MAX_AUDIT_BYTES: Final[int] = 16 * 1024 * 1024
 MAX_SCHEDULE_BYTES: Final[int] = 8 * 1024 * 1024
+MAX_ENVELOPE_BYTES: Final[int] = 1 * 1024 * 1024
+MAX_GATE_SUITE_BYTES: Final[int] = 1 * 1024 * 1024
 MAX_SIGNING_KEY_FILE_BYTES: Final[int] = 256
 MAX_JSON_DEPTH: Final[int] = 256
+MAX_POLYGON_VERTICES: Final[int] = 256
+MAX_EXCLUSION_POLYGONS: Final[int] = 32
+MAX_GATE_CASES: Final[int] = 32
 MAX_STATUSTEXTS: Final[int] = 200
 MAX_SCHEDULE_STEPS: Final[int] = 100_000
 MIN_SAMPLE_HZ: Final[float] = 0.1
@@ -218,6 +228,116 @@ _AUDIT_ESCALATION_KEYS: Final[frozenset[str]] = frozenset(
 _STEP_SCHEDULE_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"t_s", "yaw", "forward", "climb"})
 _STEP_SCHEDULE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
     {"t_s", "yaw", "forward", "climb", "request_return_home"}
+)
+_ENVELOPE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "max_radius_m",
+        "min_altitude_m",
+        "max_altitude_m",
+        "home_east_m",
+        "home_north_m",
+        "polygon_en",
+        "exclusion_polygons_en",
+    }
+)
+_ESCALATION_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "mission_rtl_requested",
+        "mission_land_requested",
+        "gps_loss_land_requested",
+        "ekf_unhealthy_land_requested",
+    }
+)
+_GATE_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_GATE_SUITE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"schema", "cases", "description"})
+_GATE_CASE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
+    {"id", "capture", "description", "schedule", "envelope_file", "signing_key_file", "gates", "expect"}
+)
+_GATE_EXPECT_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "max_framing_errors",
+        "max_signature_errors",
+        "max_unknown_msgids",
+        "require_reasons",
+        "forbid_reasons",
+        "min_passed_decisions",
+        "max_clamped_decisions",
+        "min_clamped_decisions",
+        "exact_escalated_decisions",
+        "baseline_audit",
+        "float_tol",
+    }
+)
+_GATE_BOOL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "probe_request_return_home",
+        "signing_accept_unsigned",
+        "suppress_non_guided",
+        "require_gps_3d_fix",
+        "escalate_on_gps_loss",
+        "require_battery_ok",
+        "require_ekf_healthy",
+        "escalate_on_ekf_unhealthy",
+        "suppress_on_fence_breach",
+        "escalate_return_home",
+    }
+)
+_GATE_INT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "system_id",
+        "component_id",
+        "target_system",
+        "target_component",
+        "accept_system_id",
+        "accept_component_id",
+        "kill_channel",
+        "kill_threshold_us",
+        "guided_custom_mode",
+        "min_gps_satellites",
+        "max_servo_saturation_us",
+        "max_saturated_motors",
+        "servo_motor_channels",
+        "require_firmware_capabilities",
+        "max_system_time_rollback_ms",
+        "min_battery_remaining_pct",
+        "escalation_max_attempts",
+        "rtl_custom_mode",
+        "land_custom_mode",
+        "max_decision_log",
+    }
+)
+_GATE_FLOAT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "sample_hz",
+        "probe_yaw",
+        "probe_forward",
+        "probe_climb",
+        "max_radius_m",
+        "min_altitude_m",
+        "max_altitude_m",
+        "home_east_m",
+        "home_north_m",
+        "lookahead_m",
+        "hover_speed_mps",
+        "climb_speed_mps",
+        "yaw_rate_dps",
+        "stale_after_s",
+        "max_gps_hdop",
+        "max_gps_h_acc_m",
+        "min_board_voltage_v",
+        "min_battery_voltage_v",
+        "max_ekf_variance",
+        "max_vibration_mps2",
+        "max_tilt_deg",
+        "min_obstacle_distance_m",
+        "min_ground_clearance_m",
+        "escalation_retry_interval_s",
+    }
+)
+_GATE_STR_KEYS: Final[frozenset[str]] = frozenset({"escalate_action"})
+_GATE_ALLOWED_KWARGS: Final[frozenset[str]] = (
+    _GATE_BOOL_KEYS | _GATE_INT_KEYS | _GATE_FLOAT_KEYS | _GATE_STR_KEYS
 )
 
 
@@ -1759,7 +1879,95 @@ def _build_probe_schedule(
     return out
 
 
-def evaluate_capture(
+def _parse_polygon_en(raw: object, name: str) -> tuple[tuple[float, float], ...]:
+    if not isinstance(raw, list):
+        raise BlackboxError(f"{name} must be a list of [east_m, north_m] pairs")
+    if len(raw) < 3 or len(raw) > MAX_POLYGON_VERTICES:
+        raise BlackboxError(f"{name} must have between 3 and {MAX_POLYGON_VERTICES} vertices")
+    verts: list[tuple[float, float]] = []
+    for idx, pair in enumerate(raw):
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise BlackboxError(f"{name}[{idx}] must be a 2-element [east_m, north_m] list")
+        east = _check_finite_float(pair[0], f"{name}[{idx}][0]")
+        north = _check_finite_float(pair[1], f"{name}[{idx}][1]")
+        verts.append((east, north))
+    return tuple(verts)
+
+
+def load_envelope_file(path: Path | str) -> SafetyEnvelope:
+    """Load and strictly validate a local-only `follow-me-safety-envelope/1` JSON file."""
+    text = _read_bounded_text(path, max_bytes=MAX_ENVELOPE_BYTES, label="envelope file")
+    obj = _loads_strict_json(text, label="envelope")
+    if not isinstance(obj, dict):
+        raise BlackboxError("envelope root must be a JSON object")
+    assert_no_forbidden_geo_keys(obj, _path="envelope")
+    _assert_no_forbidden_privacy_keys(obj, _path="envelope")
+
+    extra = sorted(set(obj.keys()) - _ENVELOPE_ALLOWED_KEYS)
+    if extra:
+        raise BlackboxError(f"envelope has unexpected keys: {extra}")
+    if "schema" in obj:
+        if obj["schema"] != ENVELOPE_SCHEMA:
+            raise BlackboxError(f"unsupported envelope schema: {obj['schema']!r}")
+
+    max_radius_m = (
+        _check_finite_float(obj["max_radius_m"], "envelope.max_radius_m")
+        if "max_radius_m" in obj
+        else _DEFAULT_MAX_RADIUS_M
+    )
+    min_altitude_m = (
+        _check_finite_float(obj["min_altitude_m"], "envelope.min_altitude_m")
+        if "min_altitude_m" in obj
+        else _DEFAULT_MIN_ALTITUDE_M
+    )
+    max_altitude_m = (
+        _check_finite_float(obj["max_altitude_m"], "envelope.max_altitude_m")
+        if "max_altitude_m" in obj
+        else _DEFAULT_MAX_ALTITUDE_M
+    )
+    home_east_m = (
+        _check_finite_float(obj["home_east_m"], "envelope.home_east_m")
+        if "home_east_m" in obj
+        else _DEFAULT_HOME_EAST_M
+    )
+    home_north_m = (
+        _check_finite_float(obj["home_north_m"], "envelope.home_north_m")
+        if "home_north_m" in obj
+        else _DEFAULT_HOME_NORTH_M
+    )
+
+    polygon_en: tuple[tuple[float, float], ...] | None = None
+    if "polygon_en" in obj and obj["polygon_en"] is not None:
+        polygon_en = _parse_polygon_en(obj["polygon_en"], "envelope.polygon_en")
+
+    exclusion_polygons: list[tuple[tuple[float, float], ...]] = []
+    if "exclusion_polygons_en" in obj:
+        raw_excls = obj["exclusion_polygons_en"]
+        if not isinstance(raw_excls, list):
+            raise BlackboxError("envelope.exclusion_polygons_en must be a list of polygons")
+        if len(raw_excls) > MAX_EXCLUSION_POLYGONS:
+            raise BlackboxError(
+                f"envelope.exclusion_polygons_en exceeds cap {MAX_EXCLUSION_POLYGONS}"
+            )
+        for idx, raw_poly in enumerate(raw_excls):
+            exclusion_polygons.append(
+                _parse_polygon_en(raw_poly, f"envelope.exclusion_polygons_en[{idx}]")
+            )
+
+    try:
+        return SafetyEnvelope(
+            max_radius_m=max_radius_m,
+            min_altitude_m=min_altitude_m,
+            max_altitude_m=max_altitude_m,
+            polygon_en=polygon_en,
+            home_en=(home_east_m, home_north_m),
+            exclusion_polygons_en=tuple(exclusion_polygons),
+        )
+    except ValueError as exc:
+        raise BlackboxError(str(exc)) from exc
+
+
+def _evaluate_capture_core(
     path: Path | str,
     *,
     schedule_path: Path | str | None = None,
@@ -1769,6 +1977,7 @@ def evaluate_capture(
     probe_climb: float | None = None,
     probe_request_return_home: bool = False,
     envelope: SafetyEnvelope | None = None,
+    envelope_file: Path | str | None = None,
     max_radius_m: Any = _UNSET,
     min_altitude_m: Any = _UNSET,
     max_altitude_m: Any = _UNSET,
@@ -1824,12 +2033,8 @@ def evaluate_capture(
     include_decisions: bool = False,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
     output_path: Path | str | None = None,
-) -> dict[str, Any]:
-    """Deterministically replay a capture through `ReplayTransport -> MavlinkAdapter -> SafetySupervisor`.
-
-    Pass `envelope=SafetyEnvelope(...)` from Python for inclusion/exclusion polygon geofences
-    (mutually exclusive with flat `max_radius_m`/`min_altitude_m`/`max_altitude_m`/`home_*` kwargs).
-    """
+    drain_remaining_wire: bool = False,
+) -> tuple[dict[str, Any], dict[str, int]]:
     if not isinstance(include_decisions, bool):
         raise BlackboxError("--include-decisions must be a bool")
     if not isinstance(probe_request_return_home, bool):
@@ -1843,6 +2048,8 @@ def evaluate_capture(
         raise BlackboxError("--schedule cannot be combined with --sample-hz or --probe-*")
 
     flat_envelope_args = (max_radius_m, min_altitude_m, max_altitude_m, home_east_m, home_north_m)
+    if envelope is not None and envelope_file is not None:
+        raise BlackboxError("envelope and --envelope-file are mutually exclusive")
     if envelope is not None:
         if not isinstance(envelope, SafetyEnvelope):
             raise BlackboxError("envelope must be a SafetyEnvelope")
@@ -1852,6 +2059,13 @@ def evaluate_capture(
                 "max_altitude_m, home_east_m, or home_north_m"
             )
         resolved_envelope = envelope
+    elif envelope_file is not None:
+        if any(val is not _UNSET for val in flat_envelope_args):
+            raise BlackboxError(
+                "--envelope-file cannot be combined with --max-radius-m, --min-altitude-m, "
+                "--max-altitude-m, --home-east-m, or --home-north-m"
+            )
+        resolved_envelope = load_envelope_file(envelope_file)
     else:
         try:
             resolved_envelope = SafetyEnvelope(
@@ -1947,6 +2161,7 @@ def evaluate_capture(
         signing=signing,
     )
 
+    escalated_decisions = 0
     for step_t, cmd, req_rtl in schedule:
         while (
             replay_transport.next_inbound_t_s is not None
@@ -1956,14 +2171,23 @@ def evaluate_capture(
             replay_adapter.poll(max_datagrams=4096)
         if step_t > replay_transport.now():
             replay_transport.advance_to(step_t)
-        supervisor.step_adapter(
+        safe = supervisor.step_adapter(
             replay_adapter,
             cmd,
             now=replay_transport.now(),
             request_return_home=req_rtl,
         )
+        if safe.kill_latched or any(r in _ESCALATION_REASONS for r in safe.reasons):
+            escalated_decisions += 1
 
     audit = supervisor.audit_summary(include_decisions=include_decisions)
+    if drain_remaining_wire:
+        remaining_guard = len(frames) + 1
+        while replay_transport.next_inbound_t_s is not None and remaining_guard > 0:
+            replay_transport.advance_to(replay_transport.next_inbound_t_s)
+            replay_adapter.poll(max_datagrams=4096)
+            remaining_guard -= 1
+
     if output_path is not None:
         audit_text = _dumps_bounded_json(
             audit, max_bytes=MAX_AUDIT_BYTES, label="safety audit"
@@ -1972,6 +2196,156 @@ def evaluate_capture(
     else:
         assert_no_forbidden_geo_keys(audit)
         _assert_no_forbidden_privacy_keys(audit)
+
+    wire_diag = {
+        "framing_errors": int(replay_adapter.framing_error_count),
+        "signature_errors": int(replay_adapter.signature_error_count),
+        "unknown_msgid_count": int(replay_adapter.unknown_msgid_count),
+        "escalated_decisions": escalated_decisions,
+    }
+    return audit, wire_diag
+
+
+def evaluate_capture(
+    path: Path | str,
+    *,
+    schedule_path: Path | str | None = None,
+    sample_hz: float | None = None,
+    probe_yaw: float | None = None,
+    probe_forward: float | None = None,
+    probe_climb: float | None = None,
+    probe_request_return_home: bool = False,
+    envelope: SafetyEnvelope | None = None,
+    envelope_file: Path | str | None = None,
+    max_radius_m: Any = _UNSET,
+    min_altitude_m: Any = _UNSET,
+    max_altitude_m: Any = _UNSET,
+    home_east_m: Any = _UNSET,
+    home_north_m: Any = _UNSET,
+    lookahead_m: float = 0.5,
+    hover_speed_mps: float = DEFAULT_HOVER_SPEED_MPS,
+    climb_speed_mps: float = DEFAULT_CLIMB_SPEED_MPS,
+    yaw_rate_dps: float = DEFAULT_YAW_RATE_DPS,
+    stale_after_s: float = DEFAULT_STALE_AFTER_S,
+    system_id: int = 1,
+    component_id: int = 1,
+    target_system: int = 1,
+    target_component: int = 1,
+    accept_system_id: int | None = None,
+    accept_component_id: int | None = None,
+    kill_channel: int | None = None,
+    kill_threshold_us: int = KILL_THRESHOLD_US,
+    suppress_non_guided: bool = False,
+    guided_custom_mode: int | None = None,
+    require_gps_3d_fix: bool = False,
+    escalate_on_gps_loss: bool = False,
+    min_gps_satellites: int | None = None,
+    max_gps_hdop: float | None = None,
+    max_gps_h_acc_m: float | None = None,
+    min_board_voltage_v: float | None = None,
+    max_servo_saturation_us: int | None = None,
+    max_saturated_motors: int = 1,
+    servo_motor_channels: int = 4,
+    require_firmware_capabilities: int | None = None,
+    max_system_time_rollback_ms: int | None = None,
+    min_battery_voltage_v: float | None = None,
+    require_battery_ok: bool = False,
+    min_battery_remaining_pct: int | None = None,
+    require_ekf_healthy: bool = False,
+    max_ekf_variance: float | None = None,
+    escalate_on_ekf_unhealthy: bool = False,
+    max_vibration_mps2: float | None = None,
+    max_tilt_deg: float | None = None,
+    min_obstacle_distance_m: float | None = None,
+    min_ground_clearance_m: float | None = None,
+    suppress_on_fence_breach: bool = False,
+    escalate_return_home: bool = False,
+    escalate_action: str = "rtl",
+    escalation_retry_interval_s: float | None = None,
+    escalation_max_attempts: int = 1,
+    rtl_custom_mode: int | None = None,
+    land_custom_mode: int | None = None,
+    max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
+    signing_key_hex: str | None = None,
+    signing_key_file: Path | str | None = None,
+    signing_accept_unsigned: bool = False,
+    include_decisions: bool = False,
+    max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Deterministically replay a capture through `ReplayTransport -> MavlinkAdapter -> SafetySupervisor`.
+
+    Pass `envelope=SafetyEnvelope(...)` or `envelope_file=<path>` for inclusion/exclusion polygon
+    geofences (mutually exclusive with each other and with flat
+    `max_radius_m`/`min_altitude_m`/`max_altitude_m`/`home_*` kwargs).
+    """
+    audit, _diag = _evaluate_capture_core(
+        path,
+        schedule_path=schedule_path,
+        sample_hz=sample_hz,
+        probe_yaw=probe_yaw,
+        probe_forward=probe_forward,
+        probe_climb=probe_climb,
+        probe_request_return_home=probe_request_return_home,
+        envelope=envelope,
+        envelope_file=envelope_file,
+        max_radius_m=max_radius_m,
+        min_altitude_m=min_altitude_m,
+        max_altitude_m=max_altitude_m,
+        home_east_m=home_east_m,
+        home_north_m=home_north_m,
+        lookahead_m=lookahead_m,
+        hover_speed_mps=hover_speed_mps,
+        climb_speed_mps=climb_speed_mps,
+        yaw_rate_dps=yaw_rate_dps,
+        stale_after_s=stale_after_s,
+        system_id=system_id,
+        component_id=component_id,
+        target_system=target_system,
+        target_component=target_component,
+        accept_system_id=accept_system_id,
+        accept_component_id=accept_component_id,
+        kill_channel=kill_channel,
+        kill_threshold_us=kill_threshold_us,
+        suppress_non_guided=suppress_non_guided,
+        guided_custom_mode=guided_custom_mode,
+        require_gps_3d_fix=require_gps_3d_fix,
+        escalate_on_gps_loss=escalate_on_gps_loss,
+        min_gps_satellites=min_gps_satellites,
+        max_gps_hdop=max_gps_hdop,
+        max_gps_h_acc_m=max_gps_h_acc_m,
+        min_board_voltage_v=min_board_voltage_v,
+        max_servo_saturation_us=max_servo_saturation_us,
+        max_saturated_motors=max_saturated_motors,
+        servo_motor_channels=servo_motor_channels,
+        require_firmware_capabilities=require_firmware_capabilities,
+        max_system_time_rollback_ms=max_system_time_rollback_ms,
+        min_battery_voltage_v=min_battery_voltage_v,
+        require_battery_ok=require_battery_ok,
+        min_battery_remaining_pct=min_battery_remaining_pct,
+        require_ekf_healthy=require_ekf_healthy,
+        max_ekf_variance=max_ekf_variance,
+        escalate_on_ekf_unhealthy=escalate_on_ekf_unhealthy,
+        max_vibration_mps2=max_vibration_mps2,
+        max_tilt_deg=max_tilt_deg,
+        min_obstacle_distance_m=min_obstacle_distance_m,
+        min_ground_clearance_m=min_ground_clearance_m,
+        suppress_on_fence_breach=suppress_on_fence_breach,
+        escalate_return_home=escalate_return_home,
+        escalate_action=escalate_action,
+        escalation_retry_interval_s=escalation_retry_interval_s,
+        escalation_max_attempts=escalation_max_attempts,
+        rtl_custom_mode=rtl_custom_mode,
+        land_custom_mode=land_custom_mode,
+        max_decision_log=max_decision_log,
+        signing_key_hex=signing_key_hex,
+        signing_key_file=signing_key_file,
+        signing_accept_unsigned=signing_accept_unsigned,
+        include_decisions=include_decisions,
+        max_frames=max_frames,
+        output_path=output_path,
+        drain_remaining_wire=False,
+    )
     return audit
 
 
@@ -2216,6 +2590,471 @@ def diff_audit_files(
     )
 
 
+def _resolve_suite_relative_path(suite_dir: Path, raw_rel: object, *, label: str) -> Path:
+    """Resolve a portable relative path strictly inside `suite_dir`, rejecting symlinks/escapes."""
+    if not isinstance(raw_rel, str) or not raw_rel or "\x00" in raw_rel:
+        raise BlackboxError(f"{label} must be a non-empty NUL-free relative path string")
+    if "\\" in raw_rel or raw_rel.startswith("/") or raw_rel.endswith("/"):
+        raise BlackboxError(f"{label} must be a portable relative file path inside the suite directory")
+    if len(raw_rel) >= 2 and raw_rel[1] == ":":
+        raise BlackboxError(f"{label} must not contain a drive prefix")
+    rel_path = Path(raw_rel)
+    if rel_path.is_absolute():
+        raise BlackboxError(f"{label} must be a relative path inside the suite directory")
+
+    # Walk raw components relative to suite_dir to reject symlink traversal or '..' after non-dir.
+    cur = suite_dir
+    for part in rel_path.parts:
+        if part == "..":
+            if not os.path.isdir(cur):
+                raise BlackboxError(f"{label} contains '..' after a non-directory component")
+            cur = cur / part
+        else:
+            cur = cur / part
+        if os.path.islink(cur):
+            raise BlackboxError(f"refusing symlink in {label} path")
+
+    norm_str = os.path.normpath(raw_rel)
+    norm_rel = Path(norm_str)
+    if (
+        not norm_rel.parts
+        or norm_rel.is_absolute()
+        or norm_str in (".", "..")
+        or norm_rel.parts[0] == ".."
+    ):
+        raise BlackboxError(f"{label} escapes the suite directory")
+
+    candidate = suite_dir / norm_rel
+    _check_no_symlink_components(candidate, label=label)
+    try:
+        suite_real = suite_dir.resolve(strict=True)
+        cand_real = candidate.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise BlackboxError(f"{label} file does not exist inside the suite directory") from exc
+    except OSError as exc:
+        raise BlackboxError(
+            f"cannot resolve {label}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+
+    if os.path.islink(candidate):
+        raise BlackboxError(f"refusing symlink in {label} path")
+    try:
+        rel_resolved = cand_real.relative_to(suite_real)
+    except ValueError as exc:
+        raise BlackboxError(f"{label} resolves outside the suite directory") from exc
+    if not rel_resolved.parts:
+        raise BlackboxError(f"{label} must be a regular file inside the suite directory")
+    return candidate
+
+
+def _parse_gate_kwargs(raw_gates: object, *, case_id: str) -> dict[str, Any]:
+    if raw_gates is None:
+        return {}
+    if not isinstance(raw_gates, dict):
+        raise BlackboxError(f"case {case_id!r}.gates must be an object")
+    extra = sorted(set(raw_gates.keys()) - _GATE_ALLOWED_KWARGS)
+    if extra:
+        raise BlackboxError(f"case {case_id!r}.gates has unknown keys: {extra}")
+    parsed: dict[str, Any] = {}
+    for key, val in raw_gates.items():
+        field = f"case {case_id!r}.gates.{key}"
+        if key in _GATE_BOOL_KEYS:
+            if not isinstance(val, bool):
+                raise BlackboxError(f"{field} must be a bool")
+            parsed[key] = val
+        elif key in _GATE_INT_KEYS:
+            parsed[key] = _check_int(val, field)
+        elif key in _GATE_FLOAT_KEYS:
+            parsed[key] = _check_finite_float(val, field)
+        elif key in _GATE_STR_KEYS:
+            if not isinstance(val, str) or not val:
+                raise BlackboxError(f"{field} must be a non-empty string")
+            parsed[key] = val
+    return parsed
+
+
+def _parse_reason_list(raw: object, field: str) -> list[str]:
+    if not isinstance(raw, list):
+        raise BlackboxError(f"{field} must be a list of non-empty strings")
+    out: list[str] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not item:
+            raise BlackboxError(f"{field}[{idx}] must be a non-empty string")
+        out.append(item)
+    return out
+
+
+def _parse_gate_expect(
+    raw_expect: object, *, suite_dir: Path, case_id: str
+) -> dict[str, Any]:
+    if raw_expect is None:
+        raw_expect = {}
+    if not isinstance(raw_expect, dict):
+        raise BlackboxError(f"case {case_id!r}.expect must be an object")
+    extra = sorted(set(raw_expect.keys()) - _GATE_EXPECT_ALLOWED_KEYS)
+    if extra:
+        raise BlackboxError(f"case {case_id!r}.expect has unknown keys: {extra}")
+
+    max_framing_errors = (
+        _check_int(
+            raw_expect["max_framing_errors"],
+            f"case {case_id!r}.expect.max_framing_errors",
+            minimum=0,
+        )
+        if "max_framing_errors" in raw_expect
+        else 0
+    )
+    max_signature_errors = (
+        _check_int(
+            raw_expect["max_signature_errors"],
+            f"case {case_id!r}.expect.max_signature_errors",
+            minimum=0,
+        )
+        if "max_signature_errors" in raw_expect
+        else 0
+    )
+    max_unknown_msgids = (
+        _check_int(
+            raw_expect["max_unknown_msgids"],
+            f"case {case_id!r}.expect.max_unknown_msgids",
+            minimum=0,
+        )
+        if "max_unknown_msgids" in raw_expect
+        else None
+    )
+    require_reasons = (
+        _parse_reason_list(
+            raw_expect["require_reasons"], f"case {case_id!r}.expect.require_reasons"
+        )
+        if "require_reasons" in raw_expect
+        else []
+    )
+    forbid_reasons = (
+        _parse_reason_list(
+            raw_expect["forbid_reasons"], f"case {case_id!r}.expect.forbid_reasons"
+        )
+        if "forbid_reasons" in raw_expect
+        else []
+    )
+    min_passed_decisions = (
+        _check_int(
+            raw_expect["min_passed_decisions"],
+            f"case {case_id!r}.expect.min_passed_decisions",
+            minimum=0,
+        )
+        if "min_passed_decisions" in raw_expect
+        else None
+    )
+    max_clamped_decisions = (
+        _check_int(
+            raw_expect["max_clamped_decisions"],
+            f"case {case_id!r}.expect.max_clamped_decisions",
+            minimum=0,
+        )
+        if "max_clamped_decisions" in raw_expect
+        else None
+    )
+    min_clamped_decisions = (
+        _check_int(
+            raw_expect["min_clamped_decisions"],
+            f"case {case_id!r}.expect.min_clamped_decisions",
+            minimum=0,
+        )
+        if "min_clamped_decisions" in raw_expect
+        else None
+    )
+    exact_escalated_decisions = (
+        _check_int(
+            raw_expect["exact_escalated_decisions"],
+            f"case {case_id!r}.expect.exact_escalated_decisions",
+            minimum=0,
+        )
+        if "exact_escalated_decisions" in raw_expect
+        else None
+    )
+    float_tol = (
+        _check_finite_float(
+            raw_expect["float_tol"],
+            f"case {case_id!r}.expect.float_tol",
+            minimum=0.0,
+        )
+        if "float_tol" in raw_expect
+        else DEFAULT_FLOAT_TOL
+    )
+
+    baseline_obj: dict[str, Any] | None = None
+    if "baseline_audit" in raw_expect:
+        baseline_path = _resolve_suite_relative_path(
+            suite_dir,
+            raw_expect["baseline_audit"],
+            label=f"case {case_id!r}.expect.baseline_audit",
+        )
+        base_text = _read_bounded_text(
+            baseline_path, max_bytes=MAX_AUDIT_BYTES, label=f"case {case_id!r} baseline_audit"
+        )
+        base_parsed = _loads_strict_json(base_text, label=f"case {case_id!r} baseline_audit")
+        if not isinstance(base_parsed, dict):
+            raise BlackboxError(f"case {case_id!r} baseline_audit root must be a JSON object")
+        baseline_obj = _validate_audit_dict(
+            base_parsed, label=f"case {case_id!r}.expect.baseline_audit"
+        )
+        _assert_no_forbidden_privacy_keys(baseline_obj)
+
+    return {
+        "max_framing_errors": max_framing_errors,
+        "max_signature_errors": max_signature_errors,
+        "max_unknown_msgids": max_unknown_msgids,
+        "require_reasons": require_reasons,
+        "forbid_reasons": forbid_reasons,
+        "min_passed_decisions": min_passed_decisions,
+        "max_clamped_decisions": max_clamped_decisions,
+        "min_clamped_decisions": min_clamped_decisions,
+        "exact_escalated_decisions": exact_escalated_decisions,
+        "baseline_obj": baseline_obj,
+        "float_tol": float_tol,
+    }
+
+
+def run_gate_suite(
+    suite_path: Path | str,
+    *,
+    max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run a declarative multi-capture CI policy suite and emit `follow-me-blackbox-gate/1`."""
+    _check_int(max_frames, "--max-frames", minimum=1, maximum=1_000_000)
+    if output_path is not None:
+        validate_output_destination(output_path, label="gate report")
+
+    suite_p = Path(suite_path)
+    text = _read_bounded_text(suite_p, max_bytes=MAX_GATE_SUITE_BYTES, label="gate suite")
+    obj = _loads_strict_json(text, label="gate suite")
+    if not isinstance(obj, dict):
+        raise BlackboxError("gate suite root must be a JSON object")
+    assert_no_forbidden_geo_keys(obj, _path="gate_suite")
+    _assert_no_forbidden_privacy_keys(obj, _path="gate_suite")
+
+    extra_root = sorted(set(obj.keys()) - _GATE_SUITE_ALLOWED_KEYS)
+    if extra_root:
+        raise BlackboxError(f"gate suite has unexpected keys: {extra_root}")
+    if obj.get("schema") != GATE_SUITE_SCHEMA:
+        raise BlackboxError(f"unsupported gate suite schema: {obj.get('schema')!r}")
+    if "description" in obj and not isinstance(obj["description"], str):
+        raise BlackboxError("gate suite description must be a string")
+
+    raw_cases = obj.get("cases")
+    if not isinstance(raw_cases, list) or not (1 <= len(raw_cases) <= MAX_GATE_CASES):
+        raise BlackboxError(
+            f"gate suite 'cases' must be a list of 1..{MAX_GATE_CASES} case objects"
+        )
+
+    suite_dir = suite_p.parent
+    _check_no_symlink_components(suite_dir, label="gate suite directory", allow_dot=True)
+
+    # Validate every case upfront so malformed suites fail closed before running or writing output.
+    parsed_cases: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, raw_case in enumerate(raw_cases):
+        if not isinstance(raw_case, dict):
+            raise BlackboxError(f"gate suite cases[{idx}] must be a JSON object")
+        extra_case = sorted(set(raw_case.keys()) - _GATE_CASE_ALLOWED_KEYS)
+        if extra_case:
+            raise BlackboxError(f"gate suite cases[{idx}] has unexpected keys: {extra_case}")
+        case_id = raw_case.get("id")
+        if (
+            not isinstance(case_id, str)
+            or case_id in (".", "..")
+            or not _GATE_CASE_ID_RE.match(case_id)
+        ):
+            raise BlackboxError(
+                f"gate suite cases[{idx}].id must match ^[A-Za-z0-9._-]{{1,64}}$ (excluding '.' and '..')"
+            )
+        if case_id in seen_ids:
+            raise BlackboxError(f"duplicate gate suite case id {case_id!r}")
+        seen_ids.add(case_id)
+        if "description" in raw_case and not isinstance(raw_case["description"], str):
+            raise BlackboxError(f"case {case_id!r}.description must be a string")
+        if "capture" not in raw_case:
+            raise BlackboxError(f"case {case_id!r} missing required key 'capture'")
+
+        capture_path = _resolve_suite_relative_path(
+            suite_dir, raw_case["capture"], label=f"case {case_id!r}.capture"
+        )
+        schedule_path = (
+            _resolve_suite_relative_path(
+                suite_dir, raw_case["schedule"], label=f"case {case_id!r}.schedule"
+            )
+            if "schedule" in raw_case
+            else None
+        )
+        envelope_file = (
+            _resolve_suite_relative_path(
+                suite_dir, raw_case["envelope_file"], label=f"case {case_id!r}.envelope_file"
+            )
+            if "envelope_file" in raw_case
+            else None
+        )
+        signing_key_file = (
+            _resolve_suite_relative_path(
+                suite_dir,
+                raw_case["signing_key_file"],
+                label=f"case {case_id!r}.signing_key_file",
+            )
+            if "signing_key_file" in raw_case
+            else None
+        )
+        gates = _parse_gate_kwargs(raw_case.get("gates"), case_id=case_id)
+        expect = _parse_gate_expect(raw_case.get("expect"), suite_dir=suite_dir, case_id=case_id)
+        parsed_cases.append(
+            {
+                "id": case_id,
+                "capture_path": capture_path,
+                "schedule_path": schedule_path,
+                "envelope_file": envelope_file,
+                "signing_key_file": signing_key_file,
+                "gates": gates,
+                "expect": expect,
+            }
+        )
+
+    case_results: list[dict[str, Any]] = []
+    passed_cases = 0
+    failed_cases = 0
+    for spec in parsed_cases:
+        case_id = spec["id"]
+        expect = spec["expect"]
+        baseline_obj = expect["baseline_obj"]
+        include_decisions = baseline_obj is not None and "decisions" in baseline_obj
+
+        audit, wire_diag = _evaluate_capture_core(
+            spec["capture_path"],
+            schedule_path=spec["schedule_path"],
+            envelope_file=spec["envelope_file"],
+            signing_key_file=spec["signing_key_file"],
+            include_decisions=include_decisions,
+            max_frames=max_frames,
+            output_path=None,
+            drain_remaining_wire=True,
+            **spec["gates"],
+        )
+
+        framing_errors = wire_diag["framing_errors"]
+        signature_errors = wire_diag["signature_errors"]
+        unknown_msgid_count = wire_diag["unknown_msgid_count"]
+        escalated_decisions = wire_diag["escalated_decisions"]
+        total_decisions = int(audit["total_decisions"])
+        passed_decisions = int(audit["passed_decisions"])
+        clamped_decisions = int(audit["clamped_decisions"])
+        reason_counts = {str(k): int(v) for k, v in sorted(audit["reason_counts"].items())}
+
+        failures: list[str] = []
+        if framing_errors > expect["max_framing_errors"]:
+            failures.append(
+                f"framing_errors ({framing_errors}) > max_framing_errors ({expect['max_framing_errors']})"
+            )
+        if signature_errors > expect["max_signature_errors"]:
+            failures.append(
+                f"signature_errors ({signature_errors}) > max_signature_errors ({expect['max_signature_errors']})"
+            )
+        if (
+            expect["max_unknown_msgids"] is not None
+            and unknown_msgid_count > expect["max_unknown_msgids"]
+        ):
+            failures.append(
+                f"unknown_msgid_count ({unknown_msgid_count}) > max_unknown_msgids ({expect['max_unknown_msgids']})"
+            )
+        for req_reason in expect["require_reasons"]:
+            if reason_counts.get(req_reason, 0) < 1:
+                failures.append(f"required reason {_escape_path_segment(req_reason)!r} not observed")
+        for forb_reason in expect["forbid_reasons"]:
+            count = reason_counts.get(forb_reason, 0)
+            if count > 0:
+                failures.append(
+                    f"forbidden reason {_escape_path_segment(forb_reason)!r} observed ({count})"
+                )
+        if (
+            expect["min_passed_decisions"] is not None
+            and passed_decisions < expect["min_passed_decisions"]
+        ):
+            failures.append(
+                f"passed_decisions ({passed_decisions}) < min_passed_decisions ({expect['min_passed_decisions']})"
+            )
+        if (
+            expect["max_clamped_decisions"] is not None
+            and clamped_decisions > expect["max_clamped_decisions"]
+        ):
+            failures.append(
+                f"clamped_decisions ({clamped_decisions}) > max_clamped_decisions ({expect['max_clamped_decisions']})"
+            )
+        if (
+            expect["min_clamped_decisions"] is not None
+            and clamped_decisions < expect["min_clamped_decisions"]
+        ):
+            failures.append(
+                f"clamped_decisions ({clamped_decisions}) < min_clamped_decisions ({expect['min_clamped_decisions']})"
+            )
+        if (
+            expect["exact_escalated_decisions"] is not None
+            and escalated_decisions != expect["exact_escalated_decisions"]
+        ):
+            failures.append(
+                f"escalated_decisions ({escalated_decisions}) != exact_escalated_decisions ({expect['exact_escalated_decisions']})"
+            )
+
+        baseline_identical: bool | None = None
+        if baseline_obj is not None:
+            diff = diff_audits(baseline_obj, audit, float_tol=expect["float_tol"])
+            baseline_identical = bool(diff["identical"])
+            if not baseline_identical:
+                dc = diff["decision_comparison"]
+                failures.append(
+                    f"baseline_audit diff mismatch (status={dc['status']}, "
+                    f"divergent_steps={dc['divergent_steps']})"
+                )
+
+        case_passed = len(failures) == 0
+        if case_passed:
+            passed_cases += 1
+        else:
+            failed_cases += 1
+
+        case_results.append(
+            {
+                "id": case_id,
+                "passed": case_passed,
+                "failures": failures,
+                "framing_errors": framing_errors,
+                "signature_errors": signature_errors,
+                "unknown_msgid_count": unknown_msgid_count,
+                "total_decisions": total_decisions,
+                "passed_decisions": passed_decisions,
+                "clamped_decisions": clamped_decisions,
+                "escalated_decisions": escalated_decisions,
+                "reason_counts": reason_counts,
+                "baseline_identical": baseline_identical,
+            }
+        )
+
+    report: dict[str, Any] = {
+        "schema": GATE_SCHEMA,
+        "synthetic": True,
+        "flight_ready": False,
+        "passed": failed_cases == 0,
+        "total_cases": len(case_results),
+        "passed_cases": passed_cases,
+        "failed_cases": failed_cases,
+        "cases": case_results,
+    }
+    assert_no_forbidden_geo_keys(report)
+    _assert_no_forbidden_privacy_keys(report)
+    if output_path is not None:
+        report_text = _dumps_bounded_json(
+            report, max_bytes=MAX_AUDIT_BYTES, label="gate report"
+        )
+        atomic_write_pairs(((output_path, report_text, "gate report"),))
+    return report
+
+
 def _format_bounds_pair(bounds: Mapping[str, Any] | None, *, fmt: str = ".2f") -> str | None:
     if bounds is None:
         return None
@@ -2413,6 +3252,39 @@ def _format_diff_text(diff: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_gate_text(report: Mapping[str, Any]) -> str:
+    lines = [
+        (
+            f"schema={report['schema']} flight_ready={report['flight_ready']} "
+            f"passed={report['passed']} cases={report['passed_cases']}/{report['total_cases']} "
+            f"failed={report['failed_cases']}"
+        )
+    ]
+    for case in report["cases"]:
+        status = "PASS" if case["passed"] else "FAIL"
+        reasons = case["reason_counts"]
+        reasons_str = (
+            ",".join(f"{_escape_path_segment(k)}={v}" for k, v in sorted(reasons.items()))
+            if reasons
+            else "none"
+        )
+        base_str = (
+            f" baseline_identical={case['baseline_identical']}"
+            if case["baseline_identical"] is not None
+            else ""
+        )
+        lines.append(
+            f"  [{status}] {_escape_path_segment(case['id'])}: "
+            f"decisions={case['total_decisions']} (pass={case['passed_decisions']}, "
+            f"clamp={case['clamped_decisions']}, esc={case['escalated_decisions']}) "
+            f"wire=(framing={case['framing_errors']}, sig={case['signature_errors']}, "
+            f"unknown={case['unknown_msgid_count']}){base_str} reasons={reasons_str}"
+        )
+        for failure in case["failures"]:
+            lines.append(f"    - {_escape_path_segment(failure)}")
+    return "\n".join(lines) + "\n"
+
+
 def _collect_numeric_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
     """Derive all `int`/`float` option flags dynamically from `build_parser()`."""
     flags: set[str] = set()
@@ -2536,9 +3408,10 @@ def build_parser() -> _BlackboxParser:
         prog="python3 -m follow_me.blackbox",
         description=(
             "Offline pure-stdlib MAVLink 2 black-box capture inspector, privacy stripper, "
-            "counterfactual SafetySupervisor evaluator, and safety-audit differ "
-            "(synthetic / pre-flight only; flight_ready=false; zero lat/lon output). "
-            "Exit codes: 0 ok, 1 diff mismatch with --fail-on-diff, 2 usage/validation/I/O error."
+            "counterfactual SafetySupervisor evaluator, safety-audit differ, and policy-suite "
+            "CI gate runner (synthetic / pre-flight only; flight_ready=false; zero lat/lon output). "
+            "Exit codes: 0 ok, 1 diff mismatch with --fail-on-diff or gate policy failure, "
+            "2 usage/validation/I/O error."
         ),
         formatter_class=fmt,
         allow_abbrev=False,
@@ -2632,8 +3505,10 @@ def build_parser() -> _BlackboxParser:
             "--suppress-non-guided needs --guided-custom-mode; --escalate-on-gps-loss needs "
             "--require-gps-3d-fix; --escalate-on-ekf-unhealthy needs --require-ekf-healthy or "
             "--max-ekf-variance; --signing-accept-unsigned needs --signing-key-hex or "
-            "--signing-key-file. Polygon/exclusion geofences are available via Python "
-            "evaluate_capture(..., envelope=SafetyEnvelope(...)). Exit codes: 0 ok, 2 error."
+            "--signing-key-file. Use --envelope-file <env.json> (follow-me-safety-envelope/1, "
+            "mutually exclusive with --max-radius-m/--min-altitude-m/--max-altitude-m/"
+            "--home-east-m/--home-north-m) or Python evaluate_capture(..., envelope=SafetyEnvelope(...)) "
+            "for inclusion/exclusion polygon geofences. Exit codes: 0 ok, 2 error."
         ),
         formatter_class=fmt,
         allow_abbrev=False,
@@ -2676,34 +3551,39 @@ def build_parser() -> _BlackboxParser:
 
     # SafetyEnvelope & adapter kinematics
     p_eval.add_argument(
+        "--envelope-file",
+        default=None,
+        help="Path to follow-me-safety-envelope/1 JSON (inclusion/exclusion polygons; mutually exclusive with scalar envelope flags)",
+    )
+    p_eval.add_argument(
         "--max-radius-m",
         type=float,
-        default=_DEFAULT_MAX_RADIUS_M,
-        help="Horizontal geofence radius around home in meters (> 0)",
+        default=None,
+        help=f"Horizontal geofence radius around home in meters (> 0; uses {_DEFAULT_MAX_RADIUS_M} when --envelope-file omitted)",
     )
     p_eval.add_argument(
         "--min-altitude-m",
         type=float,
-        default=_DEFAULT_MIN_ALTITUDE_M,
-        help="Minimum allowed local altitude floor in meters (>= 0)",
+        default=None,
+        help=f"Minimum allowed local altitude floor in meters (>= 0; uses {_DEFAULT_MIN_ALTITUDE_M} when --envelope-file omitted)",
     )
     p_eval.add_argument(
         "--max-altitude-m",
         type=float,
-        default=_DEFAULT_MAX_ALTITUDE_M,
-        help="Maximum allowed local altitude ceiling in meters (> --min-altitude-m)",
+        default=None,
+        help=f"Maximum allowed local altitude ceiling in meters (> --min-altitude-m; uses {_DEFAULT_MAX_ALTITUDE_M} when --envelope-file omitted)",
     )
     p_eval.add_argument(
         "--home-east-m",
         type=float,
-        default=_DEFAULT_HOME_EAST_M,
-        help="Local EN home origin east offset in meters",
+        default=None,
+        help=f"Local EN home origin east offset in meters (uses {_DEFAULT_HOME_EAST_M} when --envelope-file omitted)",
     )
     p_eval.add_argument(
         "--home-north-m",
         type=float,
-        default=_DEFAULT_HOME_NORTH_M,
-        help="Local EN home origin north offset in meters",
+        default=None,
+        help=f"Local EN home origin north offset in meters (uses {_DEFAULT_HOME_NORTH_M} when --envelope-file omitted)",
     )
     p_eval.add_argument(
         "--lookahead-m",
@@ -2822,7 +3702,7 @@ def build_parser() -> _BlackboxParser:
         "--min-battery-remaining-pct",
         type=int,
         default=None,
-        help="Fail closed when BATTERY_STATUS remaining percent drops below threshold (1..100)",
+        help="Fail closed when BATTERY_STATUS remaining percent drops below threshold (0..100)",
     )
     p_eval.add_argument(
         "--require-ekf-healthy",
@@ -2977,6 +3857,42 @@ def build_parser() -> _BlackboxParser:
         help="Return exit code 1 when identical is false (CI gate mode)",
     )
 
+    # gate
+    p_gate = sub.add_parser(
+        "gate",
+        help="Run a declarative multi-capture CI policy suite and emit follow-me-blackbox-gate/1.",
+        description=(
+            "Validate and run a declarative follow-me-blackbox-gate-suite/1 JSON bundle (1..32 "
+            "cases; all relative paths strictly inside the suite directory, zero symlinks, zero "
+            "lat/lon/uid/time_unix_usec), emitting follow-me-blackbox-gate/1 (synthetic=true, "
+            "flight_ready=false, zero host paths). Exit codes: 0 all cases passed, 1 policy "
+            "assertion failure, 2 usage/schema/I/O error."
+        ),
+        formatter_class=fmt,
+        allow_abbrev=False,
+    )
+    p_gate.add_argument(
+        "suite",
+        help="Path to follow-me-blackbox-gate-suite/1 JSON file (<= 1 MiB)",
+    )
+    p_gate.add_argument(
+        "--output",
+        default=None,
+        help="Optional destination path to atomically write follow-me-blackbox-gate/1 JSON",
+    )
+    p_gate.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit strict follow-me-blackbox-gate/1 JSON on stdout",
+    )
+    p_gate.add_argument(
+        "--max-frames",
+        type=int,
+        default=DEFAULT_MAX_CAPTURED_FRAMES,
+        help="Maximum frames allowed per capture JSON (1..1000000)",
+    )
+
     return parser
 
 
@@ -3032,11 +3948,12 @@ def main(argv: list[str] | None = None) -> int:
                 probe_forward=ns.probe_forward,
                 probe_climb=ns.probe_climb,
                 probe_request_return_home=ns.probe_request_return_home,
-                max_radius_m=ns.max_radius_m,
-                min_altitude_m=ns.min_altitude_m,
-                max_altitude_m=ns.max_altitude_m,
-                home_east_m=ns.home_east_m,
-                home_north_m=ns.home_north_m,
+                envelope_file=ns.envelope_file,
+                max_radius_m=_UNSET if ns.max_radius_m is None else ns.max_radius_m,
+                min_altitude_m=_UNSET if ns.min_altitude_m is None else ns.min_altitude_m,
+                max_altitude_m=_UNSET if ns.max_altitude_m is None else ns.max_altitude_m,
+                home_east_m=_UNSET if ns.home_east_m is None else ns.home_east_m,
+                home_north_m=_UNSET if ns.home_north_m is None else ns.home_north_m,
                 lookahead_m=ns.lookahead_m,
                 hover_speed_mps=ns.hover_speed_mps,
                 climb_speed_mps=ns.climb_speed_mps,
@@ -3106,6 +4023,17 @@ def main(argv: list[str] | None = None) -> int:
             if ns.fail_on_diff and not diff["identical"]:
                 return 1
             return 0
+
+        if ns.subcommand == "gate":
+            report = run_gate_suite(
+                ns.suite,
+                max_frames=ns.max_frames,
+                output_path=ns.output,
+            )
+            sys.stdout.write(
+                _dumps_strict_json(report) if ns.as_json else _format_gate_text(report)
+            )
+            return 0 if report["passed"] else 1
     except (BlackboxError, MavlinkError, ValueError, OSError, UnicodeError) as exc:
         sys.stderr.write(f"blackbox: error: {exc}\n")
         return 2

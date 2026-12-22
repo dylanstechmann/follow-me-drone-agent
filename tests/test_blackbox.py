@@ -2950,7 +2950,15 @@ def test_wave15_r2_privacy_guards_on_diff_serializers_and_strip_docs(
     # Minor #2: strip_capture docstring & CLI strip description mention uid/uid2/time_unix_usec
     # and ID 148/2 evaluate caveats.
     doc = blackbox.strip_capture.__doc__ or ""
-    for token in ("uid", "uid2", "time_unix_usec", "148", "2"):
+    for token in (
+        "uid",
+        "uid2",
+        "time_unix_usec",
+        "148 AUTOPILOT_VERSION",
+        "2 SYSTEM_TIME",
+        "--require-firmware-capabilities",
+        "--max-system-time-rollback-ms",
+    ):
         assert token in doc
     parser = blackbox.build_parser()
     strip_sub = next(
@@ -2961,3 +2969,768 @@ def test_wave15_r2_privacy_guards_on_diff_serializers_and_strip_docs(
     desc = strip_sub.description or ""
     for token in ("uid", "uid2", "time_unix_usec"):
         assert token in desc
+
+
+def test_wave15_r3_evaluate_capture_none_output_privacy_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct monkeypatch regression for evaluate_capture(..., output_path=None) privacy guard."""
+    cap_path = _write_capture(
+        tmp_path / "cap.json",
+        [
+            bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+            bridge.CapturedFrame(
+                0.0,
+                "in",
+                bridge.encode_local_position_ned(
+                    seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+                ),
+            ),
+        ],
+    )
+    orig_audit_summary = sup.SafetySupervisor.audit_summary
+
+    for bad_key in ("uid", "UID2", "time_unix_usec"):
+        def _poisoned_summary(self: sup.SafetySupervisor, *, include_decisions: bool = False, _k: str = bad_key) -> dict[str, Any]:
+            base = orig_audit_summary(self, include_decisions=include_decisions)
+            base["reason_counts"] = {**base["reason_counts"], _k: 1}
+            return base
+
+        monkeypatch.setattr(sup.SafetySupervisor, "audit_summary", _poisoned_summary)
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox.evaluate_capture(cap_path, output_path=None)
+    monkeypatch.setattr(sup.SafetySupervisor, "audit_summary", orig_audit_summary)
+
+
+def test_wave16_min_battery_remaining_pct_zero_and_help(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parser = blackbox.build_parser()
+    eval_sub = next(
+        a.choices["evaluate"]
+        for a in parser._actions
+        if hasattr(a, "choices") and isinstance(a.choices, dict) and "evaluate" in a.choices
+    )
+    batt_action = next(
+        a for a in eval_sub._actions if "--min-battery-remaining-pct" in a.option_strings
+    )
+    assert "(0..100)" in (batt_action.help or "")
+    assert "(1..100)" not in (batt_action.help or "")
+
+    frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_altitude(seq=2, time_usec=100_000, altitude_relative=5.0, compid=190),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_battery_status(
+                seq=3,
+                voltages=(3800, 3800, 3800, 3800, 65535, 65535, 65535, 65535, 65535, 65535),
+                battery_remaining=0,
+            ),
+        ),
+    ]
+    cap_path = _write_capture(tmp_path / "batt0.json", frames)
+    rc = blackbox.main(
+        ["evaluate", str(cap_path), "--min-battery-remaining-pct", "0", "--json"]
+    )
+    assert rc == 0
+    audit = json.loads(capsys.readouterr().out)
+    assert audit["passed_decisions"] == 1
+    assert audit["clamped_decisions"] == 0
+
+
+def test_wave16_envelope_file_polygons_mutual_exclusion_and_hardening(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert blackbox.ENVELOPE_SCHEMA == "follow-me-safety-envelope/1"
+
+    # Capture with drone at local EN (east=15, north=15, alt=5):
+    # - inside 100 m radius
+    # - outside small inclusion polygon [-10..10, -10..10]
+    # - inside exclusion polygon [12..18, 12..18] when outer polygon is [-30..30, -30..30]
+    frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=100, x=15.0, y=15.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_altitude(seq=2, time_usec=100_000, altitude_relative=5.0, compid=190),
+        ),
+    ]
+    cap_path = _write_capture(tmp_path / "poly_cap.json", frames)
+
+    # 1. Inclusion polygon clamps drone outside [-10..10]
+    incl_path = tmp_path / "env_incl.json"
+    incl_path.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-safety-envelope/1",
+                "max_radius_m": 100.0,
+                "min_altitude_m": 1.0,
+                "max_altitude_m": 30.0,
+                "home_east_m": 0.0,
+                "home_north_m": 0.0,
+                "polygon_en": [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_incl = blackbox.load_envelope_file(incl_path)
+    assert loaded_incl.polygon_en == ((-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0))
+    rc_incl = blackbox.main(
+        ["evaluate", str(cap_path), "--envelope-file", str(incl_path), "--json"]
+    )
+    assert rc_incl == 0
+    audit_incl = json.loads(capsys.readouterr().out)
+    assert audit_incl["clamped_decisions"] == 1
+    assert "geofence_polygon" in audit_incl["reason_counts"]
+
+    # 2. Outer inclusion polygon + interior exclusion polygon clamps drone inside exclusion
+    excl_path = tmp_path / "env_excl.json"
+    excl_path.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-safety-envelope/1",
+                "polygon_en": [[-30.0, -30.0], [30.0, -30.0], [30.0, 30.0], [-30.0, 30.0]],
+                "exclusion_polygons_en": [
+                    [[12.0, 12.0], [18.0, 12.0], [18.0, 18.0], [12.0, 18.0]]
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_excl = blackbox.main(
+        ["evaluate", str(cap_path), "--envelope-file", str(excl_path), "--json"]
+    )
+    assert rc_excl == 0
+    audit_excl = json.loads(capsys.readouterr().out)
+    assert audit_excl["clamped_decisions"] == 1
+    assert "geofence_exclusion" in audit_excl["reason_counts"]
+
+    # 3. Clean pass inside outer inclusion polygon with non-overlapping exclusion polygon
+    pass_path = tmp_path / "env_pass.json"
+    pass_path.write_text(
+        json.dumps(
+            {
+                "polygon_en": [[-30.0, -30.0], [30.0, -30.0], [30.0, 30.0], [-30.0, 30.0]],
+                "exclusion_polygons_en": [
+                    [[-20.0, -20.0], [-12.0, -20.0], [-12.0, -12.0], [-20.0, -12.0]]
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_pass = blackbox.main(
+        ["evaluate", str(cap_path), "--envelope-file", str(pass_path), "--json"]
+    )
+    assert rc_pass == 0
+    audit_pass = json.loads(capsys.readouterr().out)
+    assert audit_pass["passed_decisions"] == 1
+    assert audit_pass["clamped_decisions"] == 0
+
+    # 4. Strict CLI mutual exclusion against EVERY scalar envelope flag (even equal to default!)
+    for flag, val in (
+        ("--max-radius-m", "100.0"),
+        ("--min-altitude-m", "1.5"),
+        ("--max-altitude-m", "30.0"),
+        ("--home-east-m", "0.0"),
+        ("--home-north-m", "0.0"),
+    ):
+        rc_bad = blackbox.main(
+            ["evaluate", str(cap_path), "--envelope-file", str(pass_path), flag, val]
+        )
+        err = capsys.readouterr().err
+        assert rc_bad == 2, f"expected exit 2 for --envelope-file + {flag}"
+        assert "envelope" in err.lower()
+
+    # Python API mutual exclusion: envelope + envelope_file and envelope_file + scalar
+    with pytest.raises(blackbox.BlackboxError, match="mutually exclusive"):
+        blackbox.evaluate_capture(
+            cap_path, envelope=loaded_incl, envelope_file=pass_path
+        )
+    with pytest.raises(blackbox.BlackboxError, match="envelope"):
+        blackbox.evaluate_capture(cap_path, envelope_file=pass_path, max_radius_m=100.0)
+
+    # 5. Evaluate --help documents --envelope-file (and no longer says Python-only)
+    parser = blackbox.build_parser()
+    eval_sub = next(
+        a.choices["evaluate"]
+        for a in parser._actions
+        if hasattr(a, "choices") and isinstance(a.choices, dict) and "evaluate" in a.choices
+    )
+    assert "--envelope-file" in (eval_sub.description or "")
+
+    # 6. Malformed / adversarial envelope files fail closed
+    bad_payloads: list[tuple[str, str]] = [
+        ("not_obj", "[]"),
+        ("bad_schema", json.dumps({"schema": "wrong/1"})),
+        ("unknown_key", json.dumps({"extra_field": 1})),
+        ("bool_radius", json.dumps({"max_radius_m": True})),
+        ("nan_val", '{"max_radius_m": NaN}'),
+        ("inf_val", '{"max_radius_m": 1e400}'),
+        ("dup_key", '{"max_radius_m": 50, "max_radius_m": 60}'),
+        ("geo_key", json.dumps({"lat": 26.3})),
+        ("privacy_key", json.dumps({"uid": 123})),
+        ("too_few_verts", json.dumps({"polygon_en": [[0, 0], [1, 0]]})),
+        (
+            "too_many_verts",
+            json.dumps(
+                {
+                    "polygon_en": [
+                        [math.cos(2 * math.pi * i / 257), math.sin(2 * math.pi * i / 257)]
+                        for i in range(257)
+                    ]
+                }
+            ),
+        ),
+        (
+            "too_many_excls",
+            json.dumps(
+                {
+                    "exclusion_polygons_en": [
+                        [[i * 10.0, 0.0], [i * 10.0 + 1.0, 0.0], [i * 10.0 + 1.0, 1.0]]
+                        for i in range(33)
+                    ]
+                }
+            ),
+        ),
+        ("bool_coord", json.dumps({"polygon_en": [[True, 0], [10, 0], [10, 10]]})),
+        (
+            "self_intersect",
+            json.dumps({"polygon_en": [[0, 0], [10, 10], [10, 0], [0, 10]]}),
+        ),
+        ("depth_over", '{"a":' * 270 + "1" + "}" * 270),
+    ]
+    for name, raw in bad_payloads:
+        p = tmp_path / f"bad_env_{name}.json"
+        p.write_text(raw, encoding="utf-8")
+        with pytest.raises(blackbox.BlackboxError):
+            blackbox.load_envelope_file(p)
+
+    # Symlink envelope rejected
+    sym_env = tmp_path / "sym_env.json"
+    sym_env.symlink_to(pass_path)
+    with pytest.raises(blackbox.BlackboxError, match="symlink"):
+        blackbox.load_envelope_file(sym_env)
+
+    # Oversized envelope rejected
+    monkeypatch.setattr(blackbox, "MAX_ENVELOPE_BYTES", 32)
+    with pytest.raises(blackbox.BlackboxError, match="exceeds maximum size"):
+        blackbox.load_envelope_file(incl_path)
+
+
+def test_wave16_gate_suite_pass_fail_baseline_and_security(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert blackbox.GATE_SCHEMA == "follow-me-blackbox-gate/1"
+    assert blackbox.GATE_SUITE_SCHEMA == "follow-me-blackbox-gate-suite/1"
+
+    suite_dir = tmp_path / "suite_bundle"
+    suite_dir.mkdir()
+
+    # Case 1 capture: nominal hover + pilot LOITER takeover + servo saturation spike (signed!)
+    key_bytes = bytes(range(32))
+    key_hex = key_bytes.hex()
+    key_file = suite_dir / "signing.key"
+    key_file.write_text(key_hex + "\n", encoding="utf-8")
+    signer = bridge.MavlinkSigning(key_bytes, link_id=1, initial_timestamp=1_000_000)
+
+    frames_main = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89, signing=signer)),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=100, x=2.0, y=3.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0, signing=signer
+            ),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_altitude(seq=2, time_usec=100_000, altitude_relative=5.0, compid=190, signing=signer),
+        ),
+        bridge.CapturedFrame(
+            0.0, "in", bridge.encode_servo_output_raw(seq=3, servos=(1500, 1510, 1505, 1495), signing=signer)
+        ),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_heartbeat(seq=4, custom_mode=5, base_mode=0x81, signing=signer)),
+        bridge.CapturedFrame(
+            0.5,
+            "in",
+            bridge.encode_local_position_ned(
+                seq=5, time_boot_ms=600, x=2.5, y=3.5, z=-5.0, vx=0.0, vy=0.0, vz=0.0, signing=signer
+            ),
+        ),
+        bridge.CapturedFrame(
+            0.5,
+            "in",
+            bridge.encode_servo_output_raw(seq=6, servos=(1950, 1510, 1505, 1495), signing=signer),
+        ),
+    ]
+    cap1_path = _write_capture(suite_dir / "cap_main.json", frames_main)
+
+    # Envelope file inside suite dir
+    env_file = suite_dir / "env.json"
+    env_file.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-safety-envelope/1",
+                "polygon_en": [[-25.0, -25.0], [25.0, -25.0], [25.0, 25.0], [-25.0, 25.0]],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Generate exact baseline audit for case 1 (with decisions)
+    baseline_path = suite_dir / "baseline_main.json"
+    blackbox.evaluate_capture(
+        cap1_path,
+        sample_hz=2.0,
+        envelope_file=env_file,
+        signing_key_file=key_file,
+        suppress_non_guided=True,
+        guided_custom_mode=4,
+        max_servo_saturation_us=1900,
+        include_decisions=True,
+        output_path=baseline_path,
+    )
+
+    # Case 2 capture: RC kill switch (escalated_decisions == 2)
+    frames_kill = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_rc_channels(seq=2, time_boot_ms=100, channels=[1500, 1500, 1500, 1500, 1500, 1800]),
+        ),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_heartbeat(seq=3, custom_mode=4, base_mode=0x89)),
+    ]
+    cap2_path = _write_capture(suite_dir / "cap_kill.json", frames_kill)
+
+    # 1. Passing multi-case suite (exit 0) + atomic --output + zero host path leaks
+    pass_suite = suite_dir / "suite_pass.json"
+    pass_suite.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {
+                        "id": "signed_takeover_and_servo",
+                        "capture": "cap_main.json",
+                        "envelope_file": "env.json",
+                        "signing_key_file": "signing.key",
+                        "gates": {
+                            "sample_hz": 2.0,
+                            "suppress_non_guided": True,
+                            "guided_custom_mode": 4,
+                            "max_servo_saturation_us": 1900,
+                        },
+                        "expect": {
+                            "max_framing_errors": 0,
+                            "max_signature_errors": 0,
+                            "max_unknown_msgids": 0,
+                            "require_reasons": ["autopilot_non_guided", "servo_output_saturated"],
+                            "forbid_reasons": ["manual_kill_latched", "geofence_polygon"],
+                            "min_passed_decisions": 1,
+                            "min_clamped_decisions": 1,
+                            "max_clamped_decisions": 1,
+                            "exact_escalated_decisions": 0,
+                            "baseline_audit": "baseline_main.json",
+                            "float_tol": 1e-6,
+                        },
+                    },
+                    {
+                        "id": "rc_kill_latch",
+                        "capture": "cap_kill.json",
+                        "gates": {
+                            "sample_hz": 2.0,
+                            "kill_channel": 6,
+                        },
+                        "expect": {
+                            "require_reasons": ["manual_kill_latched"],
+                            "exact_escalated_decisions": 2,
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    gate_out = tmp_path / "gate_report.json"
+    rc_pass = blackbox.main(
+        ["gate", str(pass_suite), "--output", str(gate_out), "--json"]
+    )
+    assert rc_pass == 0
+    stdout_text = capsys.readouterr().out
+    report = json.loads(stdout_text)
+    assert report == json.loads(gate_out.read_text(encoding="utf-8"))
+    assert report["schema"] == "follow-me-blackbox-gate/1"
+    assert report["synthetic"] is True
+    assert report["flight_ready"] is False
+    assert report["passed"] is True
+    assert report["total_cases"] == 2
+    assert report["passed_cases"] == 2
+    assert report["failed_cases"] == 0
+    assert report["cases"][0]["id"] == "signed_takeover_and_servo"
+    assert report["cases"][0]["passed"] is True
+    assert report["cases"][0]["failures"] == []
+    assert report["cases"][0]["baseline_identical"] is True
+    assert report["cases"][0]["escalated_decisions"] == 0
+    assert report["cases"][1]["id"] == "rc_kill_latch"
+    assert report["cases"][1]["escalated_decisions"] == 2
+    assert report["cases"][1]["baseline_identical"] is None
+    # Zero host paths leaked in emitted JSON
+    assert str(tmp_path) not in stdout_text
+    assert "/workspace" not in stdout_text
+    assert "/tmp" not in stdout_text
+
+    # Human text mode also succeeds
+    assert blackbox.main(["gate", str(pass_suite)]) == 0
+    txt_out = capsys.readouterr().out
+    assert "follow-me-blackbox-gate/1" in txt_out
+    assert "passed=True" in txt_out
+
+    # 2. Policy failure suite -> exit 1, --output STILL atomically written with failure details!
+    fail_suite = suite_dir / "suite_fail.json"
+    fail_suite.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {
+                        "id": "policy_mismatch",
+                        "capture": "cap_main.json",
+                        "envelope_file": "env.json",
+                        "signing_key_file": "signing.key",
+                        "gates": {
+                            "sample_hz": 2.0,
+                            "suppress_non_guided": True,
+                            "guided_custom_mode": 4,
+                            # Intentionally omit max_servo_saturation_us -> baseline_audit diverges!
+                        },
+                        "expect": {
+                            "require_reasons": ["servo_output_saturated"],
+                            "forbid_reasons": ["autopilot_non_guided"],
+                            "min_passed_decisions": 5,
+                            "max_clamped_decisions": 0,
+                            "exact_escalated_decisions": 1,
+                            "baseline_audit": "baseline_main.json",
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fail_out = tmp_path / "gate_fail_report.json"
+    rc_fail = blackbox.main(
+        ["gate", str(fail_suite), "--output", str(fail_out), "--json"]
+    )
+    assert rc_fail == 1
+    fail_report = json.loads(capsys.readouterr().out)
+    assert fail_out.is_file()
+    assert fail_report["passed"] is False
+    assert fail_report["failed_cases"] == 1
+    assert fail_report["cases"][0]["passed"] is False
+    assert fail_report["cases"][0]["baseline_identical"] is False
+    assert len(fail_report["cases"][0]["failures"]) >= 5
+
+    # 3. Signature error & framing error caught by default max_*_errors=0 (exit 1)
+    bad_wire_cap = _write_capture(
+        suite_dir / "bad_wire.json",
+        [
+            bridge.CapturedFrame(0.0, "in", b"\xfd\x05\x00"),  # malformed truncated frame
+            bridge.CapturedFrame(0.1, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        ],
+    )
+    wire_suite = suite_dir / "suite_wire_fail.json"
+    wire_suite.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {
+                        "id": "wire_check",
+                        "capture": "bad_wire.json",
+                        "signing_key_file": "signing.key",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_wire = blackbox.main(["gate", str(wire_suite), "--json"])
+    assert rc_wire == 1
+    wire_rep = json.loads(capsys.readouterr().out)
+    assert wire_rep["cases"][0]["framing_errors"] >= 1
+    assert wire_rep["cases"][0]["signature_errors"] >= 1
+
+    # 4. Security / schema / path-escape / symlink rejections -> exit 2, NO output written
+    outside_cap = _write_capture(tmp_path / "outside.json", [])
+    sym_cap = suite_dir / "sym_cap.json"
+    sym_cap.symlink_to(outside_cap)
+
+    bad_suites: list[tuple[str, dict[str, Any]]] = [
+        ("bad_schema", {"schema": "wrong/1", "cases": [{"id": "a", "capture": "cap_kill.json"}]}),
+        ("empty_cases", {"schema": "follow-me-blackbox-gate-suite/1", "cases": []}),
+        (
+            "too_many_cases",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": f"c{i}", "capture": "cap_kill.json"} for i in range(33)],
+            },
+        ),
+        (
+            "dup_id",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {"id": "dup", "capture": "cap_kill.json"},
+                    {"id": "dup", "capture": "cap_kill.json"},
+                ],
+            },
+        ),
+        (
+            "bad_id_space",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "bad id", "capture": "cap_kill.json"}],
+            },
+        ),
+        (
+            "bad_id_dotdot",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "..", "capture": "cap_kill.json"}],
+            },
+        ),
+        (
+            "path_escape_dotdot",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "esc", "capture": "../outside.json"}],
+            },
+        ),
+        (
+            "path_abs",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "abs", "capture": str(outside_cap)}],
+            },
+        ),
+        (
+            "path_symlink",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "sym", "capture": "sym_cap.json"}],
+            },
+        ),
+        (
+            "unknown_gate",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {"id": "ug", "capture": "cap_kill.json", "gates": {"bogus_gate": 1}}
+                ],
+            },
+        ),
+        (
+            "bool_as_num_gate",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {"id": "bg", "capture": "cap_kill.json", "gates": {"max_radius_m": True}}
+                ],
+            },
+        ),
+        (
+            "unknown_expect",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {"id": "ue", "capture": "cap_kill.json", "expect": {"bogus_expect": 1}}
+                ],
+            },
+        ),
+        (
+            "geo_key_in_suite",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "lat": 26.0,
+                "cases": [{"id": "g", "capture": "cap_kill.json"}],
+            },
+        ),
+        (
+            "privacy_key_in_suite",
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "uid": 42,
+                "cases": [{"id": "p", "capture": "cap_kill.json"}],
+            },
+        ),
+    ]
+    for name, body in bad_suites:
+        sp = suite_dir / f"bad_{name}.json"
+        sp.write_text(json.dumps(body), encoding="utf-8")
+        out_not_created = tmp_path / f"should_not_exist_{name}.json"
+        rc_bad = blackbox.main(["gate", str(sp), "--output", str(out_not_created)])
+        err = capsys.readouterr().err
+        assert rc_bad == 2, f"expected exit 2 for {name}, got {rc_bad}"
+        assert "Traceback" not in err
+        assert not out_not_created.exists()
+
+    # Oversized suite file rejected (exit 2)
+    monkeypatch.setattr(blackbox, "MAX_GATE_SUITE_BYTES", 32)
+    assert blackbox.main(["gate", str(pass_suite)]) == 2
+    _ = capsys.readouterr()
+
+    # Additional gate edge cases: schedule + RTL escalation + summary-only baseline + unknown msgid fail + backslash/symlink-parent/dir-output rejections
+    monkeypatch.setattr(blackbox, "MAX_GATE_SUITE_BYTES", 1 * 1024 * 1024)
+    sched_file = suite_dir / "sched.json"
+    sched_file.write_text(
+        json.dumps(
+            [
+                {"t_s": 0.0, "yaw": 0.0, "forward": 0.3, "climb": 0.0, "request_return_home": False},
+                {"t_s": 0.5, "yaw": 0.0, "forward": 0.3, "climb": 0.0, "request_return_home": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rtl_frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_local_position_ned(
+                seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_altitude(seq=2, time_usec=100_000, altitude_relative=5.0, compid=190),
+        ),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_heartbeat(seq=3, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(
+            0.5,
+            "in",
+            bridge.encode_local_position_ned(
+                seq=4, time_boot_ms=600, x=0.5, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+            ),
+        ),
+    ]
+    rtl_cap = _write_capture(suite_dir / "cap_rtl.json", rtl_frames)
+    rtl_base = suite_dir / "base_rtl_summary.json"
+    blackbox.evaluate_capture(
+        rtl_cap,
+        schedule_path=sched_file,
+        escalate_return_home=True,
+        include_decisions=False,
+        output_path=rtl_base,
+    )
+    rtl_suite = suite_dir / "suite_rtl.json"
+    rtl_suite.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {
+                        "id": "rtl_escalation_schedule",
+                        "capture": "cap_rtl.json",
+                        "schedule": "sched.json",
+                        "gates": {"escalate_return_home": True},
+                        "expect": {
+                            "require_reasons": ["mission_rtl_requested"],
+                            "min_passed_decisions": 1,
+                            "exact_escalated_decisions": 1,
+                            "baseline_audit": "base_rtl_summary.json",
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert blackbox.main(["gate", str(rtl_suite), "--json"]) == 0
+    rtl_rep = json.loads(capsys.readouterr().out)
+    assert rtl_rep["cases"][0]["escalated_decisions"] == 1
+    assert rtl_rep["cases"][0]["baseline_identical"] is True
+
+    # Unknown msgid exceeds max_unknown_msgids -> exit 1
+    unknown_frame = bytes([bridge.MAVLINK_V2_STX, 1, 0, 0, 1, 1, 1, 178, 0, 0, 0, 0, 0])
+    unk_cap = _write_capture(
+        suite_dir / "cap_unk.json",
+        [
+            bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+            bridge.CapturedFrame(0.1, "in", unknown_frame),
+        ],
+    )
+    unk_suite = suite_dir / "suite_unk.json"
+    unk_suite.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {
+                        "id": "unk_check",
+                        "capture": "cap_unk.json",
+                        "expect": {"max_unknown_msgids": 0},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert blackbox.main(["gate", str(unk_suite), "--json"]) == 1
+    unk_rep = json.loads(capsys.readouterr().out)
+    assert unk_rep["cases"][0]["unknown_msgid_count"] == 1
+
+    # Backslash, Windows drive, symlink parent, and directory --output rejected with exit 2
+    sub_real = tmp_path / "ext_dir"
+    sub_real.mkdir()
+    _write_capture(sub_real / "cap.json", [])
+    sym_dir = suite_dir / "link_dir"
+    sym_dir.symlink_to(sub_real)
+    for bad_rel in ("a\\b.json", "C:cap.json", "link_dir/cap.json", "missing_dir/../cap_rtl.json"):
+        sp_rel = suite_dir / "suite_bad_rel.json"
+        sp_rel.write_text(
+            json.dumps(
+                {
+                    "schema": "follow-me-blackbox-gate-suite/1",
+                    "cases": [{"id": "badrel", "capture": bad_rel}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert blackbox.main(["gate", str(sp_rel)]) == 2
+        _ = capsys.readouterr()
+
+    out_dir = tmp_path / "gate_out_dir"
+    out_dir.mkdir()
+    assert blackbox.main(["gate", str(rtl_suite), "--output", str(out_dir)]) == 2
+    _ = capsys.readouterr()
