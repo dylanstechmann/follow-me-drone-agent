@@ -3734,3 +3734,213 @@ def test_wave16_gate_suite_pass_fail_baseline_and_security(
     out_dir.mkdir()
     assert blackbox.main(["gate", str(rtl_suite), "--output", str(out_dir)]) == 2
     _ = capsys.readouterr()
+
+
+def test_wave16_r1_review_fixes_output_collisions_gate_pairings_and_privacy_api(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TDD coverage for Wave 16 Round 1 findings I-1, M-4, M-6."""
+    # M-6: public assert_no_forbidden_privacy_keys + module docstring mentions gate & privacy keys
+    assert callable(blackbox.assert_no_forbidden_privacy_keys)
+    for bad in ({"uid": 1}, {"nested": [{"UID2": "ab"}]}, {"Time_Unix_Usec": 123}):
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox.assert_no_forbidden_privacy_keys(bad)
+    mod_doc = blackbox.__doc__ or ""
+    for token in ("gate", "uid", "uid2", "time_unix_usec"):
+        assert token in mod_doc
+
+    suite_dir = tmp_path / "r1_suite"
+    suite_dir.mkdir()
+    cap_path = _write_capture(
+        suite_dir / "cap.json",
+        [
+            bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+            bridge.CapturedFrame(
+                0.0,
+                "in",
+                bridge.encode_local_position_ned(
+                    seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+                ),
+            ),
+            bridge.CapturedFrame(
+                0.0,
+                "in",
+                bridge.encode_altitude(seq=2, time_usec=100_000, altitude_relative=5.0, compid=190),
+            ),
+        ],
+    )
+    sched_path = suite_dir / "sched.json"
+    sched_path.write_text(
+        json.dumps([{"t_s": 0.0, "yaw": 0.0, "forward": 0.2, "climb": 0.0}]), encoding="utf-8"
+    )
+    env_path = suite_dir / "env.json"
+    env_path.write_text(
+        json.dumps({"schema": "follow-me-safety-envelope/1", "max_radius_m": 50.0}),
+        encoding="utf-8",
+    )
+    key_path = suite_dir / "sign.key"
+    key_path.write_text(("11" * 32) + "\n", encoding="utf-8")
+    base_path = suite_dir / "base.json"
+    blackbox.evaluate_capture(
+        cap_path,
+        schedule_path=sched_path,
+        envelope_file=env_path,
+        signing_key_file=key_path,
+        signing_accept_unsigned=True,
+        include_decisions=True,
+        output_path=base_path,
+    )
+
+    # I-1: evaluate --output colliding directly or via hardlink/symlink with ANY input file fails closed
+    cap_hardlink = tmp_path / "cap_hardlink.json"
+    os.link(cap_path, cap_hardlink)
+    sym_out = tmp_path / "sym_out.json"
+    sym_out.symlink_to(tmp_path / "sym_target.json")
+
+    for bad_out in (cap_path, cap_hardlink, sched_path, env_path, key_path, sym_out):
+        rc = blackbox.main(
+            [
+                "evaluate",
+                str(cap_path),
+                "--schedule",
+                str(sched_path),
+                "--envelope-file",
+                str(env_path),
+                "--signing-key-file",
+                str(key_path),
+                "--signing-accept-unsigned",
+                "--output",
+                str(bad_out),
+            ]
+        )
+        assert rc == 2, f"evaluate allowed --output collision with {bad_out}"
+        _ = capsys.readouterr()
+
+    # Verify original input files were NOT overwritten
+    assert json.loads(cap_path.read_text(encoding="utf-8"))["schema"] == "follow-me-mavlink-capture/1"
+    assert json.loads(env_path.read_text(encoding="utf-8"))["schema"] == "follow-me-safety-envelope/1"
+
+    # I-1: gate --output colliding directly or via hardlink/symlink with suite or ANY case input fails closed
+    suite_path = suite_dir / "suite.json"
+    suite_path.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [
+                    {
+                        "id": "full_case",
+                        "capture": "cap.json",
+                        "schedule": "sched.json",
+                        "envelope_file": "env.json",
+                        "signing_key_file": "sign.key",
+                        "gates": {"signing_accept_unsigned": True},
+                        "expect": {"baseline_audit": "base.json"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    suite_hardlink = tmp_path / "suite_hardlink.json"
+    os.link(suite_path, suite_hardlink)
+    base_hardlink = tmp_path / "base_hardlink.json"
+    os.link(base_path, base_hardlink)
+
+    for bad_gate_out in (
+        suite_path,
+        suite_hardlink,
+        cap_path,
+        cap_hardlink,
+        sched_path,
+        env_path,
+        key_path,
+        base_path,
+        base_hardlink,
+        sym_out,
+    ):
+        rc = blackbox.main(["gate", str(suite_path), "--output", str(bad_gate_out)])
+        assert rc == 2, f"gate allowed --output collision with {bad_gate_out}"
+        _ = capsys.readouterr()
+    assert json.loads(suite_path.read_text(encoding="utf-8"))["schema"] == "follow-me-blackbox-gate-suite/1"
+
+    # M-4: non-regular directory path inside suite directory rejected upfront in _resolve_suite_relative_path
+    nested_dir = suite_dir / "a_subdir"
+    nested_dir.mkdir()
+    dir_suite = suite_dir / "dir_case.json"
+    dir_suite.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "dir_cap", "capture": "a_subdir"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert blackbox.main(["gate", str(dir_suite)]) == 2
+    _ = capsys.readouterr()
+
+    # M-6: conflicting pairings, expect bool/negative/float_tol edge cases, and path-escape/symlink on schedule/envelope/key/baseline
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    sym_file = suite_dir / "sym_input.json"
+    sym_file.symlink_to(outside)
+
+    bad_cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "sched_plus_sample_hz",
+            {
+                "id": "c1",
+                "capture": "cap.json",
+                "schedule": "sched.json",
+                "gates": {"sample_hz": 2.0},
+            },
+        ),
+        (
+            "env_plus_radius",
+            {
+                "id": "c2",
+                "capture": "cap.json",
+                "envelope_file": "env.json",
+                "gates": {"max_radius_m": 50.0},
+            },
+        ),
+        (
+            "expect_bool_framing",
+            {"id": "c3", "capture": "cap.json", "expect": {"max_framing_errors": True}},
+        ),
+        (
+            "expect_neg_passed",
+            {"id": "c4", "capture": "cap.json", "expect": {"min_passed_decisions": -1}},
+        ),
+        (
+            "expect_bool_float_tol",
+            {"id": "c5", "capture": "cap.json", "expect": {"float_tol": False}},
+        ),
+        (
+            "expect_neg_float_tol",
+            {"id": "c6", "capture": "cap.json", "expect": {"float_tol": -0.1}},
+        ),
+        ("escape_schedule", {"id": "c7", "capture": "cap.json", "schedule": "../outside.json"}),
+        ("symlink_schedule", {"id": "c8", "capture": "cap.json", "schedule": "sym_input.json"}),
+        ("escape_envelope", {"id": "c9", "capture": "cap.json", "envelope_file": "../outside.json"}),
+        ("symlink_envelope", {"id": "c10", "capture": "cap.json", "envelope_file": "sym_input.json"}),
+        ("escape_key", {"id": "c11", "capture": "cap.json", "signing_key_file": "../outside.json"}),
+        ("symlink_key", {"id": "c12", "capture": "cap.json", "signing_key_file": "sym_input.json"}),
+        (
+            "escape_baseline",
+            {"id": "c13", "capture": "cap.json", "expect": {"baseline_audit": "../outside.json"}},
+        ),
+        (
+            "symlink_baseline",
+            {"id": "c14", "capture": "cap.json", "expect": {"baseline_audit": "sym_input.json"}},
+        ),
+    ]
+    for name, case_obj in bad_cases:
+        sp = suite_dir / f"r1_bad_{name}.json"
+        sp.write_text(
+            json.dumps({"schema": "follow-me-blackbox-gate-suite/1", "cases": [case_obj]}),
+            encoding="utf-8",
+        )
+        rc = blackbox.main(["gate", str(sp)])
+        assert rc == 2, f"expected exit 2 for {name}, got {rc}"
+        _ = capsys.readouterr()

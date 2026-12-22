@@ -38,6 +38,168 @@ const EXAMPLES = {
 };
 
 const PAGE_SIZE = 100;
+const MAX_PLOT_CIRCLES = 600;
+const MAX_POLYLINE_POINTS = 2000;
+
+function downsampleArray(arr, maxCount) {
+  if (arr.length <= maxCount) return arr.slice();
+  if (maxCount <= 0) return [];
+  if (maxCount === 1) return [arr[0]];
+  const out = [];
+  const step = (arr.length - 1) / (maxCount - 1);
+  let lastIdx = -1;
+  for (let k = 0; k < maxCount; k += 1) {
+    const idx = k === maxCount - 1 ? arr.length - 1 : Math.round(k * step);
+    if (idx !== lastIdx) {
+      out.push(arr[idx]);
+      lastIdx = idx;
+    }
+  }
+  return out;
+}
+
+function downsampleIndices(length, maxCount) {
+  if (length <= maxCount) {
+    const all = [];
+    for (let i = 0; i < length; i += 1) all.push(i);
+    return all;
+  }
+  if (maxCount <= 0) return [];
+  if (maxCount === 1) return [0];
+  const out = [];
+  const step = (length - 1) / (maxCount - 1);
+  let lastIdx = -1;
+  for (let k = 0; k < maxCount; k += 1) {
+    const idx = k === maxCount - 1 ? length - 1 : Math.round(k * step);
+    if (idx !== lastIdx) {
+      out.push(idx);
+      lastIdx = idx;
+    }
+  }
+  return out;
+}
+
+function decisionStateKey(dec) {
+  if (dec.kill_latched) return 3;
+  if (dec.escalated) return 2;
+  if (dec.clamped) return 1;
+  return 0;
+}
+
+function selectBoundedPlotIndices(valid, maxCircles = MAX_PLOT_CIRCLES) {
+  const n = valid.length;
+  if (n <= maxCircles) return downsampleIndices(n, n);
+
+  // Always prioritize endpoints and state transitions, capping even transitions
+  // if a pathological log alternates state on every step.
+  const transitions = [];
+  for (let i = 0; i < n; i += 1) {
+    if (i === 0 || i === n - 1 || decisionStateKey(valid[i]) !== decisionStateKey(valid[i - 1])) {
+      transitions.push(i);
+    }
+  }
+  if (transitions.length >= maxCircles) {
+    return downsampleArray(transitions, maxCircles);
+  }
+
+  const chosen = new Set(transitions);
+  const remaining = maxCircles - chosen.size;
+  const highlighted = [];
+  const nominal = [];
+  for (let i = 0; i < n; i += 1) {
+    if (chosen.has(i)) continue;
+    if (valid[i].clamped || valid[i].escalated) {
+      highlighted.push(i);
+    } else {
+      nominal.push(i);
+    }
+  }
+
+  if (highlighted.length > 0) {
+    const maxHighlightBudget = nominal.length > 0 ? Math.max(1, Math.floor(remaining * 0.75)) : remaining;
+    const hBudget = Math.min(highlighted.length, maxHighlightBudget);
+    for (const idx of downsampleArray(highlighted, hBudget)) chosen.add(idx);
+    const nBudget = Math.min(nominal.length, remaining - hBudget);
+    for (const idx of downsampleArray(nominal, nBudget)) chosen.add(idx);
+  } else {
+    for (const idx of downsampleArray(nominal, remaining)) chosen.add(idx);
+  }
+
+  return Array.from(chosen).sort((a, b) => a - b);
+}
+
+function mountPaginatedTable(card, { ariaLabel, headers, items, renderRow, emptyText, pageSize = PAGE_SIZE }) {
+  const wrap = h("div", {
+    class: "table-wrap audit-table-wrap",
+    tabindex: "0",
+    role: "region",
+    "aria-label": ariaLabel,
+  });
+  const tbody = h("tbody");
+  const headCells = headers.map((col) =>
+    h("th", { scope: "col", class: col.num ? "num" : undefined }, col.label),
+  );
+  wrap.appendChild(
+    h(
+      "table",
+      { class: "compact audit-table" },
+      h("thead", {}, h("tr", {}, ...headCells)),
+      tbody,
+    ),
+  );
+  card.appendChild(wrap);
+
+  const pageBar = items.length > pageSize ? h("div", { class: "audit-page-bar small muted" }) : null;
+  if (pageBar) card.appendChild(pageBar);
+
+  let pageIdx = 0;
+  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+
+  function renderPage() {
+    clear(tbody);
+    if (!items.length) {
+      tbody.appendChild(h("tr", {}, h("td", { colspan: String(headers.length), class: "muted" }, emptyText)));
+      return;
+    }
+    const start = pageIdx * pageSize;
+    const slice = items.slice(start, start + pageSize);
+    for (const item of slice) {
+      tbody.appendChild(renderRow(item));
+    }
+    if (pageBar) {
+      clear(pageBar);
+      pageBar.appendChild(
+        h("span", {}, `Showing ${start + 1}–${start + slice.length} of ${items.length} rows (page ${pageIdx + 1}/${totalPages})`),
+      );
+      pageBar.appendChild(
+        h(
+          "div",
+          { class: "audit-page-btns" },
+          h("button", {
+            class: "btn",
+            type: "button",
+            disabled: pageIdx === 0,
+            onclick: () => {
+              pageIdx -= 1;
+              renderPage();
+            },
+          }, "Prev"),
+          h("button", {
+            class: "btn",
+            type: "button",
+            disabled: pageIdx >= totalPages - 1,
+            onclick: () => {
+              pageIdx += 1;
+              renderPage();
+            },
+          }, "Next"),
+        ),
+      );
+    }
+  }
+
+  renderPage();
+}
 
 const SEVERITY_LABELS = {
   0: "EMERG",
@@ -132,14 +294,25 @@ function drawLocalEnPlot(container, decisions, tooltip) {
     minN = Math.min(minN, d.pose_en_m.north_m);
     maxN = Math.max(maxN, d.pose_en_m.north_m);
   }
-  const spanE = Math.max(4, maxE - minE);
-  const spanN = Math.max(4, maxN - minN);
+  const rawSpanE = maxE - minE;
+  const rawSpanN = maxN - minN;
+  if (!Number.isFinite(rawSpanE) || !Number.isFinite(rawSpanN)) {
+    container.appendChild(
+      h("p", { class: "small muted" }, "Local EN coordinates exceed finite plot range; inspect exact values in the decision table below."),
+    );
+    return;
+  }
+
+  const spanE = Math.max(4, rawSpanE);
+  const spanN = Math.max(4, rawSpanN);
   const padE = spanE * 0.14;
   const padN = spanN * 0.14;
   const loE = minE - padE;
   const hiE = maxE + padE;
   const loN = minN - padN;
   const hiN = maxN + padN;
+  const rangeE = hiE - loE;
+  const rangeN = hiN - loN;
 
   const W = 420;
   const H = 280;
@@ -148,9 +321,21 @@ function drawLocalEnPlot(container, decisions, tooltip) {
   const plotH = H - pad.top - pad.bottom;
 
   // Preserve equal aspect scale so local EN geometry is never distorted.
-  const scale = Math.min(plotW / (hiE - loE), plotH / (hiN - loN));
-  const midE = (loE + hiE) / 2;
-  const midN = (loN + hiN) / 2;
+  const midE = loE + rangeE / 2;
+  const midN = loN + rangeN / 2;
+  const scale = Math.min(plotW / rangeE, plotH / rangeN);
+  if (
+    !Number.isFinite(rangeE) || rangeE <= 0 ||
+    !Number.isFinite(rangeN) || rangeN <= 0 ||
+    !Number.isFinite(midE) || !Number.isFinite(midN) ||
+    !Number.isFinite(scale) || scale <= 0
+  ) {
+    container.appendChild(
+      h("p", { class: "small muted" }, "Local EN coordinates exceed finite plot range; inspect exact values in the decision table below."),
+    );
+    return;
+  }
+
   const cx = pad.left + plotW / 2;
   const cy = pad.top + plotH / 2;
   const sx = (e) => cx + (e - midE) * scale;
@@ -177,40 +362,52 @@ function drawLocalEnPlot(container, decisions, tooltip) {
   // Home origin crosshair (0, 0)
   const hx = sx(0);
   const hy = sy(0);
-  if (hx >= pad.left && hx <= pad.left + plotW) {
-    svg("line", {
-      x1: hx, y1: pad.top, x2: hx, y2: pad.top + plotH,
-      stroke: "var(--grid)", "stroke-dasharray": "4 4",
+  if (Number.isFinite(hx) && Number.isFinite(hy)) {
+    if (hx >= pad.left && hx <= pad.left + plotW) {
+      svg("line", {
+        x1: hx, y1: pad.top, x2: hx, y2: pad.top + plotH,
+        stroke: "var(--grid)", "stroke-dasharray": "4 4",
+      }, rootSvg);
+    }
+    if (hy >= pad.top && hy <= pad.top + plotH) {
+      svg("line", {
+        x1: pad.left, y1: hy, x2: pad.left + plotW, y2: hy,
+        stroke: "var(--grid)", "stroke-dasharray": "4 4",
+      }, rootSvg);
+    }
+    svg("line", { x1: hx - 6, y1: hy, x2: hx + 6, y2: hy, stroke: "var(--ink-2)", "stroke-width": 1.5 }, rootSvg);
+    svg("line", { x1: hx, y1: hy - 6, x2: hx, y2: hy + 6, stroke: "var(--ink-2)", "stroke-width": 1.5 }, rootSvg);
+    const homeLbl = svg("text", { x: hx + 8, y: hy + 14, class: "halo", "stroke-width": 3 }, rootSvg);
+    homeLbl.textContent = "Home (0,0)";
+  }
+
+  // Trajectory polyline (downsampled when > 2000 points)
+  const polyIndices = downsampleIndices(valid.length, MAX_POLYLINE_POINTS);
+  const pts = [];
+  for (const idx of polyIndices) {
+    const px = sx(valid[idx].pose_en_m.east_m);
+    const py = sy(valid[idx].pose_en_m.north_m);
+    if (Number.isFinite(px) && Number.isFinite(py)) {
+      pts.push(`${fixed(px, 1)},${fixed(py, 1)}`);
+    }
+  }
+  if (pts.length >= 2) {
+    svg("polyline", {
+      points: pts.join(" "),
+      fill: "none",
+      stroke: "var(--axis)",
+      "stroke-width": 2,
+      "stroke-linejoin": "round",
     }, rootSvg);
   }
-  if (hy >= pad.top && hy <= pad.top + plotH) {
-    svg("line", {
-      x1: pad.left, y1: hy, x2: pad.left + plotW, y2: hy,
-      stroke: "var(--grid)", "stroke-dasharray": "4 4",
-    }, rootSvg);
-  }
-  svg("line", { x1: hx - 6, y1: hy, x2: hx + 6, y2: hy, stroke: "var(--ink-2)", "stroke-width": 1.5 }, rootSvg);
-  svg("line", { x1: hx, y1: hy - 6, x2: hx, y2: hy + 6, stroke: "var(--ink-2)", "stroke-width": 1.5 }, rootSvg);
-  const homeLbl = svg("text", { x: hx + 8, y: hy + 14, class: "halo", "stroke-width": 3 }, rootSvg);
-  homeLbl.textContent = "Home (0,0)";
 
-  // Trajectory polyline
-  const pts = valid.map((d) => `${fixed(sx(d.pose_en_m.east_m), 1)},${fixed(sy(d.pose_en_m.north_m), 1)}`).join(" ");
-  svg("polyline", {
-    points: pts,
-    fill: "none",
-    stroke: "var(--axis)",
-    "stroke-width": 2,
-    "stroke-linejoin": "round",
-  }, rootSvg);
-
-  // Downsample points only for huge logs while keeping all clamped/escalated visible.
-  const stride = valid.length > 600 ? Math.ceil(valid.length / 600) : 1;
-  for (let i = 0; i < valid.length; i += 1) {
+  // Strictly bounded circle nodes (<= 600) while preserving endpoints & state transitions.
+  const dotIndices = selectBoundedPlotIndices(valid, MAX_PLOT_CIRCLES);
+  for (const i of dotIndices) {
     const d = valid[i];
-    if (stride > 1 && !d.clamped && !d.escalated && i % stride !== 0 && i !== valid.length - 1) continue;
     const x = sx(d.pose_en_m.east_m);
     const y = sy(d.pose_en_m.north_m);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
     const color = decisionColor(d);
     const dot = svg("circle", {
       cx: fixed(x, 1),
@@ -276,9 +473,26 @@ function drawAltitudePlot(container, decisions, tooltip) {
     if (valid[i].altitude_m < minAlt) minAlt = valid[i].altitude_m;
     if (valid[i].altitude_m > peakAlt) peakAlt = valid[i].altitude_m;
   }
-  if (maxX <= minX) maxX = minX + 1;
-  if (peakAlt < minAlt + 2) peakAlt = minAlt + 2;
-  const hiAlt = peakAlt * 1.12;
+
+  const rawSpanAlt = peakAlt - minAlt;
+  if (!Number.isFinite(rawSpanAlt)) {
+    container.appendChild(
+      h("p", { class: "small muted" }, "Local altitude values exceed finite plot range; inspect exact values in the decision table below."),
+    );
+    return;
+  }
+  const baseSpanAlt = Math.max(2, rawSpanAlt);
+  const hiAlt = minAlt + baseSpanAlt + baseSpanAlt * 0.12;
+  const spanAlt = hiAlt - minAlt;
+  if (!Number.isFinite(hiAlt) || !Number.isFinite(spanAlt) || spanAlt <= 0) {
+    container.appendChild(
+      h("p", { class: "small muted" }, "Local altitude values exceed finite plot range; inspect exact values in the decision table below."),
+    );
+    return;
+  }
+
+  const rawSpanX = maxX - minX;
+  const linearX = Number.isFinite(rawSpanX) && rawSpanX > 0;
 
   const W = 420;
   const H = 220;
@@ -286,8 +500,14 @@ function drawAltitudePlot(container, decisions, tooltip) {
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
-  const sx = (x) => pad.left + ((x - minX) / (maxX - minX)) * plotW;
-  const sy = (a) => pad.top + plotH - ((a - minAlt) / (hiAlt - minAlt)) * plotH;
+  const sxAt = (i) => {
+    if (linearX) {
+      const px = pad.left + ((xVals[i] - minX) / rawSpanX) * plotW;
+      if (Number.isFinite(px)) return px;
+    }
+    return valid.length <= 1 ? pad.left + plotW / 2 : pad.left + (i / (valid.length - 1)) * plotW;
+  };
+  const sy = (a) => pad.top + plotH - ((a - minAlt) / spanAlt) * plotH;
 
   const rootSvg = svg("svg", {
     viewBox: `0 0 ${W} ${H}`,
@@ -308,30 +528,43 @@ function drawAltitudePlot(container, decisions, tooltip) {
 
   // Horizontal grid lines (3 ticks)
   for (let i = 0; i <= 2; i += 1) {
-    const val = minAlt + ((hiAlt - minAlt) * i) / 2;
+    const val = minAlt + (spanAlt * i) / 2;
     const y = sy(val);
+    if (!Number.isFinite(y)) continue;
     svg("line", { x1: pad.left, y1: y, x2: pad.left + plotW, y2: y, stroke: "var(--grid)" }, rootSvg);
     const lbl = svg("text", { x: pad.left - 6, y: y + 4, "text-anchor": "end" }, rootSvg);
     lbl.textContent = fixed(val, 1);
   }
 
-  const pts = valid.map((d, i) => `${fixed(sx(xVals[i]), 1)},${fixed(sy(d.altitude_m), 1)}`).join(" ");
-  svg("polyline", {
-    points: pts,
-    fill: "none",
-    stroke: "var(--accent)",
-    "stroke-width": 2,
-    "stroke-linejoin": "round",
-  }, rootSvg);
+  const polyIndices = downsampleIndices(valid.length, MAX_POLYLINE_POINTS);
+  const pts = [];
+  for (const idx of polyIndices) {
+    const px = sxAt(idx);
+    const py = sy(valid[idx].altitude_m);
+    if (Number.isFinite(px) && Number.isFinite(py)) {
+      pts.push(`${fixed(px, 1)},${fixed(py, 1)}`);
+    }
+  }
+  if (pts.length >= 2) {
+    svg("polyline", {
+      points: pts.join(" "),
+      fill: "none",
+      stroke: "var(--accent)",
+      "stroke-width": 2,
+      "stroke-linejoin": "round",
+    }, rootSvg);
+  }
 
-  const stride = valid.length > 600 ? Math.ceil(valid.length / 600) : 1;
-  for (let i = 0; i < valid.length; i += 1) {
+  const dotIndices = selectBoundedPlotIndices(valid, MAX_PLOT_CIRCLES);
+  for (const i of dotIndices) {
     const d = valid[i];
-    if (stride > 1 && !d.clamped && !d.escalated && i % stride !== 0 && i !== valid.length - 1) continue;
+    const px = sxAt(i);
+    const py = sy(d.altitude_m);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
     const color = decisionColor(d);
     const dot = svg("circle", {
-      cx: fixed(sx(xVals[i]), 1),
-      cy: fixed(sy(d.altitude_m), 1),
+      cx: fixed(px, 1),
+      cy: fixed(py, 1),
       r: d.escalated ? 5 : d.clamped ? 4.4 : 3.4,
       fill: color,
       stroke: "var(--surface)",
@@ -353,8 +586,14 @@ function drawAltitudePlot(container, decisions, tooltip) {
 
   const xAxisText = svg("text", { x: pad.left + plotW / 2, y: H - 8, "text-anchor": "middle" }, rootSvg);
   xAxisText.textContent = useTime
-    ? `Time (s)  [${fixed(minX, 1)} .. ${fixed(maxX, 1)}]`
-    : `Decision sequence  [${minX} .. ${maxX}]`;
+    ? linearX
+      ? `Time (s)  [${fixed(minX, 1)} .. ${fixed(maxX, 1)}]`
+      : minX === maxX
+        ? `Time (s)  [${fixed(minX, 1)} constant · ${valid.length} steps]`
+        : `Decision index  [1 .. ${valid.length}]`
+    : linearX
+      ? `Decision sequence  [${minX} .. ${maxX}]`
+      : `Decision index  [1 .. ${valid.length}]`;
   const yAxisText = svg("text", {
     x: 14,
     y: pad.top + plotH / 2,
@@ -406,12 +645,14 @@ function renderAuditView(root, classified, tooltip) {
       data.clamped_decisions > 0 ? "warn" : "",
     ),
     makeKpiTile(
-      "Escalated",
+      classified.escalatedExact ? "Escalated" : data.decisions ? "Escalated (retained)" : "Escalated",
       classified.escalatedDecisions,
       classified.escalatedExact
         ? `Kill-latched: ${data.kill_latched_decisions}`
-        : `Estimated from summary (kill: ${data.kill_latched_decisions})`,
-      classified.escalatedDecisions > 0 ? "crit" : "",
+        : data.decisions && data.dropped_decisions > 0
+          ? `In ${data.retained_decisions} retained rows (total kill-latched: ${data.kill_latched_decisions})`
+          : `Estimated from summary (kill-latched: ${data.kill_latched_decisions})`,
+      classified.escalatedDecisions > 0 || data.kill_latched_decisions > 0 ? "crit" : "",
     ),
     makeKpiTile(
       "Retained / Dropped",
@@ -770,65 +1011,43 @@ function renderInspectView(root, classified) {
   // Message histogram + Parameter readback side-by-side
   const msgCard = h("div", { class: "card" }, h("h2", {}, "MAVLink message histogram"));
   const msgRows = Object.keys(ws.known_msgids)
-    .map((name) => ({ name, msgid: ws.known_msgids[name].msgid, count: ws.known_msgids[name].count }))
+    .map((name) => ({ name, msgid: String(ws.known_msgids[name].msgid), count: ws.known_msgids[name].count }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  const msgWrap = h("div", {
-    class: "table-wrap audit-table-wrap",
-    tabindex: "0",
-    role: "region",
-    "aria-label": "MAVLink message histogram",
-  });
-  const msgBody = h("tbody");
-  for (const row of msgRows) {
-    msgBody.appendChild(
-      h("tr", {}, h("td", {}, h("code", {}, row.name)), h("td", { class: "num" }, String(row.msgid)), h("td", { class: "num" }, String(row.count))),
-    );
-  }
   for (const unkId of Object.keys(ws.unknown_msgids).sort()) {
-    msgBody.appendChild(
-      h("tr", {}, h("td", {}, h("code", {}, `UNKNOWN (${unkId})`)), h("td", { class: "num" }, unkId), h("td", { class: "num" }, String(ws.unknown_msgids[unkId]))),
-    );
+    msgRows.push({ name: `UNKNOWN (${unkId})`, msgid: unkId, count: ws.unknown_msgids[unkId] });
   }
-  if (!msgBody.childNodes.length) {
-    msgBody.appendChild(h("tr", {}, h("td", { colspan: "3", class: "muted" }, "No MAVLink packets found.")));
-  }
-  msgWrap.appendChild(
-    h(
-      "table",
-      { class: "compact audit-table" },
-      h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Message"), h("th", { scope: "col", class: "num" }, "ID"), h("th", { scope: "col", class: "num" }, "Count"))),
-      msgBody,
-    ),
-  );
-  msgCard.appendChild(msgWrap);
+  mountPaginatedTable(msgCard, {
+    ariaLabel: "MAVLink message histogram",
+    headers: [
+      { label: "Message" },
+      { label: "ID", num: true },
+      { label: "Count", num: true },
+    ],
+    items: msgRows,
+    emptyText: "No MAVLink packets found.",
+    renderRow: (row) =>
+      h("tr", {}, h("td", {}, h("code", {}, row.name)), h("td", { class: "num" }, row.msgid), h("td", { class: "num" }, String(row.count))),
+  });
 
   const paramCard = h("div", { class: "card" }, h("h2", {}, "Parameter readback"));
   const paramKeys = Object.keys(data.parameters).sort();
   if (!paramKeys.length) {
     paramCard.appendChild(h("p", { class: "small muted" }, "No PARAM_VALUE messages in capture."));
   } else {
-    const pWrap = h("div", {
-      class: "table-wrap audit-table-wrap",
-      tabindex: "0",
-      role: "region",
-      "aria-label": "Parameter readback table",
+    mountPaginatedTable(paramCard, {
+      ariaLabel: "Parameter readback table",
+      headers: [
+        { label: "Param" },
+        { label: "Value", num: true },
+        { label: "Slot", num: true },
+      ],
+      items: paramKeys,
+      emptyText: "No PARAM_VALUE messages in capture.",
+      renderRow: (name) => {
+        const p = data.parameters[name];
+        return h("tr", {}, h("td", {}, h("code", {}, name)), h("td", { class: "num" }, fmtNum(p.value, 3)), h("td", { class: "num" }, `${p.index}/${p.count}`));
+      },
     });
-    const pBody = h("tbody");
-    for (const name of paramKeys) {
-      const p = data.parameters[name];
-      pBody.appendChild(
-        h("tr", {}, h("td", {}, h("code", {}, name)), h("td", { class: "num" }, fmtNum(p.value, 3)), h("td", { class: "num" }, `${p.index}/${p.count}`)),
-      );
-    }
-    pWrap.appendChild(
-      h(
-        "table",
-        { class: "compact audit-table" },
-        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Param"), h("th", { scope: "col", class: "num" }, "Value"), h("th", { scope: "col", class: "num" }, "Slot"))),
-        pBody,
-      ),
-    );
-    paramCard.appendChild(pWrap);
   }
   root.appendChild(h("div", { class: "grid-2" }, msgCard, paramCard));
 
@@ -840,36 +1059,29 @@ function renderInspectView(root, classified) {
     if (data.statustexts_truncated) {
       stCard.appendChild(h("p", { class: "small muted" }, "Truncated at 200 STATUSTEXT entries."));
     }
-    const stWrap = h("div", {
-      class: "table-wrap audit-table-wrap",
-      tabindex: "0",
-      role: "region",
-      "aria-label": "STATUSTEXT log",
-    });
-    const stBody = h("tbody");
-    for (const s of data.statustexts) {
-      const sev = SEVERITY_LABELS[s.severity] || `SEV ${s.severity}`;
-      const sevColor = s.severity <= 3 ? "var(--critical)" : s.severity === 4 ? "var(--warning)" : "var(--accent)";
-      stBody.appendChild(
-        h(
+    mountPaginatedTable(stCard, {
+      ariaLabel: "STATUSTEXT log",
+      headers: [
+        { label: "t (s)", num: true },
+        { label: "Severity" },
+        { label: "Chunks", num: true },
+        { label: "Message" },
+      ],
+      items: data.statustexts,
+      emptyText: "No STATUSTEXT messages recorded.",
+      renderRow: (s) => {
+        const sev = SEVERITY_LABELS[s.severity] || `SEV ${s.severity}`;
+        const sevColor = s.severity <= 3 ? "var(--critical)" : s.severity === 4 ? "var(--warning)" : "var(--accent)";
+        return h(
           "tr",
           {},
           h("td", { class: "num" }, fmtNum(s.t_s, 2)),
           h("td", {}, makeChip(sev, sevColor)),
           h("td", { class: "num" }, String(s.chunk_count)),
           h("td", {}, s.text),
-        ),
-      );
-    }
-    stWrap.appendChild(
-      h(
-        "table",
-        { class: "compact audit-table" },
-        h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "num" }, "t (s)"), h("th", { scope: "col" }, "Severity"), h("th", { scope: "col", class: "num" }, "Chunks"), h("th", { scope: "col" }, "Message"))),
-        stBody,
-      ),
-    );
-    stCard.appendChild(stWrap);
+        );
+      },
+    });
   }
   root.appendChild(stCard);
 }
@@ -930,24 +1142,27 @@ function renderDiffView(root, diffData, compareNames = null) {
   if (!rKeys.length) {
     reasonCard.appendChild(h("p", { class: "small muted" }, "No clamp or escalation reasons in either audit."));
   } else {
-    const rWrap = h("div", {
-      class: "table-wrap audit-table-wrap",
-      tabindex: "0",
-      role: "region",
-      "aria-label": "Reason-count deltas",
-    });
-    const rBody = h("tbody");
-    for (const k of rKeys) {
-      const row = diffData.reason_count_deltas[k];
-      const tag = addedSet.has(k)
-        ? makeChip("Added", "var(--warning)")
-        : removedSet.has(k)
-          ? makeChip("Removed", "var(--good)")
-          : row.delta !== 0
-            ? makeChip("Changed", "var(--accent)")
-            : makeChip("Unchanged", "var(--muted)");
-      rBody.appendChild(
-        h(
+    mountPaginatedTable(reasonCard, {
+      ariaLabel: "Reason-count deltas",
+      headers: [
+        { label: "Reason" },
+        { label: "Before", num: true },
+        { label: "After", num: true },
+        { label: "Delta", num: true },
+        { label: "Change" },
+      ],
+      items: rKeys,
+      emptyText: "No clamp or escalation reasons in either audit.",
+      renderRow: (k) => {
+        const row = diffData.reason_count_deltas[k];
+        const tag = addedSet.has(k)
+          ? makeChip("Added", "var(--warning)")
+          : removedSet.has(k)
+            ? makeChip("Removed", "var(--good)")
+            : row.delta !== 0
+              ? makeChip("Changed", "var(--accent)")
+              : makeChip("Unchanged", "var(--muted)");
+        return h(
           "tr",
           {},
           h("td", {}, h("code", { class: "audit-wrap-code" }, k)),
@@ -955,18 +1170,9 @@ function renderDiffView(root, diffData, compareNames = null) {
           h("td", { class: "num" }, String(row.after)),
           h("td", { class: "num" }, fmtSignedInt(row.delta)),
           h("td", {}, tag),
-        ),
-      );
-    }
-    rWrap.appendChild(
-      h(
-        "table",
-        { class: "compact audit-table" },
-        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Reason"), h("th", { scope: "col", class: "num" }, "Before"), h("th", { scope: "col", class: "num" }, "After"), h("th", { scope: "col", class: "num" }, "Delta"), h("th", { scope: "col" }, "Change"))),
-        rBody,
-      ),
-    );
-    reasonCard.appendChild(rWrap);
+        );
+      },
+    });
   }
 
   const escCard = h("div", { class: "card" }, h("h2", {}, "Escalation & metadata changes"));
@@ -1005,20 +1211,22 @@ function renderDiffView(root, diffData, compareNames = null) {
     if (dc.divergences_truncated) {
       divCard.appendChild(h("p", { class: "small muted" }, `Showing first ${dc.divergences.length} divergences (truncated).`));
     }
-    const dWrap = h("div", {
-      class: "table-wrap audit-table-wrap",
-      tabindex: "0",
-      role: "region",
-      "aria-label": "Step-by-step decision divergences",
-    });
-    const dBody = h("tbody");
-    for (const item of dc.divergences) {
-      const describe = (snap) => {
-        if (!snap) return "—";
-        const reasons = snap.reasons.length ? snap.reasons.join(", ") : "nominal";
-        return `seq=${snap.seq} ${snap.clamped ? "clamped" : "pass"} [${reasons}] cmd=(${fmtCmd(snap.safe_command)})`;
-      };
-      dBody.appendChild(
+    const describe = (snap) => {
+      if (!snap) return "—";
+      const reasons = snap.reasons.length ? snap.reasons.join(", ") : "nominal";
+      return `seq=${snap.seq} ${snap.clamped ? "clamped" : "pass"} [${reasons}] cmd=(${fmtCmd(snap.safe_command)})`;
+    };
+    mountPaginatedTable(divCard, {
+      ariaLabel: "Step-by-step decision divergences",
+      headers: [
+        { label: "Step", num: true },
+        { label: "Changed fields" },
+        { label: "Before" },
+        { label: "After" },
+      ],
+      items: dc.divergences,
+      emptyText: "Zero step-level divergences.",
+      renderRow: (item) =>
         h(
           "tr",
           {},
@@ -1027,17 +1235,7 @@ function renderDiffView(root, diffData, compareNames = null) {
           h("td", {}, h("code", { class: "audit-wrap-code" }, describe(item.before))),
           h("td", {}, h("code", { class: "audit-wrap-code" }, describe(item.after))),
         ),
-      );
-    }
-    dWrap.appendChild(
-      h(
-        "table",
-        { class: "compact audit-table" },
-        h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "num" }, "Step"), h("th", { scope: "col" }, "Changed fields"), h("th", { scope: "col" }, "Before"), h("th", { scope: "col" }, "After"))),
-        dBody,
-      ),
-    );
-    divCard.appendChild(dWrap);
+    });
   }
   root.appendChild(divCard);
 }
@@ -1126,7 +1324,6 @@ function main() {
   const viewEl = document.getElementById("audit-view");
   const fileInput = document.getElementById("audit-file-input");
   const forgetBtn = document.getElementById("forget-audit");
-  const dropzone = document.getElementById("audit-dropzone");
 
   const exButtons = {
     baseline: document.getElementById("btn-ex-baseline"),
@@ -1184,6 +1381,7 @@ function main() {
     try {
       selection = auditFileSelection(fileList);
     } catch (err) {
+      importRace.forget();
       setStatus(err.message, true);
       fileInput.value = "";
       return;
@@ -1231,6 +1429,8 @@ function main() {
 
   forgetBtn?.addEventListener("click", () => {
     importRace.forget();
+    tooltip.hide();
+    clear(viewEl);
     fileInput.value = "";
     forgetBtn.hidden = true;
     loadExample("baseline");
@@ -1256,7 +1456,6 @@ function main() {
     document.body.classList.remove("dragging");
     if (ev.dataTransfer?.files?.length) openLocalFiles(ev.dataTransfer.files);
   });
-  dropzone?.addEventListener("click", () => {});
 
   loadExample("baseline");
 }

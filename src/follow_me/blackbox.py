@@ -1,12 +1,13 @@
 """Offline pure-stdlib MAVLink 2 black-box capture inspector, privacy stripper,
-counterfactual `SafetySupervisor` evaluator, and safety-audit differ.
+counterfactual `SafetySupervisor` evaluator, safety-audit differ, and CI policy-suite gate runner.
 
 SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 Composes only unmodified public APIs from `follow_me.sitl_bridge`,
 `follow_me.safety_supervisor`, and `follow_me.controller.Command`. Never touches
 live network sockets, real hardware, or flight controllers, and never emits global
 latitude/longitude keys (`lat`, `lon`, `latitude`, `longitude`, `lat_deg`, `lon_deg`)
-in any `inspect`, `evaluate`, or `diff` JSON output.
+or hardware/wall-clock privacy keys (`uid`, `uid2`, `time_unix_usec`)
+in any `inspect`, `evaluate`, `diff`, or `gate` JSON output.
 
 Usage:
   PYTHONPATH=src python3 -m follow_me.blackbox inspect <capture.json> [--json]
@@ -949,7 +950,7 @@ def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
     )
 
 
-def _assert_no_forbidden_privacy_keys(payload: object, _path: str = "root") -> None:
+def assert_no_forbidden_privacy_keys(payload: object, _path: str = "root") -> None:
     """Iteratively enforce zero forbidden hardware/wall-clock privacy keys before emitting JSON."""
     _assert_no_forbidden_keys(
         payload,
@@ -959,6 +960,7 @@ def _assert_no_forbidden_privacy_keys(payload: object, _path: str = "root") -> N
     )
 
 
+_assert_no_forbidden_privacy_keys = assert_no_forbidden_privacy_keys
 _assert_no_forbidden_geo_keys = assert_no_forbidden_geo_keys
 
 
@@ -2041,6 +2043,21 @@ def _evaluate_capture_core(
         raise BlackboxError("--probe-request-return-home must be a bool")
     if output_path is not None:
         validate_output_destination(output_path, label="safety audit")
+        check_distinct_output_paths(
+            output_path, path, label_a="safety audit", label_b="capture file"
+        )
+        if schedule_path is not None:
+            check_distinct_output_paths(
+                output_path, schedule_path, label_a="safety audit", label_b="schedule file"
+            )
+        if envelope_file is not None:
+            check_distinct_output_paths(
+                output_path, envelope_file, label_a="safety audit", label_b="envelope file"
+            )
+        if signing_key_file is not None:
+            check_distinct_output_paths(
+                output_path, signing_key_file, label_a="safety audit", label_b="signing key file"
+            )
     if schedule_path is not None and (
         probe_request_return_home
         or any(val is not None for val in (sample_hz, probe_yaw, probe_forward, probe_climb))
@@ -2639,6 +2656,14 @@ def _resolve_suite_relative_path(suite_dir: Path, raw_rel: object, *, label: str
     if os.path.islink(candidate):
         raise BlackboxError(f"refusing symlink in {label} path")
     try:
+        cand_st = os.lstat(candidate)
+    except OSError as exc:
+        raise BlackboxError(
+            f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+    if stat.S_ISLNK(cand_st.st_mode) or not stat.S_ISREG(cand_st.st_mode):
+        raise BlackboxError(f"{label} must be a regular file inside the suite directory")
+    try:
         rel_resolved = cand_real.relative_to(suite_real)
     except ValueError as exc:
         raise BlackboxError(f"{label} resolves outside the suite directory") from exc
@@ -2782,6 +2807,7 @@ def _parse_gate_expect(
         else DEFAULT_FLOAT_TOL
     )
 
+    baseline_path: Path | None = None
     baseline_obj: dict[str, Any] | None = None
     if "baseline_audit" in raw_expect:
         baseline_path = _resolve_suite_relative_path(
@@ -2798,7 +2824,7 @@ def _parse_gate_expect(
         baseline_obj = _validate_audit_dict(
             base_parsed, label=f"case {case_id!r}.expect.baseline_audit"
         )
-        _assert_no_forbidden_privacy_keys(baseline_obj)
+        assert_no_forbidden_privacy_keys(baseline_obj)
 
     return {
         "max_framing_errors": max_framing_errors,
@@ -2810,6 +2836,7 @@ def _parse_gate_expect(
         "max_clamped_decisions": max_clamped_decisions,
         "min_clamped_decisions": min_clamped_decisions,
         "exact_escalated_decisions": exact_escalated_decisions,
+        "baseline_path": baseline_path,
         "baseline_obj": baseline_obj,
         "float_tol": float_tol,
     }
@@ -2827,6 +2854,10 @@ def run_gate_suite(
         validate_output_destination(output_path, label="gate report")
 
     suite_p = Path(suite_path)
+    if output_path is not None:
+        check_distinct_output_paths(
+            output_path, suite_p, label_a="gate report", label_b="gate suite"
+        )
     text = _read_bounded_text(suite_p, max_bytes=MAX_GATE_SUITE_BYTES, label="gate suite")
     obj = _loads_strict_json(text, label="gate suite")
     if not isinstance(obj, dict):
@@ -2916,6 +2947,21 @@ def run_gate_suite(
                 "expect": expect,
             }
         )
+
+    if output_path is not None:
+        for spec in parsed_cases:
+            cid = spec["id"]
+            for input_label, input_path in (
+                (f"case {cid!r}.capture", spec["capture_path"]),
+                (f"case {cid!r}.schedule", spec["schedule_path"]),
+                (f"case {cid!r}.envelope_file", spec["envelope_file"]),
+                (f"case {cid!r}.signing_key_file", spec["signing_key_file"]),
+                (f"case {cid!r}.expect.baseline_audit", spec["expect"]["baseline_path"]),
+            ):
+                if input_path is not None:
+                    check_distinct_output_paths(
+                        output_path, input_path, label_a="gate report", label_b=input_label
+                    )
 
     case_results: list[dict[str, Any]] = []
     passed_cases = 0

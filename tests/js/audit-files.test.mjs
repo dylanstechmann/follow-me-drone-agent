@@ -423,3 +423,176 @@ test("compareAuditSummaries diffs two local audits and formatBlackboxDiffCommand
   assert.equal(cmd.includes(";"), false);
   assert.equal(cmd.includes("$("), false);
 });
+
+test("I-3: pre-JSON.parse iterative scanner rejects duplicate keys, escaped/shadowed geo keys, and 5000-deep JSON", () => {
+  // Duplicate keys (including flight_ready and __proto__)
+  assert.throws(() => parseStrictAuditText('{"a": 1, "a": 2}'), /duplicate/i);
+  assert.throws(() => parseStrictAuditText('{"__proto__": 1, "__proto__": 2}'), /duplicate/i);
+  assert.throws(
+    () => parseStrictAuditText('{"schema": "follow-me-safety-audit/1", "flight_ready": true, "flight_ready": false}'),
+    /duplicate/i,
+  );
+
+  // Shadowed/escaped forbidden geo & privacy keys caught before JSON.parse collapses them
+  assert.throws(() => parseStrictAuditText('{"lat": 26.3, "lat": 26.4}'), /forbidden/i);
+  assert.throws(() => parseStrictAuditText('{"\\u006cat": 26.3}'), /forbidden/i);
+  assert.throws(() => parseStrictAuditText('{"ok": {"\\u0075id": 1, "ok": 2}}'), /forbidden/i);
+
+  // 5000-deep JSON fails cleanly on depth limit (never V8 stack overflow RangeError)
+  const deep5000 = '{"a":'.repeat(5000) + "1" + "}".repeat(5000);
+  assert.throws(() => parseStrictAuditText(deep5000), (err) => {
+    assert.ok(!(err instanceof RangeError), `must not throw RangeError: ${err}`);
+    assert.match(err.message, /depth/i);
+    return true;
+  });
+
+  // Exact depth-256 boundary: 256 nested objects around empty {} succeeds; leaf at 257 fails
+  const atLimit = '{"k":'.repeat(256) + "{}" + "}".repeat(256);
+  assert.doesNotThrow(() => parseStrictAuditText(atLimit));
+  const overLimitLeaf = '{"k":'.repeat(256) + '{"leaf":1}' + "}".repeat(256);
+  assert.throws(() => parseStrictAuditText(overLimitLeaf), /depth/i);
+});
+
+test("I-4 & M-1..M-3: strict diff/gate verdict reconciliation, inspect invariants, ring-buffer escalatedExact, and floatTol validation", () => {
+  // I-4: Diff verdict & count spoofing rejected
+  const d = makeDiff();
+  const identicalDiff = makeDiff({
+    identical: true,
+    totals_delta: {
+      total_decisions: { before: 2, after: 2, delta: 0 },
+      retained_decisions: { before: 2, after: 2, delta: 0 },
+      dropped_decisions: { before: 0, after: 0, delta: 0 },
+      clamped_decisions: { before: 1, after: 1, delta: 0 },
+      passed_decisions: { before: 1, after: 1, delta: 0 },
+      kill_latched_decisions: { before: 0, after: 0, delta: 0 },
+    },
+    reason_count_deltas: { autopilot_non_guided: { before: 1, after: 1, delta: 0 } },
+    added_reasons: [],
+    removed_reasons: [],
+    decision_comparison: {
+      status: "both_present",
+      before_count: 2,
+      after_count: 2,
+      compared_steps: 2,
+      matching_steps: 2,
+      divergent_steps: 0,
+      first_divergence: null,
+      divergences: [],
+      divergences_truncated: false,
+    },
+  });
+  assert.equal(classifyAuditPayload(identicalDiff).kind, "diff");
+
+  for (const badDiff of [
+    // Spoofed identical=true on divergent diff
+    makeDiff({ identical: true }),
+    // Spoofed identical=false on identical diff
+    { ...identicalDiff, identical: false },
+    // compared_steps != min(before_count, after_count)
+    makeDiff({ decision_comparison: { ...d.decision_comparison, compared_steps: 1 } }),
+    // matching + divergent != max(before_count, after_count)
+    makeDiff({ decision_comparison: { ...d.decision_comparison, matching_steps: 0 } }),
+    // divergences.length != divergent_steps when !divergences_truncated
+    makeDiff({ decision_comparison: { ...d.decision_comparison, divergences: [], first_divergence: null } }),
+    // divergences_truncated=true with divergences.length == divergent_steps
+    makeDiff({ decision_comparison: { ...d.decision_comparison, divergences_truncated: true } }),
+    // neither_present with non-zero compared_steps
+    {
+      ...identicalDiff,
+      decision_comparison: {
+        status: "neither_present",
+        before_count: null,
+        after_count: null,
+        compared_steps: 1,
+        matching_steps: 0,
+        divergent_steps: 0,
+        first_divergence: null,
+        divergences: [],
+        divergences_truncated: false,
+      },
+    },
+    // Bad divergence kind
+    makeDiff({
+      decision_comparison: {
+        ...d.decision_comparison,
+        divergences: [{ ...d.decision_comparison.divergences[0], kind: "spoofed" }],
+      },
+    }),
+    // Bad snap.seq == 0
+    makeDiff({
+      decision_comparison: {
+        ...d.decision_comparison,
+        divergences: [
+          {
+            ...d.decision_comparison.divergences[0],
+            before: { ...d.decision_comparison.divergences[0].before, seq: 0 },
+          },
+        ],
+      },
+    }),
+    // Unknown escalation_changes key
+    makeDiff({ escalation_changes: { bogus: { before: false, after: true } } }),
+    // No-op escalation_changes entry
+    makeDiff({ escalation_changes: { kill_latched: { before: false, after: false } } }),
+    // Spoofed added_reasons
+    makeDiff({ added_reasons: [] }),
+    // Unexpected root key
+    makeDiff({ extra_diff_key: 1 }),
+  ]) {
+    assert.throws(() => classifyAuditPayload(badDiff));
+  }
+
+  // I-4: Gate bounds, duplicate IDs, actual passed/failed count reconciliation, unexpected keys
+  const baseCase = makeGate().cases[0];
+  const failCase = { ...baseCase, id: "fail_case", passed: false, failures: ["bad"] };
+  for (const badGate of [
+    makeGate({ total_cases: 0, passed_cases: 0, failed_cases: 0, cases: [] }),
+    makeGate({
+      total_cases: 33,
+      passed_cases: 33,
+      failed_cases: 0,
+      cases: Array.from({ length: 33 }, (_, i) => ({ ...baseCase, id: `c${i}` })),
+    }),
+    makeGate({ total_cases: 2, passed_cases: 2, failed_cases: 0, cases: [baseCase, baseCase] }),
+    // Spoofed passed_cases=2 when 1 case actually failed!
+    makeGate({ total_cases: 2, passed_cases: 2, failed_cases: 0, passed: true, cases: [baseCase, failCase] }),
+    makeGate({ extra_gate_key: 1 }),
+    makeGate({ cases: [{ ...baseCase, extra_case_key: 1 }] }),
+  ]) {
+    assert.throws(() => classifyAuditPayload(badGate));
+  }
+
+  // M-1: Ring-buffer audit with dropped_decisions > 0 marks escalatedExact=false
+  const droppedAudit = makeAudit({
+    max_decision_log: 2,
+    total_decisions: 4,
+    retained_decisions: 2,
+    dropped_decisions: 2,
+    clamped_decisions: 2,
+    passed_decisions: 2,
+    kill_latched_decisions: 1,
+    decisions: [
+      makeDecision(3, { clamped: true, reasons: ["autopilot_non_guided"] }),
+      makeDecision(4),
+    ],
+  });
+  const cDropped = classifyAuditPayload(droppedAudit);
+  assert.equal(cDropped.escalatedExact, false);
+
+  // M-2: Inspect fractional capabilities, frame/packet conservation, and missing telemetry_bounds keys rejected
+  const insp = makeInspect();
+  for (const badInsp of [
+    makeInspect({ autopilot_version: { ...insp.autopilot_version, capabilities: 3.14 } }),
+    makeInspect({ wire_summary: { ...insp.wire_summary, inbound_count: 9, outbound_count: 0 } }),
+    makeInspect({ wire_summary: { ...insp.wire_summary, signed_packets: 1, unsigned_packets: 10 } }),
+    makeInspect({ telemetry_bounds: { ...insp.telemetry_bounds, ekf_unhealthy_samples: undefined } }),
+  ]) {
+    assert.throws(() => classifyAuditPayload(badInsp));
+  }
+
+  // M-3: compareAuditSummaries validates floatTol
+  const a = makeAudit();
+  for (const badTol of [NaN, -1, Infinity, "0"]) {
+    assert.throws(() => compareAuditSummaries(a, a, badTol), /floatTol/i);
+  }
+});

@@ -78,6 +78,83 @@ const AUDIT_DECISION_SET = new Set(AUDIT_DECISION_KEYS);
 const POSE_EN_KEYS = ["east_m", "north_m", "heading_deg"];
 const CMD_KEYS = ["yaw", "forward", "climb"];
 const DIFF_STATUS_SET = new Set(["both_present", "neither_present", "presence_mismatch"]);
+const DIFF_KIND_SET = new Set(["mismatch", "length_mismatch"]);
+const DIFF_ROOT_KEYS = [
+  "schema",
+  "synthetic",
+  "flight_ready",
+  "float_tol",
+  "identical",
+  "record_decisions_change",
+  "totals_delta",
+  "reason_count_deltas",
+  "added_reasons",
+  "removed_reasons",
+  "escalation_changes",
+  "decision_comparison",
+];
+const DIFF_ROOT_SET = new Set(DIFF_ROOT_KEYS);
+const DIFF_DC_KEYS = [
+  "status",
+  "before_count",
+  "after_count",
+  "compared_steps",
+  "matching_steps",
+  "divergent_steps",
+  "first_divergence",
+  "divergences",
+  "divergences_truncated",
+];
+const DIFF_DC_SET = new Set(DIFF_DC_KEYS);
+const AUDIT_TOTAL_SET = new Set(AUDIT_TOTAL_KEYS);
+const DELTA_ROW_SET = new Set(["before", "after", "delta"]);
+const GATE_ROOT_KEYS = [
+  "schema",
+  "synthetic",
+  "flight_ready",
+  "passed",
+  "total_cases",
+  "passed_cases",
+  "failed_cases",
+  "cases",
+];
+const GATE_ROOT_SET = new Set(GATE_ROOT_KEYS);
+const GATE_CASE_KEYS = [
+  "id",
+  "passed",
+  "failures",
+  "framing_errors",
+  "signature_errors",
+  "unknown_msgid_count",
+  "total_decisions",
+  "passed_decisions",
+  "clamped_decisions",
+  "escalated_decisions",
+  "reason_counts",
+  "baseline_identical",
+];
+const GATE_CASE_SET = new Set(GATE_CASE_KEYS);
+const MAX_GATE_CASES = 32;
+const TELEMETRY_BOUNDS_KEYS = [
+  "altitude_m",
+  "groundspeed_mps",
+  "airspeed_mps",
+  "battery_voltage_v",
+  "battery_remaining_pct",
+  "board_voltage_v",
+  "max_vibration_mps2",
+  "max_tilt_deg",
+  "min_gps_satellites",
+  "max_gps_hdop",
+  "max_gps_h_acc_m",
+  "max_ekf_variance",
+  "ekf_unhealthy_samples",
+  "fence_breach_samples",
+  "max_servo_raw_us",
+  "nav_max_xtrack_error_m",
+  "system_time_max_rollback_ms",
+  "system_time_rollback_count",
+];
 const MAX_CLIENT_DIVERGENCES = 50;
 
 function isPlainObject(value) {
@@ -190,6 +267,236 @@ export function auditFileSelection(files) {
   return { count: list.length, mode: list.length === 2 ? "compare" : "single" };
 }
 
+function isHexDigit(code) {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+}
+
+function skipWs(text, pos) {
+  let i = pos;
+  const n = text.length;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i += 1;
+    else break;
+  }
+  return i;
+}
+
+function readJsonString(text, pos) {
+  const n = text.length;
+  if (pos >= n || text.charCodeAt(pos) !== 0x22) {
+    throw new Error("Invalid JSON: expected string.");
+  }
+  let i = pos + 1;
+  let out = "";
+  let chunkStart = i;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22) {
+      if (i > chunkStart) out += text.slice(chunkStart, i);
+      return { value: out, next: i + 1 };
+    }
+    if (c < 0x20) {
+      throw new Error("Invalid JSON: unescaped control character in string.");
+    }
+    if (c === 0x5c) {
+      if (i > chunkStart) out += text.slice(chunkStart, i);
+      i += 1;
+      if (i >= n) throw new Error("Invalid JSON: unterminated escape sequence.");
+      const esc = text.charCodeAt(i);
+      if (esc === 0x22) out += '"';
+      else if (esc === 0x5c) out += "\\";
+      else if (esc === 0x2f) out += "/";
+      else if (esc === 0x62) out += "\b";
+      else if (esc === 0x66) out += "\f";
+      else if (esc === 0x6e) out += "\n";
+      else if (esc === 0x72) out += "\r";
+      else if (esc === 0x74) out += "\t";
+      else if (esc === 0x75) {
+        if (i + 4 >= n) throw new Error("Invalid JSON: incomplete unicode escape.");
+        for (let k = 1; k <= 4; k += 1) {
+          if (!isHexDigit(text.charCodeAt(i + k))) {
+            throw new Error("Invalid JSON: invalid unicode escape.");
+          }
+        }
+        out += String.fromCharCode(parseInt(text.slice(i + 1, i + 5), 16));
+        i += 4;
+      } else {
+        throw new Error("Invalid JSON: invalid escape sequence.");
+      }
+      i += 1;
+      chunkStart = i;
+    } else {
+      i += 1;
+    }
+  }
+  throw new Error("Invalid JSON: unterminated string.");
+}
+
+function readJsonNumber(text, pos) {
+  const n = text.length;
+  let i = pos;
+  if (i < n && text.charCodeAt(i) === 0x2d) i += 1;
+  if (i >= n) throw new Error("Invalid JSON: malformed number.");
+  const first = text.charCodeAt(i);
+  if (first === 0x30) {
+    i += 1;
+  } else if (first >= 0x31 && first <= 0x39) {
+    i += 1;
+    while (i < n && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) i += 1;
+  } else {
+    throw new Error("Invalid JSON: malformed number.");
+  }
+  if (i < n && text.charCodeAt(i) === 0x2e) {
+    i += 1;
+    if (i >= n || text.charCodeAt(i) < 0x30 || text.charCodeAt(i) > 0x39) {
+      throw new Error("Invalid JSON: malformed fractional number.");
+    }
+    while (i < n && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) i += 1;
+  }
+  if (i < n && (text.charCodeAt(i) === 0x65 || text.charCodeAt(i) === 0x45)) {
+    i += 1;
+    if (i < n && (text.charCodeAt(i) === 0x2b || text.charCodeAt(i) === 0x2d)) i += 1;
+    if (i >= n || text.charCodeAt(i) < 0x30 || text.charCodeAt(i) > 0x39) {
+      throw new Error("Invalid JSON: malformed exponent in number.");
+    }
+    while (i < n && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) i += 1;
+  }
+  const num = Number(text.slice(pos, i));
+  if (!Number.isFinite(num)) {
+    throw new Error("Non-finite JSON number is not allowed.");
+  }
+  return i;
+}
+
+export function scanStrictJson(text, maxDepth = MAX_JSON_DEPTH) {
+  const n = text.length;
+  let i = skipWs(text, 0);
+  if (i >= n) throw new Error("Audit file is empty.");
+  if (text.charCodeAt(i) !== 0x7b) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x5b || ch === 0x22 || ch === 0x2d || (ch >= 0x30 && ch <= 0x39) ||
+        text.startsWith("true", i) || text.startsWith("false", i) || text.startsWith("null", i)) {
+      throw new Error("root must be a JSON object.");
+    }
+    throw new Error("Invalid JSON: expected root object.");
+  }
+  const stack = [{ kind: "object", keys: new Set(), state: "key_or_end" }];
+  i += 1;
+
+  const parseValue = () => {
+    i = skipWs(text, i);
+    if (i >= n) throw new Error("Invalid JSON: unexpected end of input.");
+    const c = text.charCodeAt(i);
+    if (c === 0x7b) {
+      stack.push({ kind: "object", keys: new Set(), state: "key_or_end" });
+      i += 1;
+    } else if (c === 0x5b) {
+      stack.push({ kind: "array", state: "value_or_end" });
+      i += 1;
+    } else if (c === 0x22) {
+      i = readJsonString(text, i).next;
+    } else if (c === 0x2d || (c >= 0x30 && c <= 0x39)) {
+      i = readJsonNumber(text, i);
+    } else if (text.startsWith("true", i)) {
+      i += 4;
+    } else if (text.startsWith("false", i)) {
+      i += 5;
+    } else if (text.startsWith("null", i)) {
+      i += 4;
+    } else {
+      throw new Error("Invalid JSON: unexpected token.");
+    }
+  };
+
+  while (stack.length > 0) {
+    i = skipWs(text, i);
+    if (i >= n) throw new Error("Invalid JSON: unexpected end of input.");
+    const top = stack[stack.length - 1];
+    if (top.kind === "object") {
+      if (top.state === "key_or_end") {
+        if (text.charCodeAt(i) === 0x7d) {
+          stack.pop();
+          i += 1;
+          continue;
+        }
+        top.state = "key";
+      }
+      if (top.state === "key") {
+        if (stack.length > maxDepth) {
+          throw new Error(`JSON nesting depth exceeds limit (${maxDepth}).`);
+        }
+        if (text.charCodeAt(i) !== 0x22) {
+          throw new Error("Invalid JSON: expected object key string.");
+        }
+        const { value: key, next } = readJsonString(text, i);
+        i = next;
+        if (FORBIDDEN_KEYS.has(key.toLowerCase())) {
+          throw new Error(`Forbidden geographic/privacy key "${escapeSegment(key)}" rejected.`);
+        }
+        if (top.keys.has(key)) {
+          throw new Error(`Duplicate JSON key "${escapeSegment(key)}" is not allowed.`);
+        }
+        top.keys.add(key);
+        i = skipWs(text, i);
+        if (i >= n || text.charCodeAt(i) !== 0x3a) {
+          throw new Error("Invalid JSON: expected ':' after object key.");
+        }
+        i += 1;
+        top.state = "comma_or_end";
+        parseValue();
+        continue;
+      }
+      if (top.state === "comma_or_end") {
+        const c = text.charCodeAt(i);
+        if (c === 0x2c) {
+          i += 1;
+          top.state = "key";
+        } else if (c === 0x7d) {
+          stack.pop();
+          i += 1;
+        } else {
+          throw new Error("Invalid JSON: expected ',' or '}' in object.");
+        }
+      }
+    } else {
+      if (top.state === "value_or_end") {
+        if (text.charCodeAt(i) === 0x5d) {
+          stack.pop();
+          i += 1;
+          continue;
+        }
+        top.state = "value";
+      }
+      if (top.state === "value") {
+        if (stack.length > maxDepth) {
+          throw new Error(`JSON nesting depth exceeds limit (${maxDepth}).`);
+        }
+        top.state = "comma_or_end";
+        parseValue();
+        continue;
+      }
+      if (top.state === "comma_or_end") {
+        const c = text.charCodeAt(i);
+        if (c === 0x2c) {
+          i += 1;
+          top.state = "value";
+        } else if (c === 0x5d) {
+          stack.pop();
+          i += 1;
+        } else {
+          throw new Error("Invalid JSON: expected ',' or ']' in array.");
+        }
+      }
+    }
+  }
+
+  i = skipWs(text, i);
+  if (i !== n) {
+    throw new Error("Invalid JSON: unexpected trailing tokens.");
+  }
+}
+
 export function parseStrictAuditText(text) {
   if (typeof text !== "string" || !text.trim()) {
     throw new Error("Audit file is empty.");
@@ -200,6 +507,7 @@ export function parseStrictAuditText(text) {
   ) {
     throw new Error("Audit JSON text exceeds the 16 MB limit.");
   }
+  scanStrictJson(text, MAX_JSON_DEPTH);
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -356,7 +664,7 @@ function validateAudit(obj) {
         escalated: isEscalated,
       });
     }
-    escalatedExact = true;
+    escalatedExact = obj.dropped_decisions === 0;
   } else {
     let maxEscReason = 0;
     for (const reason of ESCALATION_REASONS) {
@@ -436,6 +744,12 @@ function validateInspect(obj) {
   ]) {
     if (!isNonNegInt(ws[k])) throw new Error(`inspect.wire_summary.${k} must be a non-negative integer.`);
   }
+  if (ws.inbound_count + ws.outbound_count !== ws.frame_count) {
+    throw new Error("inspect.wire_summary inbound_count + outbound_count != frame_count.");
+  }
+  if (ws.mavlink_v2_packets + ws.mavlink_v1_packets !== ws.signed_packets + ws.unsigned_packets) {
+    throw new Error("inspect.wire_summary v2 + v1 packet count != signed + unsigned packet count.");
+  }
   if (!isFiniteOrNull(ws.first_t_s) || !isFiniteOrNull(ws.last_t_s) ||
       typeof ws.duration_s !== "number" || !Number.isFinite(ws.duration_s) || ws.duration_s < 0) {
     throw new Error("inspect.wire_summary timestamps must be finite.");
@@ -487,7 +801,7 @@ function validateInspect(obj) {
     const rawAv = obj.autopilot_version;
     if (!isPlainObject(rawAv) || typeof rawAv.fw_version !== "string" ||
         !isNonNegInt(rawAv.fw_type) || typeof rawAv.flight_custom_version_hex !== "string" ||
-        typeof rawAv.capabilities !== "number" || !Number.isFinite(rawAv.capabilities) || rawAv.capabilities < 0) {
+        typeof rawAv.capabilities !== "number" || !Number.isInteger(rawAv.capabilities) || rawAv.capabilities < 0) {
       throw new Error("inspect.autopilot_version is invalid.");
     }
     av = {
@@ -535,7 +849,6 @@ function validateInspect(obj) {
     return val;
   };
   const reqNonNegInt = (val, name) => {
-    if (val === undefined) return 0;
     if (!isNonNegInt(val)) {
       throw new Error(`inspect.telemetry_bounds.${name} must be a non-negative integer.`);
     }
@@ -543,6 +856,11 @@ function validateInspect(obj) {
   };
 
   const tb = obj.telemetry_bounds;
+  for (const key of TELEMETRY_BOUNDS_KEYS) {
+    if (!Object.hasOwn(tb, key)) {
+      throw new Error(`inspect.telemetry_bounds missing required key "${key}".`);
+    }
+  }
   const bounds = {
     altitude_m: validateBoundsPair(tb.altitude_m, "telemetry_bounds.altitude_m"),
     groundspeed_mps: validateBoundsPair(tb.groundspeed_mps, "telemetry_bounds.groundspeed_mps"),
@@ -626,7 +944,11 @@ function validateInspect(obj) {
 }
 
 function validateDeltaRow(raw, label) {
-  if (!isPlainObject(raw) || !isNonNegInt(raw.before) || !isNonNegInt(raw.after) || !isSafeInt(raw.delta)) {
+  if (!isPlainObject(raw)) {
+    throw new Error(`${label} must be an object with before, after, delta.`);
+  }
+  assertExactKeys(raw, DELTA_ROW_SET, 3, label);
+  if (!isNonNegInt(raw.before) || !isNonNegInt(raw.after) || !isSafeInt(raw.delta)) {
     throw new Error(`${label} must have integer before, after, delta.`);
   }
   if (raw.after - raw.before !== raw.delta) {
@@ -635,7 +957,37 @@ function validateDeltaRow(raw, label) {
   return { before: raw.before, after: raw.after, delta: raw.delta };
 }
 
+function validateEscalationValue(key, val, label) {
+  if (key === "kill_cause") {
+    if (val !== null && typeof val !== "string") throw new Error(`${label} must be a string or null.`);
+    return;
+  }
+  if (key === "escalation_attempts") {
+    if (!isNonNegInt(val)) throw new Error(`${label} must be a non-negative integer.`);
+    return;
+  }
+  if (key === "escalation_last_ack_result") {
+    if (val !== null && !isSafeInt(val)) throw new Error(`${label} must be an integer or null.`);
+    return;
+  }
+  if (typeof val !== "boolean") throw new Error(`${label} must be a boolean.`);
+}
+
+function snapsEqual(a, b) {
+  if (a === null || b === null) return a === b;
+  return (
+    a.seq === b.seq &&
+    a.timestamp_s === b.timestamp_s &&
+    a.clamped === b.clamped &&
+    a.kill_latched === b.kill_latched &&
+    a.reasons.length === b.reasons.length &&
+    a.reasons.every((r, i) => r === b.reasons[i]) &&
+    CMD_KEYS.every((k) => a.safe_command[k] === b.safe_command[k])
+  );
+}
+
 function validateDiff(obj) {
+  assertExactKeys(obj, DIFF_ROOT_SET, DIFF_ROOT_KEYS.length, "diff");
   if (typeof obj.synthetic !== "boolean") throw new Error("diff.synthetic must be a boolean.");
   if (obj.flight_ready !== false) throw new Error("diff.flight_ready must be false.");
   if (typeof obj.identical !== "boolean") throw new Error("diff.identical must be a boolean.");
@@ -643,14 +995,20 @@ function validateDiff(obj) {
     throw new Error("diff.float_tol must be a finite non-negative number.");
   }
   if (!isPlainObject(obj.totals_delta)) throw new Error("diff.totals_delta must be an object.");
+  assertExactKeys(obj.totals_delta, AUDIT_TOTAL_SET, AUDIT_TOTAL_KEYS.length, "diff.totals_delta");
   const totalsDelta = Object.create(null);
   for (const key of AUDIT_TOTAL_KEYS) {
     totalsDelta[key] = validateDeltaRow(obj.totals_delta[key], `diff.totals_delta.${key}`);
   }
   if (!isPlainObject(obj.reason_count_deltas)) throw new Error("diff.reason_count_deltas must be an object.");
   const reasonDeltas = Object.create(null);
-  for (const key of Object.keys(obj.reason_count_deltas)) {
-    reasonDeltas[key] = validateDeltaRow(obj.reason_count_deltas[key], `diff.reason_count_deltas["${escapeSegment(key)}"]`);
+  const expectedAdded = [];
+  const expectedRemoved = [];
+  for (const key of Object.keys(obj.reason_count_deltas).sort()) {
+    const row = validateDeltaRow(obj.reason_count_deltas[key], `diff.reason_count_deltas["${escapeSegment(key)}"]`);
+    reasonDeltas[key] = row;
+    if (row.before === 0 && row.after > 0) expectedAdded.push(key);
+    else if (row.before > 0 && row.after === 0) expectedRemoved.push(key);
   }
   if (!Array.isArray(obj.added_reasons) || !obj.added_reasons.every((r) => typeof r === "string")) {
     throw new Error("diff.added_reasons must be an array of strings.");
@@ -658,36 +1016,78 @@ function validateDiff(obj) {
   if (!Array.isArray(obj.removed_reasons) || !obj.removed_reasons.every((r) => typeof r === "string")) {
     throw new Error("diff.removed_reasons must be an array of strings.");
   }
+  if (
+    obj.added_reasons.length !== expectedAdded.length ||
+    obj.added_reasons.some((r, i) => r !== expectedAdded[i])
+  ) {
+    throw new Error("diff.added_reasons does not match reason_count_deltas.");
+  }
+  if (
+    obj.removed_reasons.length !== expectedRemoved.length ||
+    obj.removed_reasons.some((r, i) => r !== expectedRemoved[i])
+  ) {
+    throw new Error("diff.removed_reasons does not match reason_count_deltas.");
+  }
+
   if (!isPlainObject(obj.escalation_changes)) throw new Error("diff.escalation_changes must be an object.");
   const escChanges = Object.create(null);
+  const beforeAfterSet = new Set(["before", "after"]);
   for (const key of Object.keys(obj.escalation_changes)) {
+    if (!AUDIT_ESCALATION_SET.has(key)) {
+      throw new Error(`diff.escalation_changes has unexpected key "${escapeSegment(key)}".`);
+    }
     const ch = obj.escalation_changes[key];
-    if (!isPlainObject(ch) || !Object.hasOwn(ch, "before") || !Object.hasOwn(ch, "after")) {
-      throw new Error(`diff.escalation_changes["${escapeSegment(key)}"] is invalid.`);
+    if (!isPlainObject(ch)) throw new Error(`diff.escalation_changes["${key}"] must be an object.`);
+    assertExactKeys(ch, beforeAfterSet, 2, `diff.escalation_changes["${key}"]`);
+    validateEscalationValue(key, ch.before, `diff.escalation_changes["${key}"].before`);
+    validateEscalationValue(key, ch.after, `diff.escalation_changes["${key}"].after`);
+    if (ch.before === ch.after) {
+      throw new Error(`diff.escalation_changes["${key}"] before equals after.`);
     }
     escChanges[key] = { before: ch.before, after: ch.after };
   }
+
   let rdc = null;
   if (obj.record_decisions_change !== null) {
-    if (!isPlainObject(obj.record_decisions_change) ||
-        typeof obj.record_decisions_change.before !== "boolean" ||
-        typeof obj.record_decisions_change.after !== "boolean") {
+    if (!isPlainObject(obj.record_decisions_change)) {
       throw new Error("diff.record_decisions_change must be null or {before: bool, after: bool}.");
+    }
+    assertExactKeys(obj.record_decisions_change, beforeAfterSet, 2, "diff.record_decisions_change");
+    if (
+      typeof obj.record_decisions_change.before !== "boolean" ||
+      typeof obj.record_decisions_change.after !== "boolean" ||
+      obj.record_decisions_change.before === obj.record_decisions_change.after
+    ) {
+      throw new Error("diff.record_decisions_change must have differing boolean before/after.");
     }
     rdc = { before: obj.record_decisions_change.before, after: obj.record_decisions_change.after };
   }
+
   const dc = obj.decision_comparison;
-  if (!isPlainObject(dc) || !DIFF_STATUS_SET.has(dc.status) ||
-      !isNonNegInt(dc.compared_steps) || !isNonNegInt(dc.matching_steps) || !isNonNegInt(dc.divergent_steps) ||
-      !Array.isArray(dc.divergences) || typeof dc.divergences_truncated !== "boolean") {
+  if (!isPlainObject(dc)) throw new Error("diff.decision_comparison must be an object.");
+  assertExactKeys(dc, DIFF_DC_SET, DIFF_DC_KEYS.length, "diff.decision_comparison");
+  if (
+    !DIFF_STATUS_SET.has(dc.status) ||
+    !isNonNegInt(dc.compared_steps) ||
+    !isNonNegInt(dc.matching_steps) ||
+    !isNonNegInt(dc.divergent_steps) ||
+    !Array.isArray(dc.divergences) ||
+    typeof dc.divergences_truncated !== "boolean"
+  ) {
     throw new Error("diff.decision_comparison is invalid.");
   }
+
   const validateSnap = (snap, label) => {
     if (snap === null) return null;
-    if (!isPlainObject(snap) || !isNonNegInt(snap.seq) || !isFiniteOrNull(snap.timestamp_s) ||
-        typeof snap.clamped !== "boolean" || typeof snap.kill_latched !== "boolean" ||
-        !Array.isArray(snap.reasons) || !snap.reasons.every((r) => typeof r === "string") ||
-        !isPlainObject(snap.safe_command) || !CMD_KEYS.every((k) => isFiniteOrNull(snap.safe_command[k]))) {
+    if (
+      !isPlainObject(snap) ||
+      !isSafeInt(snap.seq) || snap.seq < 1 ||
+      !isFiniteOrNull(snap.timestamp_s) ||
+      typeof snap.clamped !== "boolean" ||
+      typeof snap.kill_latched !== "boolean" ||
+      !Array.isArray(snap.reasons) || !snap.reasons.every((r) => typeof r === "string") ||
+      !isPlainObject(snap.safe_command) || !CMD_KEYS.every((k) => isFiniteOrNull(snap.safe_command[k]))
+    ) {
       throw new Error(`${label} snapshot is invalid.`);
     }
     return {
@@ -699,10 +1099,14 @@ function validateDiff(obj) {
       safe_command: { yaw: snap.safe_command.yaw, forward: snap.safe_command.forward, climb: snap.safe_command.climb },
     };
   };
-  const divergences = dc.divergences.map((d, idx) => {
-    const pfx = `diff.decision_comparison.divergences[${idx}]`;
-    if (!isPlainObject(d) || !isNonNegInt(d.index) || typeof d.kind !== "string" ||
-        !Array.isArray(d.fields) || !d.fields.every((f) => typeof f === "string")) {
+
+  const validateDivergence = (d, pfx) => {
+    if (
+      !isPlainObject(d) ||
+      !isNonNegInt(d.index) ||
+      !DIFF_KIND_SET.has(d.kind) ||
+      !Array.isArray(d.fields) || d.fields.length === 0 || !d.fields.every((f) => typeof f === "string" && f.length > 0)
+    ) {
       throw new Error(`${pfx} is invalid.`);
     }
     return {
@@ -712,10 +1116,81 @@ function validateDiff(obj) {
       before: validateSnap(d.before ?? null, `${pfx}.before`),
       after: validateSnap(d.after ?? null, `${pfx}.after`),
     };
-  });
-  if (dc.first_divergence !== null && dc.first_divergence !== undefined && !isPlainObject(dc.first_divergence)) {
-    throw new Error("diff.decision_comparison.first_divergence must be an object or null.");
+  };
+
+  const divergences = dc.divergences.map((d, idx) =>
+    validateDivergence(d, `diff.decision_comparison.divergences[${idx}]`),
+  );
+
+  if (dc.status === "both_present") {
+    if (!isNonNegInt(dc.before_count) || !isNonNegInt(dc.after_count)) {
+      throw new Error("diff.decision_comparison both_present requires non-negative integer counts.");
+    }
+    if (dc.compared_steps !== Math.min(dc.before_count, dc.after_count)) {
+      throw new Error("diff.decision_comparison.compared_steps != min(before_count, after_count).");
+    }
+    if (dc.matching_steps + dc.divergent_steps !== Math.max(dc.before_count, dc.after_count)) {
+      throw new Error("diff.decision_comparison matching_steps + divergent_steps != max(before_count, after_count).");
+    }
+  } else if (dc.status === "neither_present") {
+    if (
+      dc.before_count !== null || dc.after_count !== null ||
+      dc.compared_steps !== 0 || dc.matching_steps !== 0 || dc.divergent_steps !== 0 ||
+      divergences.length !== 0 || dc.divergences_truncated !== false
+    ) {
+      throw new Error("diff.decision_comparison neither_present must have null/zero counts and empty divergences.");
+    }
+  } else {
+    const hasB = isNonNegInt(dc.before_count);
+    const hasA = isNonNegInt(dc.after_count);
+    if (
+      !((hasB && dc.after_count === null) || (dc.before_count === null && hasA)) ||
+      dc.compared_steps !== 0 || dc.matching_steps !== 0 || dc.divergent_steps !== 0 ||
+      divergences.length !== 0 || dc.divergences_truncated !== false
+    ) {
+      throw new Error("diff.decision_comparison presence_mismatch has invalid counts or divergences.");
+    }
   }
+
+  if (dc.divergences_truncated) {
+    if (divergences.length === 0 || divergences.length >= dc.divergent_steps) {
+      throw new Error("diff.decision_comparison.divergences_truncated requires 0 < divergences.length < divergent_steps.");
+    }
+  } else if (divergences.length !== dc.divergent_steps) {
+    throw new Error("diff.decision_comparison divergences.length != divergent_steps.");
+  }
+
+  if (divergences.length === 0) {
+    if (dc.first_divergence !== null) {
+      throw new Error("diff.decision_comparison.first_divergence must be null when divergences is empty.");
+    }
+  } else {
+    const firstDiv = validateDivergence(dc.first_divergence, "diff.decision_comparison.first_divergence");
+    const d0 = divergences[0];
+    if (
+      firstDiv.index !== d0.index ||
+      firstDiv.kind !== d0.kind ||
+      firstDiv.fields.length !== d0.fields.length ||
+      firstDiv.fields.some((f, i) => f !== d0.fields[i]) ||
+      !snapsEqual(firstDiv.before, d0.before) ||
+      !snapsEqual(firstDiv.after, d0.after)
+    ) {
+      throw new Error("diff.decision_comparison.first_divergence does not match divergences[0].");
+    }
+  }
+
+  const expectedIdentical =
+    rdc === null &&
+    AUDIT_TOTAL_KEYS.every((k) => totalsDelta[k].delta === 0) &&
+    Object.keys(reasonDeltas).every((k) => reasonDeltas[k].delta === 0) &&
+    Object.keys(escChanges).length === 0 &&
+    dc.status !== "presence_mismatch" &&
+    dc.divergent_steps === 0 &&
+    dc.before_count === dc.after_count;
+  if (obj.identical !== expectedIdentical) {
+    throw new Error(`diff.identical (${obj.identical}) contradicts diff deltas/divergences (${expectedIdentical}).`);
+  }
+
   return {
     kind: "diff",
     schema: DIFF_SCHEMA,
@@ -733,8 +1208,8 @@ function validateDiff(obj) {
       escalation_changes: escChanges,
       decision_comparison: {
         status: dc.status,
-        before_count: dc.before_count ?? null,
-        after_count: dc.after_count ?? null,
+        before_count: dc.before_count,
+        after_count: dc.after_count,
         compared_steps: dc.compared_steps,
         matching_steps: dc.matching_steps,
         divergent_steps: dc.divergent_steps,
@@ -748,11 +1223,15 @@ function validateDiff(obj) {
 }
 
 function validateGate(obj) {
+  assertExactKeys(obj, GATE_ROOT_SET, GATE_ROOT_KEYS.length, "gate");
   if (typeof obj.synthetic !== "boolean") throw new Error("gate.synthetic must be a boolean.");
   if (obj.flight_ready !== false) throw new Error("gate.flight_ready must be false.");
   if (typeof obj.passed !== "boolean") throw new Error("gate.passed must be a boolean.");
   if (!isNonNegInt(obj.total_cases) || !isNonNegInt(obj.passed_cases) || !isNonNegInt(obj.failed_cases)) {
     throw new Error("gate case totals must be non-negative integers.");
+  }
+  if (obj.total_cases < 1 || obj.total_cases > MAX_GATE_CASES) {
+    throw new Error(`gate.total_cases must be in 1..${MAX_GATE_CASES}.`);
   }
   if (obj.passed_cases + obj.failed_cases !== obj.total_cases) {
     throw new Error("gate passed_cases + failed_cases != total_cases.");
@@ -763,11 +1242,20 @@ function validateGate(obj) {
   if (!Array.isArray(obj.cases) || obj.cases.length !== obj.total_cases) {
     throw new Error("gate.cases length must equal total_cases.");
   }
+  const seenIds = new Set();
+  let actualPassed = 0;
+  let actualFailed = 0;
   const cases = obj.cases.map((c, idx) => {
     const pfx = `gate.cases[${idx}]`;
-    if (!isPlainObject(c) || typeof c.id !== "string" || !c.id) {
-      throw new Error(`${pfx} must be an object with non-empty id.`);
+    if (!isPlainObject(c)) throw new Error(`${pfx} must be an object.`);
+    assertExactKeys(c, GATE_CASE_SET, GATE_CASE_KEYS.length, pfx);
+    if (typeof c.id !== "string" || !c.id) {
+      throw new Error(`${pfx}.id must be a non-empty string.`);
     }
+    if (seenIds.has(c.id)) {
+      throw new Error(`gate duplicate case id "${escapeSegment(c.id)}".`);
+    }
+    seenIds.add(c.id);
     if (typeof c.passed !== "boolean") throw new Error(`${pfx}.passed must be a boolean.`);
     if (!Array.isArray(c.failures) || !c.failures.every((f) => typeof f === "string")) {
       throw new Error(`${pfx}.failures must be an array of strings.`);
@@ -775,6 +1263,8 @@ function validateGate(obj) {
     if (c.passed !== (c.failures.length === 0)) {
       throw new Error(`${pfx}.passed contradicts failures length.`);
     }
+    if (c.passed) actualPassed += 1;
+    else actualFailed += 1;
     for (const k of [
       "framing_errors", "signature_errors", "unknown_msgid_count",
       "total_decisions", "passed_decisions", "clamped_decisions", "escalated_decisions",
@@ -805,6 +1295,12 @@ function validateGate(obj) {
       baseline_identical: c.baseline_identical,
     };
   });
+  if (actualPassed !== obj.passed_cases || actualFailed !== obj.failed_cases) {
+    throw new Error("gate passed_cases/failed_cases do not match cases[i].passed outcomes.");
+  }
+  if (obj.passed !== (actualFailed === 0)) {
+    throw new Error("gate.passed contradicts actual case pass/fail counts.");
+  }
   return {
     kind: "gate",
     schema: GATE_SCHEMA,
@@ -856,6 +1352,9 @@ function cmdsClose(a, b, tol) {
 }
 
 export function compareAuditSummaries(beforeObj, afterObj, floatTol = 1e-6) {
+  if (typeof floatTol !== "number" || !Number.isFinite(floatTol) || floatTol < 0) {
+    throw new Error("floatTol must be a finite non-negative number.");
+  }
   const cA = classifyAuditPayload(beforeObj);
   const cB = classifyAuditPayload(afterObj);
   if (cA.kind !== "audit" || cB.kind !== "audit") {

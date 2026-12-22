@@ -479,7 +479,7 @@ def audit_examples_data() -> dict[str, dict]:
         },
     )
     with tempfile.TemporaryDirectory(prefix="follow-me-audit-ex-") as tmpdir:
-        cap_path = Path(tmpdir) / "example_capture.json"
+        cap_path = Path(tmpdir).resolve() / "example_capture.json"
         cap_path.write_text(capture_json, encoding="utf-8")
         inspect_report = blackbox.inspect_capture(cap_path, guided_custom_mode=4)
         baseline_audit = blackbox.evaluate_capture(
@@ -514,7 +514,7 @@ def audit_examples_data() -> dict[str, dict]:
 
     for payload in (inspect_report, baseline_audit, diff_report):
         blackbox.assert_no_forbidden_geo_keys(payload)
-        blackbox._assert_no_forbidden_privacy_keys(payload)
+        blackbox.assert_no_forbidden_privacy_keys(payload)
 
     return {
         "inspect": inspect_report,

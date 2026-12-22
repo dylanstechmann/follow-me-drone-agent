@@ -257,24 +257,133 @@ const server = createServer(async (req, res) => {
       document.querySelector("#audit-view")?.textContent?.includes(m), marker,
     );
 
-    // 9. Negative forbidden geo & privacy keys + malformed JSON rejected fail-closed
-    for (const [fname, badBody] of [
-      ["bad-lat.json", { ...baselineObj, extra: { lat: 26.37 } }],
-      ["bad-uid.json", { ...baselineObj, reason_counts: { uid: 1 } }],
-      ["bad-epoch.json", { ...baselineObj, nested: [{ time_unix_usec: 1700000000 }] }],
-      ["bad-syntax.json", "{not-json"],
+    // 9. Negative forbidden geo & privacy keys, duplicate-key smuggling, & malformed JSON rejected fail-closed
+    for (const [fname, badBody, expectedPattern] of [
+      ["bad-lat.json", { ...baselineObj, extra: { lat: 26.37 } }, /Forbidden geographic\/privacy key/i],
+      ["bad-uid.json", { ...baselineObj, reason_counts: { uid: 1 } }, /Forbidden geographic\/privacy key/i],
+      ["bad-epoch.json", { ...baselineObj, nested: [{ time_unix_usec: 1700000000 }] }, /Forbidden geographic\/privacy key/i],
+      ["bad-dup-geo.json", '{"schema":"follow-me-safety-audit/1","lat":1.0,"lat":2.0}', /Forbidden geographic\/privacy key|Duplicate JSON key/i],
+      ["bad-dup-key.json", '{"schema":"follow-me-safety-audit/1","flight_ready":true,"flight_ready":false}', /Duplicate JSON key/i],
+      ["bad-syntax.json", "{not-json", /Invalid JSON/i],
     ]) {
+      await page.evaluate(() => {
+        const el = document.querySelector("#audit-status");
+        el.textContent = "";
+        el.classList.remove("error");
+      });
       await uploadFiles([{ name: fname, body: badBody }]);
       await page.waitForFunction(() => document.querySelector("#audit-status").classList.contains("error"));
       const errMsg = await page.locator("#audit-status").textContent();
       assert.match(errMsg, /Rejected local file/);
+      assert.match(errMsg, expectedPattern, `${fname}: unexpected error message: ${errMsg}`);
     }
 
-    // 10. #forget-audit clears local state, hides button, removes local marker, restores clean prebuilt view
-    await page.locator("#forget-audit").click();
+    // 9b. Stress test SVG node cap (<= 600 circles per plot) & NaN-proof huge identical timestamps (2**53) + dropped_decisions UI
+    const bigN = 900;
+    const bigTs = 9007199254740992; // 2**53 where ts + 1 === ts in float64
+    const bigDecisions = [];
+    for (let i = 0; i < bigN; i += 1) {
+      bigDecisions.push({
+        seq: 51 + i,
+        timestamp_s: bigTs,
+        pose_en_m: { east_m: i * 0.01, north_m: (i % 10) * 0.1, heading_deg: 0.0 },
+        altitude_m: 3.0 + (i % 5) * 0.1,
+        raw_command: { yaw: 0, forward: 1, climb: 0 },
+        safe_command: { yaw: 0, forward: 0, climb: 0 },
+        clamped: true,
+        kill_latched: false,
+        reasons: i === bigN - 1 ? ["battery_rtl_escalation"] : ["geofence_radius"],
+      });
+    }
+    const bigAudit = {
+      schema: "follow-me-safety-audit/1",
+      synthetic: true,
+      flight_ready: false,
+      record_decisions: true,
+      max_decision_log: bigN,
+      total_decisions: bigN + 50,
+      passed_decisions: 0,
+      clamped_decisions: bigN + 50,
+      kill_latched_decisions: 5,
+      retained_decisions: bigN,
+      dropped_decisions: 50,
+      reason_counts: { geofence_radius: bigN + 49, battery_rtl_escalation: 1 },
+      escalation: {
+        kill_latched: false,
+        kill_cause: null,
+        rtl_requested: false,
+        land_requested: false,
+        escalation_attempts: 0,
+        escalation_confirmed: false,
+        escalation_exhausted: false,
+        escalation_last_ack_result: null,
+      },
+      decisions: bigDecisions,
+    };
+    await uploadFiles([{ name: "big-clamped.json", body: bigAudit }]);
+    await page.waitForFunction(() =>
+      document.querySelector("#audit-status")?.textContent?.includes("Loaded local file big-clamped.json") &&
+      document.querySelectorAll("#audit-view svg.audit-svg").length === 2,
+    );
+    const svgStats = await page.evaluate(() => {
+      const svgs = Array.from(document.querySelectorAll("#audit-view svg.audit-svg"));
+      return svgs.map((el) => {
+        const circles = Array.from(el.querySelectorAll("circle"));
+        const polylines = Array.from(el.querySelectorAll("polyline"));
+        const hasNaN =
+          circles.some((c) => c.getAttribute("cx")?.includes("NaN") || c.getAttribute("cy")?.includes("NaN")) ||
+          polylines.some((p) => p.getAttribute("points")?.includes("NaN"));
+        return { circleCount: circles.length, hasNaN };
+      });
+    });
+    assert.equal(svgStats.length, 2);
+    for (const st of svgStats) {
+      assert.ok(st.circleCount > 0 && st.circleCount <= 600, `expected <= 600 SVG circles, got ${st.circleCount}`);
+      assert.equal(st.hasNaN, false, "SVG attributes must never contain NaN");
+    }
+    assert.match(await page.locator("#audit-view").textContent(), /Escalated \(retained\)/);
+    assert.match(await page.locator("#audit-view").textContent(), /In 900 retained rows/);
+
+    // 9c. Stress test paginated inspect parameter table (150 params -> 100 rows on page 1)
+    const manyParamsInspect = JSON.parse(JSON.stringify(inspectObj));
+    manyParamsInspect.parameters = {};
+    for (let i = 0; i < 150; i += 1) {
+      manyParamsInspect.parameters[`PARAM_${String(i).padStart(3, "0")}`] = {
+        value: i * 0.5,
+        type: 9,
+        index: i,
+        count: 150,
+      };
+    }
+    await uploadFiles([{ name: "many-params.json", body: manyParamsInspect }]);
+    await page.waitForFunction(() =>
+      document.querySelector("#audit-status")?.textContent?.includes("Loaded local file many-params.json") &&
+      document.querySelector('div[aria-label="Parameter readback table"] tbody tr') !== null,
+    );
+    const paramRowsPage1 = await page.locator('div[aria-label="Parameter readback table"] tbody tr').count();
+    assert.equal(paramRowsPage1, 100, `expected 100 paginated parameter rows on page 1, got ${paramRowsPage1}`);
+
+    // Re-load local audit with marker so we verify #forget-audit synchronously wipes DOM
+    await uploadFiles([{ name: "local-audit-final.json", body: localAudit }]);
+    await page.waitForFunction((m) =>
+      document.querySelector("#audit-view")?.textContent?.includes(m) &&
+      !document.querySelector("#forget-audit").hidden, marker,
+    );
+
+    // 10. #forget-audit synchronously wipes local DOM before async restore, hides button, removes marker
+    const syncAfterForget = await page.evaluate(() => {
+      document.querySelector("#forget-audit").click();
+      return {
+        viewText: document.querySelector("#audit-view").textContent,
+        hidden: document.querySelector("#forget-audit").hidden,
+      };
+    });
+    assert.equal(syncAfterForget.viewText, "", "#forget-audit must wipe local DOM synchronously");
+    assert.equal(syncAfterForget.hidden, true);
     await page.waitForFunction((m) =>
       document.querySelector("#forget-audit").hidden === true &&
       document.querySelector("#btn-ex-baseline").getAttribute("aria-pressed") === "true" &&
+      document.querySelector("#audit-view")?.textContent?.includes("follow-me-safety-audit/1") &&
       !document.body.innerText.includes(m), marker,
     );
 

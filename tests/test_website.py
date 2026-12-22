@@ -615,3 +615,16 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
         src = (site / "assets" / js_name).read_text(encoding="utf-8")
         for forbidden_dom in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
             assert forbidden_dom not in src, f"{forbidden_dom} found in {js_name}"
+
+
+def test_audit_examples_data_works_under_symlinked_tmpdir(tmp_path, monkeypatch):
+    real_tmp = tmp_path / "real_tmp"
+    real_tmp.mkdir()
+    link_tmp = tmp_path / "link_tmp"
+    link_tmp.symlink_to(real_tmp)
+    monkeypatch.setenv("TMPDIR", str(link_tmp))
+    monkeypatch.setattr("tempfile.tempdir", str(link_tmp))
+    examples = audit_examples_data()
+    assert examples["baseline"]["schema"] == "follow-me-safety-audit/1"
+    assert examples["inspect"]["schema"] == "follow-me-mavlink-inspect/1"
+    assert examples["diff"]["schema"] == "follow-me-safety-audit-diff/1"
