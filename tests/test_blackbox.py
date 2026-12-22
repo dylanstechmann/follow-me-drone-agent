@@ -2777,4 +2777,3 @@ def test_wave15_evaluate_new_gate_flags_help_and_escaped_text(
                 for sub_act in sub_p._actions:
                     if sub_act.option_strings:
                         assert isinstance(sub_act.help, str) and sub_act.help.strip(), sub_act.option_strings
-

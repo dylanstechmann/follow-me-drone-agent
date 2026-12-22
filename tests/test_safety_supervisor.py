@@ -3517,4 +3517,3 @@ def test_wave15_servo_firmware_clock_gates_fail_closed_and_step_adapter() -> Non
         "autopilot_version_missing",
         "system_time_stale",
     }
-
