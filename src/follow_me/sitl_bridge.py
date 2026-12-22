@@ -2634,13 +2634,19 @@ class WirePacket:
 def iter_wire_packets(data: bytes) -> Iterator[WirePacket]:
     """Walk single or concatenated MAVLink 2 (0xFD) and MAVLink 1 (0xFE) packets fail-closed.
 
-    Surfaces header `msgid` even on truncated frames, zero-length MAVLink 2 payloads,
-    or frames with unsupported `incompat_flags` (marking `malformed=True`) before halting
-    iteration, so privacy/security scanners classify malformed geo or secret frames fail-closed.
+    Validates `data` eagerly (raising `FrameError` before iteration on invalid types) and
+    snapshots immutable `bytes(data)` before iterating so later caller mutation of a
+    `bytearray` cannot alter yielded packets. Surfaces header `msgid` even on truncated frames,
+    zero-length MAVLink 2 payloads, or frames with unsupported `incompat_flags` (marking
+    `malformed=True`) before halting iteration, so privacy/security scanners classify malformed
+    geo or secret frames fail-closed.
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise FrameError("data must be bytes")
-    raw = bytes(data)
+    return _iter_wire_packets(bytes(data))
+
+
+def _iter_wire_packets(raw: bytes) -> Iterator[WirePacket]:
     offset = 0
     n = len(raw)
     while offset < n:
@@ -3094,7 +3100,7 @@ def export_capture_dict(
     if metadata is not None:
         if not isinstance(metadata, Mapping):
             raise ValueError("metadata must be a mapping or None")
-        clean_meta = _check_json_safe(metadata, "metadata")  # type: ignore[assignment]
+        clean_meta = _check_json_safe(metadata, "metadata", _depth=1)  # type: ignore[assignment]
     exported: list[dict[str, object]] = []
     inbound_count = 0
     outbound_count = 0

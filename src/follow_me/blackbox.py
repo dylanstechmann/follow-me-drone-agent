@@ -888,6 +888,7 @@ def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
 
 def _dumps_strict_json(payload: object) -> str:
     assert_no_forbidden_geo_keys(payload)
+    _assert_no_forbidden_privacy_keys(payload)
     try:
         return json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
     except (TypeError, ValueError, RecursionError) as exc:
@@ -895,8 +896,9 @@ def _dumps_strict_json(payload: object) -> str:
 
 
 def _dumps_bounded_json(payload: object, *, max_bytes: int, label: str) -> str:
-    """Serialize strict geo-free JSON within `max_bytes`, falling back to compact separators."""
+    """Serialize strict geo/privacy-free JSON within `max_bytes`, falling back to compact JSON."""
     assert_no_forbidden_geo_keys(payload)
+    _assert_no_forbidden_privacy_keys(payload)
     try:
         pretty = json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
     except (TypeError, ValueError, RecursionError) as exc:
@@ -1532,11 +1534,15 @@ def strip_capture(
     *,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
 ) -> dict[str, Any]:
-    """Fail-closed strip of geo frames (24/33/242), signing secrets (256), unknown/malformed frames,
-    geo-bearing COMMAND_LONG frames, and forbidden geo metadata keys.
+    """Fail-closed strip of geo frames (24/33/242), signing secrets (256), privacy-sensitive
+    hardware/wall-clock frames (148 AUTOPILOT_VERSION, 2 SYSTEM_TIME), unknown/malformed frames,
+    geo-bearing COMMAND_LONG frames, and forbidden geo (`lat`/`lon`/...) and hardware/wall-clock
+    privacy (`uid`/`uid2`/`time_unix_usec`) metadata keys.
 
-    Warning: stripping `GPS_RAW_INT` (ID 24) also removes GNSS fix/satellite/HDOP/`h_acc`
-    telemetry, so GNSS-gated `evaluate` parity requires the unstripped capture.
+    Warning: stripping `GPS_RAW_INT` (ID 24) removes GNSS fix/satellite/HDOP/`h_acc` telemetry,
+    and stripping `AUTOPILOT_VERSION` (ID 148) and `SYSTEM_TIME` (ID 2) removes telemetry
+    required for `--require-firmware-capabilities` and `--max-system-time-rollback-ms`, so
+    gated `evaluate` parity requires the unstripped capture.
     """
     validate_output_destination(output_path, label="stripped capture")
     envelope = _load_capture_file(input_path, max_frames=max_frames)
@@ -1965,6 +1971,7 @@ def evaluate_capture(
         atomic_write_text(output_path, audit_text, label="safety audit")
     else:
         assert_no_forbidden_geo_keys(audit)
+        _assert_no_forbidden_privacy_keys(audit)
     return audit
 
 
@@ -2184,6 +2191,7 @@ def diff_audits(
         "decision_comparison": decision_comparison,
     }
     assert_no_forbidden_geo_keys(result)
+    _assert_no_forbidden_privacy_keys(result)
     return result
 
 
@@ -2580,7 +2588,8 @@ def build_parser() -> _BlackboxParser:
             "SETUP_SIGNING), privacy-sensitive hardware/wall-clock frames (ID 148 AUTOPILOT_VERSION "
             "and ID 2 SYSTEM_TIME), unknown/dialect frames (e.g. AHRS2 178, SIMSTATE 164, "
             "GPS_GLOBAL_ORIGIN 49), geo-bearing COMMAND_LONG frames, malformed frames, and "
-            "forbidden geo metadata keys using a fail-closed allowlist, writing atomically "
+            "forbidden geo and hardware/wall-clock privacy metadata keys (lat/lon/..., "
+            "uid/uid2/time_unix_usec) using a fail-closed allowlist, writing atomically "
             "(safe when --output equals input) and emitting follow-me-mavlink-strip/1 "
             "(flight_ready=false). WARNING: stripping ID 24 (GPS_RAW_INT) removes GNSS "
             "fix/satellite/HDOP/h_acc telemetry, and stripping ID 148 (AUTOPILOT_VERSION) and "

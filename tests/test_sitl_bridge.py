@@ -10550,3 +10550,66 @@ def test_wave15_r1_review_hardening_bridge_and_harness(monkeypatch: pytest.Monke
     help_text = _re.sub(r"-\s+", "-", buf.getvalue())
     assert "--require-firmware-capabilities" in help_text
     assert "--max-system-time-rollback-ms" in help_text
+
+
+def test_wave15_r2_depth_boundary_and_eager_iter_wire_packets() -> None:
+    """TDD coverage for Wave 15 Round 2 Important #1 (depth 256/257) and Minor #1 (eager walk)."""
+    # Important #1: exact envelope depth 256 round-trips, depth 257 rejected by BOTH dumps and loads.
+    def _nested_dict(levels: int, leaf: object) -> dict[str, object]:
+        root: dict[str, object] = {}
+        cur: dict[str, object] = root
+        for _ in range(levels):
+            nxt: dict[str, object] = {}
+            cur["a"] = nxt
+            cur = nxt
+        if leaf is not None:
+            cur["a"] = leaf
+        return root
+
+    def _nested_list(levels: int, leaf: object) -> dict[str, object]:
+        inner: list[object] = [] if leaf is None else [leaf]
+        cur: list[object] = inner
+        for _ in range(levels):
+            cur = [cur]
+        return {"a": cur}
+
+    # Envelope root=0, metadata=1 -> range(255) empty dict reaches depth 256; range(254)+scalar reaches 256.
+    for ok_meta in (
+        _nested_dict(255, None),
+        _nested_dict(254, 1),
+        _nested_list(254, None),
+        _nested_list(253, 1),
+    ):
+        dumped = bridge.dumps_capture_json([], metadata=ok_meta)
+        env = bridge.loads_capture_envelope(dumped)
+        assert env.frames == ()
+
+    # Envelope depth 257 must be rejected by BOTH dumps_capture_json() and loads_capture_envelope().
+    base_cap = bridge.dumps_capture_json([])
+    for bad_meta in (
+        _nested_dict(256, None),
+        _nested_dict(255, 1),
+        _nested_list(255, None),
+        _nested_list(254, 1),
+    ):
+        with pytest.raises(ValueError, match="depth"):
+            bridge.dumps_capture_json([], metadata=bad_meta)
+        raw_meta_json = json.dumps(bad_meta)
+        cap_json = base_cap.replace('"metadata": {}', f'"metadata": {raw_meta_json}')
+        with pytest.raises(ValueError, match="depth"):
+            bridge.loads_capture_envelope(cap_json)
+
+    # Minor #1: iter_wire_packets() validates eagerly before next() and snapshots mutable bytearray.
+    with pytest.raises(bridge.FrameError, match="bytes"):
+        bridge.iter_wire_packets("not-bytes")  # type: ignore[arg-type]
+
+    hb_bytes = bridge.encode_heartbeat(seq=7)
+    hb_ba = bytearray(hb_bytes)
+    it = bridge.iter_wire_packets(hb_ba)
+    hb_ba[:] = b"\x00" * len(hb_ba)
+    pkt = next(it)
+    assert pkt.version == 2
+    assert pkt.msgid == bridge.MSG_HEARTBEAT
+    assert pkt.seq == 7
+    assert pkt.malformed is False
+    assert isinstance(pkt.payload, bytes)

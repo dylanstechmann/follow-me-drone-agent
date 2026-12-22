@@ -2915,3 +2915,49 @@ def test_wave15_r1_review_hardening_zero_len_multiport_privacy_and_help(
     desc = strip_sub.description or ""
     assert "--require-firmware-capabilities" in desc
     assert "--max-system-time-rollback-ms" in desc
+
+
+def test_wave15_r2_privacy_guards_on_diff_serializers_and_strip_docs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TDD coverage for Wave 15 Round 2 Important #2 and Minor #2."""
+    clean_audit = sup.SafetySupervisor(record_decisions=True).audit_summary(
+        include_decisions=False
+    )
+    clean_path = tmp_path / "clean_audit.json"
+    clean_path.write_text(json.dumps(clean_audit), encoding="utf-8")
+
+    for bad_key in ("uid", "UID2", "time_unix_usec"):
+        bad_audit = {
+            **clean_audit,
+            "reason_counts": {bad_key: 1},
+        }
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox.diff_audits(clean_audit, bad_audit)
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox._dumps_strict_json({bad_key: 1})
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox._dumps_bounded_json({bad_key: 1}, max_bytes=4096, label="test")
+
+        bad_path = tmp_path / f"bad_{bad_key}.json"
+        bad_path.write_text(json.dumps(bad_audit), encoding="utf-8")
+        rc = blackbox.main(["diff", str(clean_path), str(bad_path), "--json"])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert captured.out == ""
+        assert "privacy" in captured.err.lower()
+
+    # Minor #2: strip_capture docstring & CLI strip description mention uid/uid2/time_unix_usec
+    # and ID 148/2 evaluate caveats.
+    doc = blackbox.strip_capture.__doc__ or ""
+    for token in ("uid", "uid2", "time_unix_usec", "148", "2"):
+        assert token in doc
+    parser = blackbox.build_parser()
+    strip_sub = next(
+        a.choices["strip"]
+        for a in parser._actions
+        if hasattr(a, "choices") and isinstance(a.choices, dict) and "strip" in a.choices
+    )
+    desc = strip_sub.description or ""
+    for token in ("uid", "uid2", "time_unix_usec"):
+        assert token in desc
