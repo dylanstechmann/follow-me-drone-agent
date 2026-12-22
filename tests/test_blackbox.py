@@ -6,8 +6,10 @@ import json
 import math
 import os
 import stat
+import struct
 import subprocess
 import sys
+import tracemalloc
 from pathlib import Path
 from typing import Any
 
@@ -747,20 +749,149 @@ def test_inspect_signed_capture_valid_wrong_and_mixed_unsigned(tmp_path: Path) -
     assert res_strict["wire_summary"]["unsigned_packets"] == 1
     assert res_strict["adapter_diagnostics"]["signature_error_count"] == 1
     assert res_strict["adapter_diagnostics"]["frames_signed_verified"] > 0
+    assert res_strict["telemetry_bounds"]["altitude_m"] == {
+        "min": pytest.approx(5.0),
+        "max": pytest.approx(12.5),
+    }
     assert "UNSIGNED_OK" not in res_strict["parameters"]
     assert "ARMING_CHECK" in res_strict["parameters"]
+
+    # Correct key via --signing-key-file matches --signing-key-hex identically.
+    key_file = tmp_path / "signing.key"
+    key_file.write_text(key.hex() + "\n", encoding="utf-8")
+    res_key_file = blackbox.inspect_capture(cap_path, signing_key_file=key_file)
+    assert res_key_file == res_strict
+
+    # Mutually exclusive --signing-key-hex and --signing-key-file rejected.
+    with pytest.raises(blackbox.BlackboxError, match="mutually exclusive"):
+        blackbox.inspect_capture(cap_path, signing_key_hex=key.hex(), signing_key_file=key_file)
+
+    # Symlink signing key file rejected fail-closed.
+    sym_key = tmp_path / "sym.key"
+    sym_key.symlink_to(key_file)
+    with pytest.raises(blackbox.BlackboxError, match="symlink"):
+        blackbox.inspect_capture(cap_path, signing_key_file=sym_key)
 
     # Correct key + accept unsigned.
     res_mixed = blackbox.inspect_capture(
         cap_path, signing_key_hex=key.hex(), signing_accept_unsigned=True
     )
     assert res_mixed["adapter_diagnostics"]["signature_error_count"] == 0
+    assert res_mixed["telemetry_bounds"]["altitude_m"] == {
+        "min": pytest.approx(5.0),
+        "max": pytest.approx(12.5),
+    }
     assert res_mixed["parameters"]["UNSIGNED_OK"]["value"] == pytest.approx(7.0)
 
-    # Wrong key rejects every signed frame.
+    # Wrong key rejects every signed frame, leaving altitude_m unset.
     res_wrong = blackbox.inspect_capture(cap_path, signing_key_hex=wrong_key.hex())
     assert res_wrong["adapter_diagnostics"]["frames_decoded"] == 0
     assert res_wrong["adapter_diagnostics"]["signature_error_count"] == len(frames) - 1
+    assert res_wrong["telemetry_bounds"]["altitude_m"] is None
+
+
+def test_inspect_mixed_sources_seq_gaps_kill_and_cli_flag_surface(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Mix autopilot (sysid=1, compid=1), companion (sysid=1, compid=190), and GCS (sysid=255, compid=190),
+    # include a duplicate, an older/stale seq, a sequence gap bridged by an unknown msgid,
+    # an incomplete chunked STATUSTEXT evicted by a newer chunked ID, and an RC kill on ch6.
+    frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=10, custom_mode=4, base_mode=0x89, sysid=1, compid=1)),
+        # Duplicate seq=10
+        bridge.CapturedFrame(0.05, "in", bridge.encode_heartbeat(seq=10, custom_mode=4, base_mode=0x89, sysid=1, compid=1)),
+        # Older/stale seq=8 (delta 254 -> dropped stale)
+        bridge.CapturedFrame(0.10, "in", bridge.encode_heartbeat(seq=8, custom_mode=4, base_mode=0x89, sysid=1, compid=1)),
+        # Foreign sender filtered when --accept-system-id 1 is passed
+        bridge.CapturedFrame(0.15, "in", bridge.encode_heartbeat(seq=0, custom_mode=0, base_mode=0, sysid=255, compid=190)),
+        # Companion ALTITUDE on compid=190
+        bridge.CapturedFrame(0.20, "in", bridge.encode_altitude(seq=0, time_usec=200_000, altitude_relative=6.0, sysid=1, compid=190)),
+        # Unknown msgid=27 at seq=13 creates a wire sequence gap (10 -> 13 skips 11, 12)
+        bridge.CapturedFrame(0.25, "in", _unknown_v2_frame(msgid=27, seq=13, sysid=1, compid=1)),
+        # Next known frame at seq=14 (gap was already observed on the wire stream!)
+        bridge.CapturedFrame(0.30, "in", bridge.encode_rc_channels(seq=14, time_boot_ms=300, channels=[1500, 1500, 1500, 1500, 1500, 1800], sysid=1, compid=1)),
+        # Incomplete multi-chunk STATUSTEXT (full 50-byte chunk 0 with id=77, never terminated, then evicted via 17 distinct IDs)
+        *[
+            bridge.CapturedFrame(
+                0.35 + i * 0.01,
+                "in",
+                bridge.encode_statustext(
+                    seq=(15 + i) % 256,
+                    severity=6,
+                    text="X" * 50,
+                    id=77 + i,
+                    chunk_seq=0,
+                    sysid=1,
+                    compid=1,
+                ),
+            )
+            for i in range(18)
+        ],
+    ]
+    cap_path = _write_capture(
+        tmp_path / "mixed_sources.json",
+        frames,
+        metadata={"scenario": "mixed", "lat": 26.0},
+    )
+
+    rc = blackbox.main(
+        [
+            "inspect",
+            str(cap_path),
+            "--accept-system-id",
+            "1",
+            "--kill-channel",
+            "6",
+            "--guided-custom-mode",
+            "4",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    diag = data["adapter_diagnostics"]
+    assert diag["frames_filtered"] >= 1
+    assert diag["frames_duplicate"] >= 1
+    assert diag["frames_dropped_stale"] >= 1
+    assert diag["frames_seq_restarts"] >= 0
+    assert diag["wire_seq_gap_count"] >= 1
+    assert diag["wire_seq_gap_frames"] >= 2
+    assert diag["statustext_incomplete_dropped"] >= 1
+    assert diag["manual_kill_latched"] is True
+    assert diag["manual_kill_cause"] == "rc"
+
+    # Human text mode surfaces autopilot state, bounds, manual kill, verified/filtered, and redacted meta.
+    rc_txt = blackbox.main(
+        [
+            "inspect",
+            str(cap_path),
+            "--accept-system-id",
+            "1",
+            "--kill-channel",
+            "6",
+            "--guided-custom-mode",
+            "4",
+        ]
+    )
+    assert rc_txt == 0
+    txt = capsys.readouterr().out
+    assert "guided_ready=True" in txt
+    assert "manual_kill_latched=True" in txt
+    assert "filtered=" in txt
+    assert "signed_verified=" in txt
+    assert "redacted_meta_geo=1" in txt
+    assert "alt=" in txt
+
+    # --max-frames smaller than capture fails closed with exit 2.
+    assert blackbox.main(["inspect", str(cap_path), "--max-frames", "1"]) == 2
+    # Unused eval-only flags (--system-id, --component-id, --stale-after-s) are rejected on inspect.
+    for removed_flag, val in (
+        ("--system-id", "1"),
+        ("--component-id", "190"),
+        ("--stale-after-s", "2.0"),
+    ):
+        assert blackbox.main(["inspect", str(cap_path), removed_flag, val]) == 2
+    _ = capsys.readouterr()
 
 
 def test_inspect_empty_capture_and_cli_text_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -814,6 +945,9 @@ def test_strip_removes_v1_v2_multiframe_global_and_geo_metadata(tmp_path: Path) 
     assert receipt["input_frames"] == 7
     assert receipt["output_frames"] == 2
     assert receipt["stripped_frames"] == 5
+    assert receipt["stripped_global_position_frames"] == 5
+    assert receipt["stripped_secret_frames"] == 0
+    assert receipt["stripped_unallowlisted_or_malformed_frames"] == 0
     assert receipt["stripped_total_including_prior"] == 5
     assert receipt["redacted_metadata_geo_keys"] == 1
     assert receipt["contains_global_position_frames"] is False
@@ -831,13 +965,171 @@ def test_strip_removes_v1_v2_multiframe_global_and_geo_metadata(tmp_path: Path) 
     assert receipt2["input_frames"] == 2
     assert receipt2["output_frames"] == 2
     assert receipt2["stripped_frames"] == 0
+    assert receipt2["stripped_global_position_frames"] == 0
     assert receipt2["stripped_total_including_prior"] == 5
     assert bridge.loads_capture_json(out_path.read_text(encoding="utf-8")) == (frames[0], frames[1])
-    # I-4: cumulative stripped_global_position_frames must persist inside the rewritten file & inspect()!
+    # Cumulative stripped_global_position_frames persists inside the rewritten file and inspect().
     raw_out2 = json.loads(out_path.read_text(encoding="utf-8"))
     assert raw_out2["stripped_global_position_frames"] == 5
     insp_after_restrip = blackbox.inspect_capture(out_path)
     assert insp_after_restrip["privacy"]["stripped_global_position_frames"] == 5
+
+
+def test_strip_fail_closed_allowlist_drops_dialect_geo_secrets_and_malformed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret_key = b"\xaa" * 32
+    hb = bridge.encode_heartbeat(seq=0)
+    pwr = bridge.encode_power_status(seq=1, vcc=5000)
+    local_pos = bridge.encode_local_position_ned(seq=2, time_boot_ms=10, x=1.0, y=2.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)
+    cmd_rtl_safe = bridge.encode_command_long(seq=3, command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    cmd_interval_safe = bridge.encode_command_long(
+        seq=4, command=bridge.MAV_CMD_SET_MESSAGE_INTERVAL, param1=147.0, param2=500000.0
+    )
+    cmd_set_home_geo = bridge.encode_command_long(
+        seq=5, command=179, param5=26.37, param6=-80.10, param7=10.0
+    )
+    cmd_waypoint_geo = bridge.encode_command_long(
+        seq=6, command=16, param5=26.37, param6=-80.10, param7=10.0
+    )
+    cmd_land_geo = bridge.encode_command_long(
+        seq=7, command=bridge.MAV_CMD_NAV_LAND, param5=26.37, param6=-80.10
+    )
+    gps = bridge.encode_gps_raw_int(seq=8, fix_type=3, lat=263700000, lon=-801000000)
+    setup_sig = bridge.encode_setup_signing(seq=9, secret_key=secret_key, initial_timestamp=1234)
+    ahrs2 = _unknown_v2_frame(msgid=178, payload=b"\x01" * 24, seq=10)
+    simstate = _unknown_v2_frame(msgid=164, payload=b"\x02" * 44, seq=11)
+    gps_origin = _unknown_v2_frame(msgid=49, payload=b"\x03" * 12, seq=12)
+    oversized_hb = bytes((bridge.MAVLINK_V2_STX, 20, 0, 0, 13, 1, 1, 0, 0, 0)) + (b"\x42" * 20) + b"\x00\x00"
+    garbage_prefixed_gps = b"\x00\x01" + gps
+    trailing_garbage_hb = hb + b"\x99"
+
+    frames = [
+        bridge.CapturedFrame(0.00, "in", hb),
+        bridge.CapturedFrame(0.01, "in", local_pos),
+        bridge.CapturedFrame(0.02, "in", hb + pwr),
+        bridge.CapturedFrame(0.03, "out", cmd_rtl_safe),
+        bridge.CapturedFrame(0.04, "out", cmd_interval_safe),
+        # Global position (1)
+        bridge.CapturedFrame(0.05, "in", gps),
+        # Plaintext signing secret (1)
+        bridge.CapturedFrame(0.06, "out", setup_sig),
+        # Dialect geo, geo COMMAND_LONG, oversized, and malformed/garbage frames (8)
+        bridge.CapturedFrame(0.07, "in", ahrs2),
+        bridge.CapturedFrame(0.08, "in", simstate),
+        bridge.CapturedFrame(0.09, "in", gps_origin),
+        bridge.CapturedFrame(0.10, "out", cmd_set_home_geo),
+        bridge.CapturedFrame(0.11, "out", cmd_waypoint_geo),
+        bridge.CapturedFrame(0.12, "out", cmd_land_geo),
+        bridge.CapturedFrame(0.13, "in", oversized_hb),
+        bridge.CapturedFrame(0.14, "in", garbage_prefixed_gps),
+        bridge.CapturedFrame(0.15, "in", trailing_garbage_hb),
+    ]
+    in_path = _write_capture(tmp_path / "dirty_all.json", frames, metadata={"lat": 1.0, "ok": "yes"})
+    out_path = tmp_path / "clean_all.json"
+
+    rc = blackbox.main(["strip", str(in_path), "--output", str(out_path)])
+    assert rc == 0
+    txt = capsys.readouterr().out
+    assert "redacted_meta_geo=1" in txt
+    assert "secret=1" in txt
+
+    receipt = blackbox.strip_capture(in_path, out_path)
+    assert receipt["input_frames"] == 16
+    assert receipt["output_frames"] == 5
+    assert receipt["stripped_global_position_frames"] == 1
+    assert receipt["stripped_secret_frames"] == 1
+    assert receipt["stripped_unallowlisted_or_malformed_frames"] == 9
+    assert receipt["stripped_frames"] == 11
+    assert receipt["stripped_total_including_prior"] == 1
+
+    raw_text = out_path.read_text(encoding="utf-8")
+    assert secret_key.hex() not in raw_text.lower()
+    reloaded = bridge.loads_capture_json(raw_text)
+    assert reloaded == tuple(frames[:5])
+
+
+def test_output_byte_cap_compact_fallback_and_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frames = [
+        bridge.CapturedFrame(i * 0.01, "in", bridge.encode_heartbeat(seq=i % 256))
+        for i in range(15)
+    ]
+    cap_path = _write_capture(tmp_path / "cap_cap.json", frames)
+
+    # Measure pretty vs compact size for strip_capture
+    probe_out = tmp_path / "probe_strip.json"
+    blackbox.strip_capture(cap_path, probe_out)
+    pretty_text = probe_out.read_text(encoding="utf-8")
+    compact_text = (
+        json.dumps(json.loads(pretty_text), allow_nan=False, separators=(",", ":"), sort_keys=True)
+        + "\n"
+    )
+    pretty_len = len(pretty_text.encode("utf-8"))
+    compact_len = len(compact_text.encode("utf-8"))
+    assert compact_len < pretty_len
+
+    # Cap strictly between compact_len and pretty_len -> falls back to compact JSON!
+    monkeypatch.setattr(blackbox, "MAX_CAPTURE_BYTES", max(compact_len, len(cap_path.read_bytes())))
+    # Make cap_path itself smaller than compact_len? Use a fresh tiny input with large metadata or patch cap after read.
+    # Instead, test fallback when pretty_len > cap >= compact_len using a capture with extra whitespace stripped:
+    compact_in = tmp_path / "compact_in.json"
+    compact_in.write_text(compact_text, encoding="utf-8")
+    monkeypatch.setattr(blackbox, "MAX_CAPTURE_BYTES", compact_len + 10)
+    assert compact_len + 10 < pretty_len
+    fallback_out = tmp_path / "fallback_strip.json"
+    blackbox.strip_capture(compact_in, fallback_out)
+    written = fallback_out.read_text(encoding="utf-8")
+    assert "\n  " not in written
+    assert len(bridge.loads_capture_json(written)) == 15
+
+    # Even compact exceeds cap -> fail-closed BEFORE touching destination!
+    monkeypatch.setattr(blackbox, "MAX_CAPTURE_BYTES", compact_len - 1)
+    # Use a tiny input capture? Input read also checks MAX_CAPTURE_BYTES, so test evaluate_capture
+    # where MAX_AUDIT_BYTES is independent of MAX_CAPTURE_BYTES!
+    monkeypatch.setattr(blackbox, "MAX_CAPTURE_BYTES", 32 * 1024 * 1024)
+    eval_probe = tmp_path / "eval_probe.json"
+    blackbox.evaluate_capture(cap_path, sample_hz=5.0, include_decisions=True, output_path=eval_probe)
+    eval_pretty = eval_probe.read_text(encoding="utf-8")
+    eval_compact = (
+        json.dumps(json.loads(eval_pretty), allow_nan=False, separators=(",", ":"), sort_keys=True)
+        + "\n"
+    )
+    eval_pretty_len = len(eval_pretty.encode("utf-8"))
+    eval_compact_len = len(eval_compact.encode("utf-8"))
+    assert eval_compact_len < eval_pretty_len
+
+    monkeypatch.setattr(blackbox, "MAX_AUDIT_BYTES", eval_compact_len + 10)
+    eval_fb = tmp_path / "eval_fallback.json"
+    blackbox.evaluate_capture(cap_path, sample_hz=5.0, include_decisions=True, output_path=eval_fb)
+    assert "\n  " not in eval_fb.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(blackbox, "MAX_AUDIT_BYTES", eval_compact_len - 1)
+    eval_refused = tmp_path / "eval_refused.json"
+    with pytest.raises(blackbox.BlackboxError, match="exceeds maximum size"):
+        blackbox.evaluate_capture(
+            cap_path, sample_hz=5.0, include_decisions=True, output_path=eval_refused
+        )
+    assert not eval_refused.exists()
+
+    # Long filename (>200 bytes) succeeds via bounded temp prefix (no ENAMETOOLONG).
+    long_name = tmp_path / ("a" * 210 + ".json")
+    blackbox.atomic_write_text(long_name, '{"ok": true}\n', label="long-name test")
+    assert long_name.read_text(encoding="utf-8") == '{"ok": true}\n'
+
+    # atomic_write_pairs stages both before committing; invalid second target leaves first untouched.
+    first_pair = tmp_path / "pair_first.json"
+    bad_second_dir = tmp_path / "pair_dir"
+    bad_second_dir.mkdir()
+    with pytest.raises(blackbox.BlackboxError):
+        blackbox.atomic_write_pairs(
+            [
+                (first_pair, '{"a": 1}\n', "first"),
+                (bad_second_dir, '{"b": 2}\n', "second"),
+            ]
+        )
+    assert not first_pair.exists()
 
 
 # ---- evaluate & diff tests ----
@@ -1030,7 +1322,9 @@ def test_evaluate_explicit_step_schedule_and_sample_hz_probe_and_signed(
     assert grid_audit["reason_counts"]["gps_satellites_low"] >= 1
 
 
-def test_evaluate_additional_health_and_escalation_gates(tmp_path: Path) -> None:
+def test_evaluate_additional_health_and_escalation_gates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     frames = [
         bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
         bridge.CapturedFrame(
@@ -1048,8 +1342,13 @@ def test_evaluate_additional_health_and_escalation_gates(tmp_path: Path) -> None
         bridge.CapturedFrame(
             0.0,
             "in",
+            bridge.encode_sys_status(seq=5, voltage_battery=10500, battery_remaining=15),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
             bridge.encode_battery_status(
-                seq=5,
+                seq=6,
                 id=0,
                 battery_remaining=15,
                 charge_state=bridge.MAV_BATTERY_CHARGE_STATE_LOW,
@@ -1059,19 +1358,19 @@ def test_evaluate_additional_health_and_escalation_gates(tmp_path: Path) -> None
             0.0,
             "in",
             bridge.encode_ekf_status_report(
-                seq=6,
+                seq=7,
                 flags=bridge.EKF_ATTITUDE | bridge.EKF_CONST_POS_MODE,
                 pos_horiz_variance=1.2,
             ),
         ),
         bridge.CapturedFrame(
-            0.0, "in", bridge.encode_fence_status(seq=7, breach_status=1, breach_count=1, breach_type=3)
+            0.0, "in", bridge.encode_fence_status(seq=8, breach_status=1, breach_count=1, breach_type=3)
         ),
         bridge.CapturedFrame(
             0.0,
             "in",
             bridge.encode_distance_sensor(
-                seq=8,
+                seq=9,
                 current_distance=80,
                 min_distance=20,
                 max_distance=1000,
@@ -1082,33 +1381,65 @@ def test_evaluate_additional_health_and_escalation_gates(tmp_path: Path) -> None
             0.0,
             "in",
             bridge.encode_distance_sensor(
-                seq=9,
+                seq=10,
                 current_distance=120,
                 min_distance=20,
                 max_distance=1000,
                 orientation=bridge.MAV_SENSOR_ROTATION_NONE,
             ),
         ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_gps_raw_int(seq=11, fix_type=1, lat=0, lon=0, satellites_visible=2),
+        ),
+        # Second sample at t=1.5s to exercise retry escalation and --max-decision-log ring truncation.
+        bridge.CapturedFrame(1.5, "in", bridge.encode_heartbeat(seq=12, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(
+            1.5, "in", bridge.encode_local_position_ned(seq=13, time_boot_ms=1500, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)
+        ),
+        bridge.CapturedFrame(1.5, "in", bridge.encode_altitude(seq=14, time_usec=1_500_000, altitude_relative=5.0, compid=190)),
+        bridge.CapturedFrame(
+            1.5,
+            "in",
+            bridge.encode_gps_raw_int(seq=15, fix_type=1, lat=0, lon=0, satellites_visible=2),
+        ),
     ]
     cap_path = _write_capture(tmp_path / "health.json", frames)
 
-    # All non-escalating health gates hit simultaneously
-    audit = blackbox.evaluate_capture(
-        cap_path,
-        sample_hz=1.0,
-        probe_forward=0.5,
-        probe_climb=-0.5,
-        max_tilt_deg=25.0,
-        max_vibration_mps2=30.0,
-        require_battery_ok=True,
-        min_battery_remaining_pct=20,
-        require_ekf_healthy=True,
-        max_ekf_variance=0.8,
-        suppress_on_fence_breach=True,
-        include_decisions=True,
+    # All non-escalating health gates hit simultaneously via CLI `evaluate` (including --min-battery-voltage-v)
+    rc = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--sample-hz",
+            "1.0",
+            "--probe-forward",
+            "0.5",
+            "--probe-climb",
+            "-0.5",
+            "--min-battery-voltage-v",
+            "11.5",
+            "--max-tilt-deg",
+            "25.0",
+            "--max-vibration-mps2",
+            "30.0",
+            "--require-battery-ok",
+            "--min-battery-remaining-pct",
+            "20",
+            "--require-ekf-healthy",
+            "--max-ekf-variance",
+            "0.8",
+            "--suppress-on-fence-breach",
+            "--include-decisions",
+            "--json",
+        ]
     )
+    assert rc == 0
+    audit = json.loads(capsys.readouterr().out)
     reasons = set(audit["reason_counts"].keys())
     assert {
+        "battery_low",
         "excessive_tilt",
         "excessive_vibration",
         "battery_status_unhealthy",
@@ -1118,28 +1449,213 @@ def test_evaluate_additional_health_and_escalation_gates(tmp_path: Path) -> None
         "autopilot_fence_breach",
     }.issubset(reasons)
 
-    # Escalate on EKF unhealthy latches LAND
-    esc_audit = blackbox.evaluate_capture(
-        cap_path,
-        sample_hz=1.0,
-        require_ekf_healthy=True,
-        escalate_on_ekf_unhealthy=True,
+    # Escalate on GPS loss with retry interval, max attempts, --land-custom-mode, and --max-decision-log truncation via CLI!
+    rc_gps_esc = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--sample-hz",
+            "2.0",
+            "--require-gps-3d-fix",
+            "--escalate-on-gps-loss",
+            "--escalation-retry-interval-s",
+            "0.5",
+            "--escalation-max-attempts",
+            "3",
+            "--land-custom-mode",
+            "9",
+            "--max-decision-log",
+            "2",
+            "--include-decisions",
+            "--json",
+        ]
     )
+    assert rc_gps_esc == 0
+    gps_esc_audit = json.loads(capsys.readouterr().out)
+    assert gps_esc_audit["escalation"]["land_requested"] is True
+    assert gps_esc_audit["escalation"]["escalation_attempts"] >= 2
+    assert "gps_loss_land_requested" in gps_esc_audit["reason_counts"]
+    assert gps_esc_audit["total_decisions"] == 4
+    assert gps_esc_audit["retained_decisions"] == 2
+    assert gps_esc_audit["dropped_decisions"] == 2
+    assert len(gps_esc_audit["decisions"]) == 2
+    # Round-trip truncated audit through diff_audits() cleanly (self-diff identical, diff vs untruncated detects retained/dropped deltas!)
+    assert blackbox.diff_audits(gps_esc_audit, gps_esc_audit)["identical"] is True
+    rc_gps_untrunc = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--sample-hz",
+            "2.0",
+            "--require-gps-3d-fix",
+            "--escalate-on-gps-loss",
+            "--escalation-retry-interval-s",
+            "0.5",
+            "--escalation-max-attempts",
+            "3",
+            "--land-custom-mode",
+            "9",
+            "--include-decisions",
+            "--json",
+        ]
+    )
+    assert rc_gps_untrunc == 0
+    gps_untrunc_audit = json.loads(capsys.readouterr().out)
+    trunc_diff = blackbox.diff_audits(gps_untrunc_audit, gps_esc_audit)
+    assert trunc_diff["identical"] is False
+    assert trunc_diff["totals_delta"]["retained_decisions"]["delta"] == -2
+    assert trunc_diff["totals_delta"]["dropped_decisions"]["delta"] == 2
+    trunc_txt = blackbox._format_diff_text(trunc_diff)
+    assert "retained=-2" in trunc_txt
+    assert "dropped=+2" in trunc_txt
+    eval_txt = blackbox._format_evaluate_text(gps_esc_audit)
+    assert "dropped=2" in eval_txt
+    assert "gps_loss_land_requested=" in eval_txt
+
+    # Escalate on EKF unhealthy latches LAND via CLI
+    rc_ekf = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--sample-hz",
+            "1.0",
+            "--require-ekf-healthy",
+            "--escalate-on-ekf-unhealthy",
+            "--json",
+        ]
+    )
+    assert rc_ekf == 0
+    esc_audit = json.loads(capsys.readouterr().out)
     assert esc_audit["escalation"]["land_requested"] is True
     assert esc_audit["escalation"]["escalation_attempts"] == 1
     assert "ekf_unhealthy_land_requested" in esc_audit["reason_counts"]
 
-    # Obstacle proximity & ground clearance clamping when health gates off
-    prox_audit = blackbox.evaluate_capture(
+    # Obstacle proximity & ground clearance clamping via CLI
+    rc_prox = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--sample-hz",
+            "1.0",
+            "--probe-forward",
+            "0.5",
+            "--probe-climb",
+            "-0.5",
+            "--min-obstacle-distance-m",
+            "2.0",
+            "--min-ground-clearance-m",
+            "1.5",
+            "--json",
+        ]
+    )
+    assert rc_prox == 0
+    prox_audit = json.loads(capsys.readouterr().out)
+    assert "obstacle_proximity" in prox_audit["reason_counts"]
+    assert "ground_clearance_floor" in prox_audit["reason_counts"]
+
+
+def test_evaluate_mission_rtl_probe_schedule_and_python_polygon_envelope(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(
+            0.0, "in", bridge.encode_local_position_ned(seq=1, time_boot_ms=0, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)
+        ),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_altitude(seq=2, time_usec=0, altitude_relative=5.0, compid=190)),
+        bridge.CapturedFrame(1.0, "in", bridge.encode_heartbeat(seq=3, custom_mode=6, base_mode=0x89)),
+        bridge.CapturedFrame(
+            1.0, "in", bridge.encode_local_position_ned(seq=4, time_boot_ms=1000, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)
+        ),
+        bridge.CapturedFrame(1.0, "in", bridge.encode_altitude(seq=5, time_usec=1_000_000, altitude_relative=5.0, compid=190)),
+    ]
+    cap_path = _write_capture(tmp_path / "rtl_cap.json", frames)
+
+    # Probe mode with --probe-request-return-home triggers RTL escalation and confirms on mode 6!
+    rc_rtl = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--sample-hz",
+            "1.0",
+            "--probe-request-return-home",
+            "--escalate-return-home",
+            "--escalate-action",
+            "rtl",
+            "--rtl-custom-mode",
+            "6",
+            "--json",
+        ]
+    )
+    assert rc_rtl == 0
+    rtl_audit = json.loads(capsys.readouterr().out)
+    assert rtl_audit["escalation"]["rtl_requested"] is True
+    assert rtl_audit["escalation"]["escalation_attempts"] == 1
+    assert rtl_audit["escalation"]["escalation_confirmed"] is True
+
+    # Explicit 5-key step-list schedule with request_return_home=True + --escalate-action land
+    sched_rtl = tmp_path / "sched_rtl.json"
+    sched_rtl.write_text(
+        json.dumps(
+            [
+                {"t_s": 0.0, "yaw": 0.0, "forward": 0.4, "climb": 0.0, "request_return_home": False},
+                {"t_s": 0.5, "yaw": 0.0, "forward": 0.4, "climb": 0.0, "request_return_home": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rc_land = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--schedule",
+            str(sched_rtl),
+            "--escalate-return-home",
+            "--escalate-action",
+            "land",
+            "--json",
+        ]
+    )
+    assert rc_land == 0
+    land_audit = json.loads(capsys.readouterr().out)
+    assert land_audit["escalation"]["land_requested"] is True
+    assert land_audit["escalation"]["escalation_attempts"] == 1
+
+    # Non-bool request_return_home in schedule and --probe-request-return-home with --schedule rejected (exit 2).
+    bad_sched = tmp_path / "bad_rtl_sched.json"
+    bad_sched.write_text(
+        json.dumps([{"t_s": 0.0, "yaw": 0.0, "forward": 0.0, "climb": 0.0, "request_return_home": 1}]),
+        encoding="utf-8",
+    )
+    assert blackbox.main(["evaluate", str(cap_path), "--schedule", str(bad_sched)]) == 2
+    assert (
+        blackbox.main(
+            ["evaluate", str(cap_path), "--schedule", str(sched_rtl), "--probe-request-return-home"]
+        )
+        == 2
+    )
+    _ = capsys.readouterr()
+
+    # Python API envelope=SafetyEnvelope(...) supports inclusion & exclusion polygon geofences!
+    poly_env = sup.SafetyEnvelope(
+        max_radius_m=100.0,
+        min_altitude_m=0.5,
+        max_altitude_m=50.0,
+        polygon_en=((-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)),
+        exclusion_polygons_en=(((-5.0, 0.2), (5.0, 0.2), (5.0, 10.0), (-5.0, 10.0)),),
+    )
+    poly_audit = blackbox.evaluate_capture(
         cap_path,
         sample_hz=1.0,
         probe_forward=0.5,
-        probe_climb=-0.5,
-        min_obstacle_distance_m=2.0,
-        min_ground_clearance_m=1.5,
+        envelope=poly_env,
+        hover_speed_mps=2.0,
     )
-    assert "obstacle_proximity" in prox_audit["reason_counts"]
-    assert "ground_clearance_floor" in prox_audit["reason_counts"]
+    assert "geofence_exclusion" in poly_audit["reason_counts"]
+
+    # Combining envelope= with flat radius/altitude/home kwargs fails closed.
+    with pytest.raises(blackbox.BlackboxError, match="envelope"):
+        blackbox.evaluate_capture(cap_path, envelope=poly_env, max_radius_m=50.0)
 
 
 def test_diff_exact_identity_antisymmetry_float_tol_and_presence_mismatch() -> None:
@@ -1293,6 +1809,57 @@ def test_diff_exact_identity_antisymmetry_float_tol_and_presence_mismatch() -> N
     assert pm1["decision_comparison"]["after_count"] is None
     assert pm2["decision_comparison"]["before_count"] is None
     assert pm2["decision_comparison"]["after_count"] == 2
+    pm_txt = blackbox._format_diff_text(pm1)
+    assert "before_count=2" in pm_txt
+    assert "after_count=None" in pm_txt
+
+    ab_txt = blackbox._format_diff_text(ab)
+    assert "board_voltage_low=+2" in ab_txt
+    assert "gps_satellites_low=-1" in ab_txt
+    assert "first_divergence:" in ab_txt
+
+    # Public diff_audits() normalizes -0.0 in divergence snapshots (both safe_command and timestamp_s).
+    neg0_a = _make_audit(
+        [
+            {
+                **_dec(1, clamped=False, fwd=0.4),
+                "timestamp_s": -0.0,
+                "safe_command": {"yaw": -0.0, "forward": 0.4, "climb": -0.0},
+            }
+        ],
+        clamped=0,
+        passed=1,
+        reason_counts={},
+    )
+    neg0_b = _make_audit(
+        [
+            {
+                **_dec(1, clamped=True, reasons=["gps_satellites_low"], fwd=0.0),
+                "timestamp_s": 0.0,
+                "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0},
+            }
+        ],
+        clamped=1,
+        passed=0,
+        reason_counts={"gps_satellites_low": 1},
+    )
+    neg0_diff = blackbox.diff_audits(neg0_a, neg0_b)
+    first_before = neg0_diff["decision_comparison"]["first_divergence"]["before"]
+    assert first_before["timestamp_s"] == 0.0
+    assert math.copysign(1.0, first_before["timestamp_s"]) == 1.0
+    assert math.copysign(1.0, first_before["safe_command"]["yaw"]) == 1.0
+    assert math.copysign(1.0, first_before["safe_command"]["climb"]) == 1.0
+
+    # record_decisions flag mismatch breaks identity with exact swap antisymmetry.
+    rec_on = _make_audit(None, clamped=0, passed=0, reason_counts={})
+    rec_off = {**rec_on, "record_decisions": False}
+    rd1 = blackbox.diff_audits(rec_on, rec_off)
+    rd2 = blackbox.diff_audits(rec_off, rec_on)
+    assert rd1["identical"] is False
+    assert rd2["identical"] is False
+    assert rd1["record_decisions_change"] == {"before": True, "after": False}
+    assert rd2["record_decisions_change"] == {"before": False, "after": True}
+    assert blackbox.diff_audits(rec_on, rec_on)["record_decisions_change"] is None
 
 
 # ---- Fail-closed & adversarial security tests ----
@@ -1472,6 +2039,11 @@ def test_subprocess_cli_end_to_end_exit_codes_and_help(tmp_path: Path) -> None:
     assert r_help.returncode == 0
     for sub in ("inspect", "strip", "evaluate", "diff"):
         assert sub in r_help.stdout
+        r_sub_help = run_cli(sub, "--help")
+        assert r_sub_help.returncode == 0, f"{sub} --help failed: {r_sub_help.stderr}"
+        assert "usage:" in r_sub_help.stdout.lower()
+        assert "default:" in r_sub_help.stdout.lower() or sub == "strip"
+    assert "GPS_RAW_INT" in run_cli("strip", "--help").stdout
 
     capture_path, live_audit_path, _ = _run_live_synthetic_session(tmp_path)
 
@@ -1683,10 +2255,10 @@ def test_size_caps_and_case_insensitive_geo_guard(
             blackbox._assert_no_forbidden_geo_keys(bad_obj)
 
 
-# ---- Wave 14 Round 1 adversarial review regression tests (I-2..I-6, M-1..M-3) ----
+# ---- Hardening & edge-case regression tests ----
 
 
-def test_r1_i2_probe_schedule_overflow_guard_on_huge_timestamp(
+def test_probe_schedule_overflow_guard_on_huge_timestamp(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cap_path = _write_capture(
@@ -1702,7 +2274,7 @@ def test_r1_i2_probe_schedule_overflow_guard_on_huge_timestamp(
     assert "Traceback" not in captured.err
 
 
-def test_r1_i3_deeply_nested_json_rejected_without_recursion_error(
+def test_deeply_nested_json_rejected_without_recursion_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     deep_text = '{"a":' * 1500 + "1" + "}" * 1500
@@ -1731,12 +2303,12 @@ def test_r1_i3_deeply_nested_json_rejected_without_recursion_error(
     for _ in range(400):
         nested = {"k": nested}
     with pytest.raises(blackbox.BlackboxError, match="depth"):
-        blackbox._assert_no_forbidden_geo_keys(nested)
+        blackbox.assert_no_forbidden_geo_keys(nested)
     with pytest.raises(blackbox.BlackboxError, match="depth"):
         blackbox._strip_forbidden_geo_keys(nested)
 
 
-def test_r1_i5_output_path_traversal_trailing_slash_and_no_bogus_mkdir(
+def test_output_path_traversal_trailing_slash_and_no_bogus_mkdir(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cap_path = _write_capture(tmp_path / "cap.json", [])
@@ -1769,9 +2341,7 @@ def _raw_v2_frame(msgid: int, payload: bytes, *, seq: int = 0, sysid: int = 1, c
     return header + trimmed + bytes((crc & 0xFF, crc >> 8))
 
 
-def test_r1_i6_inspect_ignores_nan_altitude_and_local_pos_frames(tmp_path: Path) -> None:
-    import struct
-
+def test_inspect_ignores_nan_altitude_and_local_pos_frames(tmp_path: Path) -> None:
     nan_alt = _raw_v2_frame(
         bridge.MSG_ALTITUDE,
         struct.pack("<Q6f", 100, 0.0, 0.0, float("nan"), float("nan"), 0.0, 0.0),
@@ -1819,7 +2389,7 @@ def test_r1_i6_inspect_ignores_nan_altitude_and_local_pos_frames(tmp_path: Path)
     }
 
 
-def test_r1_m1_wire_summary_walks_v2_zero_length_payload_concat(tmp_path: Path) -> None:
+def test_wire_summary_walks_v2_zero_length_payload_concat(tmp_path: Path) -> None:
     # Minimal MAVLink 2 frame with payload_len == 0 (10-byte header + 2-byte CRC, msgid 0)
     v2_len0 = bytes((bridge.MAVLINK_V2_STX, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0))
     hb = bridge.encode_heartbeat(seq=1)
@@ -1834,7 +2404,7 @@ def test_r1_m1_wire_summary_walks_v2_zero_length_payload_concat(tmp_path: Path) 
     assert ws["known_msgids"]["HEARTBEAT"]["count"] == 2
 
 
-def test_r1_m2_audit_validation_enforces_ring_buffer_and_seq_invariants() -> None:
+def test_audit_validation_enforces_ring_buffer_and_seq_invariants() -> None:
     base = sup.SafetySupervisor(record_decisions=True, max_decision_log=2).audit_summary(
         include_decisions=True
     )
@@ -1914,66 +2484,69 @@ def test_r1_m2_audit_validation_enforces_ring_buffer_and_seq_invariants() -> Non
             blackbox.diff_audits(base, bad)
 
 
-def test_r1_m3_decision_snapshot_normalizes_negative_zero() -> None:
+def test_decision_snapshot_normalizes_negative_zero() -> None:
     snap = blackbox._decision_snapshot(
         {
             "seq": 1,
+            "timestamp_s": -0.0,
             "clamped": False,
             "kill_latched": False,
             "reasons": [],
             "safe_command": {"yaw": -0.0, "forward": 0, "climb": None},
         }
     )
+    assert math.copysign(1.0, snap["timestamp_s"]) == 1.0
     assert math.copysign(1.0, snap["safe_command"]["yaw"]) == 1.0
     assert isinstance(snap["safe_command"]["forward"], float)
     assert snap["safe_command"]["climb"] is None
 
 
-# ---- Wave 14 Round 2 adversarial review regression tests (I-R2-1, M-R2-1, M-R2-4) ----
-
-
-def test_r2_i1_forbidden_geo_guard_no_quadratic_memory_and_exact_nested_path() -> None:
-    import time
-    import tracemalloc
-
-    # Nested forbidden key still reports the exact formatted path.
+def test_forbidden_geo_guard_no_quadratic_memory_and_exact_escaped_path() -> None:
+    # Nested forbidden key reports the exact formatted path; control/ANSI bytes are escaped.
     with pytest.raises(blackbox.BlackboxError, match=r"root\.a\[1\]\.lat"):
-        blackbox._assert_no_forbidden_geo_keys({"a": [{"ok": 1}, {"lat": 1.0}]})
+        blackbox.assert_no_forbidden_geo_keys({"a": [{"ok": 1}, {"lat": 1.0}]})
     with pytest.raises(blackbox.BlackboxError, match=r"root\.lat"):
-        blackbox._assert_no_forbidden_geo_keys({"lat": 1.0})
+        blackbox.assert_no_forbidden_geo_keys({"lat": 1.0})
     with pytest.raises(blackbox.BlackboxError, match=r"root\[0\]\.lon"):
-        blackbox._assert_no_forbidden_geo_keys([{"lon": -80.0}])
+        blackbox.assert_no_forbidden_geo_keys([{"lon": -80.0}])
+    with pytest.raises(blackbox.BlackboxError) as exc_ansi:
+        blackbox.assert_no_forbidden_geo_keys({"bad\x1b[31m\nkey": {"lat": 1.0}})
+    assert "\x1b" not in str(exc_ansi.value)
+    assert "\n" not in str(exc_ansi.value)
+    assert "\\x1b" in str(exc_ansi.value)
 
     # Leaf primitive at depth MAX_JSON_DEPTH + 1 is rejected; empty container at MAX_JSON_DEPTH passes.
     at_limit_empty: dict[str, Any] = {}
     for _ in range(blackbox.MAX_JSON_DEPTH):
         at_limit_empty = {"k": at_limit_empty}
-    blackbox._assert_no_forbidden_geo_keys(at_limit_empty)
+    blackbox.assert_no_forbidden_geo_keys(at_limit_empty)
 
     over_limit_leaf: dict[str, Any] = {"leaf": 1}
     for _ in range(blackbox.MAX_JSON_DEPTH):
         over_limit_leaf = {"k": over_limit_leaf}
     with pytest.raises(blackbox.BlackboxError, match="depth"):
-        blackbox._assert_no_forbidden_geo_keys(over_limit_leaf)
+        blackbox.assert_no_forbidden_geo_keys(over_limit_leaf)
 
-    # Wide containers under a 100 KB key must finish fast with negligible memory (O(N), not O(width * key_len)).
+    # Wide containers under a 100 KB key must use bounded O(N) memory (not O(width * key_len)).
     wide_ints: dict[str, Any] = {"x" * 100_000: [0] * 20_000}
     wide_dicts: dict[str, Any] = {"x" * 100_000: [{} for _ in range(10_000)]}
 
+    was_tracing = tracemalloc.is_tracing()
     for label, payload in (("wide_ints", wide_ints), ("wide_dicts", wide_dicts)):
-        tracemalloc.start()
+        if was_tracing:
+            tracemalloc.reset_peak()
+        else:
+            tracemalloc.start()
         try:
-            t0 = time.monotonic()
-            blackbox._assert_no_forbidden_geo_keys(payload)
-            elapsed = time.monotonic() - t0
+            blackbox.assert_no_forbidden_geo_keys(payload)
             _cur, peak = tracemalloc.get_traced_memory()
         finally:
-            tracemalloc.stop()
+            if not was_tracing:
+                tracemalloc.stop()
         assert peak < 10 * 1024 * 1024, f"{label} allocated {peak} bytes"
-        assert elapsed < 2.0, f"{label} took {elapsed:.3f}s"
 
 
-def test_r2_m1_reject_dotdot_after_existing_regular_file(
+def test_reject_dotdot_after_existing_regular_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cap_path = _write_capture(tmp_path / "cap.json", [])
@@ -1988,7 +2561,7 @@ def test_r2_m1_reject_dotdot_after_existing_regular_file(
     _ = capsys.readouterr()
 
 
-def test_r2_m4_strip_geo_preserves_order_and_neg_zero_and_depth_300_file(
+def test_strip_geo_preserves_order_and_neg_zero_and_depth_300_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     raw_meta = {

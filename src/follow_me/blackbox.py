@@ -18,13 +18,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
+import secrets
 import stat
+import struct
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -48,18 +52,34 @@ from follow_me.sitl_bridge import (
     KILL_THRESHOLD_US,
     MAVLINK_IFLAG_SIGNED,
     MAVLINK_V2_STX,
+    MAV_CMD_DO_SET_MODE,
+    MAV_CMD_NAV_LAND,
+    MAV_CMD_NAV_RETURN_TO_LAUNCH,
+    MAV_CMD_REQUEST_MESSAGE,
+    MAV_CMD_SET_MESSAGE_INTERVAL,
+    MESSAGE_LENGTHS,
     MESSAGE_NAMES,
     MSG_ALTITUDE,
     MSG_ATTITUDE,
     MSG_BATTERY_STATUS,
+    MSG_COMMAND_ACK,
+    MSG_COMMAND_LONG,
+    MSG_DISTANCE_SENSOR,
     MSG_EKF_STATUS_REPORT,
+    MSG_EXTENDED_SYS_STATE,
     MSG_FENCE_STATUS,
     MSG_GLOBAL_POSITION_INT,
     MSG_GPS_RAW_INT,
     MSG_HEARTBEAT,
     MSG_HOME_POSITION,
     MSG_LOCAL_POSITION_NED,
+    MSG_OBSTACLE_DISTANCE,
+    MSG_PARAM_REQUEST_READ,
+    MSG_PARAM_VALUE,
     MSG_POWER_STATUS,
+    MSG_RC_CHANNELS,
+    MSG_SETUP_SIGNING,
+    MSG_SET_POSITION_TARGET_LOCAL_NED,
     MSG_STATUSTEXT,
     MSG_SYS_STATUS,
     MSG_VFR_HUD,
@@ -75,10 +95,6 @@ from follow_me.sitl_bridge import (
     loads_capture_json,
 )
 
-# Synthetic / pre-flight markers matching sitl_bridge and safety_supervisor.
-SYNTHETIC_PRE_SITL: Final[bool] = True
-FLIGHT_READY: Final[bool] = False
-
 INSPECT_SCHEMA: Final[str] = "follow-me-mavlink-inspect/1"
 STRIP_SCHEMA: Final[str] = "follow-me-mavlink-strip/1"
 AUDIT_DIFF_SCHEMA: Final[str] = "follow-me-safety-audit-diff/1"
@@ -86,6 +102,7 @@ AUDIT_DIFF_SCHEMA: Final[str] = "follow-me-safety-audit-diff/1"
 MAX_CAPTURE_BYTES: Final[int] = 32 * 1024 * 1024
 MAX_AUDIT_BYTES: Final[int] = 16 * 1024 * 1024
 MAX_SCHEDULE_BYTES: Final[int] = 8 * 1024 * 1024
+MAX_SIGNING_KEY_FILE_BYTES: Final[int] = 256
 MAX_JSON_DEPTH: Final[int] = 256
 MAX_STATUSTEXTS: Final[int] = 200
 MAX_SCHEDULE_STEPS: Final[int] = 100_000
@@ -96,17 +113,74 @@ DEFAULT_FLOAT_TOL: Final[float] = 1e-6
 DEFAULT_MAX_DIVERGENCES: Final[int] = 25
 MAX_DIVERGENCES_CAP: Final[int] = 10_000
 
+_DEFAULT_MAX_RADIUS_M: Final[float] = 100.0
+_DEFAULT_MIN_ALTITUDE_M: Final[float] = 1.5
+_DEFAULT_MAX_ALTITUDE_M: Final[float] = 30.0
+_DEFAULT_HOME_EAST_M: Final[float] = 0.0
+_DEFAULT_HOME_NORTH_M: Final[float] = 0.0
+_UNSET: Final[object] = object()
+
 FORBIDDEN_GEO_KEYS: Final[frozenset[str]] = frozenset(
     {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
 )
-GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
+
+# Fail-closed privacy & secret stripping sets:
+# - Known global-position frames (IDs 24, 33, 242) are counted as global-position strips.
+# - SETUP_SIGNING (ID 256) carries a plaintext 32-byte signing secret and is always dropped.
+# - Only explicitly audited non-geo, non-secret known messages (plus non-geo COMMAND_LONG
+#   commands with zeroed param5/param6) survive stripping; all unknown/dialect messages
+#   (e.g. AHRS2 178, SIMSTATE 164, GPS_GLOBAL_ORIGIN 49) and malformed/garbage frames drop.
+_STRIP_GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
     {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
+)
+_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
+    {
+        MSG_HEARTBEAT,
+        MSG_SYS_STATUS,
+        MSG_PARAM_REQUEST_READ,
+        MSG_PARAM_VALUE,
+        MSG_ATTITUDE,
+        MSG_LOCAL_POSITION_NED,
+        MSG_RC_CHANNELS,
+        MSG_VFR_HUD,
+        MSG_COMMAND_ACK,
+        MSG_SET_POSITION_TARGET_LOCAL_NED,
+        MSG_POWER_STATUS,
+        MSG_DISTANCE_SENSOR,
+        MSG_ALTITUDE,
+        MSG_BATTERY_STATUS,
+        MSG_FENCE_STATUS,
+        MSG_EKF_STATUS_REPORT,
+        MSG_VIBRATION,
+        MSG_EXTENDED_SYS_STATE,
+        MSG_STATUSTEXT,
+        MSG_OBSTACLE_DISTANCE,
+    }
+)
+_SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
+    {
+        MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        MAV_CMD_NAV_LAND,
+        MAV_CMD_DO_SET_MODE,
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        MAV_CMD_REQUEST_MESSAGE,
+    }
 )
 
 MAVLINK_V1_STX: Final[int] = 0xFE
 MAVLINK_V1_HEADER_LEN: Final[int] = 6
 _MAV_MODE_FLAG_GUIDED_ENABLED: Final[int] = 0x08
 _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
+
+_SUPPORTS_DIR_FD: Final[bool] = (
+    hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+    and os.open in os.supports_dir_fd
+    and os.mkdir in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+)
 
 _AUDIT_BASE_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -160,58 +234,32 @@ _AUDIT_DECISION_KEYS: Final[frozenset[str]] = frozenset(
 )
 _POSE_EN_KEYS: Final[frozenset[str]] = frozenset({"east_m", "north_m", "heading_deg"})
 _CMD_KEYS: Final[frozenset[str]] = frozenset({"yaw", "forward", "climb"})
-_STEP_SCHEDULE_KEYS: Final[frozenset[str]] = frozenset({"t_s", "yaw", "forward", "climb"})
-
-_NUMERIC_FLAGS: Final[frozenset[str]] = frozenset(
-    {
-        "--sample-hz",
-        "--probe-yaw",
-        "--probe-forward",
-        "--probe-climb",
-        "--max-radius-m",
-        "--min-altitude-m",
-        "--max-altitude-m",
-        "--home-east-m",
-        "--home-north-m",
-        "--lookahead-m",
-        "--hover-speed-mps",
-        "--climb-speed-mps",
-        "--yaw-rate-dps",
-        "--stale-after-s",
-        "--system-id",
-        "--component-id",
-        "--target-system",
-        "--target-component",
-        "--accept-system-id",
-        "--accept-component-id",
-        "--kill-channel",
-        "--kill-threshold-us",
-        "--guided-custom-mode",
-        "--min-gps-satellites",
-        "--max-gps-hdop",
-        "--max-gps-h-acc-m",
-        "--min-board-voltage-v",
-        "--min-battery-voltage-v",
-        "--min-battery-remaining-pct",
-        "--max-ekf-variance",
-        "--max-vibration-mps2",
-        "--max-tilt-deg",
-        "--min-obstacle-distance-m",
-        "--min-ground-clearance-m",
-        "--escalation-retry-interval-s",
-        "--escalation-max-attempts",
-        "--rtl-custom-mode",
-        "--land-custom-mode",
-        "--max-decision-log",
-        "--max-frames",
-        "--float-tol",
-        "--max-divergences",
-    }
+_STEP_SCHEDULE_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"t_s", "yaw", "forward", "climb"})
+_STEP_SCHEDULE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
+    {"t_s", "yaw", "forward", "climb", "request_return_home"}
 )
 
 
 class BlackboxError(ValueError):
     """Fail-closed validation, I/O, or privacy error raised by `follow_me.blackbox`."""
+
+
+@dataclass(frozen=True)
+class StripFilterResult:
+    """Result of fail-closed privacy/secret allowlist filtering of captured MAVLink frames."""
+
+    kept_frames: tuple[CapturedFrame, ...]
+    stripped_global_position_frames: int
+    stripped_secret_frames: int
+    stripped_unallowlisted_or_malformed_frames: int
+
+    @property
+    def total_stripped(self) -> int:
+        return (
+            self.stripped_global_position_frames
+            + self.stripped_secret_frames
+            + self.stripped_unallowlisted_or_malformed_frames
+        )
 
 
 class _CliExit(Exception):
@@ -260,7 +308,6 @@ def _check_finite_float(
     *,
     minimum: float | None = None,
     maximum: float | None = None,
-    strict_min: bool = False,
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BlackboxError(f"{name} must be a finite number")
@@ -270,11 +317,8 @@ def _check_finite_float(
         raise BlackboxError(f"{name} must be a finite number") from exc
     if not math.isfinite(out):
         raise BlackboxError(f"{name} must be a finite number")
-    if minimum is not None:
-        if strict_min and out <= minimum:
-            raise BlackboxError(f"{name} must be > {minimum}")
-        if not strict_min and out < minimum:
-            raise BlackboxError(f"{name} must be >= {minimum}")
+    if minimum is not None and out < minimum:
+        raise BlackboxError(f"{name} must be >= {minimum}")
     if maximum is not None and out > maximum:
         raise BlackboxError(f"{name} must be <= {maximum}")
     return _normalize_zero(out)
@@ -345,7 +389,12 @@ def _check_no_symlink_components(path: Path, *, label: str, allow_dot: bool = Fa
 def _read_bounded_text(path: Path | str, *, max_bytes: int, label: str) -> str:
     p = Path(path)
     _check_no_symlink_components(p, label=label)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(p, flags)
     except OSError as exc:
@@ -382,7 +431,8 @@ def _read_bounded_text(path: Path | str, *, max_bytes: int, label: str) -> str:
         raise BlackboxError(f"{label} is not valid UTF-8") from exc
 
 
-def _validate_output_destination(path: Path | str, *, label: str) -> Path:
+def validate_output_destination(path: Path | str, *, label: str) -> Path:
+    """Validate that `path` is a safe non-symlink regular-file destination without mutating disk."""
     raw = str(path)
     if not raw or "\x00" in raw:
         raise BlackboxError(f"{label} path must be a non-empty NUL-free path")
@@ -430,76 +480,331 @@ def _validate_output_destination(path: Path | str, *, label: str) -> Path:
     return norm
 
 
-def _atomic_write_text(path: Path | str, text: str, *, label: str) -> None:
-    p = _validate_output_destination(path, label=label)
-    parent = p.parent
+_validate_output_destination = validate_output_destination
+
+
+def check_distinct_output_paths(
+    path_a: Path | str,
+    path_b: Path | str,
+    *,
+    label_a: str = "first",
+    label_b: str = "second",
+) -> None:
+    """Reject two output paths that normalize or hardlink to the same file."""
+    abs_a = os.path.abspath(os.path.normpath(str(path_a)))
+    abs_b = os.path.abspath(os.path.normpath(str(path_b)))
+    if abs_a == abs_b:
+        raise BlackboxError(f"{label_a} and {label_b} must point to different files")
+    if os.path.exists(abs_a) and os.path.exists(abs_b) and os.path.samefile(abs_a, abs_b):
+        raise BlackboxError(f"{label_a} and {label_b} must point to different files")
+
+
+def _bounded_temp_prefix(filename: str, *, max_utf8_bytes: int = 128) -> str:
+    encoded = filename.encode("utf-8")
+    if len(encoded) > max_utf8_bytes:
+        stem = encoded[:max_utf8_bytes].decode("utf-8", errors="ignore")
+    else:
+        stem = filename
+    safe = stem or "tmp"
+    return f".{safe}."
+
+
+def _open_or_create_dir_fd(parent: Path, *, label: str) -> int:
+    """Walk/create `parent` step-by-step using `O_DIRECTORY | O_NOFOLLOW` + `dir_fd`."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = parent.parts
+    if not parts or parts == (".",):
+        try:
+            return os.open(".", dir_flags)
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot prepare {label} directory: {exc.strerror or type(exc).__name__}"
+            ) from exc
+
+    if parts[0] == os.sep:
+        try:
+            cur_fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot prepare {label} directory: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        walk_parts = parts[1:]
+    else:
+        try:
+            cur_fd = os.open(".", dir_flags)
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot prepare {label} directory: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        walk_parts = parts
+
+    for part in walk_parts:
+        if part in ("", "."):
+            continue
+        try:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if part == "..":
+                    raise
+                try:
+                    os.mkdir(part, 0o777, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            os.close(cur_fd)
+            if exc.errno == errno.ELOOP:
+                raise BlackboxError(f"refusing symlink in {label} directory") from exc
+            raise BlackboxError(
+                f"cannot prepare {label} directory: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
+
+
+def _verify_regular_or_missing_in_dir_fd(dir_fd: int, name: str, *, label: str) -> None:
     try:
-        parent.mkdir(parents=True, exist_ok=True)
-        parent_st = os.lstat(parent)
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
     except OSError as exc:
         raise BlackboxError(
-            f"cannot prepare {label} directory: {exc.strerror or type(exc).__name__}"
+            f"cannot inspect {label} destination: {exc.strerror or type(exc).__name__}"
         ) from exc
-    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
-        raise BlackboxError(f"{label} parent must be a real directory")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise BlackboxError(f"{label} destination must be a regular file")
 
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent,
-            prefix=f".{p.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        _check_no_symlink_components(p, label=label)
+
+@dataclass
+class _StagedPosixWrite:
+    dir_fd: int
+    tmp_name: str
+    dst_name: str
+    label: str
+    committed: bool = False
+
+
+@dataclass
+class _StagedFallbackWrite:
+    tmp_path: Path
+    dst_path: Path
+    label: str
+    committed: bool = False
+
+
+def atomic_write_pairs(items: Sequence[tuple[Path | str, str, str]]) -> None:
+    """Validate and stage all `(path, text, label)` items before committing atomic replaces.
+
+    On POSIX systems supporting `dir_fd`, opens/creates parent directories step-by-step with
+    `O_DIRECTORY | O_NOFOLLOW`, creates `0o600` temp files with `O_CREAT | O_EXCL | O_NOFOLLOW`,
+    writes UTF-8 with `newline="\\n"` + `os.fsync()`, and commits with `os.replace(..., src_dir_fd,
+    dst_dir_fd)` only after every item is staged.
+    """
+    if not items:
+        return
+    validated: list[tuple[Path, str, str]] = [
+        (validate_output_destination(path, label=label), text, label)
+        for path, text, label in items
+    ]
+    for i in range(len(validated)):
+        for j in range(i + 1, len(validated)):
+            check_distinct_output_paths(
+                validated[i][0],
+                validated[j][0],
+                label_a=validated[i][2],
+                label_b=validated[j][2],
+            )
+
+    if _SUPPORTS_DIR_FD:
+        staged_posix: list[_StagedPosixWrite] = []
         try:
-            st_after = os.lstat(p)
-        except FileNotFoundError:
-            st_after = None
-        if st_after is not None and (
-            stat.S_ISLNK(st_after.st_mode) or not stat.S_ISREG(st_after.st_mode)
-        ):
-            raise BlackboxError(f"{label} destination must be a regular file")
-        os.replace(tmp_path, p)
-        tmp_path = None
+            for norm, text, label in validated:
+                dir_fd = _open_or_create_dir_fd(norm.parent, label=label)
+                tmp_name: str | None = None
+                tmp_fd: int | None = None
+                try:
+                    _verify_regular_or_missing_in_dir_fd(dir_fd, norm.name, label=label)
+                    prefix = _bounded_temp_prefix(norm.name)
+                    open_flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | os.O_NOFOLLOW
+                        | getattr(os, "O_BINARY", 0)
+                    )
+                    for _ in range(32):
+                        candidate = f"{prefix}{secrets.token_hex(8)}.tmp"
+                        try:
+                            tmp_fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
+                            tmp_name = candidate
+                            break
+                        except FileExistsError:
+                            continue
+                    if tmp_fd is None or tmp_name is None:
+                        raise BlackboxError(f"cannot allocate temporary file for {label}")
+                    fd_to_wrap = tmp_fd
+                    tmp_fd = None
+                    with os.fdopen(fd_to_wrap, "w", encoding="utf-8", newline="\n") as handle:
+                        handle.write(text)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except BaseException:
+                    if tmp_fd is not None:
+                        try:
+                            os.close(tmp_fd)
+                        except OSError:
+                            pass
+                    if tmp_name is not None:
+                        try:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                staged_posix.append(
+                    _StagedPosixWrite(
+                        dir_fd=dir_fd,
+                        tmp_name=tmp_name,
+                        dst_name=norm.name,
+                        label=label,
+                    )
+                )
+
+            for entry in staged_posix:
+                _verify_regular_or_missing_in_dir_fd(
+                    entry.dir_fd, entry.dst_name, label=entry.label
+                )
+                os.replace(
+                    entry.tmp_name,
+                    entry.dst_name,
+                    src_dir_fd=entry.dir_fd,
+                    dst_dir_fd=entry.dir_fd,
+                )
+                entry.committed = True
+        except BlackboxError:
+            raise
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot write output file: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        finally:
+            for entry in staged_posix:
+                if not entry.committed:
+                    try:
+                        os.unlink(entry.tmp_name, dir_fd=entry.dir_fd)
+                    except OSError:
+                        pass
+                try:
+                    os.close(entry.dir_fd)
+                except OSError:
+                    pass
+        return
+
+    # Non-POSIX fallback (still stages every temp file before committing replaces).
+    staged_fb: list[_StagedFallbackWrite] = []
+    try:
+        for norm, text, label in validated:
+            parent = norm.parent
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+                parent_st = os.lstat(parent)
+            except OSError as exc:
+                raise BlackboxError(
+                    f"cannot prepare {label} directory: {exc.strerror or type(exc).__name__}"
+                ) from exc
+            if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+                raise BlackboxError(f"{label} parent must be a real directory")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=parent,
+                prefix=_bounded_temp_prefix(norm.name),
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            staged_fb.append(_StagedFallbackWrite(tmp_path=tmp_path, dst_path=norm, label=label))
+
+        for entry in staged_fb:
+            _check_no_symlink_components(entry.dst_path, label=entry.label)
+            try:
+                st_after = os.lstat(entry.dst_path)
+            except FileNotFoundError:
+                st_after = None
+            if st_after is not None and (
+                stat.S_ISLNK(st_after.st_mode) or not stat.S_ISREG(st_after.st_mode)
+            ):
+                raise BlackboxError(f"{entry.label} destination must be a regular file")
+            os.replace(entry.tmp_path, entry.dst_path)
+            entry.committed = True
     except BlackboxError:
         raise
     except OSError as exc:
         raise BlackboxError(
-            f"cannot write {label}: {exc.strerror or type(exc).__name__}"
+            f"cannot write output file: {exc.strerror or type(exc).__name__}"
         ) from exc
     finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        for entry in staged_fb:
+            if not entry.committed:
+                try:
+                    entry.tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def atomic_write_text(path: Path | str, text: str, *, label: str) -> None:
+    """Atomically write UTF-8 text (`newline='\\n'`) to a validated non-symlink regular file."""
+    atomic_write_pairs(((path, text, label),))
+
+
+_atomic_write_text = atomic_write_text
+
+
+def _escape_path_segment(seg: object) -> str:
+    text = str(seg)
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or not ch.isprintable():
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _format_geo_path(node: tuple[Any, str, object] | None) -> str:
-    """Lazily materialize a dotted/indexed path from an O(1) linked parent chain."""
+    """Lazily materialize a control-escaped dotted/indexed path from an O(1) parent chain."""
     parts: list[str] = []
     cur = node
     while cur is not None:
         parent, sep, seg = cur
+        escaped = _escape_path_segment(seg)
         if sep == "[":
-            parts.append(f"[{seg}]")
+            parts.append(f"[{escaped}]")
         elif sep:
-            parts.append(f"{sep}{seg}")
+            parts.append(f"{sep}{escaped}")
         else:
-            parts.append(str(seg))
+            parts.append(escaped)
         cur = parent
     parts.reverse()
     return "".join(parts)
 
 
-def _assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
+def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
     """Iteratively enforce zero forbidden geographic keys and bounded depth before emitting JSON."""
     if not isinstance(payload, (Mapping, list, tuple)):
         return
@@ -516,7 +821,7 @@ def _assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
                 if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
                     full_path = _format_geo_path((node, ".", key))
                     raise BlackboxError(
-                        f"forbidden geographic key {key!r} detected at {full_path}"
+                        f"forbidden geographic key {_escape_path_segment(key)!r} detected at {full_path}"
                     )
                 if child_depth > MAX_JSON_DEPTH:
                     raise BlackboxError("JSON nesting depth exceeds limit")
@@ -529,6 +834,9 @@ def _assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
                     raise BlackboxError("JSON nesting depth exceeds limit")
                 if isinstance(item, (Mapping, list, tuple)):
                     stack.append((item, (node, "[", idx), child_depth))
+
+
+_assert_no_forbidden_geo_keys = assert_no_forbidden_geo_keys
 
 
 def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
@@ -567,34 +875,72 @@ def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
     return root_holder[0], removed
 
 
-def _dumps_strict_json(payload: object, *, enforce_geo_free: bool = True) -> str:
-    if enforce_geo_free:
-        _assert_no_forbidden_geo_keys(payload)
+def _dumps_strict_json(payload: object) -> str:
+    assert_no_forbidden_geo_keys(payload)
     try:
         return json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
     except (TypeError, ValueError, RecursionError) as exc:
         raise BlackboxError(f"failed strict JSON serialization: {exc}") from exc
 
 
+def _dumps_bounded_json(payload: object, *, max_bytes: int, label: str) -> str:
+    """Serialize strict geo-free JSON within `max_bytes`, falling back to compact separators."""
+    assert_no_forbidden_geo_keys(payload)
+    try:
+        pretty = json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise BlackboxError(f"failed strict JSON serialization: {exc}") from exc
+    if len(pretty.encode("utf-8")) <= max_bytes:
+        return pretty
+    try:
+        compact = (
+            json.dumps(payload, allow_nan=False, separators=(",", ":"), sort_keys=True) + "\n"
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise BlackboxError(f"failed strict JSON serialization: {exc}") from exc
+    if len(compact.encode("utf-8")) <= max_bytes:
+        return compact
+    raise BlackboxError(f"{label} exceeds maximum size of {max_bytes} bytes")
+
+
+def _resolve_signing_key_hex(
+    signing_key_hex: str | None,
+    signing_key_file: Path | str | None,
+) -> str | None:
+    if signing_key_hex is not None and signing_key_file is not None:
+        raise BlackboxError("--signing-key-hex and --signing-key-file are mutually exclusive")
+    if signing_key_file is not None:
+        return _read_bounded_text(
+            signing_key_file,
+            max_bytes=MAX_SIGNING_KEY_FILE_BYTES,
+            label="signing key file",
+        ).strip()
+    return signing_key_hex
+
+
 def _build_signing(
     signing_key_hex: str | None,
     *,
+    signing_key_file: Path | str | None = None,
     signing_accept_unsigned: bool = False,
 ) -> MavlinkSigning | None:
     if not isinstance(signing_accept_unsigned, bool):
-        raise BlackboxError("signing_accept_unsigned must be a bool")
-    if signing_key_hex is None:
+        raise BlackboxError("--signing-accept-unsigned must be a bool")
+    resolved_hex = _resolve_signing_key_hex(signing_key_hex, signing_key_file)
+    if resolved_hex is None:
         if signing_accept_unsigned:
-            raise BlackboxError("--signing-accept-unsigned requires --signing-key-hex")
+            raise BlackboxError(
+                "--signing-accept-unsigned requires --signing-key-hex or --signing-key-file"
+            )
         return None
-    if not isinstance(signing_key_hex, str):
-        raise BlackboxError("signing_key_hex must be a 64-character hex string")
+    if not isinstance(resolved_hex, str):
+        raise BlackboxError("--signing-key-hex must be a 64-character hex string")
     expected_len = SIGNATURE_SECRET_KEY_LEN * 2
-    if len(signing_key_hex) != expected_len or any(ch not in _HEX_CHARS for ch in signing_key_hex):
+    if len(resolved_hex) != expected_len or any(ch not in _HEX_CHARS for ch in resolved_hex):
         raise BlackboxError(
-            f"--signing-key-hex must be exactly {expected_len} ASCII hex characters (32 bytes)"
+            f"signing key must be exactly {expected_len} ASCII hex characters (32 bytes)"
         )
-    key_bytes = bytes.fromhex(signing_key_hex)
+    key_bytes = bytes.fromhex(resolved_hex)
     try:
         # Offline captures may predate current wall clock by more than 60 s;
         # initial_timestamp=0 lets the capture's first valid signed stream establish
@@ -613,19 +959,152 @@ def _load_capture_file(
     path: Path | str,
     *,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
-) -> tuple[tuple[CapturedFrame, ...], dict[str, Any]]:
-    _check_int(max_frames, "max_frames", minimum=1, maximum=1_000_000)
+    include_header: bool = True,
+) -> tuple[tuple[CapturedFrame, ...], dict[str, Any] | None]:
+    _check_int(max_frames, "--max-frames", minimum=1, maximum=1_000_000)
     text = _read_bounded_text(path, max_bytes=MAX_CAPTURE_BYTES, label="capture file")
-    root = _loads_strict_json(text, label="capture")
-    if not isinstance(root, dict):
-        raise BlackboxError("capture JSON root must be an object")
-    if root.get("schema") != CAPTURE_SCHEMA:
-        raise BlackboxError(f"unsupported capture schema: {root.get('schema')!r}")
+    header: dict[str, Any] | None = None
+    if include_header:
+        root = _loads_strict_json(text, label="capture")
+        if not isinstance(root, dict):
+            raise BlackboxError("capture JSON root must be an object")
+        if root.get("schema") != CAPTURE_SCHEMA:
+            raise BlackboxError(f"unsupported capture schema: {root.get('schema')!r}")
+        header = {
+            "synthetic": root.get("synthetic"),
+            "metadata": root.get("metadata"),
+            "contains_global_position_frames": root.get("contains_global_position_frames"),
+            "stripped_global_position_frames": root.get("stripped_global_position_frames"),
+        }
+        del root
     try:
         frames = loads_capture_json(text, max_frames=max_frames)
+    except RecursionError as exc:
+        raise BlackboxError("capture JSON nesting depth exceeds limit") from exc
     except ValueError as exc:
         raise BlackboxError(str(exc)) from exc
-    return frames, root
+    return frames, header
+
+
+def _is_safe_command_long_payload(payload: bytes) -> bool:
+    """Return True only for audited non-geo COMMAND_LONG commands with zeroed param5/param6."""
+    max_len = MESSAGE_LENGTHS[MSG_COMMAND_LONG]
+    if len(payload) > max_len:
+        return False
+    padded = payload + b"\x00" * (max_len - len(payload))
+    _p1, _p2, _p3, _p4, p5, p6, _p7, command = struct.unpack_from("<7fH", padded, 0)
+    if command not in _SAFE_COMMAND_LONG_IDS:
+        return False
+    return math.isfinite(p5) and math.isfinite(p6) and p5 == 0.0 and p6 == 0.0
+
+
+def filter_capture_frames_for_strip(
+    frames: Iterable[CapturedFrame],
+) -> StripFilterResult:
+    """Fail-closed allowlist filter dropping geo, secret, unknown/dialect, and malformed frames.
+
+    Only cleanly framed MAVLink 1/2 datagrams (zero leading/trailing garbage, bounded payload
+    lengths) whose EVERY packet is an explicitly audited non-geo, non-secret message (or an
+    audited non-geo `COMMAND_LONG` with zeroed `param5`/`param6`) are retained.
+    """
+    kept: list[CapturedFrame] = []
+    stripped_global = 0
+    stripped_secret = 0
+    stripped_other = 0
+
+    for idx, frame in enumerate(frames):
+        if not isinstance(frame, CapturedFrame):
+            raise BlackboxError(f"frames[{idx}] must be a CapturedFrame")
+        data = frame.data
+        n = len(data)
+        offset = 0
+        packets = 0
+        saw_global = False
+        saw_secret = False
+        saw_unallowlisted = False
+
+        while offset < n:
+            stx = data[offset]
+            if stx == MAVLINK_V2_STX:
+                if offset + HEADER_LEN > n:
+                    saw_unallowlisted = True
+                    break
+                payload_len = data[offset + 1]
+                incompat_flags = data[offset + 2]
+                msgid = int.from_bytes(data[offset + 7 : offset + 10], "little")
+                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
+                    saw_global = True
+                elif msgid == MSG_SETUP_SIGNING:
+                    saw_secret = True
+                if incompat_flags & ~MAVLINK_IFLAG_SIGNED:
+                    saw_unallowlisted = True
+                    break
+                sig_len = SIGNATURE_LEN if (incompat_flags & MAVLINK_IFLAG_SIGNED) else 0
+                frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
+                if offset + frame_len > n:
+                    saw_unallowlisted = True
+                    break
+                packets += 1
+                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
+                    saw_global = True
+                elif msgid == MSG_SETUP_SIGNING:
+                    saw_secret = True
+                elif msgid == MSG_COMMAND_LONG:
+                    payload = data[offset + HEADER_LEN : offset + HEADER_LEN + payload_len]
+                    if not _is_safe_command_long_payload(payload):
+                        saw_unallowlisted = True
+                elif msgid in _STRIP_SAFE_MSGIDS:
+                    if payload_len > MESSAGE_LENGTHS[msgid]:
+                        saw_unallowlisted = True
+                else:
+                    saw_unallowlisted = True
+                offset += frame_len
+            elif stx == MAVLINK_V1_STX:
+                if offset + MAVLINK_V1_HEADER_LEN > n:
+                    saw_unallowlisted = True
+                    break
+                payload_len = data[offset + 1]
+                msgid = data[offset + 5]
+                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
+                    saw_global = True
+                frame_len = MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
+                if offset + frame_len > n:
+                    saw_unallowlisted = True
+                    break
+                packets += 1
+                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
+                    saw_global = True
+                elif msgid == MSG_COMMAND_LONG:
+                    payload = data[
+                        offset + MAVLINK_V1_HEADER_LEN : offset + MAVLINK_V1_HEADER_LEN + payload_len
+                    ]
+                    if not _is_safe_command_long_payload(payload):
+                        saw_unallowlisted = True
+                elif msgid in _STRIP_SAFE_MSGIDS:
+                    if payload_len > MESSAGE_LENGTHS[msgid]:
+                        saw_unallowlisted = True
+                else:
+                    saw_unallowlisted = True
+                offset += frame_len
+            else:
+                saw_unallowlisted = True
+                break
+
+        if saw_global:
+            stripped_global += 1
+        elif saw_secret:
+            stripped_secret += 1
+        elif saw_unallowlisted or packets == 0 or offset != n:
+            stripped_other += 1
+        else:
+            kept.append(frame)
+
+    return StripFilterResult(
+        kept_frames=tuple(kept),
+        stripped_global_position_frames=stripped_global,
+        stripped_secret_frames=stripped_secret,
+        stripped_unallowlisted_or_malformed_frames=stripped_other,
+    )
 
 
 def _walk_wire_summary(frames: Sequence[CapturedFrame]) -> dict[str, Any]:
@@ -734,6 +1213,18 @@ def _update_bounds(
     )
 
 
+def _update_int_bounds(lo: int | None, hi: int | None, val: int) -> tuple[int, int]:
+    return (
+        val if lo is None else min(lo, val),
+        val if hi is None else max(hi, val),
+    )
+
+
+def _update_max(cur: float | None, val: float) -> float:
+    clean = _normalize_zero(float(val))
+    return clean if cur is None else max(cur, clean)
+
+
 def _bounds_dict(lo: float | None, hi: float | None) -> dict[str, float] | None:
     if lo is None or hi is None:
         return None
@@ -790,42 +1281,40 @@ def inspect_capture(
     path: Path | str,
     *,
     signing_key_hex: str | None = None,
+    signing_key_file: Path | str | None = None,
     signing_accept_unsigned: bool = False,
     guided_custom_mode: int | None = None,
-    system_id: int = 1,
-    component_id: int = 1,
     target_system: int = 1,
     target_component: int = 1,
     accept_system_id: int | None = None,
     accept_component_id: int | None = None,
     kill_channel: int | None = None,
     kill_threshold_us: int = KILL_THRESHOLD_US,
-    stale_after_s: float = DEFAULT_STALE_AFTER_S,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
 ) -> dict[str, Any]:
     """Inspect a `follow-me-mavlink-capture/1` file and emit `follow-me-mavlink-inspect/1`."""
     if guided_custom_mode is not None:
-        _check_int(guided_custom_mode, "guided_custom_mode", minimum=0)
+        _check_int(guided_custom_mode, "--guided-custom-mode", minimum=0)
     signing = _build_signing(
-        signing_key_hex, signing_accept_unsigned=signing_accept_unsigned
+        signing_key_hex,
+        signing_key_file=signing_key_file,
+        signing_accept_unsigned=signing_accept_unsigned,
     )
-    frames, root = _load_capture_file(path, max_frames=max_frames)
-    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(root["metadata"])
+    frames, header = _load_capture_file(path, max_frames=max_frames, include_header=True)
+    assert header is not None
+    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(header["metadata"])
     assert isinstance(clean_meta, dict)
 
     wire_summary = _walk_wire_summary(frames)
     replay_transport = ReplayTransport(frames)
     adapter = _make_adapter(
         replay_transport,
-        system_id=system_id,
-        component_id=component_id,
         target_system=target_system,
         target_component=target_component,
         accept_system_id=accept_system_id,
         accept_component_id=accept_component_id,
         kill_channel=kill_channel,
         kill_threshold_us=kill_threshold_us,
-        stale_after_s=stale_after_s,
         signing=signing,
     )
 
@@ -858,43 +1347,67 @@ def inspect_capture(
         if frame.t_s > replay_transport.now():
             replay_transport.advance_to(frame.t_s)
         prev_decoded = adapter.frames_decoded
-        prev_reass = adapter.last_reassembled_status_text()
-        prev_hud = adapter.vfr_hud()
-        prev_ss = adapter.sys_status()
-        prev_bs = adapter.battery_statuses()
-        prev_ps = adapter.power_status()
-        prev_vib = adapter.vibration()
-        prev_att = adapter.attitude()
-        prev_gps = adapter.gps_raw()
-        prev_ekf = adapter.ekf_status()
-        prev_fence = adapter.fence_status()
-
-        decoded_alt_peek = None
+        peek_msgid: int | None = None
         if len(frame.data) >= HEADER_LEN and frame.data[0] == MAVLINK_V2_STX:
             peek_msgid = int.from_bytes(frame.data[7:10], "little")
-            if peek_msgid in (MSG_LOCAL_POSITION_NED, MSG_ALTITUDE):
-                try:
-                    decoded_alt_peek = decode_frame(
-                        frame.data, signing=signing, commit_signature=False
-                    )
-                except MavlinkError:
-                    decoded_alt_peek = None
+
+        # Snapshot only the single getter relevant to `peek_msgid` to avoid per-frame dict copies.
+        prev_snapshot: Any = None
+        decoded_alt_peek = None
+        if peek_msgid == MSG_VFR_HUD:
+            prev_snapshot = adapter.vfr_hud()
+        elif peek_msgid == MSG_SYS_STATUS:
+            prev_snapshot = adapter.sys_status()
+        elif peek_msgid == MSG_BATTERY_STATUS:
+            prev_snapshot = adapter.battery_statuses()
+        elif peek_msgid == MSG_POWER_STATUS:
+            prev_snapshot = adapter.power_status()
+        elif peek_msgid == MSG_VIBRATION:
+            prev_snapshot = adapter.vibration()
+        elif peek_msgid == MSG_ATTITUDE:
+            prev_snapshot = adapter.attitude()
+        elif peek_msgid == MSG_GPS_RAW_INT:
+            prev_snapshot = adapter.gps_raw()
+        elif peek_msgid == MSG_EKF_STATUS_REPORT:
+            prev_snapshot = adapter.ekf_status()
+        elif peek_msgid == MSG_FENCE_STATUS:
+            prev_snapshot = adapter.fence_status()
+        elif peek_msgid == MSG_STATUSTEXT:
+            prev_snapshot = adapter.last_reassembled_status_text()
+        elif peek_msgid in (MSG_LOCAL_POSITION_NED, MSG_ALTITUDE) and signing is not None:
+            # Signed streams commit timestamps during poll(); peek before poll with commit=False.
+            try:
+                decoded_alt_peek = decode_frame(
+                    frame.data, signing=signing, commit_signature=False
+                )
+            except MavlinkError:
+                decoded_alt_peek = None
 
         adapter.poll(max_datagrams=1)
 
-        if adapter.frames_decoded <= prev_decoded:
+        if adapter.frames_decoded <= prev_decoded or peek_msgid is None:
             continue
-        msgid = int.from_bytes(frame.data[7:10], "little")
-        if msgid == MSG_HEARTBEAT:
+
+        if peek_msgid == MSG_HEARTBEAT:
             heartbeat_count += 1
-        elif msgid == MSG_LOCAL_POSITION_NED:
+        elif peek_msgid == MSG_LOCAL_POSITION_NED:
+            if decoded_alt_peek is None and signing is None:
+                try:
+                    decoded_alt_peek = decode_frame(frame.data)
+                except MavlinkError:
+                    decoded_alt_peek = None
             if decoded_alt_peek is not None and all(
                 math.isfinite(decoded_alt_peek.fields[k]) for k in ("x", "y", "z")
             ):
                 alt = adapter.altitude_m()
                 if math.isfinite(alt):
                     alt_min, alt_max = _update_bounds(alt_min, alt_max, alt)
-        elif msgid == MSG_ALTITUDE:
+        elif peek_msgid == MSG_ALTITUDE:
+            if decoded_alt_peek is None and signing is None:
+                try:
+                    decoded_alt_peek = decode_frame(frame.data)
+                except MavlinkError:
+                    decoded_alt_peek = None
             if decoded_alt_peek is not None and (
                 math.isfinite(decoded_alt_peek.fields["altitude_relative"])
                 or math.isfinite(decoded_alt_peek.fields["altitude_local"])
@@ -902,32 +1415,26 @@ def inspect_capture(
                 alt = adapter.altitude_m()
                 if math.isfinite(alt):
                     alt_min, alt_max = _update_bounds(alt_min, alt_max, alt)
-        elif msgid == MSG_VFR_HUD:
+        elif peek_msgid == MSG_VFR_HUD:
             hud = adapter.vfr_hud()
-            if hud is not None and hud is not prev_hud:
+            if hud is not None and hud is not prev_snapshot:
                 if math.isfinite(hud.groundspeed_mps):
                     gs_min, gs_max = _update_bounds(gs_min, gs_max, hud.groundspeed_mps)
                 if math.isfinite(hud.airspeed_mps):
                     as_min, as_max = _update_bounds(as_min, as_max, hud.airspeed_mps)
-        elif msgid == MSG_SYS_STATUS:
+        elif peek_msgid == MSG_SYS_STATUS:
             ss = adapter.sys_status()
-            if ss is not None and ss is not prev_ss:
+            if ss is not None and ss is not prev_snapshot:
                 if ss.voltage_battery_v is not None and math.isfinite(ss.voltage_battery_v):
                     batt_v_min, batt_v_max = _update_bounds(
                         batt_v_min, batt_v_max, ss.voltage_battery_v
                     )
                 if 0 <= ss.battery_remaining_pct <= 100:
-                    batt_pct_min = (
-                        ss.battery_remaining_pct
-                        if batt_pct_min is None
-                        else min(batt_pct_min, ss.battery_remaining_pct)
+                    batt_pct_min, batt_pct_max = _update_int_bounds(
+                        batt_pct_min, batt_pct_max, ss.battery_remaining_pct
                     )
-                    batt_pct_max = (
-                        ss.battery_remaining_pct
-                        if batt_pct_max is None
-                        else max(batt_pct_max, ss.battery_remaining_pct)
-                    )
-        elif msgid == MSG_BATTERY_STATUS:
+        elif peek_msgid == MSG_BATTERY_STATUS:
+            prev_bs = prev_snapshot
             for bid, bs in adapter.battery_statuses().items():
                 if bs is prev_bs.get(bid):
                     continue
@@ -936,35 +1443,28 @@ def inspect_capture(
                         batt_v_min, batt_v_max, bs.pack_voltage_v
                     )
                 if bs.battery_remaining_pct is not None and 0 <= bs.battery_remaining_pct <= 100:
-                    batt_pct_min = (
-                        bs.battery_remaining_pct
-                        if batt_pct_min is None
-                        else min(batt_pct_min, bs.battery_remaining_pct)
+                    batt_pct_min, batt_pct_max = _update_int_bounds(
+                        batt_pct_min, batt_pct_max, bs.battery_remaining_pct
                     )
-                    batt_pct_max = (
-                        bs.battery_remaining_pct
-                        if batt_pct_max is None
-                        else max(batt_pct_max, bs.battery_remaining_pct)
-                    )
-        elif msgid == MSG_POWER_STATUS:
+        elif peek_msgid == MSG_POWER_STATUS:
             ps = adapter.power_status()
-            if ps is not None and ps is not prev_ps and ps.vcc_v is not None and math.isfinite(ps.vcc_v):
+            if ps is not None and ps is not prev_snapshot and ps.vcc_v is not None and math.isfinite(ps.vcc_v):
                 vcc_min, vcc_max = _update_bounds(vcc_min, vcc_max, ps.vcc_v)
-        elif msgid == MSG_VIBRATION:
+        elif peek_msgid == MSG_VIBRATION:
             vib = adapter.vibration()
-            if vib is not None and vib is not prev_vib:
+            if vib is not None and vib is not prev_snapshot:
                 val = vib.max_vibration_mps2
                 if math.isfinite(val):
-                    max_vib = _normalize_zero(val) if max_vib is None else max(max_vib, _normalize_zero(val))
-        elif msgid == MSG_ATTITUDE:
+                    max_vib = _update_max(max_vib, val)
+        elif peek_msgid == MSG_ATTITUDE:
             att = adapter.attitude()
-            if att is not None and att is not prev_att:
+            if att is not None and att is not prev_snapshot:
                 val = att.total_tilt_deg
                 if math.isfinite(val):
-                    max_tilt = _normalize_zero(val) if max_tilt is None else max(max_tilt, _normalize_zero(val))
-        elif msgid == MSG_GPS_RAW_INT:
+                    max_tilt = _update_max(max_tilt, val)
+        elif peek_msgid == MSG_GPS_RAW_INT:
             gps = adapter.gps_raw()
-            if gps is not None and gps is not prev_gps:
+            if gps is not None and gps is not prev_snapshot:
                 if 0 <= gps.satellites_visible < 255:
                     min_sats = (
                         gps.satellites_visible
@@ -972,28 +1472,24 @@ def inspect_capture(
                         else min(min_sats, gps.satellites_visible)
                     )
                 if gps.eph_m is not None and math.isfinite(gps.eph_m) and gps.eph_m > 0.0:
-                    max_hdop = gps.eph_m if max_hdop is None else max(max_hdop, gps.eph_m)
+                    max_hdop = _update_max(max_hdop, gps.eph_m)
                 if math.isfinite(gps.h_acc_m) and gps.h_acc_m > 0.0:
-                    max_h_acc = gps.h_acc_m if max_h_acc is None else max(max_h_acc, gps.h_acc_m)
-        elif msgid == MSG_EKF_STATUS_REPORT:
+                    max_h_acc = _update_max(max_h_acc, gps.h_acc_m)
+        elif peek_msgid == MSG_EKF_STATUS_REPORT:
             ekf = adapter.ekf_status()
-            if ekf is not None and ekf is not prev_ekf:
+            if ekf is not None and ekf is not prev_snapshot:
                 val = ekf.max_variance
                 if math.isfinite(val):
-                    max_ekf_var = (
-                        _normalize_zero(val)
-                        if max_ekf_var is None
-                        else max(max_ekf_var, _normalize_zero(val))
-                    )
+                    max_ekf_var = _update_max(max_ekf_var, val)
                 if not ekf.is_healthy:
                     ekf_unhealthy_samples += 1
-        elif msgid == MSG_FENCE_STATUS:
+        elif peek_msgid == MSG_FENCE_STATUS:
             fs = adapter.fence_status()
-            if fs is not None and fs is not prev_fence and fs.breach_status != 0:
+            if fs is not None and fs is not prev_snapshot and fs.breach_status != 0:
                 fence_breach_samples += 1
-        elif msgid == MSG_STATUSTEXT:
+        elif peek_msgid == MSG_STATUSTEXT:
             reass = adapter.last_reassembled_status_text()
-            if reass is not None and reass is not prev_reass:
+            if reass is not None and reass is not prev_snapshot:
                 if len(statustexts) < MAX_STATUSTEXTS:
                     statustexts.append(
                         {
@@ -1032,9 +1528,14 @@ def inspect_capture(
         for name, pv in sorted(adapter.param_values().items())
     }
 
+    manual_kill_latched = bool(adapter.manual_kill_latched())
+    manual_kill_cause = (
+        adapter.kill_reason(now=replay_transport.now()) if manual_kill_latched else None
+    )
+
     report: dict[str, Any] = {
         "schema": INSPECT_SCHEMA,
-        "synthetic": bool(root["synthetic"]),
+        "synthetic": bool(header["synthetic"]),
         "flight_ready": False,
         "capture_metadata": clean_meta,
         "wire_summary": wire_summary,
@@ -1042,12 +1543,18 @@ def inspect_capture(
             "frames_decoded": adapter.frames_decoded,
             "frames_signed_verified": adapter.frames_signed_verified,
             "frames_filtered": adapter.frames_filtered,
+            "frames_dropped_stale": adapter.frames_dropped_stale,
+            "frames_duplicate": adapter.frames_duplicate,
+            "frames_seq_restarts": adapter.frames_seq_restarts,
             "framing_error_count": adapter.framing_error_count,
             "signature_error_count": adapter.signature_error_count,
             "unknown_msgid_count": adapter.unknown_msgid_count,
             "wire_seq_gap_count": adapter.wire_seq_gap_events,
             "wire_seq_gap_frames": adapter.wire_seq_gap_frames,
+            "statustext_incomplete_dropped": adapter.statustext_incomplete_dropped,
             "heartbeat_count": heartbeat_count,
+            "manual_kill_latched": manual_kill_latched,
+            "manual_kill_cause": manual_kill_cause,
             "autopilot_state": ap_dict,
         },
         "parameters": parameters,
@@ -1070,13 +1577,13 @@ def inspect_capture(
             "fence_breach_samples": fence_breach_samples,
         },
         "privacy": {
-            "contains_global_position_frames": bool(root["contains_global_position_frames"]),
-            "stripped_global_position_frames": int(root["stripped_global_position_frames"]),
+            "contains_global_position_frames": bool(header["contains_global_position_frames"]),
+            "stripped_global_position_frames": int(header["stripped_global_position_frames"]),
             "redacted_metadata_geo_keys": redacted_meta_geo_keys,
             "audit_output_geo_free": True,
         },
     }
-    _assert_no_forbidden_geo_keys(report)
+    assert_no_forbidden_geo_keys(report)
     return report
 
 
@@ -1086,28 +1593,35 @@ def strip_capture(
     *,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
 ) -> dict[str, Any]:
-    """Strip global-position frames (IDs 24/33/242, v1+v2) and forbidden geo metadata keys."""
-    _validate_output_destination(output_path, label="stripped capture")
-    frames, root = _load_capture_file(input_path, max_frames=max_frames)
-    prior_stripped = int(root["stripped_global_position_frames"])
-    synthetic_flag = bool(root["synthetic"])
-    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(root["metadata"])
+    """Fail-closed strip of geo frames (24/33/242), signing secrets (256), unknown/malformed frames,
+    geo-bearing COMMAND_LONG frames, and forbidden geo metadata keys.
+
+    Warning: stripping `GPS_RAW_INT` (ID 24) also removes GNSS fix/satellite/HDOP/`h_acc`
+    telemetry, so GNSS-gated `evaluate` parity requires the unstripped capture.
+    """
+    validate_output_destination(output_path, label="stripped capture")
+    frames, header = _load_capture_file(input_path, max_frames=max_frames, include_header=True)
+    assert header is not None
+    prior_stripped = int(header["stripped_global_position_frames"])
+    synthetic_flag = bool(header["synthetic"])
+    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(header["metadata"])
     assert isinstance(clean_meta, dict)
 
+    filtered = filter_capture_frames_for_strip(frames)
     exported = export_capture_dict(
-        frames,
+        filtered.kept_frames,
         synthetic=synthetic_flag,
         strip_global_position_frames=True,
         metadata=clean_meta,
     )
     if exported["contains_global_position_frames"] is not False:
         raise BlackboxError("stripped capture unexpectedly reports global position frames")
-    stripped_now = int(exported["stripped_global_position_frames"])
-    total_stripped = prior_stripped + stripped_now
-    exported["stripped_global_position_frames"] = total_stripped
-    _assert_no_forbidden_geo_keys(exported)
+    total_global_stripped = prior_stripped + filtered.stripped_global_position_frames
+    exported["stripped_global_position_frames"] = total_global_stripped
 
-    stripped_json = _dumps_strict_json(exported)
+    stripped_json = _dumps_bounded_json(
+        exported, max_bytes=MAX_CAPTURE_BYTES, label="stripped capture"
+    )
     # Round-trip validate via strict parser before touching destination.
     try:
         reloaded = loads_capture_json(stripped_json, max_frames=max_frames)
@@ -1116,7 +1630,7 @@ def strip_capture(
     if len(reloaded) != exported["frame_count"]:
         raise BlackboxError("stripped capture round-trip frame count mismatch")
 
-    _atomic_write_text(output_path, stripped_json, label="stripped capture")
+    atomic_write_text(output_path, stripped_json, label="stripped capture")
 
     receipt: dict[str, Any] = {
         "schema": STRIP_SCHEMA,
@@ -1124,12 +1638,17 @@ def strip_capture(
         "flight_ready": False,
         "input_frames": len(frames),
         "output_frames": int(exported["frame_count"]),
-        "stripped_frames": stripped_now,
-        "stripped_total_including_prior": total_stripped,
+        "stripped_frames": filtered.total_stripped,
+        "stripped_global_position_frames": filtered.stripped_global_position_frames,
+        "stripped_secret_frames": filtered.stripped_secret_frames,
+        "stripped_unallowlisted_or_malformed_frames": (
+            filtered.stripped_unallowlisted_or_malformed_frames
+        ),
+        "stripped_total_including_prior": total_global_stripped,
         "redacted_metadata_geo_keys": redacted_meta_geo_keys,
         "contains_global_position_frames": False,
     }
-    _assert_no_forbidden_geo_keys(receipt)
+    assert_no_forbidden_geo_keys(receipt)
     return receipt
 
 
@@ -1142,7 +1661,7 @@ def _validate_audit_dict(
     """Strictly validate a `follow-me-safety-audit/1` dict (fail-closed, zero geo keys)."""
     if not isinstance(obj, dict):
         raise BlackboxError(f"{label} root must be a JSON object")
-    _assert_no_forbidden_geo_keys(obj, _path=label)
+    assert_no_forbidden_geo_keys(obj, _path=label)
     keys = set(obj.keys())
     missing = _AUDIT_BASE_KEYS - keys
     extra = keys - (_AUDIT_BASE_KEYS | {"decisions"})
@@ -1276,12 +1795,12 @@ def _validate_audit_dict(
     return obj
 
 
-def _load_schedule_file(path: Path | str) -> list[tuple[float, Command]]:
+def _load_schedule_file(path: Path | str) -> list[tuple[float, Command, bool]]:
     """Load and validate a command schedule from either `follow-me-safety-audit/1` or step-list JSON."""
     text = _read_bounded_text(path, max_bytes=MAX_SCHEDULE_BYTES, label="schedule file")
     obj = _loads_strict_json(text, label="schedule")
 
-    steps: list[tuple[float, Command]] = []
+    steps: list[tuple[float, Command, bool]] = []
     prev_t: float | None = None
 
     if isinstance(obj, dict):
@@ -1318,7 +1837,9 @@ def _load_schedule_file(path: Path | str) -> list[tuple[float, Command]]:
                 vals[axis] = _check_finite_float(
                     v, f"schedule.decisions[{idx}].raw_command.{axis}"
                 )
-            steps.append((t_s, Command(yaw=vals["yaw"], forward=vals["forward"], climb=vals["climb"])))
+            steps.append(
+                (t_s, Command(yaw=vals["yaw"], forward=vals["forward"], climb=vals["climb"]), False)
+            )
         return steps
 
     if isinstance(obj, list):
@@ -1329,9 +1850,16 @@ def _load_schedule_file(path: Path | str) -> list[tuple[float, Command]]:
                 f"schedule step count {len(obj)} exceeds cap {MAX_SCHEDULE_STEPS}"
             )
         for idx, item in enumerate(obj):
-            if not isinstance(item, dict) or set(item.keys()) != _STEP_SCHEDULE_KEYS:
+            if not isinstance(item, dict):
                 raise BlackboxError(
-                    f"schedule[{idx}] must be an object with exact keys t_s, yaw, forward, climb"
+                    f"schedule[{idx}] must be an object with keys t_s, yaw, forward, climb "
+                    "(and optional boolean request_return_home)"
+                )
+            keys = set(item.keys())
+            if not (_STEP_SCHEDULE_REQUIRED_KEYS <= keys <= _STEP_SCHEDULE_ALLOWED_KEYS):
+                raise BlackboxError(
+                    f"schedule[{idx}] must have keys t_s, yaw, forward, climb "
+                    "(and optional boolean request_return_home)"
                 )
             t_s = _check_finite_float(item["t_s"], f"schedule[{idx}].t_s", minimum=0.0)
             if prev_t is not None and t_s < prev_t:
@@ -1348,7 +1876,10 @@ def _load_schedule_file(path: Path | str) -> list[tuple[float, Command]]:
             climb = _check_finite_float(
                 item["climb"], f"schedule[{idx}].climb", minimum=-1.0, maximum=1.0
             )
-            steps.append((t_s, Command(yaw=yaw, forward=forward, climb=climb)))
+            req_rtl = item.get("request_return_home", False)
+            if not isinstance(req_rtl, bool):
+                raise BlackboxError(f"schedule[{idx}].request_return_home must be a bool")
+            steps.append((t_s, Command(yaw=yaw, forward=forward, climb=climb), req_rtl))
         return steps
 
     raise BlackboxError(
@@ -1363,13 +1894,16 @@ def _build_probe_schedule(
     probe_yaw: float,
     probe_forward: float,
     probe_climb: float,
-) -> list[tuple[float, Command]]:
+    probe_request_return_home: bool = False,
+) -> list[tuple[float, Command, bool]]:
     hz = _check_finite_float(
-        sample_hz, "sample_hz", minimum=MIN_SAMPLE_HZ, maximum=MAX_SAMPLE_HZ
+        sample_hz, "--sample-hz", minimum=MIN_SAMPLE_HZ, maximum=MAX_SAMPLE_HZ
     )
-    yaw = _check_finite_float(probe_yaw, "probe_yaw", minimum=-1.0, maximum=1.0)
-    forward = _check_finite_float(probe_forward, "probe_forward", minimum=-1.0, maximum=1.0)
-    climb = _check_finite_float(probe_climb, "probe_climb", minimum=-1.0, maximum=1.0)
+    yaw = _check_finite_float(probe_yaw, "--probe-yaw", minimum=-1.0, maximum=1.0)
+    forward = _check_finite_float(probe_forward, "--probe-forward", minimum=-1.0, maximum=1.0)
+    climb = _check_finite_float(probe_climb, "--probe-climb", minimum=-1.0, maximum=1.0)
+    if not isinstance(probe_request_return_home, bool):
+        raise BlackboxError("--probe-request-return-home must be a bool")
     cmd = Command(yaw=yaw, forward=forward, climb=climb)
 
     inbound = [f for f in frames if f.direction == "in"]
@@ -1380,7 +1914,7 @@ def _build_probe_schedule(
         start_t = frames[0].t_s
         end_t = frames[-1].t_s
     else:
-        return [(0.0, cmd)]
+        return [(0.0, cmd, probe_request_return_home)]
 
     span = end_t - start_t
     if not math.isfinite(span) or span < 0.0:
@@ -1394,7 +1928,7 @@ def _build_probe_schedule(
             f"sample grid produces {step_count} steps, exceeding cap {MAX_SCHEDULE_STEPS}"
         )
     dt = 1.0 / hz
-    out: list[tuple[float, Command]] = []
+    out: list[tuple[float, Command, bool]] = []
     prev_t = start_t
     for k in range(step_count):
         t_s = start_t + k * dt
@@ -1403,7 +1937,7 @@ def _build_probe_schedule(
         if t_s < prev_t:
             t_s = prev_t
         prev_t = t_s
-        out.append((_normalize_zero(t_s), cmd))
+        out.append((_normalize_zero(t_s), cmd, probe_request_return_home))
     return out
 
 
@@ -1415,11 +1949,13 @@ def evaluate_capture(
     probe_yaw: float | None = None,
     probe_forward: float | None = None,
     probe_climb: float | None = None,
-    max_radius_m: float = 100.0,
-    min_altitude_m: float = 1.5,
-    max_altitude_m: float = 30.0,
-    home_east_m: float = 0.0,
-    home_north_m: float = 0.0,
+    probe_request_return_home: bool = False,
+    envelope: SafetyEnvelope | None = None,
+    max_radius_m: Any = _UNSET,
+    min_altitude_m: Any = _UNSET,
+    max_altitude_m: Any = _UNSET,
+    home_east_m: Any = _UNSET,
+    home_north_m: Any = _UNSET,
     lookahead_m: float = 0.5,
     hover_speed_mps: float = DEFAULT_HOVER_SPEED_MPS,
     climb_speed_mps: float = DEFAULT_CLIMB_SPEED_MPS,
@@ -1460,34 +1996,66 @@ def evaluate_capture(
     land_custom_mode: int | None = None,
     max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
     signing_key_hex: str | None = None,
+    signing_key_file: Path | str | None = None,
     signing_accept_unsigned: bool = False,
     include_decisions: bool = False,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
     output_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Deterministically replay a capture through `ReplayTransport -> MavlinkAdapter -> SafetySupervisor`."""
+    """Deterministically replay a capture through `ReplayTransport -> MavlinkAdapter -> SafetySupervisor`.
+
+    Pass `envelope=SafetyEnvelope(...)` from Python for inclusion/exclusion polygon geofences
+    (mutually exclusive with flat `max_radius_m`/`min_altitude_m`/`max_altitude_m`/`home_*` kwargs).
+    """
     if not isinstance(include_decisions, bool):
-        raise BlackboxError("include_decisions must be a bool")
+        raise BlackboxError("--include-decisions must be a bool")
+    if not isinstance(probe_request_return_home, bool):
+        raise BlackboxError("--probe-request-return-home must be a bool")
     if output_path is not None:
-        _validate_output_destination(output_path, label="safety audit")
-    if schedule_path is not None and any(
-        val is not None for val in (sample_hz, probe_yaw, probe_forward, probe_climb)
+        validate_output_destination(output_path, label="safety audit")
+    if schedule_path is not None and (
+        probe_request_return_home
+        or any(val is not None for val in (sample_hz, probe_yaw, probe_forward, probe_climb))
     ):
         raise BlackboxError("--schedule cannot be combined with --sample-hz or --probe-*")
 
+    flat_envelope_args = (max_radius_m, min_altitude_m, max_altitude_m, home_east_m, home_north_m)
+    if envelope is not None:
+        if not isinstance(envelope, SafetyEnvelope):
+            raise BlackboxError("envelope must be a SafetyEnvelope")
+        if any(val is not _UNSET for val in flat_envelope_args):
+            raise BlackboxError(
+                "envelope cannot be combined with max_radius_m, min_altitude_m, "
+                "max_altitude_m, home_east_m, or home_north_m"
+            )
+        resolved_envelope = envelope
+    else:
+        try:
+            resolved_envelope = SafetyEnvelope(
+                max_radius_m=_DEFAULT_MAX_RADIUS_M if max_radius_m is _UNSET else max_radius_m,
+                min_altitude_m=(
+                    _DEFAULT_MIN_ALTITUDE_M if min_altitude_m is _UNSET else min_altitude_m
+                ),
+                max_altitude_m=(
+                    _DEFAULT_MAX_ALTITUDE_M if max_altitude_m is _UNSET else max_altitude_m
+                ),
+                home_en=(
+                    _DEFAULT_HOME_EAST_M if home_east_m is _UNSET else home_east_m,
+                    _DEFAULT_HOME_NORTH_M if home_north_m is _UNSET else home_north_m,
+                ),
+            )
+        except ValueError as exc:
+            raise BlackboxError(str(exc)) from exc
+
     signing = _build_signing(
-        signing_key_hex, signing_accept_unsigned=signing_accept_unsigned
+        signing_key_hex,
+        signing_key_file=signing_key_file,
+        signing_accept_unsigned=signing_accept_unsigned,
     )
 
     try:
-        envelope = SafetyEnvelope(
-            max_radius_m=max_radius_m,
-            min_altitude_m=min_altitude_m,
-            max_altitude_m=max_altitude_m,
-            home_en=(home_east_m, home_north_m),
-        )
         supervisor = SafetySupervisor(
-            envelope,
+            resolved_envelope,
             lookahead_m=lookahead_m,
             escalate_return_home=escalate_return_home,
             escalate_action=escalate_action,
@@ -1520,7 +2088,7 @@ def evaluate_capture(
     except ValueError as exc:
         raise BlackboxError(str(exc)) from exc
 
-    frames, _root = _load_capture_file(path, max_frames=max_frames)
+    frames, _header = _load_capture_file(path, max_frames=max_frames, include_header=False)
     if schedule_path is not None:
         schedule = _load_schedule_file(schedule_path)
     else:
@@ -1530,6 +2098,7 @@ def evaluate_capture(
             probe_yaw=0.0 if probe_yaw is None else probe_yaw,
             probe_forward=0.5 if probe_forward is None else probe_forward,
             probe_climb=0.0 if probe_climb is None else probe_climb,
+            probe_request_return_home=probe_request_return_home,
         )
 
     replay_transport = ReplayTransport(frames)
@@ -1550,7 +2119,7 @@ def evaluate_capture(
         signing=signing,
     )
 
-    for step_t, cmd in schedule:
+    for step_t, cmd, req_rtl in schedule:
         while (
             replay_transport.next_inbound_t_s is not None
             and replay_transport.next_inbound_t_s <= step_t
@@ -1559,18 +2128,30 @@ def evaluate_capture(
             replay_adapter.poll(max_datagrams=4096)
         if step_t > replay_transport.now():
             replay_transport.advance_to(step_t)
-        supervisor.step_adapter(replay_adapter, cmd, now=replay_transport.now())
+        supervisor.step_adapter(
+            replay_adapter,
+            cmd,
+            now=replay_transport.now(),
+            request_return_home=req_rtl,
+        )
 
     audit = supervisor.audit_summary(include_decisions=include_decisions)
-    _assert_no_forbidden_geo_keys(audit)
     if output_path is not None:
-        _atomic_write_text(output_path, _dumps_strict_json(audit), label="safety audit")
+        audit_text = _dumps_bounded_json(
+            audit, max_bytes=MAX_AUDIT_BYTES, label="safety audit"
+        )
+        atomic_write_text(output_path, audit_text, label="safety audit")
+    else:
+        assert_no_forbidden_geo_keys(audit)
     return audit
 
 
 def _decision_snapshot(dec: Mapping[str, Any]) -> dict[str, Any]:
+    raw_t = dec.get("timestamp_s")
+    norm_t = None if raw_t is None else _normalize_zero(float(raw_t))
     return {
         "seq": dec["seq"],
+        "timestamp_s": norm_t,
         "clamped": dec["clamped"],
         "kill_latched": dec["kill_latched"],
         "reasons": list(dec["reasons"]),
@@ -1607,10 +2188,17 @@ def diff_audits(
     float_tol: float = DEFAULT_FLOAT_TOL,
     max_divergences: int = DEFAULT_MAX_DIVERGENCES,
 ) -> dict[str, Any]:
-    """Compare two validated `follow-me-safety-audit/1` objects with exact antisymmetry."""
-    tol = _check_finite_float(float_tol, "float_tol", minimum=0.0)
+    """Compare two validated `follow-me-safety-audit/1` objects with exact antisymmetry.
+
+    When both audits include `"decisions"`, step-by-step equality compares the 5 safety-outcome
+    fields (`seq`, `clamped`, `kill_latched`, `reasons`, and `safe_command` within `float_tol`)
+    and intentionally ignores the 4 context/input fields (`timestamp_s`, `pose_en_m`,
+    `altitude_m`, and `raw_command`) so live vs offline replay audits with differing wall clocks
+    compare cleanly (`timestamp_s` is still included in divergence snapshots for diagnosis).
+    """
+    tol = _check_finite_float(float_tol, "--float-tol", minimum=0.0)
     max_div = _check_int(
-        max_divergences, "max_divergences", minimum=1, maximum=MAX_DIVERGENCES_CAP
+        max_divergences, "--max-divergences", minimum=1, maximum=MAX_DIVERGENCES_CAP
     )
     if not isinstance(audit_a, Mapping):
         raise BlackboxError("audit_a root must be a JSON object")
@@ -1618,6 +2206,12 @@ def diff_audits(
         raise BlackboxError("audit_b root must be a JSON object")
     a = _validate_audit_dict(dict(audit_a), label="audit_a")
     b = _validate_audit_dict(dict(audit_b), label="audit_b")
+
+    record_decisions_change: dict[str, bool] | None = (
+        None
+        if a["record_decisions"] == b["record_decisions"]
+        else {"before": bool(a["record_decisions"]), "after": bool(b["record_decisions"])}
+    )
 
     totals_delta: dict[str, dict[str, int]] = {}
     for key in _AUDIT_TOTAL_KEYS:
@@ -1744,7 +2338,8 @@ def diff_audits(
         }
 
     identical = (
-        all(entry["delta"] == 0 for entry in totals_delta.values())
+        record_decisions_change is None
+        and all(entry["delta"] == 0 for entry in totals_delta.values())
         and all(entry["delta"] == 0 for entry in reason_count_deltas.values())
         and not escalation_changes
         and decision_comparison["status"] != "presence_mismatch"
@@ -1758,6 +2353,7 @@ def diff_audits(
         "flight_ready": False,
         "float_tol": tol,
         "identical": identical,
+        "record_decisions_change": record_decisions_change,
         "totals_delta": totals_delta,
         "reason_count_deltas": reason_count_deltas,
         "added_reasons": added_reasons,
@@ -1765,7 +2361,7 @@ def diff_audits(
         "escalation_changes": escalation_changes,
         "decision_comparison": decision_comparison,
     }
-    _assert_no_forbidden_geo_keys(result)
+    assert_no_forbidden_geo_keys(result)
     return result
 
 
@@ -1790,10 +2386,64 @@ def diff_audit_files(
     )
 
 
+def _format_bounds_pair(bounds: Mapping[str, Any] | None, *, fmt: str = ".2f") -> str | None:
+    if bounds is None:
+        return None
+    return f"{bounds['min']:{fmt}}..{bounds['max']:{fmt}}"
+
+
 def _format_inspect_text(report: Mapping[str, Any]) -> str:
     ws = report["wire_summary"]
     diag = report["adapter_diagnostics"]
+    tb = report["telemetry_bounds"]
     priv = report["privacy"]
+    ap = diag["autopilot_state"]
+    if ap is None:
+        ap_str = "none"
+    else:
+        ap_str = (
+            f"armed={ap['armed']} mode={ap['custom_mode']} "
+            f"guided_ready={ap['guided_ready']} status={ap['system_status']}"
+        )
+
+    bound_parts: list[str] = []
+    alt_str = _format_bounds_pair(tb["altitude_m"])
+    if alt_str is not None:
+        bound_parts.append(f"alt={alt_str}m")
+    gs_str = _format_bounds_pair(tb["groundspeed_mps"])
+    if gs_str is not None:
+        bound_parts.append(f"gs={gs_str}m/s")
+    bv_str = _format_bounds_pair(tb["battery_voltage_v"])
+    if bv_str is not None:
+        bound_parts.append(f"batt={bv_str}V")
+    vcc_str = _format_bounds_pair(tb["board_voltage_v"])
+    if vcc_str is not None:
+        bound_parts.append(f"vcc={vcc_str}V")
+    if tb["max_vibration_mps2"] is not None:
+        bound_parts.append(f"max_vib={tb['max_vibration_mps2']:.2f}")
+    if tb["max_tilt_deg"] is not None:
+        bound_parts.append(f"max_tilt={tb['max_tilt_deg']:.1f}deg")
+    if tb["min_gps_satellites"] is not None:
+        bound_parts.append(f"min_sats={tb['min_gps_satellites']}")
+    if tb["max_gps_hdop"] is not None:
+        bound_parts.append(f"max_hdop={tb['max_gps_hdop']:.2f}")
+    if tb["max_gps_h_acc_m"] is not None:
+        bound_parts.append(f"max_h_acc={tb['max_gps_h_acc_m']:.2f}m")
+    if tb["max_ekf_variance"] is not None:
+        bound_parts.append(f"max_ekf_var={tb['max_ekf_variance']:.2f}")
+    if tb["ekf_unhealthy_samples"]:
+        bound_parts.append(f"ekf_unhealthy={tb['ekf_unhealthy_samples']}")
+    if tb["fence_breach_samples"]:
+        bound_parts.append(f"fence_breaches={tb['fence_breach_samples']}")
+    bounds_str = " ".join(bound_parts) if bound_parts else "none"
+
+    kill_str = (
+        f"manual_kill_latched={diag['manual_kill_latched']} "
+        f"(cause={diag['manual_kill_cause']})"
+        if diag["manual_kill_latched"]
+        else f"manual_kill_latched={diag['manual_kill_latched']}"
+    )
+
     lines = [
         f"schema={report['schema']} synthetic={report['synthetic']} flight_ready={report['flight_ready']}",
         (
@@ -1803,12 +2453,17 @@ def _format_inspect_text(report: Mapping[str, Any]) -> str:
             f"malformed={ws['malformed_packets']}"
         ),
         (
-            f"decoded={diag['frames_decoded']} heartbeats={diag['heartbeat_count']} "
-            f"framing_errors={diag['framing_error_count']} "
+            f"decoded={diag['frames_decoded']} signed_verified={diag['frames_signed_verified']} "
+            f"filtered={diag['frames_filtered']} dropped_stale={diag['frames_dropped_stale']} "
+            f"duplicate={diag['frames_duplicate']} seq_restarts={diag['frames_seq_restarts']} "
+            f"heartbeats={diag['heartbeat_count']} framing_errors={diag['framing_error_count']} "
             f"signature_errors={diag['signature_error_count']} "
             f"unknown_msgids={diag['unknown_msgid_count']} "
-            f"wire_seq_gaps={diag['wire_seq_gap_count']}"
+            f"wire_seq_gaps={diag['wire_seq_gap_count']} "
+            f"statustext_incomplete_dropped={diag['statustext_incomplete_dropped']}"
         ),
+        f"autopilot: {ap_str} {kill_str}",
+        f"bounds: {bounds_str}",
         (
             f"params={len(report['parameters'])} statustexts={len(report['statustexts'])} "
             f"(truncated={report['statustexts_truncated']})"
@@ -1816,6 +2471,7 @@ def _format_inspect_text(report: Mapping[str, Any]) -> str:
         (
             f"privacy: contains_global={priv['contains_global_position_frames']} "
             f"stripped_global={priv['stripped_global_position_frames']} "
+            f"redacted_meta_geo={priv['redacted_metadata_geo_keys']} "
             f"audit_output_geo_free={priv['audit_output_geo_free']}"
         ),
     ]
@@ -1827,18 +2483,27 @@ def _format_strip_text(receipt: Mapping[str, Any]) -> str:
         f"schema={receipt['schema']} flight_ready={receipt['flight_ready']} "
         f"input_frames={receipt['input_frames']} output_frames={receipt['output_frames']} "
         f"stripped_frames={receipt['stripped_frames']} "
+        f"(global={receipt['stripped_global_position_frames']} "
+        f"secret={receipt['stripped_secret_frames']} "
+        f"other={receipt['stripped_unallowlisted_or_malformed_frames']}) "
         f"stripped_total={receipt['stripped_total_including_prior']} "
+        f"redacted_meta_geo={receipt['redacted_metadata_geo_keys']} "
         f"contains_global={receipt['contains_global_position_frames']}\n"
     )
 
 
 def _format_evaluate_text(audit: Mapping[str, Any]) -> str:
     esc = audit["escalation"]
+    reasons = audit["reason_counts"]
+    reasons_str = (
+        ",".join(f"{k}={v}" for k, v in sorted(reasons.items())) if reasons else "none"
+    )
     return (
         f"schema={audit['schema']} flight_ready={audit['flight_ready']} "
         f"total={audit['total_decisions']} passed={audit['passed_decisions']} "
         f"clamped={audit['clamped_decisions']} kill_latched={audit['kill_latched_decisions']} "
-        f"reasons={audit['reason_counts']} "
+        f"dropped={audit['dropped_decisions']} "
+        f"reasons={reasons_str} "
         f"rtl={esc['rtl_requested']} land={esc['land_requested']}\n"
     )
 
@@ -1846,27 +2511,79 @@ def _format_evaluate_text(audit: Mapping[str, Any]) -> str:
 def _format_diff_text(diff: Mapping[str, Any]) -> str:
     dc = diff["decision_comparison"]
     td = diff["totals_delta"]
-    lines = [
-        f"schema={diff['schema']} flight_ready={diff['flight_ready']} identical={diff['identical']}",
-        (
-            f"totals_delta: total={td['total_decisions']['delta']:+d} "
-            f"passed={td['passed_decisions']['delta']:+d} "
-            f"clamped={td['clamped_decisions']['delta']:+d} "
-            f"kill_latched={td['kill_latched_decisions']['delta']:+d}"
-        ),
-        (
-            f"reasons: added={diff['added_reasons']} removed={diff['removed_reasons']} "
-            f"escalation_changes={sorted(diff['escalation_changes'].keys())}"
-        ),
-        (
+    totals_parts = [
+        f"total={td['total_decisions']['delta']:+d}",
+        f"passed={td['passed_decisions']['delta']:+d}",
+        f"clamped={td['clamped_decisions']['delta']:+d}",
+        f"kill_latched={td['kill_latched_decisions']['delta']:+d}",
+    ]
+    if td["retained_decisions"]["delta"] != 0 or td["dropped_decisions"]["delta"] != 0:
+        totals_parts.append(f"retained={td['retained_decisions']['delta']:+d}")
+        totals_parts.append(f"dropped={td['dropped_decisions']['delta']:+d}")
+
+    nonzero_reasons = [
+        f"{k}={v['delta']:+d}"
+        for k, v in sorted(diff["reason_count_deltas"].items())
+        if v["delta"] != 0
+    ]
+    reason_deltas_str = ",".join(nonzero_reasons) if nonzero_reasons else "none"
+
+    if dc["status"] == "presence_mismatch":
+        dec_line = (
+            f"decisions ({dc['status']}): before_count={dc['before_count']} "
+            f"after_count={dc['after_count']}"
+        )
+    else:
+        dec_line = (
             f"decisions ({dc['status']}): compared={dc['compared_steps']} "
             f"matching={dc['matching_steps']} divergent={dc['divergent_steps']}"
+        )
+
+    lines = [
+        f"schema={diff['schema']} flight_ready={diff['flight_ready']} identical={diff['identical']}",
+        f"totals_delta: {' '.join(totals_parts)}",
+        (
+            f"reasons: added={diff['added_reasons']} removed={diff['removed_reasons']} "
+            f"deltas={reason_deltas_str} "
+            f"escalation_changes={sorted(diff['escalation_changes'].keys())}"
         ),
+        dec_line,
     ]
+    if diff.get("record_decisions_change") is not None:
+        rdc = diff["record_decisions_change"]
+        lines.append(
+            f"record_decisions_change: before={rdc['before']} after={rdc['after']}"
+        )
+    if dc.get("first_divergence") is not None:
+        fd = dc["first_divergence"]
+        before_seq = fd["before"]["seq"] if fd["before"] is not None else None
+        after_seq = fd["after"]["seq"] if fd["after"] is not None else None
+        lines.append(
+            f"first_divergence: index={fd['index']} kind={fd['kind']} "
+            f"fields={fd['fields']} before_seq={before_seq} after_seq={after_seq}"
+        )
     return "\n".join(lines) + "\n"
 
 
-def _bind_numeric_option_values(argv: list[str]) -> list[str]:
+def _collect_numeric_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
+    """Derive all `int`/`float` option flags dynamically from `build_parser()`."""
+    flags: set[str] = set()
+    stack: list[argparse.ArgumentParser] = [parser]
+    while stack:
+        current = stack.pop()
+        for action in current._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                stack.extend(action.choices.values())
+            elif action.type in (int, float):
+                for opt in action.option_strings:
+                    if opt.startswith("-"):
+                        flags.add(opt)
+    return frozenset(flags)
+
+
+def _bind_numeric_option_values(
+    argv: list[str], *, numeric_flags: frozenset[str]
+) -> list[str]:
     """Bind `--flag -val` into `--flag=-val` for numeric options so negative values parse cleanly."""
     out: list[str] = []
     i = 0
@@ -1875,7 +2592,7 @@ def _bind_numeric_option_values(argv: list[str]) -> list[str]:
         if token == "--":
             out.extend(argv[i:])
             break
-        if token in _NUMERIC_FLAGS and i + 1 < len(argv):
+        if token in numeric_flags and i + 1 < len(argv):
             nxt = argv[i + 1]
             if nxt.startswith("-") and not nxt.startswith("--") and nxt not in ("-h", "-"):
                 out.append(f"{token}={nxt}")
@@ -1886,39 +2603,96 @@ def _bind_numeric_option_values(argv: list[str]) -> list[str]:
     return out
 
 
-def _add_adapter_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--system-id", type=int, default=1)
-    parser.add_argument("--component-id", type=int, default=1)
-    parser.add_argument("--target-system", type=int, default=1)
-    parser.add_argument("--target-component", type=int, default=1)
-    parser.add_argument("--accept-system-id", type=int, default=None)
-    parser.add_argument("--accept-component-id", type=int, default=None)
-    parser.add_argument("--kill-channel", type=int, default=None)
-    parser.add_argument("--kill-threshold-us", type=int, default=KILL_THRESHOLD_US)
-    parser.add_argument("--stale-after-s", type=float, default=DEFAULT_STALE_AFTER_S)
+def _add_adapter_args(
+    parser: argparse.ArgumentParser, *, include_eval_only: bool = True
+) -> None:
+    if include_eval_only:
+        parser.add_argument(
+            "--system-id",
+            type=int,
+            default=1,
+            help="Adapter MAVLink system ID for outbound frames (1..255)",
+        )
+        parser.add_argument(
+            "--component-id",
+            type=int,
+            default=1,
+            help="Adapter MAVLink component ID for outbound frames and ACK filtering (1..255)",
+        )
+    parser.add_argument(
+        "--target-system",
+        type=int,
+        default=1,
+        help="Autopilot target system ID (0..255)",
+    )
+    parser.add_argument(
+        "--target-component",
+        type=int,
+        default=1,
+        help="Autopilot target component ID (0..255)",
+    )
+    parser.add_argument(
+        "--accept-system-id",
+        type=int,
+        default=None,
+        help="Optional inbound sender system ID allowlist filter (1..255)",
+    )
+    parser.add_argument(
+        "--accept-component-id",
+        type=int,
+        default=None,
+        help="Optional inbound sender component ID allowlist filter (1..255)",
+    )
+    parser.add_argument(
+        "--kill-channel",
+        type=int,
+        default=None,
+        help="Optional 1-based RC channel index (1..18) that latches manual kill above threshold",
+    )
+    parser.add_argument(
+        "--kill-threshold-us",
+        type=int,
+        default=KILL_THRESHOLD_US,
+        help="RC PWM kill threshold in microseconds (1000..2000)",
+    )
+    if include_eval_only:
+        parser.add_argument(
+            "--stale-after-s",
+            type=float,
+            default=DEFAULT_STALE_AFTER_S,
+            help="Telemetry staleness timeout in seconds (> 0)",
+        )
 
 
 def _add_signing_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--signing-key-hex",
         default=None,
-        help="64-hex-char (32-byte) MAVLink 2 SHA-256-48 signing key",
+        help="64-hex-char (32-byte) MAVLink 2 SHA-256-48 signing key (mutually exclusive with --signing-key-file)",
+    )
+    parser.add_argument(
+        "--signing-key-file",
+        default=None,
+        help="Regular file containing 64-hex-char signing key (<= 256 B; mutually exclusive with --signing-key-hex)",
     )
     parser.add_argument(
         "--signing-accept-unsigned",
         action="store_true",
-        help="allow unsigned frames alongside --signing-key-hex",
+        help="Allow unsigned frames alongside --signing-key-hex or --signing-key-file",
     )
 
 
 def build_parser() -> _BlackboxParser:
+    fmt = argparse.ArgumentDefaultsHelpFormatter
     parser = _BlackboxParser(
         prog="python3 -m follow_me.blackbox",
         description=(
             "Offline pure-stdlib MAVLink 2 black-box capture inspector, privacy stripper, "
             "counterfactual SafetySupervisor evaluator, and safety-audit differ "
-            "(synthetic / pre-flight only; flight_ready=false)."
+            "(synthetic / pre-flight only; flight_ready=false; zero lat/lon output). "
+            "Exit codes: 0 ok, 1 diff mismatch with --fail-on-diff, 2 usage/validation/I/O error."
         ),
+        formatter_class=fmt,
         allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -1927,112 +2701,411 @@ def build_parser() -> _BlackboxParser:
     p_inspect = sub.add_parser(
         "inspect",
         help="Inspect a follow-me-mavlink-capture/1 file without emitting lat/lon keys.",
+        description=(
+            "Inspect a follow-me-mavlink-capture/1 file chronologically through ReplayTransport -> "
+            "MavlinkAdapter and emit follow-me-mavlink-inspect/1 (flight_ready=false, zero lat/lon). "
+            "Exit codes: 0 ok, 2 usage/validation/I/O error."
+        ),
+        formatter_class=fmt,
         allow_abbrev=False,
     )
-    p_inspect.add_argument("capture", help="Path to follow-me-mavlink-capture/1 JSON file")
+    p_inspect.add_argument("capture", help="Path to input follow-me-mavlink-capture/1 JSON file")
     _add_signing_args(p_inspect)
-    _add_adapter_args(p_inspect)
-    p_inspect.add_argument("--guided-custom-mode", type=int, default=None)
-    p_inspect.add_argument("--max-frames", type=int, default=DEFAULT_MAX_CAPTURED_FRAMES)
-    p_inspect.add_argument("--json", action="store_true", dest="as_json")
+    _add_adapter_args(p_inspect, include_eval_only=False)
+    p_inspect.add_argument(
+        "--guided-custom-mode",
+        type=int,
+        default=None,
+        help="Optional autopilot custom_mode integer treated as GUIDED for guided_ready (e.g. 4 on ArduCopter)",
+    )
+    p_inspect.add_argument(
+        "--max-frames",
+        type=int,
+        default=DEFAULT_MAX_CAPTURED_FRAMES,
+        help="Maximum frames allowed when loading capture JSON (1..1000000)",
+    )
+    p_inspect.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit strict follow-me-mavlink-inspect/1 JSON on stdout",
+    )
 
     # strip
     p_strip = sub.add_parser(
         "strip",
-        help="Strip global-position frames (IDs 24/33/242, v1+v2) and write atomically.",
+        help="Fail-closed privacy/secret strip of a capture file written atomically.",
+        description=(
+            "Strip global-position frames (IDs 24/33/242), plaintext signing secrets (ID 256 "
+            "SETUP_SIGNING), unknown/dialect frames (e.g. AHRS2 178, SIMSTATE 164, "
+            "GPS_GLOBAL_ORIGIN 49), geo-bearing COMMAND_LONG frames, malformed frames, and "
+            "forbidden geo metadata keys using a fail-closed allowlist, writing atomically "
+            "(safe when --output equals input) and emitting follow-me-mavlink-strip/1 "
+            "(flight_ready=false). WARNING: stripping ID 24 (GPS_RAW_INT) removes GNSS "
+            "fix/satellite/HDOP/h_acc telemetry, so GNSS-gated `evaluate` parity requires the "
+            "unstripped capture. Exit codes: 0 ok, 2 usage/validation/I/O error."
+        ),
+        formatter_class=fmt,
         allow_abbrev=False,
     )
     p_strip.add_argument("capture", help="Path to input follow-me-mavlink-capture/1 JSON file")
     p_strip.add_argument(
-        "--output", required=True, help="Destination path for privacy-stripped capture JSON"
+        "--output",
+        required=True,
+        help="Destination path for privacy-stripped capture JSON (non-symlink regular file)",
     )
-    p_strip.add_argument("--max-frames", type=int, default=DEFAULT_MAX_CAPTURED_FRAMES)
-    p_strip.add_argument("--json", action="store_true", dest="as_json")
+    p_strip.add_argument(
+        "--max-frames",
+        type=int,
+        default=DEFAULT_MAX_CAPTURED_FRAMES,
+        help="Maximum frames allowed when loading capture JSON (1..1000000)",
+    )
+    p_strip.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit strict follow-me-mavlink-strip/1 JSON receipt on stdout",
+    )
 
     # evaluate
     p_eval = sub.add_parser(
         "evaluate",
         help="Replay a capture offline through ReplayTransport -> MavlinkAdapter -> SafetySupervisor.",
+        description=(
+            "Deterministically replay a capture through ReplayTransport -> MavlinkAdapter -> "
+            "SafetySupervisor.step_adapter() and emit follow-me-safety-audit/1 (flight_ready=false, "
+            "zero lat/lon). Use either --schedule <file.json> (follow-me-safety-audit/1 with "
+            "decisions or explicit 4/5-key step list) OR constant-probe sampling (--sample-hz/"
+            "--probe-*); the two modes are mutually exclusive. Required pairings: "
+            "--suppress-non-guided needs --guided-custom-mode; --escalate-on-gps-loss needs "
+            "--require-gps-3d-fix; --escalate-on-ekf-unhealthy needs --require-ekf-healthy or "
+            "--max-ekf-variance; --signing-accept-unsigned needs --signing-key-hex or "
+            "--signing-key-file. Polygon/exclusion geofences are available via Python "
+            "evaluate_capture(..., envelope=SafetyEnvelope(...)). Exit codes: 0 ok, 2 error."
+        ),
+        formatter_class=fmt,
         allow_abbrev=False,
     )
-    p_eval.add_argument("capture", help="Path to follow-me-mavlink-capture/1 JSON file")
+    p_eval.add_argument("capture", help="Path to input follow-me-mavlink-capture/1 JSON file")
     p_eval.add_argument(
         "--schedule",
         default=None,
-        help="Path to follow-me-safety-audit/1 (with decisions) or step-list schedule JSON",
+        help="Path to follow-me-safety-audit/1 (with decisions) or step-list JSON (mutually exclusive with --sample-hz/--probe-*)",
     )
-    p_eval.add_argument("--sample-hz", type=float, default=None)
-    p_eval.add_argument("--probe-yaw", type=float, default=None)
-    p_eval.add_argument("--probe-forward", type=float, default=None)
-    p_eval.add_argument("--probe-climb", type=float, default=None)
+    p_eval.add_argument(
+        "--sample-hz",
+        type=float,
+        default=None,
+        help=f"Constant-probe sampling rate in Hz ({MIN_SAMPLE_HZ}..{MAX_SAMPLE_HZ}; uses {DEFAULT_SAMPLE_HZ} when --schedule omitted)",
+    )
+    p_eval.add_argument(
+        "--probe-yaw",
+        type=float,
+        default=None,
+        help="Constant-probe normalized yaw in [-1.0, 1.0] (uses 0.0 when --schedule omitted)",
+    )
+    p_eval.add_argument(
+        "--probe-forward",
+        type=float,
+        default=None,
+        help="Constant-probe normalized forward in [-1.0, 1.0] (uses 0.5 when --schedule omitted)",
+    )
+    p_eval.add_argument(
+        "--probe-climb",
+        type=float,
+        default=None,
+        help="Constant-probe normalized climb in [-1.0, 1.0] (uses 0.0 when --schedule omitted)",
+    )
+    p_eval.add_argument(
+        "--probe-request-return-home",
+        action="store_true",
+        help="Pass request_return_home=True on each probe step (mutually exclusive with --schedule)",
+    )
 
     # SafetyEnvelope & adapter kinematics
-    p_eval.add_argument("--max-radius-m", type=float, default=100.0)
-    p_eval.add_argument("--min-altitude-m", type=float, default=1.5)
-    p_eval.add_argument("--max-altitude-m", type=float, default=30.0)
-    p_eval.add_argument("--home-east-m", type=float, default=0.0)
-    p_eval.add_argument("--home-north-m", type=float, default=0.0)
-    p_eval.add_argument("--lookahead-m", type=float, default=0.5)
-    p_eval.add_argument("--hover-speed-mps", type=float, default=DEFAULT_HOVER_SPEED_MPS)
-    p_eval.add_argument("--climb-speed-mps", type=float, default=DEFAULT_CLIMB_SPEED_MPS)
-    p_eval.add_argument("--yaw-rate-dps", type=float, default=DEFAULT_YAW_RATE_DPS)
-    _add_adapter_args(p_eval)
+    p_eval.add_argument(
+        "--max-radius-m",
+        type=float,
+        default=_DEFAULT_MAX_RADIUS_M,
+        help="Horizontal geofence radius around home in meters (> 0)",
+    )
+    p_eval.add_argument(
+        "--min-altitude-m",
+        type=float,
+        default=_DEFAULT_MIN_ALTITUDE_M,
+        help="Minimum allowed local altitude floor in meters (>= 0)",
+    )
+    p_eval.add_argument(
+        "--max-altitude-m",
+        type=float,
+        default=_DEFAULT_MAX_ALTITUDE_M,
+        help="Maximum allowed local altitude ceiling in meters (> --min-altitude-m)",
+    )
+    p_eval.add_argument(
+        "--home-east-m",
+        type=float,
+        default=_DEFAULT_HOME_EAST_M,
+        help="Local EN home origin east offset in meters",
+    )
+    p_eval.add_argument(
+        "--home-north-m",
+        type=float,
+        default=_DEFAULT_HOME_NORTH_M,
+        help="Local EN home origin north offset in meters",
+    )
+    p_eval.add_argument(
+        "--lookahead-m",
+        type=float,
+        default=0.5,
+        help="Fallback geofence lookahead distance in meters (> 0)",
+    )
+    p_eval.add_argument(
+        "--hover-speed-mps",
+        type=float,
+        default=DEFAULT_HOVER_SPEED_MPS,
+        help="Adapter horizontal speed scale in m/s (> 0)",
+    )
+    p_eval.add_argument(
+        "--climb-speed-mps",
+        type=float,
+        default=DEFAULT_CLIMB_SPEED_MPS,
+        help="Adapter vertical climb speed scale in m/s (> 0)",
+    )
+    p_eval.add_argument(
+        "--yaw-rate-dps",
+        type=float,
+        default=DEFAULT_YAW_RATE_DPS,
+        help="Adapter yaw rate scale in deg/s (> 0)",
+    )
+    _add_adapter_args(p_eval, include_eval_only=True)
 
     # SafetySupervisor opt-in gates
-    p_eval.add_argument("--suppress-non-guided", action="store_true")
-    p_eval.add_argument("--guided-custom-mode", type=int, default=None)
-    p_eval.add_argument("--require-gps-3d-fix", action="store_true")
-    p_eval.add_argument("--escalate-on-gps-loss", action="store_true")
-    p_eval.add_argument("--min-gps-satellites", type=int, default=None)
-    p_eval.add_argument("--max-gps-hdop", type=float, default=None)
-    p_eval.add_argument("--max-gps-h-acc-m", type=float, default=None)
-    p_eval.add_argument("--min-board-voltage-v", type=float, default=None)
-    p_eval.add_argument("--min-battery-voltage-v", type=float, default=None)
-    p_eval.add_argument("--require-battery-ok", action="store_true")
-    p_eval.add_argument("--min-battery-remaining-pct", type=int, default=None)
-    p_eval.add_argument("--require-ekf-healthy", action="store_true")
-    p_eval.add_argument("--max-ekf-variance", type=float, default=None)
-    p_eval.add_argument("--escalate-on-ekf-unhealthy", action="store_true")
-    p_eval.add_argument("--max-vibration-mps2", type=float, default=None)
-    p_eval.add_argument("--max-tilt-deg", type=float, default=None)
-    p_eval.add_argument("--min-obstacle-distance-m", type=float, default=None)
-    p_eval.add_argument("--min-ground-clearance-m", type=float, default=None)
-    p_eval.add_argument("--suppress-on-fence-breach", action="store_true")
-    p_eval.add_argument("--escalate-return-home", action="store_true")
-    p_eval.add_argument("--escalate-action", choices=("rtl", "land"), default="rtl")
-    p_eval.add_argument("--escalation-retry-interval-s", type=float, default=None)
-    p_eval.add_argument("--escalation-max-attempts", type=int, default=1)
-    p_eval.add_argument("--rtl-custom-mode", type=int, default=None)
-    p_eval.add_argument("--land-custom-mode", type=int, default=None)
-    p_eval.add_argument("--max-decision-log", type=int, default=DEFAULT_MAX_DECISION_LOG)
+    p_eval.add_argument(
+        "--suppress-non-guided",
+        action="store_true",
+        help="Clamp commands to zero when autopilot custom_mode != --guided-custom-mode",
+    )
+    p_eval.add_argument(
+        "--guided-custom-mode",
+        type=int,
+        default=None,
+        help="Autopilot GUIDED custom_mode integer required by --suppress-non-guided (e.g. 4)",
+    )
+    p_eval.add_argument(
+        "--require-gps-3d-fix",
+        action="store_true",
+        help="Fail closed to zero commands when GPS_RAW_INT lacks a fresh 3D fix",
+    )
+    p_eval.add_argument(
+        "--escalate-on-gps-loss",
+        action="store_true",
+        help="Latch LAND escalation on GPS 3D-fix loss (requires --require-gps-3d-fix)",
+    )
+    p_eval.add_argument(
+        "--min-gps-satellites",
+        type=int,
+        default=None,
+        help="Fail closed when visible GPS satellites drop below this threshold (1..254)",
+    )
+    p_eval.add_argument(
+        "--max-gps-hdop",
+        type=float,
+        default=None,
+        help="Fail closed when GPS horizontal dilution (HDOP) exceeds this value (> 0)",
+    )
+    p_eval.add_argument(
+        "--max-gps-h-acc-m",
+        type=float,
+        default=None,
+        help="Fail closed when GPS horizontal accuracy estimate exceeds this limit in meters (> 0)",
+    )
+    p_eval.add_argument(
+        "--min-board-voltage-v",
+        type=float,
+        default=None,
+        help="Fail closed when POWER_STATUS board rail Vcc drops below this voltage in V (> 0)",
+    )
+    p_eval.add_argument(
+        "--min-battery-voltage-v",
+        type=float,
+        default=None,
+        help="Fail closed when SYS_STATUS battery voltage drops below this voltage in V (> 0)",
+    )
+    p_eval.add_argument(
+        "--require-battery-ok",
+        action="store_true",
+        help="Fail closed when BATTERY_STATUS charge_state is not OK or fault bits are set",
+    )
+    p_eval.add_argument(
+        "--min-battery-remaining-pct",
+        type=int,
+        default=None,
+        help="Fail closed when BATTERY_STATUS remaining percent drops below threshold (1..100)",
+    )
+    p_eval.add_argument(
+        "--require-ekf-healthy",
+        action="store_true",
+        help="Fail closed when EKF_STATUS_REPORT health flags degrade",
+    )
+    p_eval.add_argument(
+        "--max-ekf-variance",
+        type=float,
+        default=None,
+        help="Fail closed when EKF_STATUS_REPORT max variance exceeds this limit (> 0)",
+    )
+    p_eval.add_argument(
+        "--escalate-on-ekf-unhealthy",
+        action="store_true",
+        help="Latch LAND escalation on EKF degradation (requires --require-ekf-healthy or --max-ekf-variance)",
+    )
+    p_eval.add_argument(
+        "--max-vibration-mps2",
+        type=float,
+        default=None,
+        help="Fail closed when VIBRATION max axis exceeds this limit in m/s^2 (> 0)",
+    )
+    p_eval.add_argument(
+        "--max-tilt-deg",
+        type=float,
+        default=None,
+        help="Fail closed when ATTITUDE total tilt exceeds this angle in degrees (0..90)",
+    )
+    p_eval.add_argument(
+        "--min-obstacle-distance-m",
+        type=float,
+        default=None,
+        help="Clamp forward approach when forward rangefinder/obstacle distance is below meters (> 0)",
+    )
+    p_eval.add_argument(
+        "--min-ground-clearance-m",
+        type=float,
+        default=None,
+        help="Clamp downward descent when downward AGL rangefinder is below meters (> 0)",
+    )
+    p_eval.add_argument(
+        "--suppress-on-fence-breach",
+        action="store_true",
+        help="Fail closed to zero commands whenever FENCE_STATUS reports an active breach",
+    )
+    p_eval.add_argument(
+        "--escalate-return-home",
+        action="store_true",
+        help="Enable mission return-home escalation on schedule/probe request_return_home=True",
+    )
+    p_eval.add_argument(
+        "--escalate-action",
+        choices=("rtl", "land"),
+        default="rtl",
+        help="Command issued when --escalate-return-home triggers",
+    )
+    p_eval.add_argument(
+        "--escalation-retry-interval-s",
+        type=float,
+        default=None,
+        help="Bounded escalation retry interval in seconds (> 0, requires --escalation-max-attempts > 1)",
+    )
+    p_eval.add_argument(
+        "--escalation-max-attempts",
+        type=int,
+        default=1,
+        help="Maximum bounded escalation transmit attempts (1..20)",
+    )
+    p_eval.add_argument(
+        "--rtl-custom-mode",
+        type=int,
+        default=None,
+        help="Optional autopilot RTL custom_mode integer for mode-transition confirmation (e.g. 6)",
+    )
+    p_eval.add_argument(
+        "--land-custom-mode",
+        type=int,
+        default=None,
+        help="Optional autopilot LAND custom_mode integer for mode-transition confirmation (e.g. 9)",
+    )
+    p_eval.add_argument(
+        "--max-decision-log",
+        type=int,
+        default=DEFAULT_MAX_DECISION_LOG,
+        help="Bounded in-memory decision ring-buffer capacity (1..1000000)",
+    )
 
     _add_signing_args(p_eval)
-    p_eval.add_argument("--include-decisions", action="store_true")
-    p_eval.add_argument("--max-frames", type=int, default=DEFAULT_MAX_CAPTURED_FRAMES)
-    p_eval.add_argument("--output", default=None)
-    p_eval.add_argument("--json", action="store_true", dest="as_json")
+    p_eval.add_argument(
+        "--include-decisions",
+        action="store_true",
+        help="Include per-step local-only decisions list in the emitted follow-me-safety-audit/1 JSON",
+    )
+    p_eval.add_argument(
+        "--max-frames",
+        type=int,
+        default=DEFAULT_MAX_CAPTURED_FRAMES,
+        help="Maximum frames allowed when loading capture JSON (1..1000000)",
+    )
+    p_eval.add_argument(
+        "--output",
+        default=None,
+        help="Optional destination path to atomically write follow-me-safety-audit/1 JSON",
+    )
+    p_eval.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit strict follow-me-safety-audit/1 JSON on stdout",
+    )
 
     # diff
     p_diff = sub.add_parser(
         "diff",
         help="Diff two follow-me-safety-audit/1 JSON files with exact antisymmetry.",
+        description=(
+            "Strictly validate and compare two follow-me-safety-audit/1 JSON files, emitting "
+            "follow-me-safety-audit-diff/1 (flight_ready=false, zero lat/lon) with exact swap "
+            "antisymmetry. When both files include decisions, step equality compares 5 outcome "
+            "fields (seq, clamped, kill_latched, reasons, safe_command within --float-tol) and "
+            "ignores 4 context fields (timestamp_s, pose_en_m, altitude_m, raw_command). "
+            "Exit codes: 0 identical or --fail-on-diff omitted, 1 different with --fail-on-diff, "
+            "2 usage/validation/I/O error."
+        ),
+        formatter_class=fmt,
         allow_abbrev=False,
     )
     p_diff.add_argument("audit_a", help="Baseline follow-me-safety-audit/1 JSON file")
     p_diff.add_argument("audit_b", help="Comparison follow-me-safety-audit/1 JSON file")
-    p_diff.add_argument("--float-tol", type=float, default=DEFAULT_FLOAT_TOL)
-    p_diff.add_argument("--max-divergences", type=int, default=DEFAULT_MAX_DIVERGENCES)
-    p_diff.add_argument("--json", action="store_true", dest="as_json")
-    p_diff.add_argument("--fail-on-diff", action="store_true")
+    p_diff.add_argument(
+        "--float-tol",
+        type=float,
+        default=DEFAULT_FLOAT_TOL,
+        help="Absolute tolerance for comparing safe_command float axes (>= 0.0)",
+    )
+    p_diff.add_argument(
+        "--max-divergences",
+        type=int,
+        default=DEFAULT_MAX_DIVERGENCES,
+        help=f"Maximum per-step divergence records retained (1..{MAX_DIVERGENCES_CAP})",
+    )
+    p_diff.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit strict follow-me-safety-audit-diff/1 JSON on stdout",
+    )
+    p_diff.add_argument(
+        "--fail-on-diff",
+        action="store_true",
+        help="Return exit code 1 when identical is false (CI gate mode)",
+    )
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    numeric_flags = _collect_numeric_flags(parser)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        ns = parser.parse_args(_bind_numeric_option_values(raw_argv))
+        ns = parser.parse_args(
+            _bind_numeric_option_values(raw_argv, numeric_flags=numeric_flags)
+        )
     except _CliExit as exc:
         return exc.status
 
@@ -2041,17 +3114,15 @@ def main(argv: list[str] | None = None) -> int:
             report = inspect_capture(
                 ns.capture,
                 signing_key_hex=ns.signing_key_hex,
+                signing_key_file=ns.signing_key_file,
                 signing_accept_unsigned=ns.signing_accept_unsigned,
                 guided_custom_mode=ns.guided_custom_mode,
-                system_id=ns.system_id,
-                component_id=ns.component_id,
                 target_system=ns.target_system,
                 target_component=ns.target_component,
                 accept_system_id=ns.accept_system_id,
                 accept_component_id=ns.accept_component_id,
                 kill_channel=ns.kill_channel,
                 kill_threshold_us=ns.kill_threshold_us,
-                stale_after_s=ns.stale_after_s,
                 max_frames=ns.max_frames,
             )
             sys.stdout.write(
@@ -2078,6 +3149,7 @@ def main(argv: list[str] | None = None) -> int:
                 probe_yaw=ns.probe_yaw,
                 probe_forward=ns.probe_forward,
                 probe_climb=ns.probe_climb,
+                probe_request_return_home=ns.probe_request_return_home,
                 max_radius_m=ns.max_radius_m,
                 min_altitude_m=ns.min_altitude_m,
                 max_altitude_m=ns.max_altitude_m,
@@ -2123,6 +3195,7 @@ def main(argv: list[str] | None = None) -> int:
                 land_custom_mode=ns.land_custom_mode,
                 max_decision_log=ns.max_decision_log,
                 signing_key_hex=ns.signing_key_hex,
+                signing_key_file=ns.signing_key_file,
                 signing_accept_unsigned=ns.signing_accept_unsigned,
                 include_decisions=ns.include_decisions,
                 max_frames=ns.max_frames,

@@ -163,7 +163,6 @@ import platform
 import shutil
 import signal
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -207,6 +206,13 @@ SRC = REPO_ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from follow_me.blackbox import (  # noqa: E402
+    assert_no_forbidden_geo_keys,
+    atomic_write_pairs,
+    check_distinct_output_paths,
+    filter_capture_frames_for_strip,
+    validate_output_destination,
+)
 from follow_me.companion import CompanionFix, companion_estimate, offset_estimate  # noqa: E402
 from follow_me.context import Conditions, WeatherReport  # noqa: E402
 from follow_me.controller import Command, Detection  # noqa: E402
@@ -1342,94 +1348,6 @@ def resolve_sitl_paths(
     return root, venv, ardupilot_root, binary
 
 
-def _validate_export_path(raw: str | Path, flag_name: str) -> Path:
-    text = str(raw)
-    if not text or "\x00" in text:
-        raise ValueError(f"{flag_name} must be a non-empty path without NUL bytes")
-    raw_leaf = text.rsplit("/", 1)[-1]
-    if os.sep != "/":
-        raw_leaf = raw_leaf.rsplit(os.sep, 1)[-1]
-    if raw_leaf in ("", ".", ".."):
-        raise ValueError(f"{flag_name} destination must be a regular file, not a directory path")
-    path = Path(text)
-    parts = path.parts
-    if not parts:
-        raise ValueError(f"{flag_name} destination must be a regular file")
-    prefix: Path | None = None
-    for part in parts:
-        if part == "..":
-            if prefix is not None and not os.path.isdir(prefix):
-                raise ValueError(
-                    f"{flag_name} path contains '..' after a non-directory component"
-                )
-            prefix = Path(part) if prefix is None else prefix / part
-        else:
-            prefix = Path(part) if prefix is None else prefix / part
-        if os.path.islink(prefix):
-            raise ValueError(f"refusing symlink path for {flag_name}")
-
-    norm = Path(os.path.normpath(text))
-    if norm.name in ("", ".", ".."):
-        raise ValueError(f"{flag_name} destination must be a regular file")
-    norm_prefix: Path | None = None
-    for part in norm.parts:
-        norm_prefix = Path(part) if norm_prefix is None else norm_prefix / part
-        if os.path.islink(norm_prefix):
-            raise ValueError(f"refusing symlink path for {flag_name}")
-    try:
-        st = os.lstat(norm)
-    except FileNotFoundError:
-        st = None
-    except OSError as exc:
-        raise ValueError(
-            f"cannot inspect {flag_name}: {exc.strerror or type(exc).__name__}"
-        ) from exc
-    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
-        raise ValueError(f"{flag_name} destination must be a regular file")
-    return norm
-
-
-def _check_distinct_export_paths(capture_path: Path, audit_path: Path) -> None:
-    abs_cap = os.path.abspath(os.path.normpath(str(capture_path)))
-    abs_aud = os.path.abspath(os.path.normpath(str(audit_path)))
-    if abs_cap == abs_aud:
-        raise ValueError("--capture-out and --audit-out must point to different files")
-    if os.path.exists(abs_cap) and os.path.exists(abs_aud) and os.path.samefile(abs_cap, abs_aud):
-        raise ValueError("--capture-out and --audit-out must point to different files")
-
-
-def _atomic_write_export_text(path: Path, text: str, label: str) -> None:
-    validated = _validate_export_path(path, label)
-    parent = validated.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    parent_st = os.lstat(parent)
-    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
-        raise ValueError(f"{label} parent must be a real directory")
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent,
-            prefix=f".{validated.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        _validate_export_path(validated, label)
-        os.replace(tmp_path, validated)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
 def build_exportable_live_audit(
     live_audit: Mapping[str, object],
     live_step_schedule: Sequence[tuple[float, Command]],
@@ -1477,9 +1395,7 @@ def build_exportable_live_audit(
             )
         prev_t = t_val
         dec["timestamp_s"] = t_val
-    forbidden_keys = {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
-    if {k.lower() for k in _collect_dict_keys(exported)} & forbidden_keys:
-        raise ValueError("exported safety audit contains forbidden geographic key")
+    assert_no_forbidden_geo_keys(exported, _path="live_audit")
     return exported
 
 
@@ -1497,33 +1413,56 @@ def write_param_audit_replay_exports(
     if capture_strip_global and capture_out is None:
         raise ValueError("--capture-strip-global requires --capture-out")
     validated_cap = (
-        _validate_export_path(capture_out, "--capture-out") if capture_out is not None else None
+        validate_output_destination(capture_out, label="--capture-out")
+        if capture_out is not None
+        else None
     )
     validated_aud = (
-        _validate_export_path(audit_out, "--audit-out") if audit_out is not None else None
+        validate_output_destination(audit_out, label="--audit-out")
+        if audit_out is not None
+        else None
     )
     if validated_cap is not None and validated_aud is not None:
-        _check_distinct_export_paths(validated_cap, validated_aud)
-    cap_text: str | None = None
-    if validated_cap is not None:
-        cap_text = (
-            dumps_capture_json(
-                captured_frames,  # type: ignore[arg-type]
-                synthetic=True,
-                strip_global_position_frames=capture_strip_global,
-                metadata={"scenario": "param_audit_replay", "profile": profile},
-                indent=2,
-            )
-            + "\n"
+        check_distinct_output_paths(
+            validated_cap,
+            validated_aud,
+            label_a="--capture-out",
+            label_b="--audit-out",
         )
-    audit_text: str | None = None
+    writes: list[tuple[Path, str, str]] = []
+    if validated_cap is not None:
+        frames_tuple = tuple(captured_frames)
+        if capture_strip_global:
+            filtered = filter_capture_frames_for_strip(frames_tuple)  # type: ignore[arg-type]
+            exported_cap = export_capture_dict(
+                filtered.kept_frames,
+                synthetic=True,
+                strip_global_position_frames=True,
+                metadata={"scenario": "param_audit_replay", "profile": profile},
+            )
+            exported_cap["stripped_global_position_frames"] = (
+                filtered.stripped_global_position_frames
+            )
+            cap_text = json.dumps(exported_cap, allow_nan=False, indent=2, sort_keys=True) + "\n"
+            loads_capture_json(cap_text, max_frames=max(50_000, len(filtered.kept_frames)))
+        else:
+            cap_text = (
+                dumps_capture_json(
+                    frames_tuple,  # type: ignore[arg-type]
+                    synthetic=True,
+                    strip_global_position_frames=False,
+                    metadata={"scenario": "param_audit_replay", "profile": profile},
+                    indent=2,
+                )
+                + "\n"
+            )
+        writes.append((validated_cap, cap_text, "--capture-out"))
     if validated_aud is not None:
         exported_audit = build_exportable_live_audit(live_audit, live_step_schedule)
         audit_text = json.dumps(exported_audit, allow_nan=False, indent=2, sort_keys=True) + "\n"
-    if validated_cap is not None and cap_text is not None:
-        _atomic_write_export_text(validated_cap, cap_text, "--capture-out")
-    if validated_aud is not None and audit_text is not None:
-        _atomic_write_export_text(validated_aud, audit_text, "--audit-out")
+        writes.append((validated_aud, audit_text, "--audit-out"))
+    if writes:
+        atomic_write_pairs(writes)
 
 
 def parse_args(
@@ -1545,17 +1484,28 @@ def parse_args(
     parser.add_argument(
         "--capture-out",
         default=None,
-        help="export follow-me-mavlink-capture/1 JSON (only with --scenario param_audit_replay)",
+        help=(
+            "export follow-me-mavlink-capture/1 JSON (only with --scenario param_audit_replay; "
+            "must be a non-symlink regular file distinct from --audit-out)"
+        ),
     )
     parser.add_argument(
         "--capture-strip-global",
         action="store_true",
-        help="strip global-position frames (24/33/242) when writing --capture-out",
+        help=(
+            "apply fail-closed privacy/secret allowlist when writing --capture-out "
+            "(strips 24/33/242, SETUP_SIGNING 256, unknown/dialect & malformed frames; "
+            "WARNING: stripping ID 24 GPS_RAW_INT removes GNSS telemetry required for "
+            "GNSS-gated blackbox evaluate parity)"
+        ),
     )
     parser.add_argument(
         "--audit-out",
         default=None,
-        help="export follow-me-safety-audit/1 JSON (only with --scenario param_audit_replay)",
+        help=(
+            "export follow-me-safety-audit/1 JSON (only with --scenario param_audit_replay; "
+            "must be a non-symlink regular file distinct from --capture-out)"
+        ),
     )
     args = parser.parse_args(argv)
     try:
@@ -1578,17 +1528,22 @@ def parse_args(
     validated_aud: Path | None = None
     if args.capture_out is not None:
         try:
-            validated_cap = _validate_export_path(args.capture_out, "--capture-out")
+            validated_cap = validate_output_destination(args.capture_out, label="--capture-out")
         except ValueError as exc:
             parser.error(str(exc))
     if args.audit_out is not None:
         try:
-            validated_aud = _validate_export_path(args.audit_out, "--audit-out")
+            validated_aud = validate_output_destination(args.audit_out, label="--audit-out")
         except ValueError as exc:
             parser.error(str(exc))
     if validated_cap is not None and validated_aud is not None:
         try:
-            _check_distinct_export_paths(validated_cap, validated_aud)
+            check_distinct_output_paths(
+                validated_cap,
+                validated_aud,
+                label_a="--capture-out",
+                label_b="--audit-out",
+            )
         except ValueError as exc:
             parser.error(str(exc))
     return args
@@ -13492,21 +13447,6 @@ def run_param_audit_replay_phase(
     obs.replay_audit_parity_exact = param_audit_replay_decisions_match(
         live_audit, replay_audit, len(live_step_schedule)
     )
-    if capture_out is not None or audit_out is not None:
-        write_param_audit_replay_exports(
-            captured_frames=captured_frames,
-            live_audit=live_audit,
-            live_step_schedule=live_step_schedule,
-            profile=report.profile,
-            capture_out=capture_out,
-            capture_strip_global=capture_strip_global,
-            audit_out=audit_out,
-        )
-        if capture_out is not None:
-            report.paths["capture_out"] = str(Path(capture_out).resolve())
-        if audit_out is not None:
-            report.paths["audit_out"] = str(Path(audit_out).resolve())
-
     if obs.disarm_s is not None:
         report.timing("par_auto_disarm_s", obs.disarm_s)
     report.metric("par_audited_params", audited_live)
@@ -13526,6 +13466,20 @@ def run_param_audit_replay_phase(
     report.metric("par_unknown_msgid_count", obs.adapter_unknown_msgid_count)
     report.metric("par_statustexts", obs.statustexts[-25:])
     report.metric("par_adapter_statustexts", obs.adapter_statustexts[-25:])
+    if capture_out is not None or audit_out is not None:
+        write_param_audit_replay_exports(
+            captured_frames=captured_frames,
+            live_audit=live_audit,
+            live_step_schedule=live_step_schedule,
+            profile=report.profile,
+            capture_out=capture_out,
+            capture_strip_global=capture_strip_global,
+            audit_out=audit_out,
+        )
+        if capture_out is not None:
+            report.paths["capture_out"] = str(Path(capture_out).resolve())
+        if audit_out is not None:
+            report.paths["audit_out"] = str(Path(audit_out).resolve())
     report.require(
         "par_response_complete", evaluate_param_audit_replay_observation(report, obs)
     )
