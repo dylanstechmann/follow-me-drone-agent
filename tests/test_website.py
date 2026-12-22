@@ -17,12 +17,12 @@ from follow_me.council import Council
 from follow_me.sim import EXAMPLE_NOTE, Camera, example_track, trace_track
 from follow_me.scenario import PRESET_IDS, trace_scenario
 from follow_me.website import (
-    MARKER, PY_MODULES, VENDOR, build, check_integrity, costs_data, fetch_vendor, main, markdown_section,
-    replay_data, scenario_catalog, scenario_data, sim_example_data, spc_summary_data,
+    MARKER, PY_MODULES, VENDOR, audit_examples_data, build, check_integrity, costs_data, fetch_vendor, main,
+    markdown_section, replay_data, scenario_catalog, scenario_data, sim_example_data, spc_summary_data,
 )
 
 REPO = Path(__file__).resolve().parents[1]
-PAGES = ("index.html", "replay.html", "camera.html", "scenario.html", "costs.html", "parts.html")
+PAGES = ("index.html", "replay.html", "camera.html", "scenario.html", "audit.html", "costs.html", "parts.html")
 # Stricter than the group-order check: a package@version string is not an email.
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)*\.[A-Za-z]{2,}\b")
 PHONE = re.compile(r"\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b")
@@ -49,11 +49,14 @@ class _Links(HTMLParser):
 def test_site_builds_every_page_and_its_data(site):
     for name in (*PAGES, "assets/style.css", "assets/common.js", "data/costs.json",
                  "data/replay-example.json", "data/replay.example.json", "data/sim-example.json",
+                 "data/audit-example-inspect.json", "data/audit-example-baseline.json",
+                 "data/audit-example-diff.json", "assets/audit.js", "assets/audit-files.js",
                  "data/build.json", "assets/replay-worker.js", "assets/scenario-worker.js",
                  "assets/scenario.js", "assets/scene3d.js", "assets/scenario-utils.js",
                  "assets/scenario.css", "data/scenario-catalog.json", "py/manifest.json", ".nojekyll",
                  *(f"data/scenario-{preset_id}.json" for preset_id in PRESET_IDS)):
         assert (site / name).is_file(), name
+    assert len(PY_MODULES) == 16
     index = (site / "index.html").read_text(encoding="utf-8")
     assert "<!-- build:" not in index
     assert "Built and tested" in index  # the README status section was filled in
@@ -158,9 +161,11 @@ def test_every_local_link_and_import_resolves(site):
     for script in (site / "assets").glob("*.js"):
         for name in re.findall(r'from "\./([\w.-]+)"', script.read_text(encoding="utf-8")):
             assert (site / "assets" / name).is_file(), f"{script.name} imports missing {name}"
-    # The replay viewer's validation helpers live in their own module; a rename must fail here.
+    # The replay and audit viewers' validation helpers live in their own pure modules; a rename must fail here.
     assert (site / "assets" / "replay-files.js").is_file()
     assert 'from "./replay-files.js"' in (site / "assets" / "replay.js").read_text(encoding="utf-8")
+    assert (site / "assets" / "audit-files.js").is_file()
+    assert 'from "./audit-files.js"' in (site / "assets" / "audit.js").read_text(encoding="utf-8")
 
 
 def test_site_has_no_email_or_phone_like_text(site):
@@ -184,9 +189,10 @@ def _keys(value):
 def test_site_ships_no_place_data(site):
     names = {p.name for p in site.rglob("*")}
     assert not any(n.startswith("places") or n.endswith(".local.json") for n in names)
+    forbidden = {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg", "uid", "uid2", "time_unix_usec"}
     for path in (site / "data").glob("*.json"):
-        keys = set(_keys(json.loads(path.read_text(encoding="utf-8"))))
-        assert not keys & {"lat", "lon", "latitude", "longitude"}, f"coordinates in {path.name}"
+        keys = {str(k).lower() for k in _keys(json.loads(path.read_text(encoding="utf-8")))}
+        assert not keys & forbidden, f"forbidden geo/privacy keys in {path.name}: {sorted(keys & forbidden)}"
 
 
 def test_pages_carry_the_honest_framing(site):
@@ -196,6 +202,7 @@ def test_pages_carry_the_honest_framing(site):
         assert "written by AI coding agents" in text, page
         assert "No review of the code by the owner is recorded" in text, page
         assert 'href="scenario.html"' in text, page
+        assert 'href="audit.html"' in text, page
     index_text = (site / "index.html").read_text(encoding="utf-8")
     assert "Nothing has flown" in index_text
     assert "not been run on a drone or in a flight simulator" not in index_text
@@ -550,3 +557,74 @@ def test_parts_and_costs_pages_and_parts_worker_are_hardened(site):
     costs_js = (site / "assets" / "costs.js").read_text(encoding="utf-8")
     assert "innerHTML" not in costs_js
     assert "safeHashId" in costs_js and "catch" in costs_js[costs_js.index("function safeHashId"):]
+
+
+def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
+    assert len(PY_MODULES) == 16
+    first = audit_examples_data()
+    second = audit_examples_data()
+    assert first == second
+
+    inspect_data = json.loads((site / "data" / "audit-example-inspect.json").read_text(encoding="utf-8"))
+    baseline_data = json.loads((site / "data" / "audit-example-baseline.json").read_text(encoding="utf-8"))
+    diff_data = json.loads((site / "data" / "audit-example-diff.json").read_text(encoding="utf-8"))
+    assert inspect_data == first["inspect"]
+    assert baseline_data == first["baseline"]
+    assert diff_data == first["diff"]
+
+    assert inspect_data["schema"] == "follow-me-mavlink-inspect/1"
+    assert inspect_data["synthetic"] is True and inspect_data["flight_ready"] is False
+    assert inspect_data["privacy"]["audit_output_geo_free"] is True
+    assert inspect_data["autopilot_version"] is not None
+    assert inspect_data["parameters"] and inspect_data["statustexts"]
+    for msg_name in (
+        "HEARTBEAT", "LOCAL_POSITION_NED", "ALTITUDE", "ATTITUDE", "SYS_STATUS",
+        "BATTERY_STATUS", "EKF_STATUS_REPORT", "VIBRATION", "VFR_HUD", "POWER_STATUS",
+        "SERVO_OUTPUT_RAW", "NAV_CONTROLLER_OUTPUT", "AUTOPILOT_VERSION", "SYSTEM_TIME",
+        "PARAM_VALUE", "STATUSTEXT",
+    ):
+        assert msg_name in inspect_data["wire_summary"]["known_msgids"], msg_name
+
+    assert baseline_data["schema"] == "follow-me-safety-audit/1"
+    assert baseline_data["synthetic"] is True and baseline_data["flight_ready"] is False
+    assert baseline_data["passed_decisions"] >= 1
+    assert baseline_data["clamped_decisions"] >= 2
+    assert "autopilot_non_guided" in baseline_data["reason_counts"]
+    assert "servo_output_saturated" in baseline_data["reason_counts"]
+    assert len(baseline_data["decisions"]) == baseline_data["retained_decisions"]
+
+    assert diff_data["schema"] == "follow-me-safety-audit-diff/1"
+    assert diff_data["synthetic"] is True and diff_data["flight_ready"] is False
+    assert diff_data["identical"] is False
+    assert diff_data["decision_comparison"]["divergent_steps"] >= 1
+
+    # Zero host path leaks in any generated audit example JSON
+    for name in ("audit-example-inspect.json", "audit-example-baseline.json", "audit-example-diff.json"):
+        raw = (site / "data" / name).read_text(encoding="utf-8")
+        assert "/workspace" not in raw and "/tmp" not in raw and "/home/" not in raw
+
+    audit_html = (site / "audit.html").read_text(encoding="utf-8")
+    assert "Nothing has flown" in audit_html
+    assert 'id="forget-audit"' in audit_html
+    assert 'id="audit-file-input"' in audit_html
+    assert 'id="btn-ex-baseline"' in audit_html
+    assert 'id="btn-ex-inspect"' in audit_html
+    assert 'id="btn-ex-diff"' in audit_html
+
+    for js_name in ("audit.js", "audit-files.js"):
+        src = (site / "assets" / js_name).read_text(encoding="utf-8")
+        for forbidden_dom in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            assert forbidden_dom not in src, f"{forbidden_dom} found in {js_name}"
+
+
+def test_audit_examples_data_works_under_symlinked_tmpdir(tmp_path, monkeypatch):
+    real_tmp = tmp_path / "real_tmp"
+    real_tmp.mkdir()
+    link_tmp = tmp_path / "link_tmp"
+    link_tmp.symlink_to(real_tmp)
+    monkeypatch.setenv("TMPDIR", str(link_tmp))
+    monkeypatch.setattr("tempfile.tempdir", str(link_tmp))
+    examples = audit_examples_data()
+    assert examples["baseline"]["schema"] == "follow-me-safety-audit/1"
+    assert examples["inspect"]["schema"] == "follow-me-mavlink-inspect/1"
+    assert examples["diff"]["schema"] == "follow-me-safety-audit-diff/1"
