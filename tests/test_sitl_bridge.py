@@ -1,8 +1,10 @@
 """Offline MAVLink 2 bridge tests: synthetic fixtures only; the live SITL gate is separate and opt-in."""
 
+import contextlib
 import copy
 import functools
 import importlib.util
+import io
 import json
 import math
 import os
@@ -100,12 +102,15 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     assert bridge.CRC_EXTRA == {
         0: 50,
         1: 124,
+        2: 137,
         20: 214,
         22: 220,
         24: 24,
         30: 39,
         32: 185,
         33: 104,
+        36: 222,
+        62: 183,
         65: 118,
         74: 20,
         76: 152,
@@ -115,6 +120,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         132: 85,
         141: 47,
         147: 154,
+        148: 178,
         162: 189,
         193: 71,
         241: 90,
@@ -127,12 +133,15 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
         1: "SYS_STATUS",
+        2: "SYSTEM_TIME",
         20: "PARAM_REQUEST_READ",
         22: "PARAM_VALUE",
         24: "GPS_RAW_INT",
         30: "ATTITUDE",
         32: "LOCAL_POSITION_NED",
         33: "GLOBAL_POSITION_INT",
+        36: "SERVO_OUTPUT_RAW",
+        62: "NAV_CONTROLLER_OUTPUT",
         65: "RC_CHANNELS",
         74: "VFR_HUD",
         76: "COMMAND_LONG",
@@ -142,6 +151,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         132: "DISTANCE_SENSOR",
         141: "ALTITUDE",
         147: "BATTERY_STATUS",
+        148: "AUTOPILOT_VERSION",
         162: "FENCE_STATUS",
         193: "EKF_STATUS_REPORT",
         241: "VIBRATION",
@@ -154,12 +164,15 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     assert bridge.MESSAGE_LENGTHS == {
         0: 9,
         1: 43,
+        2: 12,
         20: 20,
         22: 25,
         24: 52,
         30: 28,
         32: 28,
         33: 28,
+        36: 37,
+        62: 26,
         65: 42,
         74: 20,
         76: 33,
@@ -169,6 +182,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         132: 39,
         141: 32,
         147: 54,
+        148: 78,
         162: 9,
         193: 26,
         241: 32,
@@ -181,18 +195,22 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
     for body, extra in (
         (b"", 50),
         (b"sys_status", 124),
+        (b"system_time", 137),
         (b"param_request_read", 214),
         (b"param_value", 220),
         (b"gps_raw_int", 24),
         (b"attitude", 39),
         (bytes(range(64)), 185),
         (b"global_position_int", 104),
+        (b"servo_output_raw", 222),
+        (b"nav_controller_output", 183),
         (b"vfr_hud", 20),
         (b"command_long", 152),
         (b"command_ack", 143),
         (b"power_status", 203),
         (b"heartbeat", 47),
         (b"battery_status", 154),
+        (b"autopilot_version", 178),
         (b"fence_status", 189),
         (b"ekf_status_report", 71),
         (b"vibration", 90),
@@ -5069,7 +5087,8 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     assert "link_recovery" in harness.SCENARIOS
     assert "health_gates" in harness.SCENARIOS
     assert "param_audit_replay" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 17
+    assert "pilot_takeover_actuator" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 18
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -9774,3 +9793,823 @@ def test_wave14_harness_path_atomic_preflight_strip_allowlist_and_audit_edges(tm
     exported = harness.build_exportable_live_audit(live_audit, neg_zero_sched)
     assert exported["decisions"][0]["timestamp_s"] == 0.0
     assert math.copysign(1.0, exported["decisions"][0]["timestamp_s"]) == 1.0
+
+
+def test_wave15_encode_decode_29msg_and_pymavlink_parity() -> None:
+    assert bridge.MSG_SYSTEM_TIME == 2
+    assert bridge.MSG_SERVO_OUTPUT_RAW == 36
+    assert bridge.MSG_NAV_CONTROLLER_OUTPUT == 62
+    assert bridge.MSG_AUTOPILOT_VERSION == 148
+    assert bridge.MAV_MODE_FLAG_GUIDED_ENABLED == 0x08
+    assert bridge.MAV_PROTOCOL_CAPABILITY_MISSION_INT == 4
+    assert bridge.MAV_PROTOCOL_CAPABILITY_COMMAND_INT == 8
+    assert bridge.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED == 128
+    assert bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2 == 8192
+    assert bridge.MAV_PROTOCOL_CAPABILITY_MISSION_FENCE == 16384
+
+    # Golden wire vectors verified against pymavlink==2.4.50 common dialect.
+    raw_st = bridge.encode_system_time(seq=1, time_unix_usec=1700000000123456, time_boot_ms=42500)
+    assert raw_st.hex() == "fd0a000001010102000040222018240a060004a6026d"
+    f_st = bridge.decode_frame(raw_st)
+    assert f_st.msgid == bridge.MSG_SYSTEM_TIME
+    assert f_st.fields["time_unix_usec"] == 1700000000123456
+    assert f_st.fields["time_boot_ms"] == 42500
+
+    raw_so_base = bridge.encode_servo_output_raw(
+        seq=2, time_usec=123456, port=0, servos=(1500, 1520, 1510, 1490)
+    )
+    assert raw_so_base.hex() == "fd0c000002010124000040e20100dc05f005e605d2051c35"
+    f_so_base = bridge.decode_frame(raw_so_base)
+    assert f_so_base.msgid == bridge.MSG_SERVO_OUTPUT_RAW
+    assert f_so_base.fields["time_usec"] == 123456
+    assert f_so_base.fields["port"] == 0
+    assert f_so_base.fields["servo1_raw"] == 1500
+    assert f_so_base.fields["servo4_raw"] == 1490
+    assert f_so_base.fields["servo16_raw"] == 0
+
+    raw_so_full = bridge.encode_servo_output_raw(
+        seq=3,
+        time_usec=123456,
+        port=1,
+        servos=(
+            1500, 1520, 1510, 1490, 1100, 1200, 1300, 1400,
+            1600, 1610, 1620, 1630, 1640, 1650, 1660, 1950,
+        ),
+    )
+    assert (
+        raw_so_full.hex()
+        == "fd25000003010124000040e20100dc05f005e605d2054c04b004140578050140064a0654065e06680672067c069e079437"
+    )
+    f_so_full = bridge.decode_frame(raw_so_full)
+    assert f_so_full.fields["port"] == 1
+    assert f_so_full.fields["servo9_raw"] == 1600
+    assert f_so_full.fields["servo16_raw"] == 1950
+
+    raw_nav = bridge.encode_nav_controller_output(
+        seq=4,
+        nav_roll=1.5,
+        nav_pitch=-2.25,
+        nav_bearing=90,
+        target_bearing=95,
+        wp_dist=12,
+        alt_error=0.5,
+        aspd_error=-0.25,
+        xtrack_error=1.75,
+    )
+    assert (
+        raw_nav.hex()
+        == "fd1900000401013e00000000c03f000010c00000003f000080be0000e03f5a005f000c4504"
+    )
+    f_nav = bridge.decode_frame(raw_nav)
+    assert f_nav.msgid == bridge.MSG_NAV_CONTROLLER_OUTPUT
+    assert f_nav.fields["nav_roll"] == pytest.approx(1.5)
+    assert f_nav.fields["nav_pitch"] == pytest.approx(-2.25)
+    assert f_nav.fields["alt_error"] == pytest.approx(0.5)
+    assert f_nav.fields["aspd_error"] == pytest.approx(-0.25)
+    assert f_nav.fields["xtrack_error"] == pytest.approx(1.75)
+    assert f_nav.fields["nav_bearing"] == 90
+    assert f_nav.fields["target_bearing"] == 95
+    assert f_nav.fields["wp_dist"] == 12
+
+    caps = (
+        bridge.MAV_PROTOCOL_CAPABILITY_MISSION_INT
+        | bridge.MAV_PROTOCOL_CAPABILITY_COMMAND_INT
+        | bridge.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+        | bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2
+        | bridge.MAV_PROTOCOL_CAPABILITY_MISSION_FENCE
+    )
+    fsw = (4 << 24) | (6 << 16) | (3 << 8) | 255
+    raw_av_base = bridge.encode_autopilot_version(
+        seq=5,
+        capabilities=caps,
+        flight_sw_version=fsw,
+        flight_custom_version=b"92b0cd78",
+        vendor_id=0x1234,
+        product_id=0x5678,
+    )
+    assert (
+        raw_av_base.hex()
+        == "fd2c00000501019400008c600000000000000000000000000000ff0306040000000000000000000000003412785639326230636437383c4b"
+    )
+    f_av_base = bridge.decode_frame(raw_av_base)
+    assert f_av_base.msgid == bridge.MSG_AUTOPILOT_VERSION
+    assert f_av_base.fields["capabilities"] == caps
+    assert f_av_base.fields["flight_sw_version"] == fsw
+    assert f_av_base.fields["flight_custom_version"] == b"92b0cd78"
+    assert f_av_base.fields["vendor_id"] == 0x1234
+    assert f_av_base.fields["product_id"] == 0x5678
+    assert f_av_base.fields["uid2"] == b"\x00" * 18
+
+    raw_av_full = bridge.encode_autopilot_version(
+        seq=6,
+        capabilities=caps,
+        flight_sw_version=fsw,
+        middleware_sw_version=1,
+        os_sw_version=2,
+        board_version=3,
+        flight_custom_version=b"2a3dc4b7",
+        middleware_custom_version=b"mid12345",
+        os_custom_version=b"os123456",
+        vendor_id=0x1234,
+        product_id=0x5678,
+        uid=0x1122334455667788,
+        uid2=bytes(range(1, 19)),
+    )
+    assert (
+        raw_av_full.hex()
+        == "fd4e00000601019400008c600000000000008877665544332211ff0306040100000002000000030000003412785632613364633462376d696431323334356f733132333435360102030405060708090a0b0c0d0e0f101112e47d"
+    )
+    f_av_full = bridge.decode_frame(raw_av_full)
+    assert f_av_full.fields["uid"] == 0x1122334455667788
+    assert f_av_full.fields["uid2"] == bytes(range(1, 19))
+
+    # Oversized payload rejections for all 4 new messages.
+    for msgid, expected_len, crc_extra in (
+        (bridge.MSG_SYSTEM_TIME, 12, 137),
+        (bridge.MSG_SERVO_OUTPUT_RAW, 37, 222),
+        (bridge.MSG_NAV_CONTROLLER_OUTPUT, 26, 183),
+        (bridge.MSG_AUTOPILOT_VERSION, 78, 178),
+    ):
+        with pytest.raises(bridge.FrameError, match="exceeds expected"):
+            bridge.decode_frame(frame_with(msgid, b"\x00" * (expected_len + 1), crc_extra=crc_extra))
+
+    # Signed round-trip for all 4 new messages.
+    signing = bridge.MavlinkSigning(b"\x77" * 32, link_id=5, initial_timestamp=20000)
+    verifier = signing.derive_link(5, initial_timestamp=20000)
+    for raw_signed, expected_id in (
+        (bridge.encode_system_time(seq=10, time_unix_usec=1, time_boot_ms=500, signing=signing), 2),
+        (bridge.encode_servo_output_raw(seq=11, servos=(1500, 1500, 1500, 1500), signing=signing), 36),
+        (bridge.encode_nav_controller_output(seq=12, xtrack_error=0.4, signing=signing), 62),
+        (bridge.encode_autopilot_version(seq=13, capabilities=caps, flight_sw_version=fsw, signing=signing), 148),
+    ):
+        decoded = bridge.decode_frame(raw_signed, signing=verifier)
+        assert decoded.msgid == expected_id and decoded.signed is True
+
+    # Strict encoder validation checks.
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_system_time(seq=0, time_unix_usec=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_system_time(seq=0, time_boot_ms=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_servo_output_raw(seq=0, servos=(1500,) * 17)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_servo_output_raw(seq=0, servos="1500")  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_servo_output_raw(seq=0, servos=(70000,))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_servo_output_raw(seq=0, port=256)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_nav_controller_output(seq=0, nav_roll=float("nan"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_nav_controller_output(seq=0, wp_dist=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_nav_controller_output(seq=0, nav_bearing=40000)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_autopilot_version(seq=0, flight_custom_version=b"123456789")
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_autopilot_version(seq=0, uid2=b"\x01" * 19)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_autopilot_version(seq=0, capabilities=-1)
+
+    # Byte-exact pymavlink parity when pymavlink is installed (e.g. /tmp/sitl-venv).
+    try:
+        from pymavlink.dialects.v20 import common as m2_common
+    except ImportError:
+        return
+
+    mav = m2_common.MAVLink(None, srcSystem=1, srcComponent=1)
+    mav.seq = 1
+    assert mav.system_time_encode(1700000000123456, 42500).pack(mav) == raw_st
+    mav.seq = 2
+    assert mav.servo_output_raw_encode(123456, 0, 1500, 1520, 1510, 1490, 0, 0, 0, 0).pack(mav) == raw_so_base
+    mav.seq = 3
+    assert (
+        mav.servo_output_raw_encode(
+            123456, 1, 1500, 1520, 1510, 1490, 1100, 1200, 1300, 1400,
+            1600, 1610, 1620, 1630, 1640, 1650, 1660, 1950,
+        ).pack(mav)
+        == raw_so_full
+    )
+    mav.seq = 4
+    assert mav.nav_controller_output_encode(1.5, -2.25, 90, 95, 12, 0.5, -0.25, 1.75).pack(mav) == raw_nav
+    mav.seq = 5
+    assert (
+        mav.autopilot_version_encode(
+            caps, fsw, 0, 0, 0, list(b"92b0cd78"), [0] * 8, [0] * 8, 0x1234, 0x5678, 0, [0] * 18
+        ).pack(mav)
+        == raw_av_base
+    )
+    mav.seq = 6
+    assert (
+        mav.autopilot_version_encode(
+            caps, fsw, 1, 2, 3, list(b"2a3dc4b7"), list(b"mid12345"), list(b"os123456"),
+            0x1234, 0x5678, 0x1122334455667788, list(range(1, 19)),
+        ).pack(mav)
+        == raw_av_full
+    )
+
+
+def test_wave15_adapter_servo_autopilot_nav_system_time_snapshots() -> None:
+    clock = Clock(10.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=clock,
+        system_id=250,
+        component_id=190,
+        target_system=1,
+        target_component=1,
+        stale_after_s=2.0,
+    )
+    assert adapter.servo_output_raw() is None
+    assert adapter.servo_output_raw_fresh() is False
+    assert adapter.autopilot_version() is None
+    assert adapter.nav_controller_output() is None
+    assert adapter.nav_controller_output_fresh() is False
+    assert adapter.system_time() is None
+    assert adapter.system_time_fresh() is False
+
+    # Wrong sysid/compid ignored fail-closed.
+    transport.inbox.extend(
+        [
+            bridge.encode_servo_output_raw(seq=0, servos=(1600, 1600, 1600, 1600), sysid=2, compid=1),
+            bridge.encode_autopilot_version(seq=1, capabilities=8192, sysid=1, compid=190),
+            bridge.encode_nav_controller_output(seq=2, xtrack_error=1.2, sysid=2, compid=1),
+            bridge.encode_system_time(seq=3, time_boot_ms=500, sysid=1, compid=190),
+        ]
+    )
+    adapter.poll()
+    assert adapter.servo_output_raw() is None
+    assert adapter.autopilot_version() is None
+    assert adapter.nav_controller_output() is None
+    assert adapter.system_time() is None
+
+    # Valid autopilot frames populate all 4 read-only snapshots.
+    caps = (
+        bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2
+        | bridge.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+        | bridge.MAV_PROTOCOL_CAPABILITY_MISSION_FENCE
+    )
+    fsw = (4 << 24) | (6 << 16) | (3 << 8) | 255
+    transport.inbox.extend(
+        [
+            bridge.encode_servo_output_raw(
+                seq=10, time_usec=555000, port=0, servos=(1500, 1520, 1510, 1490)
+            ),
+            bridge.encode_servo_output_raw(
+                seq=11, time_usec=556000, port=1, servos=(1950, 1950, 1950, 1950)
+            ),
+            bridge.encode_autopilot_version(
+                seq=12,
+                capabilities=caps,
+                flight_sw_version=fsw,
+                flight_custom_version=b"92b0cd78",
+                vendor_id=0x1111,
+                product_id=0x2222,
+                uid=0xDEADBEEFCAFEBABE,
+                uid2=b"\xAA" * 18,
+            ),
+            bridge.encode_nav_controller_output(
+                seq=13,
+                nav_roll=2.5,
+                nav_pitch=-1.5,
+                nav_bearing=120,
+                target_bearing=125,
+                wp_dist=14,
+                alt_error=0.25,
+                aspd_error=0.0,
+                xtrack_error=-1.25,
+            ),
+            bridge.encode_system_time(seq=14, time_unix_usec=1700000000000000, time_boot_ms=1000),
+        ]
+    )
+    adapter.poll()
+
+    so0 = adapter.servo_output_raw()
+    so1 = adapter.servo_output_raw(port=1)
+    assert so0 is not None and so0.port == 0 and so0.time_usec == 555000
+    assert so0.servos[:4] == (1500, 1520, 1510, 1490) and len(so0.servos) == 16
+    assert so0.received_s == 10.0 and adapter.servo_output_raw_fresh() is True
+    assert so1 is not None and so1.port == 1 and so1.servos[0] == 1950
+
+    av = adapter.autopilot_version()
+    assert av is not None
+    assert av.capabilities == caps
+    assert av.flight_sw_version == fsw
+    assert (av.fw_major, av.fw_minor, av.fw_patch, av.fw_type) == (4, 6, 3, 255)
+    assert av.fw_version_str == "4.6.3"
+    assert av.flight_custom_version_hex == b"92b0cd78".hex()
+    assert av.flight_custom_version_ascii == "92b0cd78"
+    assert av.vendor_id == 0x1111 and av.product_id == 0x2222 and av.received_s == 10.0
+    assert not hasattr(av, "uid") and not hasattr(av, "uid2")
+
+    nav = adapter.nav_controller_output()
+    assert nav is not None
+    assert nav.nav_roll_deg == pytest.approx(2.5)
+    assert nav.nav_pitch_deg == pytest.approx(-1.5)
+    assert nav.nav_bearing_deg == 120 and nav.target_bearing_deg == 125 and nav.wp_dist_m == 14
+    assert nav.alt_error_m == pytest.approx(0.25)
+    assert nav.aspd_error_mps == pytest.approx(0.0)
+    assert nav.xtrack_error_m == pytest.approx(-1.25)
+    assert nav.received_s == 10.0 and adapter.nav_controller_output_fresh() is True
+
+    # Non-finite NAV_CONTROLLER_OUTPUT float is ignored cleanly without poisoning snapshot or freshness.
+    clock.t = 11.0
+    nan_nav_payload = struct.pack("<5fhhH", float("nan"), 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
+    transport.inbox.append(frame_with(bridge.MSG_NAV_CONTROLLER_OUTPUT, nan_nav_payload, seq=15, crc_extra=183))
+    adapter.poll()
+    assert adapter.nav_controller_output() is nav
+    assert adapter.nav_controller_output().received_s == 10.0
+
+    # SYSTEM_TIME monotonic progression & deterministic rollback detection.
+    st = adapter.system_time()
+    assert st is not None
+    assert st.time_boot_ms == 1000 and st.max_rollback_ms == 0 and st.rollback_count == 0
+    assert adapter.system_time_fresh() is True
+
+    clock.t = 11.5
+    transport.inbox.extend(
+        [
+            bridge.encode_system_time(seq=16, time_boot_ms=1000),  # equal tick: not a rollback
+            bridge.encode_system_time(seq=17, time_boot_ms=2000),  # forward
+            bridge.encode_system_time(seq=18, time_boot_ms=1200),  # rollback of 800 ms
+            bridge.encode_system_time(seq=19, time_boot_ms=1300),  # forward after reboot: still 1 rollback
+        ]
+    )
+    adapter.poll()
+    st2 = adapter.system_time()
+    assert st2 is not None
+    assert st2.time_boot_ms == 1300
+    assert st2.rollback_count == 1
+    assert st2.max_rollback_ms == 800
+
+    # Cumulative slow rollback catches drift from high-water mark (1000 -> 950 -> 900 -> 850 => 150 ms).
+    clock2 = Clock(0.0)
+    t2 = FakeTransport()
+    a2 = bridge.MavlinkAdapter(t2, clock=clock2, heartbeat_interval_s=None, stale_after_s=2.0)
+    t2.inbox.extend(
+        [
+            bridge.encode_system_time(seq=0, time_boot_ms=0),
+            bridge.encode_system_time(seq=1, time_boot_ms=1000),
+            bridge.encode_system_time(seq=2, time_boot_ms=950),
+            bridge.encode_system_time(seq=3, time_boot_ms=900),
+            bridge.encode_system_time(seq=4, time_boot_ms=850),
+        ]
+    )
+    a2.poll()
+    st_slow = a2.system_time()
+    assert st_slow is not None
+    assert st_slow.rollback_count == 3
+    assert st_slow.max_rollback_ms == 150
+
+    # Reboot back to 0 ms after >0 ms counts as rollback.
+    t2.inbox.append(bridge.encode_system_time(seq=5, time_boot_ms=0))
+    a2.poll()
+    st_zero = a2.system_time()
+    assert st_zero is not None
+    assert st_zero.rollback_count == 4
+    assert st_zero.max_rollback_ms == 1000
+
+    # Staleness timeout expires servo, nav, and system_time freshness.
+    clock.t = 15.0
+    assert adapter.servo_output_raw_fresh() is False
+    assert adapter.nav_controller_output_fresh() is False
+    assert adapter.system_time_fresh() is False
+
+
+def test_wave15_upstream_contracts_capture_envelope_wire_packets_and_altitude_snapshot() -> None:
+    # 1. CaptureEnvelope + loads_capture_envelope() single-parse contract
+    hb = bridge.encode_heartbeat(seq=0)
+    gps = bridge.encode_gps_raw_int(seq=1, fix_type=3, lat=1000, lon=2000)
+    frames = (
+        bridge.CapturedFrame(0.0, "in", hb),
+        bridge.CapturedFrame(0.5, "in", gps),
+    )
+    raw_json = bridge.dumps_capture_json(
+        frames, synthetic=True, metadata={"scenario": "wave15_test", "n": 2}
+    )
+    env = bridge.loads_capture_envelope(raw_json)
+    assert isinstance(env, bridge.CaptureEnvelope)
+    assert env.frames == frames
+    assert env.synthetic is True
+    assert env.metadata == {"scenario": "wave15_test", "n": 2}
+    assert env.contains_global_position_frames is True
+    assert env.stripped_global_position_frames == 0
+    assert bridge.loads_capture_json(raw_json) == env.frames
+
+    # 2. iter_wire_packets() unified MAVLink v1/v2 packet walker
+    assert bridge.MAVLINK_V1_STX == 0xFE
+    assert bridge.MAVLINK_V1_HEADER_LEN == 6
+    assert list(bridge.iter_wire_packets(b"")) == []
+
+    signing = bridge.MavlinkSigning(b"\x33" * 32, link_id=1, initial_timestamp=100)
+    signed_hb = bridge.encode_heartbeat(seq=7, signing=signing)
+    v1_pkt = bytes((0xFE, 2, 9, 1, 1, 245, 0, 2, 0xAA, 0xBB))
+    concat = hb + signed_hb + v1_pkt
+    pkts = list(bridge.iter_wire_packets(concat))
+    assert len(pkts) == 3
+    assert (pkts[0].version, pkts[0].msgid, pkts[0].signed, pkts[0].malformed, pkts[0].truncated) == (2, 0, False, False, False)
+    assert (pkts[1].version, pkts[1].msgid, pkts[1].signed, pkts[1].malformed, pkts[1].truncated) == (2, 0, True, False, False)
+    assert (pkts[2].version, pkts[2].msgid, pkts[2].sysid, pkts[2].compid, pkts[2].seq, pkts[2].payload) == (1, 245, 1, 1, 9, b"\x00\x02")
+
+    # Truncated v2 payload still surfaces msgid fail-closed, marked malformed & truncated.
+    trunc_gps = gps[:-3]
+    t_pkts = list(bridge.iter_wire_packets(trunc_gps))
+    assert len(t_pkts) == 1
+    assert t_pkts[0].version == 2 and t_pkts[0].msgid == bridge.MSG_GPS_RAW_INT
+    assert t_pkts[0].malformed is True and t_pkts[0].truncated is True
+
+    # Unsupported incompat_flags still surfaces msgid, marked malformed (not truncated).
+    bad_iflag = bytes((0xFD, 1, 0x02, 0, 0, 1, 1, 24, 0, 0, 0, 0, 0))
+    b_pkts = list(bridge.iter_wire_packets(bad_iflag))
+    assert len(b_pkts) == 1
+    assert b_pkts[0].msgid == 24 and b_pkts[0].malformed is True and b_pkts[0].incompat_flags == 0x02
+
+    # Truncated v1 payload surfaces msgid fail-closed.
+    trunc_v1 = bytes((0xFE, 8, 1, 1, 1, 33, 0, 0))
+    v1_t = list(bridge.iter_wire_packets(trunc_v1))
+    assert len(v1_t) == 1 and v1_t[0].version == 1 and v1_t[0].msgid == 33 and v1_t[0].truncated is True
+
+    # Garbage bytes yield a single malformed terminal packet.
+    g_pkts = list(bridge.iter_wire_packets(b"\x00\x01\x02"))
+    assert len(g_pkts) == 1 and g_pkts[0].version == 0 and g_pkts[0].malformed is True
+
+    # 3. AltitudeSnapshot + adapter.altitude_snapshot()
+    clock = Clock(20.0)
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=clock, heartbeat_interval_s=None)
+    assert adapter.altitude_snapshot() is None
+
+    # NaN-only ALTITUDE must NOT create or update AltitudeSnapshot.
+    nan_alt = struct.pack("<Q6f", 100, float("nan"), float("nan"), float("nan"), float("nan"), float("nan"), float("nan"))
+    transport.inbox.append(frame_with(bridge.MSG_ALTITUDE, nan_alt, seq=0, crc_extra=47))
+    adapter.poll()
+    assert adapter.altitude_snapshot() is None
+
+    # Finite LOCAL_POSITION_NED updates AltitudeSnapshot with source="local_position_ned".
+    clock.t = 21.0
+    transport.inbox.append(
+        bridge.encode_local_position_ned(seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-6.5, vx=0.0, vy=0.0, vz=0.0)
+    )
+    adapter.poll()
+    snap1 = adapter.altitude_snapshot()
+    assert snap1 == bridge.AltitudeSnapshot(altitude_m=6.5, source="local_position_ned", updated_s=21.0)
+
+    # NaN LOCAL_POSITION_NED leaves previous AltitudeSnapshot unchanged.
+    clock.t = 22.0
+    nan_lpn = struct.pack("<I6f", 200, 0.0, 0.0, float("nan"), 0.0, 0.0, 0.0)
+    transport.inbox.append(frame_with(bridge.MSG_LOCAL_POSITION_NED, nan_lpn, seq=2, crc_extra=185))
+    adapter.poll()
+    assert adapter.altitude_snapshot() is snap1
+
+    # Finite ALTITUDE updates AltitudeSnapshot with source="altitude".
+    clock.t = 23.0
+    transport.inbox.append(bridge.encode_altitude(seq=3, time_usec=300, altitude_relative=8.25))
+    adapter.poll()
+    snap2 = adapter.altitude_snapshot()
+    assert snap2 == bridge.AltitudeSnapshot(altitude_m=8.25, source="altitude", updated_s=23.0)
+
+
+def passing_pilot_takeover_observation(harness: object) -> object:
+    return harness.PilotTakeoverActuatorObservation(
+        modes_available=True,
+        guided_custom_mode=4,
+        loiter_custom_mode=5,
+        rtl_custom_mode=6,
+        autopilot_version_received=True,
+        firmware_version_matched=True,
+        firmware_custom_hash_matched=True,
+        firmware_capabilities_ok=True,
+        interval_acks_accepted=True,
+        nav_controller_output_received=True,
+        system_time_received=True,
+        system_time_monotonic_ok=True,
+        system_time_rollback_count=0,
+        system_time_max_rollback_ms=0,
+        servo_output_raw_received=True,
+        ground_landed_state_seen=True,
+        checked_arm_accepted=True,
+        in_air_landed_state_seen=True,
+        baseline_guided_follow_pass=True,
+        nominal_hover_max_motor_us=1560,
+        pilot_loiter_mode_adapter=True,
+        pilot_loiter_mode_gcs=True,
+        pilot_takeover_clamped_zero=True,
+        pilot_takeover_zero_fighting=True,
+        pilot_return_guided_ok=True,
+        post_takeover_follow_resumed=True,
+        sim_engine_fail_set=True,
+        sim_engine_mul_set=True,
+        saturated_motor1_peak_us=1940,
+        servo_saturation_clamped=True,
+        sim_engine_mul_restored=True,
+        post_recovery_motor1_us=1550,
+        post_recovery_follow_passed=True,
+        altitude_before_rtl_m=5.1,
+        rtl_ack_accepted=True,
+        rtl_mode_gcs=True,
+        rtl_mode_adapter=True,
+        rtl_mode_stays_rtl=True,
+        gcs_rtl_mode_exited=False,
+        min_altitude_m=0.05,
+        final_altitude_m=0.06,
+        ext_state_landing_seen=True,
+        ext_state_on_ground_final=True,
+        sim_hit_ground=True,
+        disarm_statustext_gcs=True,
+        disarm_statustext_adapter=True,
+        armed_last=False,
+        gcs_rearmed_after_disarm=False,
+        gcs_disarmed=True,
+        adapter_disarmed=True,
+        disarm_s=14.0,
+        no_fence_breach=True,
+        captured_frame_count=1200,
+        captured_frames_dropped=0,
+        capture_envelope_roundtrip_ok=True,
+        privacy_strip_policy_ok=True,
+        replay_telemetry_parity_ok=True,
+        replay_audit_parity_exact=True,
+        replay_framing_errors=0,
+        replay_disarmed_final=True,
+        audit_privacy_clean=True,
+        adapter_framing_errors_delta=0,
+        adapter_unknown_msgid_count=18,
+        adapter_decode_counter_consistent=True,
+    )
+
+
+def test_wave15_harness_pilot_takeover_actuator_params_rc_and_evaluator(tmp_path: Path) -> None:
+    harness = load_harness()
+    assert "pilot_takeover_actuator" in harness.SCENARIOS
+    assert (
+        harness.parse_args(["--scenario", "pilot_takeover_actuator"]).scenario
+        == "pilot_takeover_actuator"
+    )
+    cap_path = tmp_path / "pta_cap.json"
+    aud_path = tmp_path / "pta_aud.json"
+    parsed = harness.parse_args(
+        [
+            "--scenario",
+            "pilot_takeover_actuator",
+            "--capture-out",
+            str(cap_path),
+            "--capture-strip-global",
+            "--audit-out",
+            str(aud_path),
+        ]
+    )
+    assert parsed.scenario == "pilot_takeover_actuator"
+    assert parsed.capture_out == str(cap_path)
+    assert parsed.capture_strip_global is True
+    assert parsed.audit_out == str(aud_path)
+
+    # RcSender defaults mode_pwm to 1500 (preserving all 17 prior scenarios).
+    rc = harness.RcSender(0)
+    try:
+        assert rc.mode_pwm == 1500
+    finally:
+        rc.stop()
+
+    # Parameter lines configure FLTMODE_CH 5 / FLTMODE1 5 / FLTMODE4 4 with zero SR1_EXTRA2/3.
+    pta_lines = harness.param_lines("pilot_takeover_actuator")
+    assert "FLTMODE_CH 5" in pta_lines
+    assert "FLTMODE1 5" in pta_lines
+    assert "FLTMODE4 4" in pta_lines
+    assert "SR1_RC_CHAN 10" in pta_lines
+    assert "SR1_EXT_STAT 2" in pta_lines
+    assert "ARMING_CHECK 1" in pta_lines
+    assert not any(line.startswith("SR1_EXTRA2") for line in pta_lines)
+    assert not any(line.startswith("SR1_EXTRA3") for line in pta_lines)
+    assert not any(line == "FLTMODE_CH 0" for line in pta_lines)
+
+    expected = harness.pilot_takeover_actuator_expected()
+    assert expected["FLTMODE_CH"] == 5.0
+    assert expected["FLTMODE1"] == 5.0
+    assert expected["FLTMODE4"] == 4.0
+    assert harness.pilot_takeover_actuator_param_mismatches(dict(expected)) == []
+    bad_exp = dict(expected)
+    bad_exp["FLTMODE_CH"] = 0.0
+    assert harness.pilot_takeover_actuator_param_mismatches(bad_exp)
+
+    report = harness.Report()
+    report.scenario = "pilot_takeover_actuator"
+    report.report_path = tmp_path / "pta_report.json"
+    obs = passing_pilot_takeover_observation(harness)
+    assert harness.evaluate_pilot_takeover_actuator_observation(report, obs) is True
+    assert all(report.checks.values())
+    assert report.non_fatal == set()
+
+    # Fail-closed checks on individual regressions.
+    for field, bad_val, check_name in (
+        ("firmware_version_matched", False, "pta_autopilot_version_and_capabilities"),
+        ("firmware_capabilities_ok", False, "pta_autopilot_version_and_capabilities"),
+        ("system_time_rollback_count", 1, "pta_system_time_monotonic"),
+        ("pilot_takeover_clamped_zero", False, "pta_pilot_takeover_clamped"),
+        ("pilot_return_guided_ok", False, "pta_pilot_return_guided_resumed"),
+        ("servo_saturation_clamped", False, "pta_motor_saturation_gate"),
+        ("post_recovery_follow_passed", False, "pta_motor_recovery_resumed"),
+        ("privacy_strip_policy_ok", False, "pta_capture_envelope_and_privacy_strip"),
+        ("replay_audit_parity_exact", False, "pta_replay_audit_parity_exact"),
+        ("audit_privacy_clean", False, "pta_audit_privacy_clean"),
+        ("adapter_framing_errors_delta", 1, "pta_adapter_framing_errors_zero"),
+    ):
+        mutated = copy.copy(obs)
+        setattr(mutated, field, bad_val)
+        rep = harness.Report()
+        assert harness.evaluate_pilot_takeover_actuator_observation(rep, mutated) is False
+        assert rep.checks[check_name] is False
+
+
+def test_wave15_r1_review_hardening_bridge_and_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TDD coverage for Wave 15 Round 1 findings I-1, I-2, I-3, M-4, M-5."""
+    # I-1: loads_capture_envelope() & dumps_capture_json() enforce depth <= 256 without RecursionError.
+    depth300 = '{"a":' * 300 + "1" + "}" * 300
+    base_cap = bridge.dumps_capture_json([])
+    cap_depth300 = base_cap.replace('"metadata": {}', f'"metadata": {depth300}')
+    with pytest.raises(ValueError, match="depth"):
+        bridge.loads_capture_envelope(cap_depth300)
+
+    depth1500 = '{"a":' * 1500 + "1" + "}" * 1500
+    with pytest.raises(ValueError, match="depth"):
+        bridge.loads_capture_envelope(depth1500)
+
+    def _boom_recursion(*_a: object, **_kw: object) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(bridge.json, "loads", _boom_recursion)
+    with pytest.raises(ValueError, match="depth"):
+        bridge.loads_capture_envelope("{}")
+    monkeypatch.undo()
+
+    nested: dict[str, object] = {}
+    cur = nested
+    for _ in range(300):
+        nxt: dict[str, object] = {}
+        cur["a"] = nxt
+        cur = nxt
+    cur["a"] = 1
+    with pytest.raises(ValueError, match="depth"):
+        bridge.dumps_capture_json([], metadata=nested)
+
+    # I-2: iter_wire_packets() rejects non-bytes (FrameError), returns immutable bytes payloads,
+    # and marks payload_len==0 MAVLink 2 frames as malformed=True while surfacing msgid.
+    with pytest.raises(bridge.FrameError, match="bytes"):
+        list(bridge.iter_wire_packets("not-bytes"))  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError, match="bytes"):
+        list(bridge.iter_wire_packets(12345))  # type: ignore[arg-type]
+
+    hb_ba = bytearray(bridge.encode_heartbeat(seq=1))
+    pkts_ba = list(bridge.iter_wire_packets(hb_ba))
+    assert len(pkts_ba) == 1
+    assert isinstance(pkts_ba[0].payload, bytes) and not isinstance(pkts_ba[0].payload, bytearray)
+
+    # Build zero-length MAVLink 2 frames for msgid=0 and msgid=24 (10B header + 0B payload + 2B CRC).
+    z0 = bytes([bridge.MAVLINK_V2_STX, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0])
+    pkts_z0 = list(bridge.iter_wire_packets(z0))
+    assert len(pkts_z0) == 1
+    assert pkts_z0[0].version == 2
+    assert pkts_z0[0].msgid == 0
+    assert pkts_z0[0].payload_len == 0
+    assert pkts_z0[0].malformed is True
+    assert pkts_z0[0].truncated is False
+
+    z24 = bytes([bridge.MAVLINK_V2_STX, 0, 0, 0, 2, 1, 1, 24, 0, 0, 0, 0])
+    pkts_z24 = list(bridge.iter_wire_packets(z24))
+    assert len(pkts_z24) == 1
+    assert pkts_z24[0].msgid == bridge.MSG_GPS_RAW_INT
+    assert pkts_z24[0].malformed is True
+    assert bridge._datagram_has_global_position(z24) is True
+
+    # I-3: adapter.servo_outputs() returns a shallow copy of all ports.
+    tr = FakeTransport()
+    ad = bridge.MavlinkAdapter(tr, clock=lambda: 10.0, heartbeat_interval_s=None)
+    tr.inbox.append(bridge.encode_servo_output_raw(seq=1, port=0, servos=(1500, 1510, 1520, 1530)))
+    tr.inbox.append(bridge.encode_servo_output_raw(seq=2, port=1, servos=(1925, 1500, 1500, 1500)))
+    ad.poll()
+    outputs = ad.servo_outputs()
+    assert set(outputs.keys()) == {0, 1}
+    assert outputs[0].servos[0] == 1500
+    assert outputs[1].servos[0] == 1925
+    outputs.clear()
+    assert set(ad.servo_outputs().keys()) == {0, 1}
+
+    # M-4: AltitudeSnapshot normalizes -0.0 when LOCAL_POSITION_NED has z == 0.0.
+    tr.inbox.append(
+        bridge.encode_local_position_ned(
+            seq=3, time_boot_ms=100, x=1.0, y=2.0, z=0.0, vx=0.0, vy=0.0, vz=0.0
+        )
+    )
+    ad.poll()
+    snap = ad.altitude_snapshot()
+    assert snap is not None
+    assert snap.altitude_m == 0.0
+    assert math.copysign(1.0, snap.altitude_m) == 1.0
+
+    # M-5: RcSender clamps out-of-range mode_pwm to [1000, 2000] without struct.error.
+    harness = load_harness()
+    sent_packets: list[bytes] = []
+
+    class _FakeSock:
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+            sent_packets.append(data)
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    rc = harness.RcSender(port=19999)
+    try:
+        rc._sock.close()
+        rc._sock = _FakeSock()
+        for bad_pwm, want_pwm in ((-50, 1000), (99999, 2000)):
+            sent_packets.clear()
+            rc.mode_pwm = bad_pwm
+            rc._stop_event.clear()
+
+            def _stop_after_one(_timeout: float, _rc=rc) -> bool:
+                _rc._stop_event.set()
+                return True
+
+            monkeypatch.setattr(rc._stop_event, "wait", _stop_after_one)
+            rc.run()
+            assert len(sent_packets) == 1
+            vals = struct.unpack("<16H", sent_packets[0])
+            assert vals[4] == want_pwm
+    finally:
+        rc.stop()
+
+    # M-3: harness --capture-strip-global --help notes IDs 148 & 2 affect evaluate gates.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        with pytest.raises(SystemExit):
+            harness.parse_args(["--help"])
+    # Collapse argparse hyphen-wrapping at terminal width boundaries.
+    import re as _re
+
+    help_text = _re.sub(r"-\s+", "-", buf.getvalue())
+    assert "--require-firmware-capabilities" in help_text
+    assert "--max-system-time-rollback-ms" in help_text
+
+
+def test_wave15_r2_depth_boundary_and_eager_iter_wire_packets() -> None:
+    """TDD coverage for Wave 15 Round 2 Important #1 (depth 256/257) and Minor #1 (eager walk)."""
+    # Important #1: exact envelope depth 256 round-trips, depth 257 rejected by BOTH dumps and loads.
+    def _nested_dict(levels: int, leaf: object) -> dict[str, object]:
+        root: dict[str, object] = {}
+        cur: dict[str, object] = root
+        for _ in range(levels):
+            nxt: dict[str, object] = {}
+            cur["a"] = nxt
+            cur = nxt
+        if leaf is not None:
+            cur["a"] = leaf
+        return root
+
+    def _nested_list(levels: int, leaf: object) -> dict[str, object]:
+        inner: list[object] = [] if leaf is None else [leaf]
+        cur: list[object] = inner
+        for _ in range(levels):
+            cur = [cur]
+        return {"a": cur}
+
+    # Envelope root=0, metadata=1 -> range(255) empty dict reaches depth 256; range(254)+scalar reaches 256.
+    for ok_meta in (
+        _nested_dict(255, None),
+        _nested_dict(254, 1),
+        _nested_list(254, None),
+        _nested_list(253, 1),
+    ):
+        dumped = bridge.dumps_capture_json([], metadata=ok_meta)
+        env = bridge.loads_capture_envelope(dumped)
+        assert env.frames == ()
+
+    # Envelope depth 257 must be rejected by BOTH dumps_capture_json() and loads_capture_envelope().
+    base_cap = bridge.dumps_capture_json([])
+    for bad_meta in (
+        _nested_dict(256, None),
+        _nested_dict(255, 1),
+        _nested_list(255, None),
+        _nested_list(254, 1),
+    ):
+        with pytest.raises(ValueError, match="depth"):
+            bridge.dumps_capture_json([], metadata=bad_meta)
+        raw_meta_json = json.dumps(bad_meta)
+        cap_json = base_cap.replace('"metadata": {}', f'"metadata": {raw_meta_json}')
+        with pytest.raises(ValueError, match="depth"):
+            bridge.loads_capture_envelope(cap_json)
+
+    # Minor #1: iter_wire_packets() validates eagerly before next() and snapshots mutable bytearray.
+    with pytest.raises(bridge.FrameError, match="bytes"):
+        bridge.iter_wire_packets("not-bytes")  # type: ignore[arg-type]
+
+    hb_bytes = bridge.encode_heartbeat(seq=7)
+    hb_ba = bytearray(hb_bytes)
+    it = bridge.iter_wire_packets(hb_ba)
+    hb_ba[:] = b"\x00" * len(hb_ba)
+    pkt = next(it)
+    assert pkt.version == 2
+    assert pkt.msgid == bridge.MSG_HEARTBEAT
+    assert pkt.seq == 7
+    assert pkt.malformed is False
+    assert isinstance(pkt.payload, bytes)

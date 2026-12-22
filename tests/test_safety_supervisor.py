@@ -3275,3 +3275,258 @@ def test_wave13_round1_land_escalation_outranks_gnss_and_power_gates() -> None:
     assert res_kill.kill_latched is True
     assert res_kill.reasons == ("manual_kill_latched",)
     assert sup_kill.land_requested is False
+
+
+def test_wave15_validate_safety_audit_contract() -> None:
+    import copy
+
+    from follow_me.safety_supervisor import validate_safety_audit
+
+    pose = Pose(east=1.0, north=2.0, heading_deg=15.0)
+    cmd = Command(yaw=0.0, forward=0.4, climb=0.0)
+    sup = SafetySupervisor(record_decisions=True, max_decision_log=5)
+    sup.filter(cmd, pose, 5.0, False, timestamp_s=1.0)
+    sup.filter(Command(0.0, 0.5, 0.0), pose, 5.0, True, timestamp_s=2.0)
+
+    summary_only = sup.audit_summary(include_decisions=False)
+    full_audit = sup.audit_summary(include_decisions=True)
+    assert validate_safety_audit(summary_only) is summary_only
+    assert validate_safety_audit(full_audit, require_decisions=True) is full_audit
+
+    with pytest.raises(ValueError, match="decisions"):
+        validate_safety_audit(summary_only, require_decisions=True)
+
+    # Structural, count, ring-buffer, seq, float, and geo-key rejections.
+    with pytest.raises(ValueError, match="object"):
+        validate_safety_audit([])
+
+    bad_cases: list[tuple[dict[str, object], str]] = [
+        ({**summary_only, "schema": "other/1"}, "schema"),
+        ({**summary_only, "flight_ready": True}, "flight_ready"),
+        ({**summary_only, "total_decisions": True}, "total_decisions"),
+        ({**summary_only, "total_decisions": -1}, "total_decisions"),
+        ({**summary_only, "record_decisions": False}, "record_decisions"),
+        ({**summary_only, "passed_decisions": 2}, "clamped_decisions"),
+        ({**summary_only, "dropped_decisions": 1, "total_decisions": 3, "passed_decisions": 2}, "dropped_decisions"),
+        ({**summary_only, "retained_decisions": 6, "total_decisions": 6, "passed_decisions": 5}, "max_decision_log"),
+        ({**summary_only, "kill_latched_decisions": 2}, "kill_latched_decisions"),
+        ({**summary_only, "reason_counts": {"": 1}}, "reason_counts"),
+        ({**summary_only, "reason_counts": {"manual_kill_latched": True}}, "reason_counts"),
+        ({**summary_only, "escalation": {**summary_only["escalation"], "kill_latched": "yes"}}, "escalation"),  # type: ignore[dict-item]
+        ({**summary_only, "extra_key": 1}, "unexpected"),
+    ]
+    for mutated, match in bad_cases:
+        with pytest.raises(ValueError, match=match):
+            validate_safety_audit(mutated)
+
+    # Strictly increasing seq & finite floats in decisions.
+    bad_seq = copy.deepcopy(full_audit)
+    bad_seq["decisions"][1]["seq"] = 1  # type: ignore[index]
+    with pytest.raises(ValueError, match="strictly increasing"):
+        validate_safety_audit(bad_seq)
+
+    bad_nan = copy.deepcopy(full_audit)
+    bad_nan["decisions"][0]["altitude_m"] = float("nan")  # type: ignore[index]
+    with pytest.raises(ValueError, match="finite"):
+        validate_safety_audit(bad_nan)
+
+    # Recursive geo-key guard (case-insensitive).
+    bad_geo = copy.deepcopy(full_audit)
+    bad_geo["reason_counts"]["LAT_DEG"] = 1  # type: ignore[index]
+    with pytest.raises(ValueError, match="geographic"):
+        validate_safety_audit(bad_geo)
+
+
+def test_wave15_servo_firmware_clock_gate_validation() -> None:
+    sup = SafetySupervisor(
+        max_servo_saturation_us=1900,
+        max_saturated_motors=2,
+        servo_motor_channels=6,
+        require_firmware_capabilities=0x2080,
+        max_system_time_rollback_ms=0,
+    )
+    assert sup.max_servo_saturation_us == 1900
+    assert sup.max_saturated_motors == 2
+    assert sup.servo_motor_channels == 6
+    assert sup.require_firmware_capabilities == 0x2080
+    assert sup.max_system_time_rollback_ms == 0
+
+    for bad_us in (999, 2501, 0, -1, True, 1900.0, "1900"):
+        with pytest.raises(ValueError, match="max_servo_saturation_us"):
+            SafetySupervisor(max_servo_saturation_us=bad_us)  # type: ignore[arg-type]
+    for bad_cnt in (0, 17, -1, True, 1.0):
+        with pytest.raises(ValueError, match="max_saturated_motors"):
+            SafetySupervisor(max_saturated_motors=bad_cnt)  # type: ignore[arg-type]
+    for bad_ch in (0, 17, -1, True, 4.0):
+        with pytest.raises(ValueError, match="servo_motor_channels"):
+            SafetySupervisor(servo_motor_channels=bad_ch)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_saturated_motors"):
+        SafetySupervisor(max_saturated_motors=5, servo_motor_channels=4)
+
+    for bad_caps in (0, -1, True, False, 1.5, "8192", 1 << 64):
+        with pytest.raises(ValueError, match="require_firmware_capabilities"):
+            SafetySupervisor(require_firmware_capabilities=bad_caps)  # type: ignore[arg-type]
+
+    for bad_rb in (-1, True, False, 0.5, "0"):
+        with pytest.raises(ValueError, match="max_system_time_rollback_ms"):
+            SafetySupervisor(max_system_time_rollback_ms=bad_rb)  # type: ignore[arg-type]
+
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.0, 0.4, 0.0)
+    with pytest.raises(ValueError, match="servo_output_stale"):
+        sup.filter(cmd, pose, 5.0, False, servo_output_stale=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="servo_outputs_us"):
+        sup.filter(cmd, pose, 5.0, False, servo_outputs_us="1500")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="servo_outputs_us"):
+        sup.filter(cmd, pose, 5.0, False, servo_outputs_us=(1500, True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="firmware_capabilities"):
+        sup.filter(cmd, pose, 5.0, False, firmware_capabilities=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="system_time_stale"):
+        sup.filter(cmd, pose, 5.0, False, system_time_stale="no")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="system_time_rollback_ms"):
+        sup.filter(cmd, pose, 5.0, False, system_time_rollback_ms=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="system_time_rollback_count"):
+        sup.filter(cmd, pose, 5.0, False, system_time_rollback_count=-1)
+
+
+def test_wave15_servo_firmware_clock_gates_fail_closed_and_step_adapter() -> None:
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.1, 0.5, 0.0)
+
+    # 1. Direct filter() checks for servo saturation, firmware capability, and clock rollback.
+    sup = SafetySupervisor(
+        max_servo_saturation_us=1900,
+        max_saturated_motors=1,
+        servo_motor_channels=4,
+        require_firmware_capabilities=0x2080,
+        max_system_time_rollback_ms=0,
+    )
+    ok = sup.filter(
+        cmd,
+        pose,
+        5.0,
+        False,
+        servo_outputs_us=(1500, 1600, 1700, 1899, 2000),  # ch5 ignored (servo_motor_channels=4)
+        firmware_capabilities=0x6080,
+        system_time_rollback_ms=0,
+        system_time_rollback_count=0,
+    )
+    assert ok.clamped is False and ok.command == cmd
+
+    missing = sup.filter(cmd, pose, 5.0, False)
+    assert missing.clamped is True and missing.command == Command(0.0, 0.0, 0.0)
+    assert set(missing.reasons) == {
+        "servo_output_stale",
+        "autopilot_version_missing",
+        "system_time_stale",
+    }
+
+    violated = sup.filter(
+        cmd,
+        pose,
+        5.0,
+        False,
+        servo_outputs_us=(1900, 1500, 1500, 1500),
+        firmware_capabilities=0x2000,
+        system_time_rollback_ms=50,
+        system_time_rollback_count=1,
+    )
+    assert violated.clamped is True and violated.command == Command(0.0, 0.0, 0.0)
+    assert set(violated.reasons) == {
+        "servo_output_saturated",
+        "autopilot_capabilities_missing",
+        "system_time_rollback",
+    }
+
+    # max_saturated_motors=2 allows 1 saturated motor, clamps on 2.
+    sup_m2 = SafetySupervisor(max_servo_saturation_us=1900, max_saturated_motors=2, servo_motor_channels=4)
+    assert sup_m2.filter(cmd, pose, 5.0, False, servo_outputs_us=(1950, 1500, 1500, 1500)).clamped is False
+    r_m2 = sup_m2.filter(cmd, pose, 5.0, False, servo_outputs_us=(1950, 1900, 1500, 1500))
+    assert r_m2.clamped is True and r_m2.reasons == ("servo_output_saturated",)
+
+    # Rollback tolerance > 0 allows <= limit, clamps > limit.
+    sup_rb = SafetySupervisor(max_system_time_rollback_ms=250)
+    assert sup_rb.filter(cmd, pose, 5.0, False, system_time_rollback_ms=250, system_time_rollback_count=1).clamped is False
+    r_rb = sup_rb.filter(cmd, pose, 5.0, False, system_time_rollback_ms=251, system_time_rollback_count=1)
+    assert r_rb.clamped is True and r_rb.reasons == ("system_time_rollback",)
+
+    # 2. Full step_adapter() integration with real MavlinkAdapter.
+    bridge, clk, transport, adapter, next_seq, push_fresh, _ = _make_bridge_harness(100.0)
+    req_caps = (
+        bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2
+        | bridge.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+        | bridge.MAV_PROTOCOL_CAPABILITY_MISSION_FENCE
+    )
+    sup_live = SafetySupervisor(
+        max_servo_saturation_us=1900,
+        max_saturated_motors=1,
+        servo_motor_channels=4,
+        require_firmware_capabilities=req_caps,
+        max_system_time_rollback_ms=0,
+    )
+    push_fresh(custom_mode=4)
+    r0 = sup_live.step_adapter(adapter, cmd)
+    assert r0.clamped is True
+    assert set(r0.reasons) == {
+        "servo_output_stale",
+        "autopilot_version_missing",
+        "system_time_stale",
+    }
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.extend(
+        [
+            bridge.encode_servo_output_raw(seq=next_seq(), servos=(1500, 1510, 1520, 1530)),
+            bridge.encode_autopilot_version(seq=next_seq(), capabilities=req_caps),
+            bridge.encode_system_time(seq=next_seq(), time_boot_ms=5000),
+        ]
+    )
+    r_ok = sup_live.step_adapter(adapter, cmd)
+    assert r_ok.clamped is False and r_ok.command == cmd
+
+    # Motor 1 saturates -> clamps; recovers -> passes again.
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_servo_output_raw(seq=next_seq(), servos=(1950, 1510, 1520, 1530))
+    )
+    r_sat = sup_live.step_adapter(adapter, cmd)
+    assert r_sat.clamped is True and r_sat.reasons == ("servo_output_saturated",)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_servo_output_raw(seq=next_seq(), servos=(1550, 1510, 1520, 1530))
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Boot-clock rollback latches clamp on adapter.
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(bridge.encode_system_time(seq=next_seq(), time_boot_ms=4200))
+    r_clock = sup_live.step_adapter(adapter, cmd)
+    assert r_clock.clamped is True and r_clock.reasons == ("system_time_rollback",)
+
+    # Legacy duck-typed adapter fails closed when enabled, stays inert when disabled.
+    legacy = FakeAutopilot(pose, altitude_m=5.0)
+    assert SafetySupervisor().step_adapter(legacy, cmd).clamped is False
+    r_leg = sup_live.step_adapter(legacy, cmd)
+    assert set(r_leg.reasons) == {
+        "servo_output_stale",
+        "autopilot_version_missing",
+        "system_time_stale",
+    }
+
+
+def test_wave15_r1_validate_safety_audit_require_decisions_checks() -> None:
+    """TDD coverage for Wave 15 Round 1 finding M-1."""
+    from follow_me.safety_supervisor import validate_safety_audit
+
+    base_audit = SafetySupervisor(record_decisions=True).audit_summary(include_decisions=False)
+    for bad in (1, 0, "yes", None):
+        with pytest.raises(ValueError, match="require_decisions must be a bool"):
+            validate_safety_audit(base_audit, require_decisions=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError) as exc_info:
+        validate_safety_audit(base_audit, label="my_audit", require_decisions=True)
+    assert str(exc_info.value) == "my_audit must include 'decisions'"

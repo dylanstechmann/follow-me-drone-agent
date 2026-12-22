@@ -148,6 +148,19 @@ MAVLink 2 multi-chunk `STATUSTEXT` reassembly:
   `autopilot_state().custom_mode == 9` mode-transition confirmation, bounded stop,
   wire-seq gap detection on the dropped ACK, `EXTENDED_SYS_STATE` touchdown,
   reassembled `"Disarming motors"` `STATUSTEXT`, and persistent auto-disarm.
+- `health_gates`: requests `BATTERY_STATUS` (147), `EKF_STATUS_REPORT` (193),
+  `VIBRATION` (241), and `EXTENDED_SYS_STATE` (245) via `request_message_interval()`,
+  tests vibration/battery gates and active `escalate_on_ekf_unhealthy=True` LAND.
+- `param_audit_replay`: proves serial1 `PARAM_REQUEST_READ`/`PARAM_VALUE` readback,
+  `VFR_HUD`/`POWER_STATUS` & GNSS quality gates, local-only decision audit trail,
+  RTL touchdown/auto-disarm, and `RecordingTransport` -> `ReplayTransport` parity.
+- `pilot_takeover_actuator`: proves 29-message `AUTOPILOT_VERSION` (148) firmware/
+  capability verification, `NAV_CONTROLLER_OUTPUT` (62) + monotonic `SYSTEM_TIME` (2)
+  + `SERVO_OUTPUT_RAW` (36) streams, live `FLTMODE_CH 5` pilot RC mode-switch
+  takeover (`GUIDED -> LOITER -> GUIDED`) with `autopilot_non_guided` suppression,
+  partial motor degradation (`SIM_ENGINE_FAIL 0` + `SIM_ENGINE_MUL`) triggering
+  `servo_output_saturated` gating and recovery, RTL touchdown/auto-disarm, and
+  `RecordingTransport` -> `loads_capture_envelope()` -> `ReplayTransport` parity.
 
 Nothing here is flight evidence. The run is synthetic SITL only.
 """
@@ -242,12 +255,16 @@ from follow_me.sitl_bridge import (  # noqa: E402
     MAV_PARAM_TYPE_INT32,
     MAV_PARAM_TYPE_INT8,
     MAV_PARAM_TYPE_REAL32,
+    MAV_PROTOCOL_CAPABILITY_MAVLINK2,
+    MAV_PROTOCOL_CAPABILITY_MISSION_FENCE,
+    MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED,
     MAV_SENSOR_ROTATION_PITCH_270,
     MAV_SYS_STATUS_SENSOR_PROXIMITY,
     MavlinkAdapter,
     MavlinkError,
     MavlinkSigning,
     MSG_ATTITUDE,
+    MSG_AUTOPILOT_VERSION,
     MSG_BATTERY_STATUS,
     MSG_COMMAND_ACK,
     MSG_COMMAND_LONG,
@@ -258,13 +275,16 @@ from follow_me.sitl_bridge import (  # noqa: E402
     MSG_GLOBAL_POSITION_INT,
     MSG_GPS_RAW_INT,
     MSG_HOME_POSITION,
+    MSG_NAV_CONTROLLER_OUTPUT,
     MSG_OBSTACLE_DISTANCE,
     MSG_PARAM_REQUEST_READ,
     MSG_PARAM_VALUE,
     MSG_POWER_STATUS,
+    MSG_SERVO_OUTPUT_RAW,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
     MSG_SETUP_SIGNING,
     MSG_STATUSTEXT,
+    MSG_SYSTEM_TIME,
     MSG_SYS_STATUS,
     MSG_VFR_HUD,
     MSG_VIBRATION,
@@ -283,6 +303,8 @@ from follow_me.sitl_bridge import (  # noqa: E402
     encode_setup_signing,
     encode_statustext,
     export_capture_dict,
+    iter_wire_packets,
+    loads_capture_envelope,
     loads_capture_json,
 )
 
@@ -298,6 +320,7 @@ class SitlProfile:
     # "Fence Breached" and reports breach clearing via FENCE_STATUS.breach_status == 0 + DataFlash log.
     fence_breach_type_in_statustext: bool = True
     fence_clear_statustext: bool = True
+    expected_fw_version: tuple[int, int, int] = (4, 6, 3)
 
 
 DEFAULT_PROFILE = "copter-4.6.3"
@@ -310,6 +333,7 @@ SITL_PROFILES: dict[str, SitlProfile] = {
         default_root="/tmp/ardupilot-sitl",
         fence_breach_type_in_statustext=True,
         fence_clear_statustext=True,
+        expected_fw_version=(4, 6, 3),
     ),
     "copter-4.5.7": SitlProfile(
         name="copter-4.5.7",
@@ -319,6 +343,7 @@ SITL_PROFILES: dict[str, SitlProfile] = {
         default_root="/tmp/ardupilot-sitl-45",
         fence_breach_type_in_statustext=False,
         fence_clear_statustext=False,
+        expected_fw_version=(4, 5, 7),
     ),
 }
 
@@ -354,7 +379,9 @@ SCENARIOS = (
     "impaired_escalation",
     "health_gates",
     "param_audit_replay",
+    "pilot_takeover_actuator",
 )
+EXPORT_CAPABLE_SCENARIOS = ("param_audit_replay", "pilot_takeover_actuator")
 
 FENCE_RADIUS_M = 30.0
 FENCE_MARGIN_M = 2.0
@@ -579,6 +606,23 @@ PARAM_AUDIT_REPLAY_VALID_TYPES = (
     MAV_PARAM_TYPE_INT32,
     MAV_PARAM_TYPE_REAL32,
 )
+
+PILOT_TAKEOVER_FLTMODE_CH = 5
+PILOT_TAKEOVER_FLTMODE1_LOITER = 5
+PILOT_TAKEOVER_FLTMODE4_GUIDED = 4
+PILOT_TAKEOVER_PWM_LOITER = 1165
+PILOT_TAKEOVER_PWM_GUIDED = 1500
+PILOT_TAKEOVER_NAV_INTERVAL_US = 500_000
+PILOT_TAKEOVER_SYSTIME_INTERVAL_US = 1_000_000
+PILOT_TAKEOVER_REQUIRED_CAPS = (
+    MAV_PROTOCOL_CAPABILITY_MAVLINK2
+    | MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+    | MAV_PROTOCOL_CAPABILITY_MISSION_FENCE
+)
+PILOT_TAKEOVER_ENGINE_FAIL_MOTOR = 0
+PILOT_TAKEOVER_ENGINE_MUL = 0.50
+PILOT_TAKEOVER_SATURATION_US = 1850
+PILOT_TAKEOVER_DISARM_LIMIT_S = 45.0
 
 PARAM_LINES = (
     "SERIAL0_PROTOCOL 2",
@@ -982,6 +1026,50 @@ PARAM_AUDIT_REPLAY_PARAM_LINES = (
     )
 )
 
+# Scenario #18 (`pilot_takeover_actuator`): enables FLTMODE_CH 5 with FLTMODE1=5 (LOITER)
+# and FLTMODE4=4 (GUIDED), keeps SR1_RC_CHAN 10 (SERVO_OUTPUT_RAW streamed) and leaves
+# SR1_EXTRA2/SR1_EXTRA3 absent (0); explicitly requests AUTOPILOT_VERSION (148),
+# NAV_CONTROLLER_OUTPUT (62), SYSTEM_TIME (2), and EXTENDED_SYS_STATE (245) on serial1.
+PILOT_TAKEOVER_ACTUATOR_PARAM_LINES = (
+    tuple(
+        line
+        for line in PARAM_LINES
+        if line
+        not in (
+            "ARMING_CHECK 0",
+            "FS_THR_ENABLE 0",
+            "FS_GCS_ENABLE 0",
+            "FENCE_ENABLE 0",
+            "FLTMODE_CH 0",
+        )
+    )
+    + (
+        f"ARMING_CHECK {ARMING_CHECK_ALL}",
+        "FENCE_ENABLE 1",
+        f"FENCE_TYPE {FENCE_TYPE_ALT_AND_CIRCLE}",
+        f"FENCE_ACTION {FENCE_ACTION_RTL_AND_LAND}",
+        f"FENCE_RADIUS {FENCE_RADIUS_M:.0f}",
+        f"FENCE_MARGIN {FENCE_MARGIN_M:.0f}",
+        f"FENCE_ALT_MAX {FENCE_ALT_MAX_M:.0f}",
+        "FENCE_AUTOENABLE 0",
+        f"AVOID_ENABLE {FENCE_AVOID_ENABLE}",
+        f"RTL_ALT {FENCE_RTL_ALT_CM}",
+        f"RTL_ALT_FINAL {COMBINED_RTL_ALT_FINAL_CM}",
+        f"RTL_LOIT_TIME {COMBINED_RTL_LOIT_TIME_MS}",
+        f"RTL_SPEED {FENCE_RTL_SPEED_CM_S}",
+        f"RTL_CONE_SLOPE {FENCE_RTL_CONE_SLOPE}",
+        f"FS_THR_ENABLE {FS_THR_ENABLE_RTL}",
+        f"FS_THR_VALUE {FS_THR_VALUE}",
+        f"RC_FS_TIMEOUT {RC_FS_TIMEOUT_S:g}",
+        f"FS_GCS_ENABLE {FS_GCS_ENABLE_RTL}",
+        f"FS_GCS_TIMEOUT {FS_GCS_TIMEOUT_S:g}",
+        f"FLTMODE_CH {PILOT_TAKEOVER_FLTMODE_CH}",
+        f"FLTMODE1 {PILOT_TAKEOVER_FLTMODE1_LOITER}",
+        f"FLTMODE4 {PILOT_TAKEOVER_FLTMODE4_GUIDED}",
+        f"SR1_EXT_STAT {SR1_EXT_STAT_HZ}",
+    )
+)
+
 
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
@@ -1282,6 +1370,18 @@ def param_audit_replay_expected() -> dict[str, float]:
     }
 
 
+def pilot_takeover_actuator_expected() -> dict[str, float]:
+    expected = param_audit_replay_expected()
+    expected.update(
+        {
+            "FLTMODE_CH": float(PILOT_TAKEOVER_FLTMODE_CH),
+            "FLTMODE1": float(PILOT_TAKEOVER_FLTMODE1_LOITER),
+            "FLTMODE4": float(PILOT_TAKEOVER_FLTMODE4_GUIDED),
+        }
+    )
+    return expected
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
@@ -1309,6 +1409,8 @@ def param_lines(scenario: str) -> tuple[str, ...]:
         return HEALTH_GATES_PARAM_LINES
     if scenario == "param_audit_replay":
         return PARAM_AUDIT_REPLAY_PARAM_LINES
+    if scenario == "pilot_takeover_actuator":
+        return PILOT_TAKEOVER_ACTUATOR_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -1405,11 +1507,12 @@ def write_param_audit_replay_exports(
     live_audit: Mapping[str, object],
     live_step_schedule: Sequence[tuple[float, Command]],
     profile: str,
+    scenario: str = "param_audit_replay",
     capture_out: Path | None = None,
     capture_strip_global: bool = False,
     audit_out: Path | None = None,
 ) -> None:
-    """Atomically write optional `param_audit_replay` capture and safety-audit JSON files."""
+    """Atomically write optional capture and safety-audit JSON files for export-capable scenarios."""
     if capture_strip_global and capture_out is None:
         raise ValueError("--capture-strip-global requires --capture-out")
     validated_cap = (
@@ -1438,20 +1541,20 @@ def write_param_audit_replay_exports(
                 filtered.kept_frames,
                 synthetic=True,
                 strip_global_position_frames=True,
-                metadata={"scenario": "param_audit_replay", "profile": profile},
+                metadata={"scenario": scenario, "profile": profile},
             )
             exported_cap["stripped_global_position_frames"] = (
                 filtered.stripped_global_position_frames
             )
             cap_text = json.dumps(exported_cap, allow_nan=False, indent=2, sort_keys=True) + "\n"
-            loads_capture_json(cap_text, max_frames=max(50_000, len(filtered.kept_frames)))
+            loads_capture_envelope(cap_text, max_frames=max(50_000, len(filtered.kept_frames)))
         else:
             cap_text = (
                 dumps_capture_json(
                     frames_tuple,  # type: ignore[arg-type]
                     synthetic=True,
                     strip_global_position_frames=False,
-                    metadata={"scenario": "param_audit_replay", "profile": profile},
+                    metadata={"scenario": scenario, "profile": profile},
                     indent=2,
                 )
                 + "\n"
@@ -1485,7 +1588,8 @@ def parse_args(
         "--capture-out",
         default=None,
         help=(
-            "export follow-me-mavlink-capture/1 JSON (only with --scenario param_audit_replay; "
+            "export follow-me-mavlink-capture/1 JSON (only with --scenario "
+            "param_audit_replay or pilot_takeover_actuator; "
             "must be a non-symlink regular file distinct from --audit-out)"
         ),
     )
@@ -1494,16 +1598,19 @@ def parse_args(
         action="store_true",
         help=(
             "apply fail-closed privacy/secret allowlist when writing --capture-out "
-            "(strips 24/33/242, SETUP_SIGNING 256, unknown/dialect & malformed frames; "
-            "WARNING: stripping ID 24 GPS_RAW_INT removes GNSS telemetry required for "
-            "GNSS-gated blackbox evaluate parity)"
+            "(strips 24/33/242, SETUP_SIGNING 256, AUTOPILOT_VERSION 148, SYSTEM_TIME 2, "
+            "unknown/dialect & malformed frames; WARNING: stripping ID 24 GPS_RAW_INT removes "
+            "GNSS telemetry, and stripping ID 148 AUTOPILOT_VERSION and ID 2 SYSTEM_TIME removes "
+            "telemetry required for --require-firmware-capabilities and "
+            "--max-system-time-rollback-ms in blackbox evaluate)"
         ),
     )
     parser.add_argument(
         "--audit-out",
         default=None,
         help=(
-            "export follow-me-safety-audit/1 JSON (only with --scenario param_audit_replay; "
+            "export follow-me-safety-audit/1 JSON (only with --scenario "
+            "param_audit_replay or pilot_takeover_actuator; "
             "must be a non-symlink regular file distinct from --capture-out)"
         ),
     )
@@ -1517,10 +1624,10 @@ def parse_args(
         args.capture_out is not None
         or args.capture_strip_global
         or args.audit_out is not None
-    ) and args.scenario != "param_audit_replay":
+    ) and args.scenario not in EXPORT_CAPABLE_SCENARIOS:
         parser.error(
             "--capture-out, --capture-strip-global, and --audit-out are only supported "
-            "with --scenario param_audit_replay"
+            "with --scenario param_audit_replay or pilot_takeover_actuator"
         )
     if args.capture_strip_global and args.capture_out is None:
         parser.error("--capture-strip-global requires --capture-out")
@@ -1632,6 +1739,10 @@ def health_gates_param_mismatches(values: dict[str, float | None]) -> list[str]:
 
 def param_audit_replay_param_mismatches(values: dict[str, float | None]) -> list[str]:
     return param_mismatches(values, param_audit_replay_expected())
+
+
+def pilot_takeover_actuator_param_mismatches(values: dict[str, float | None]) -> list[str]:
+    return param_mismatches(values, pilot_takeover_actuator_expected())
 
 
 def is_proximity_prearm_text(text: str) -> bool:
@@ -4589,6 +4700,249 @@ def evaluate_param_audit_replay_observation(
     return all(results)
 
 
+@dataclass
+class PilotTakeoverActuatorObservation:
+    """Collected live observations for Scenario #18 (`pilot_takeover_actuator`)."""
+
+    modes_available: bool = False
+    guided_custom_mode: int | None = None
+    loiter_custom_mode: int | None = None
+    rtl_custom_mode: int | None = None
+    autopilot_version_received: bool = False
+    firmware_version_matched: bool = False
+    firmware_custom_hash_matched: bool = False
+    firmware_capabilities_ok: bool = False
+    interval_acks_accepted: bool = False
+    nav_controller_output_received: bool = False
+    system_time_received: bool = False
+    system_time_monotonic_ok: bool = False
+    system_time_rollback_count: int = 0
+    system_time_max_rollback_ms: int = 0
+    servo_output_raw_received: bool = False
+    ground_landed_state_seen: bool = False
+    checked_arm_accepted: bool = False
+    in_air_landed_state_seen: bool = False
+    baseline_guided_follow_pass: bool = False
+    nominal_hover_max_motor_us: int | None = None
+    pilot_loiter_mode_adapter: bool = False
+    pilot_loiter_mode_gcs: bool = False
+    pilot_takeover_clamped_zero: bool = False
+    pilot_takeover_zero_fighting: bool = False
+    pilot_return_guided_ok: bool = False
+    post_takeover_follow_resumed: bool = False
+    sim_engine_fail_set: bool = False
+    sim_engine_mul_set: bool = False
+    saturated_motor1_peak_us: int | None = None
+    servo_saturation_clamped: bool = False
+    sim_engine_mul_restored: bool = False
+    post_recovery_motor1_us: int | None = None
+    post_recovery_follow_passed: bool = False
+    altitude_before_rtl_m: float = 0.0
+    rtl_ack_accepted: bool = False
+    rtl_mode_gcs: bool = False
+    rtl_mode_adapter: bool = False
+    rtl_mode_stays_rtl: bool = False
+    gcs_rtl_mode_exited: bool = False
+    min_altitude_m: float = float("inf")
+    final_altitude_m: float = float("inf")
+    ext_state_landing_seen: bool = False
+    ext_state_on_ground_final: bool = False
+    sim_hit_ground: bool = False
+    disarm_statustext_gcs: bool = False
+    disarm_statustext_adapter: bool = False
+    armed_last: bool = True
+    gcs_rearmed_after_disarm: bool = False
+    gcs_disarmed: bool = False
+    adapter_disarmed: bool = False
+    disarm_s: float | None = None
+    no_fence_breach: bool = True
+    captured_frame_count: int = 0
+    captured_frames_dropped: int = 0
+    capture_envelope_roundtrip_ok: bool = False
+    privacy_strip_policy_ok: bool = False
+    replay_telemetry_parity_ok: bool = False
+    replay_audit_parity_exact: bool = False
+    replay_framing_errors: int = 0
+    replay_disarmed_final: bool = False
+    audit_privacy_clean: bool = False
+    adapter_framing_errors_delta: int = 0
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    adapter_statustexts: list[str] = field(default_factory=list)
+
+
+def pilot_takeover_actuator_decisions_match(
+    live_audit: dict[str, object],
+    replay_audit: dict[str, object],
+    expected_count: int,
+) -> bool:
+    """Verify aggregate AND step-by-step per-decision parity for Scenario #18."""
+    live_reasons = live_audit.get("reason_counts")
+    replay_reasons = replay_audit.get("reason_counts")
+    if not isinstance(live_reasons, dict) or not isinstance(replay_reasons, dict):
+        return False
+    live_decisions = live_audit.get("decisions")
+    replay_decisions = replay_audit.get("decisions")
+    if not isinstance(live_decisions, list) or not isinstance(replay_decisions, list):
+        return False
+    if len(live_decisions) != expected_count or len(replay_decisions) != expected_count:
+        return False
+    return (
+        live_audit.get("total_decisions") == replay_audit.get("total_decisions") == expected_count
+        and live_audit.get("clamped_decisions") == replay_audit.get("clamped_decisions")
+        and live_audit.get("passed_decisions") == replay_audit.get("passed_decisions")
+        and live_audit.get("kill_latched_decisions") == replay_audit.get("kill_latched_decisions")
+        and live_reasons == replay_reasons
+        and int(live_reasons.get("autopilot_non_guided", 0)) >= 1
+        and int(live_reasons.get("servo_output_saturated", 0)) >= 1
+        and all(
+            isinstance(ld, dict)
+            and isinstance(rd, dict)
+            and ld.get("seq") == rd.get("seq")
+            and ld.get("clamped") == rd.get("clamped")
+            and ld.get("kill_latched") == rd.get("kill_latched")
+            and ld.get("reasons") == rd.get("reasons")
+            and ld.get("safe_command") == rd.get("safe_command")
+            for ld, rd in zip(live_decisions, replay_decisions)
+        )
+    )
+
+
+def evaluate_pilot_takeover_actuator_observation(
+    report: Report, obs: PilotTakeoverActuatorObservation
+) -> bool:
+    """Record every live pilot_takeover_actuator check fail-closed and return overall pass."""
+    results = [
+        report.check("pta_modes_available", obs.modes_available),
+        report.check(
+            "pta_autopilot_version_and_capabilities",
+            obs.autopilot_version_received
+            and obs.firmware_version_matched
+            and obs.firmware_custom_hash_matched
+            and obs.firmware_capabilities_ok,
+        ),
+        report.check("pta_interval_acks_accepted", obs.interval_acks_accepted),
+        report.check(
+            "pta_nav_and_servo_streams_live",
+            obs.nav_controller_output_received and obs.servo_output_raw_received,
+        ),
+        report.check(
+            "pta_system_time_monotonic",
+            obs.system_time_received
+            and obs.system_time_monotonic_ok
+            and obs.system_time_rollback_count == 0
+            and obs.system_time_max_rollback_ms == 0,
+            f"rollbacks={obs.system_time_rollback_count} max_ms={obs.system_time_max_rollback_ms}",
+        ),
+        report.check("pta_ground_landed_state", obs.ground_landed_state_seen),
+        report.check("pta_checked_arm_accepted", obs.checked_arm_accepted),
+        report.check("pta_in_air_landed_state", obs.in_air_landed_state_seen),
+        report.check(
+            "pta_baseline_guided_follow_pass",
+            obs.baseline_guided_follow_pass
+            and obs.nominal_hover_max_motor_us is not None
+            and 1100 <= obs.nominal_hover_max_motor_us < PILOT_TAKEOVER_SATURATION_US,
+            f"hover_max_us={obs.nominal_hover_max_motor_us!r}",
+        ),
+        report.check(
+            "pta_pilot_takeover_loiter_mode",
+            obs.pilot_loiter_mode_adapter and obs.pilot_loiter_mode_gcs,
+        ),
+        report.check(
+            "pta_pilot_takeover_clamped",
+            obs.pilot_takeover_clamped_zero and obs.pilot_takeover_zero_fighting,
+        ),
+        report.check(
+            "pta_pilot_return_guided_resumed",
+            obs.pilot_return_guided_ok and obs.post_takeover_follow_resumed,
+        ),
+        report.check(
+            "pta_motor_saturation_gate",
+            obs.sim_engine_fail_set
+            and obs.sim_engine_mul_set
+            and obs.saturated_motor1_peak_us is not None
+            and obs.saturated_motor1_peak_us >= PILOT_TAKEOVER_SATURATION_US
+            and obs.servo_saturation_clamped,
+            f"peak_m1_us={obs.saturated_motor1_peak_us!r}",
+        ),
+        report.check(
+            "pta_motor_recovery_resumed",
+            obs.sim_engine_mul_restored
+            and obs.post_recovery_motor1_us is not None
+            and obs.post_recovery_motor1_us < PILOT_TAKEOVER_SATURATION_US
+            and obs.post_recovery_follow_passed,
+            f"rec_m1_us={obs.post_recovery_motor1_us!r}",
+        ),
+        report.check(
+            "pta_altitude_before_rtl_4m",
+            math.isfinite(obs.altitude_before_rtl_m) and obs.altitude_before_rtl_m >= 4.0,
+            round(obs.altitude_before_rtl_m, 3) if math.isfinite(obs.altitude_before_rtl_m) else None,
+        ),
+        report.check("pta_rtl_ack_accepted", obs.rtl_ack_accepted),
+        report.check(
+            "pta_rtl_mode_confirmed",
+            obs.rtl_mode_gcs
+            and obs.rtl_mode_adapter
+            and obs.rtl_mode_stays_rtl
+            and not obs.gcs_rtl_mode_exited,
+        ),
+        report.check(
+            "pta_descended_to_touchdown",
+            math.isfinite(obs.min_altitude_m)
+            and math.isfinite(obs.final_altitude_m)
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.min_altitude_m <= 0.6
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.final_altitude_m <= 0.6,
+            f"min={obs.min_altitude_m:.2f} final={obs.final_altitude_m:.2f}"
+            if math.isfinite(obs.min_altitude_m) and math.isfinite(obs.final_altitude_m)
+            else None,
+        ),
+        report.check("pta_ext_state_landing_seen", obs.ext_state_landing_seen),
+        report.check("pta_ext_state_on_ground_final", obs.ext_state_on_ground_final),
+        report.check("pta_sim_hit_ground", obs.sim_hit_ground),
+        report.check("pta_disarm_statustext_gcs", obs.disarm_statustext_gcs),
+        report.check("pta_disarm_statustext_adapter", obs.disarm_statustext_adapter),
+        report.check(
+            "pta_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm and not obs.armed_last,
+        ),
+        report.check("pta_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check(
+            "pta_auto_disarm_time",
+            obs.disarm_s is not None and 0.0 < obs.disarm_s <= PILOT_TAKEOVER_DISARM_LIMIT_S,
+            obs.disarm_s,
+        ),
+        report.check("pta_no_fence_breach", obs.no_fence_breach),
+        report.check(
+            "pta_capture_envelope_and_privacy_strip",
+            obs.captured_frame_count > 0
+            and obs.captured_frames_dropped == 0
+            and obs.capture_envelope_roundtrip_ok
+            and obs.privacy_strip_policy_ok,
+            f"frames={obs.captured_frame_count} dropped={obs.captured_frames_dropped}",
+        ),
+        report.check("pta_replay_telemetry_parity", obs.replay_telemetry_parity_ok and obs.replay_disarmed_final),
+        report.check("pta_replay_audit_parity_exact", obs.replay_audit_parity_exact),
+        report.check(
+            "pta_replay_framing_errors_zero",
+            obs.replay_framing_errors == 0,
+            obs.replay_framing_errors,
+        ),
+        report.check("pta_audit_privacy_clean", obs.audit_privacy_clean),
+        report.check(
+            "pta_adapter_framing_errors_zero",
+            obs.adapter_framing_errors_delta == 0,
+            obs.adapter_framing_errors_delta,
+        ),
+        report.check(
+            "pta_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+    ]
+    return all(results)
+
+
 class SelectiveDropTransport:
     """Test/SITL transport wrapper selectively dropping targeted COMMAND_LONG or COMMAND_ACK frames."""
 
@@ -5210,6 +5564,7 @@ class RcSender(threading.Thread):
         self.port = port
         self.kill = False
         self.neutral = False
+        self.mode_pwm = 1500
         self._stop_event = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._was_started = False
@@ -5224,6 +5579,7 @@ class RcSender(threading.Thread):
         while not self._stop_event.is_set():
             values = [1500] * 16
             values[2] = 1000 if self.neutral else 1500
+            values[4] = max(1000, min(2000, int(self.mode_pwm)))
             values[5] = 1800 if self.kill else 1000
             try:
                 self._sock.sendto(struct.pack("<16H", *values), ("127.0.0.1", self.port))
@@ -5842,6 +6198,23 @@ class Runner:
                 f"par_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}"
             )
         report.require("par_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def pilot_takeover_actuator_params(self, report: Report) -> dict[str, float | None]:
+        expected = pilot_takeover_actuator_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("pilot_takeover_actuator_params", values)
+        mismatches = pilot_takeover_actuator_param_mismatches(values)
+        for name, want in expected.items():
+            ok = (
+                values[name] is not None
+                and math.isfinite(values[name])
+                and abs(values[name] - want) <= 0.01
+            )
+            report.check(
+                f"pta_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}"
+            )
+        report.require("pta_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
     def ingest_failsafe(
@@ -13485,6 +13858,685 @@ def run_param_audit_replay_phase(
     )
 
 
+def _record_pta_fence_status(
+    obs: PilotTakeoverActuatorObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    fence_status: object | None = None,
+) -> None:
+    if fence_status is not None and getattr(fence_status, "breach_status", 0) != 0:
+        obs.no_fence_breach = False
+    for msg in messages:
+        if (
+            msg.get_srcSystem() != target_system
+            or msg.get_srcComponent() != AUTOPILOT_COMPONENT
+        ):
+            continue
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            if int(getattr(msg, "breach_status", 0)) != 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            text = str(getattr(msg, "text", ""))
+            if text:
+                obs.statustexts.append(text)
+            if is_fence_breach_text(text):
+                obs.no_fence_breach = False
+
+
+def _ingest_pta_rtl_messages(
+    obs: PilotTakeoverActuatorObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+    t0: float,
+) -> None:
+    for msg in messages:
+        if not _is_autopilot_msg(msg, target_system):
+            continue
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            if int(getattr(msg, "breach_status", 0)) != 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            text = str(getattr(msg, "text", ""))
+            if text:
+                obs.statustexts.append(text)
+            if is_fence_breach_text(text):
+                obs.no_fence_breach = False
+            if "sim hit ground" in text.lower():
+                obs.sim_hit_ground = True
+            if is_disarming_text(text):
+                obs.disarm_statustext_gcs = True
+        elif kind == "HEARTBEAT":
+            cm = int(getattr(msg, "custom_mode", -1))
+            armed = bool(int(getattr(msg, "base_mode", 0)) & MAV_MODE_FLAG_SAFETY_ARMED)
+            obs.armed_last = armed
+            if cm == rtl_custom_mode:
+                obs.rtl_mode_gcs = True
+            elif obs.rtl_mode_gcs and armed:
+                obs.gcs_rtl_mode_exited = True
+            if obs.rtl_mode_gcs and not armed:
+                if not obs.gcs_disarmed:
+                    obs.disarm_s = round(time.monotonic() - t0, 3)
+                obs.gcs_disarmed = True
+            elif obs.gcs_disarmed and armed:
+                obs.gcs_rearmed_after_disarm = True
+                obs.gcs_disarmed = False
+
+
+def run_pilot_takeover_actuator_phase(
+    runner: Runner,
+    report: Report,
+    adapter_a: MavlinkAdapter,
+    transport: AltitudeRefreshTransport,
+    recorder: RecordingTransport,
+    master,
+    rc: RcSender,
+    *,
+    framing_errors_before: int,
+    capture_out: Path | None = None,
+    capture_strip_global: bool = False,
+    audit_out: Path | None = None,
+) -> None:
+    """Scenario #18: 29-msg firmware/nav/clock/servo telemetry, live FLTMODE_CH 5 pilot takeover,
+    motor saturation gating via SIM_ENGINE_FAIL/MUL, and offline ReplayTransport audit parity."""
+    obs = PilotTakeoverActuatorObservation()
+    profile = resolve_profile(report.profile)
+    modes = master.mode_mapping()
+    guided_mode = modes.get("GUIDED")
+    loiter_mode = modes.get("LOITER")
+    rtl_mode = modes.get("RTL")
+    obs.modes_available = (
+        guided_mode is not None and loiter_mode is not None and rtl_mode is not None
+    )
+    report.require("pta_modes_available", obs.modes_available, str(modes))
+    assert guided_mode is not None and loiter_mode is not None and rtl_mode is not None
+    obs.guided_custom_mode = guided_mode
+    obs.loiter_custom_mode = loiter_mode
+    obs.rtl_custom_mode = rtl_mode
+
+    # Clear startup boot fragments from recorder so capture starts cleanly after startup_fresh.
+    with runner.lock:
+        recorder.clear()
+
+    # Phase 1: Request AUTOPILOT_VERSION (148) via MAV_CMD_REQUEST_MESSAGE and explicit
+    # intervals for NAV_CONTROLLER_OUTPUT (62), SYSTEM_TIME (2), and EXTENDED_SYS_STATE (245).
+    # SR1_EXTRA2 and SR1_EXTRA3 remain absent (0); SERVO_OUTPUT_RAW (36) streams via SR1_RC_CHAN.
+    for _attempt in range(2):
+        with runner.lock:
+            adapter_a.request_message(MSG_AUTOPILOT_VERSION)
+        av_deadline = time.monotonic() + 3.0
+        while time.monotonic() < av_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                av_now = adapter_a.autopilot_version()
+            if av_now is not None:
+                break
+            time.sleep(0.05)
+        if adapter_a.autopilot_version() is not None:
+            break
+
+    with runner.lock:
+        av = adapter_a.autopilot_version()
+    if av is not None:
+        obs.autopilot_version_received = True
+        obs.firmware_version_matched = (
+            (av.fw_major, av.fw_minor, av.fw_patch) == profile.expected_fw_version
+        )
+        obs.firmware_custom_hash_matched = av.flight_custom_version_ascii == profile.commit[:8]
+        obs.firmware_capabilities_ok = av.has_capabilities(PILOT_TAKEOVER_REQUIRED_CAPS)
+        report.metric(
+            "pta_autopilot_version",
+            {
+                "fw_version": av.fw_version_str,
+                "fw_type": av.fw_type,
+                "custom_ascii": av.flight_custom_version_ascii,
+                "capabilities": av.capabilities,
+            },
+        )
+
+    all_acks = True
+    for msgid, interval_us in (
+        (MSG_NAV_CONTROLLER_OUTPUT, PILOT_TAKEOVER_NAV_INTERVAL_US),
+        (MSG_SYSTEM_TIME, PILOT_TAKEOVER_SYSTIME_INTERVAL_US),
+        (MSG_EXTENDED_SYS_STATE, EXTENDED_SYS_STATE_INTERVAL_US),
+    ):
+        with runner.lock:
+            prev_ack = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
+            t_req = adapter_a.now()
+            adapter_a.request_message_interval(msgid, interval_us)
+        acked = False
+        ack_deadline = time.monotonic() + 4.0
+        while time.monotonic() < ack_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                ack = adapter_a.last_command_ack(command=MAV_CMD_SET_MESSAGE_INTERVAL)
+            if (
+                ack is not None
+                and ack is not prev_ack
+                and ack.result == MAV_RESULT_ACCEPTED
+                and ack.target_system in (0, 1)
+                and ack.target_component in (0, 190)
+                and ack.updated_s >= t_req
+            ):
+                acked = True
+                break
+            _record_pta_fence_status(
+                obs, _drain_messages(master), target_system=master.target_system
+            )
+            time.sleep(0.05)
+        if not acked:
+            all_acks = False
+    obs.interval_acks_accepted = all_acks
+
+    # Wait for live SERVO_OUTPUT_RAW (36), NAV_CONTROLLER_OUTPUT (62), monotonic SYSTEM_TIME (2)
+    # advancing across >= 2 ticks, and ON_GROUND EXTENDED_SYS_STATE (245).
+    first_boot_ms: int | None = None
+    stream_deadline = time.monotonic() + 10.0
+    while time.monotonic() < stream_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            so = adapter_a.servo_output_raw()
+            so_fresh = adapter_a.servo_output_raw_fresh()
+            nav = adapter_a.nav_controller_output()
+            nav_fresh = adapter_a.nav_controller_output_fresh()
+            st = adapter_a.system_time()
+            st_fresh = adapter_a.system_time_fresh()
+            ext = adapter_a.extended_sys_state()
+            fs = adapter_a.fence_status()
+        if so is not None and so_fresh:
+            obs.servo_output_raw_received = True
+        if nav is not None and nav_fresh:
+            obs.nav_controller_output_received = True
+        if st is not None and st_fresh:
+            obs.system_time_received = True
+            if first_boot_ms is None:
+                first_boot_ms = st.time_boot_ms
+            elif st.time_boot_ms > first_boot_ms:
+                obs.system_time_monotonic_ok = True
+            obs.system_time_rollback_count = st.rollback_count
+            obs.system_time_max_rollback_ms = st.max_rollback_ms
+        if ext is not None and ext.is_on_ground:
+            obs.ground_landed_state_seen = True
+        _record_pta_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if (
+            obs.servo_output_raw_received
+            and obs.nav_controller_output_received
+            and obs.system_time_monotonic_ok
+            and obs.ground_landed_state_seen
+        ):
+            break
+        time.sleep(0.1)
+
+    # Phase 2: Checked arming + GUIDED takeoff with FLTMODE_CH 5 held at GUIDED (1500 us).
+    rc.mode_pwm = PILOT_TAKEOVER_PWM_GUIDED
+    runner.guided()
+    rc.neutral = True
+    rc_wait = time.monotonic() + 5.0
+    while time.monotonic() < rc_wait:
+        with runner.lock:
+            channels = transport.last_rc_channels
+        if channels is not None and channels[2] <= 1050:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    arm_obs = FailsafeObservation(marker="pilot_takeover_actuator")
+    arm_ack, armed_ok = runner.arm_checked(obs=arm_obs, phase="clear", timeout=15.0)
+    rc.neutral = False
+    obs.checked_arm_accepted = arm_ack == MAV_RESULT_ACCEPTED and armed_ok
+    report.require("pta_checked_arm_required", obs.checked_arm_accepted, f"ack={arm_ack}")
+    runner.takeoff()
+
+    # Wait for IN_AIR hover and stabilized nominal motor PWM below saturation threshold.
+    in_air_deadline = time.monotonic() + 10.0
+    while time.monotonic() < in_air_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ext = adapter_a.extended_sys_state()
+            so = adapter_a.servo_output_raw()
+            fs = adapter_a.fence_status()
+        _record_pta_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if ext is not None and ext.is_in_air:
+            obs.in_air_landed_state_seen = True
+        if (
+            so is not None
+            and max(so.servos[:4]) < PILOT_TAKEOVER_SATURATION_US
+            and min(so.servos[:4]) >= 1100
+        ):
+            obs.nominal_hover_max_motor_us = max(so.servos[:4])
+        if obs.in_air_landed_state_seen and obs.nominal_hover_max_motor_us is not None:
+            break
+        time.sleep(0.1)
+
+    with runner.lock:
+        home_pose = adapter_a.pose()
+        adapter_a.hover_speed_mps = 1.0
+    wide_env = SafetyEnvelope(
+        max_radius_m=500.0,
+        min_altitude_m=0.5,
+        max_altitude_m=50.0,
+        home_en=(home_pose.east, home_pose.north),
+    )
+
+    main_sup = SafetySupervisor(
+        wide_env,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+        max_servo_saturation_us=PILOT_TAKEOVER_SATURATION_US,
+        max_saturated_motors=1,
+        servo_motor_channels=4,
+        require_firmware_capabilities=PILOT_TAKEOVER_REQUIRED_CAPS,
+        max_system_time_rollback_ms=0,
+        record_decisions=True,
+    )
+    live_step_schedule: list[tuple[float, Command]] = []
+
+    def _supervised_step(
+        cmd: Command,
+    ) -> tuple[object, list[tuple[float, bytes, dict[str, object]]]]:
+        with runner.lock:
+            mark = len(transport.sent_log)
+            safe = main_sup.step_adapter(adapter_a, cmd, now=adapter_a.now())
+            frames_out = runner.id84_since(mark)
+            snap = recorder.frames()
+            step_t = snap[-1].t_s if snap else 0.0
+            live_step_schedule.append((step_t, cmd))
+            time.sleep(0.002)
+            return safe, frames_out
+
+    try:
+        # Phase 2A: Baseline GUIDED active follow passes cleanly.
+        safe_base, base_frames = _supervised_step(Command(0.0, 0.4, 0.0))
+        if (
+            not safe_base.clamped
+            and not safe_base.kill_latched
+            and abs(safe_base.command.forward - 0.4) <= 1e-6
+            and bool(base_frames)
+            and any(f["vx"] > 0.1 for _s, _d, f in base_frames)
+        ):
+            obs.baseline_guided_follow_pass = True
+
+        # Phase 2B: Pilot flips RC ch 5 switch (FLTMODE1=LOITER, 1165 us) -> takeover!
+        rc.mode_pwm = PILOT_TAKEOVER_PWM_LOITER
+        loiter_deadline = time.monotonic() + 8.0
+        while time.monotonic() < loiter_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                ap_now = adapter_a.autopilot_state()
+                fs = adapter_a.fence_status()
+            if ap_now is not None and ap_now.custom_mode == loiter_mode:
+                obs.pilot_loiter_mode_adapter = True
+            other_msgs: list[object] = []
+            for msg in _drain_messages(master):
+                if (
+                    msg.get_type() == "HEARTBEAT"
+                    and _is_autopilot_msg(msg, master.target_system)
+                    and int(getattr(msg, "custom_mode", -1)) == loiter_mode
+                ):
+                    obs.pilot_loiter_mode_gcs = True
+                else:
+                    other_msgs.append(msg)
+            _record_pta_fence_status(
+                obs, other_msgs, target_system=master.target_system, fence_status=fs
+            )
+            if obs.pilot_loiter_mode_adapter and obs.pilot_loiter_mode_gcs:
+                break
+            time.sleep(0.05)
+
+        # Drive companion follow commands while in pilot LOITER -> supervisor clamps to zero, zero fighting!
+        takeover_clamps = 0
+        fighting_seen = False
+        for _ in range(3):
+            s_loit, loit_frames = _supervised_step(Command(0.1, 0.5, 0.0))
+            if (
+                s_loit.clamped
+                and s_loit.command == Command(0.0, 0.0, 0.0)
+                and "autopilot_non_guided" in s_loit.reasons
+            ):
+                takeover_clamps += 1
+            if not loit_frames or any(not runner.all_zero(f) for _s, _d, f in loit_frames):
+                fighting_seen = True
+            time.sleep(0.15)
+        obs.pilot_takeover_clamped_zero = takeover_clamps == 3
+        obs.pilot_takeover_zero_fighting = not fighting_seen
+
+        # Phase 2C: Pilot flips RC ch 5 switch back to GUIDED (1500 us) -> clean resumption!
+        rc.mode_pwm = PILOT_TAKEOVER_PWM_GUIDED
+        guided_deadline = time.monotonic() + 8.0
+        while time.monotonic() < guided_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                ap_now = adapter_a.autopilot_state()
+                fs = adapter_a.fence_status()
+            _record_pta_fence_status(
+                obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+            )
+            if ap_now is not None and ap_now.custom_mode == guided_mode:
+                obs.pilot_return_guided_ok = True
+                break
+            time.sleep(0.05)
+
+        s_resumed, resumed_frames = _supervised_step(Command(0.0, 0.35, 0.0))
+        if (
+            not s_resumed.clamped
+            and not s_resumed.kill_latched
+            and abs(s_resumed.command.forward - 0.35) <= 1e-6
+            and bool(resumed_frames)
+            and any(f["vx"] > 0.1 for _s, _d, f in resumed_frames)
+        ):
+            obs.post_takeover_follow_resumed = True
+
+        # Phase 3: Motor degradation / actuator saturation via SIM_ENGINE_FAIL 0 + partial SIM_ENGINE_MUL.
+        ef_val = runner.set_param(
+            "SIM_ENGINE_FAIL", float(PILOT_TAKEOVER_ENGINE_FAIL_MOTOR), PARAM_TYPE_INT8
+        )
+        obs.sim_engine_fail_set = (
+            ef_val is not None and abs(ef_val - PILOT_TAKEOVER_ENGINE_FAIL_MOTOR) <= 0.1
+        )
+        em_val = runner.set_param(
+            "SIM_ENGINE_MUL", PILOT_TAKEOVER_ENGINE_MUL, PARAM_TYPE_REAL32
+        )
+        obs.sim_engine_mul_set = (
+            em_val is not None and abs(em_val - PILOT_TAKEOVER_ENGINE_MUL) <= 0.05
+        )
+        sat_deadline = time.monotonic() + 10.0
+        while time.monotonic() < sat_deadline:
+            with runner.lock:
+                adapter_a.poll()
+                so_now = adapter_a.servo_output_raw()
+                fs = adapter_a.fence_status()
+            _record_pta_fence_status(
+                obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+            )
+            if so_now is not None:
+                m1 = so_now.servos[0]
+                if obs.saturated_motor1_peak_us is None or m1 > obs.saturated_motor1_peak_us:
+                    obs.saturated_motor1_peak_us = m1
+                if m1 >= PILOT_TAKEOVER_SATURATION_US:
+                    break
+            time.sleep(0.05)
+
+        s_sat, sat_frames = _supervised_step(Command(0.1, 0.5, 0.0))
+        if (
+            s_sat.clamped
+            and s_sat.command == Command(0.0, 0.0, 0.0)
+            and "servo_output_saturated" in s_sat.reasons
+            and bool(sat_frames)
+            and all(runner.all_zero(f) for _s, _d, f in sat_frames)
+        ):
+            obs.servo_saturation_clamped = True
+    finally:
+        rc.mode_pwm = PILOT_TAKEOVER_PWM_GUIDED
+        em_rest = runner.set_param("SIM_ENGINE_MUL", 1.0, PARAM_TYPE_REAL32)
+        obs.sim_engine_mul_restored = em_rest is not None and abs(em_rest - 1.0) <= 0.05
+
+    # Wait for motor 1 PWM to settle back below saturation threshold, then resume follow cleanly.
+    rec_deadline = time.monotonic() + 10.0
+    while time.monotonic() < rec_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            so_now = adapter_a.servo_output_raw()
+            fs = adapter_a.fence_status()
+        _record_pta_fence_status(
+            obs, _drain_messages(master), target_system=master.target_system, fence_status=fs
+        )
+        if so_now is not None and max(so_now.servos[:4]) < PILOT_TAKEOVER_SATURATION_US:
+            obs.post_recovery_motor1_us = so_now.servos[0]
+            break
+        time.sleep(0.05)
+
+    s_rec, rec_frames = _supervised_step(Command(0.0, 0.3, 0.0))
+    if (
+        not s_rec.clamped
+        and not s_rec.kill_latched
+        and abs(s_rec.command.forward - 0.3) <= 1e-6
+        and bool(rec_frames)
+        and any(f["vx"] > 0.1 for _s, _d, f in rec_frames)
+    ):
+        obs.post_recovery_follow_passed = True
+
+    # Phase 3B: RTL touchdown & persistent auto-disarm with zero fence breach.
+    with runner.lock:
+        obs.altitude_before_rtl_m = adapter_a.altitude_m()
+        t_rtl_req = adapter_a.now()
+        adapter_a.request_return_to_launch()
+    t_rtl_wall = time.monotonic()
+    rtl_deadline = t_rtl_wall + PILOT_TAKEOVER_DISARM_LIMIT_S + 15.0
+    disarm_hold_until: float | None = None
+    while time.monotonic() < rtl_deadline:
+        with runner.lock:
+            adapter_a.poll()
+            ack_rtl = adapter_a.last_command_ack(command=MAV_CMD_NAV_RETURN_TO_LAUNCH)
+            ap = adapter_a.autopilot_state()
+            alt = adapter_a.altitude_m()
+            ext = adapter_a.extended_sys_state()
+            fs = adapter_a.fence_status()
+            st = adapter_a.system_time()
+            ap_texts = [s.text for s in adapter_a.status_texts()]
+        if st is not None:
+            obs.system_time_rollback_count = st.rollback_count
+            obs.system_time_max_rollback_ms = st.max_rollback_ms
+        if (
+            ack_rtl is not None
+            and ack_rtl.result == MAV_RESULT_ACCEPTED
+            and ack_rtl.updated_s >= t_rtl_req
+        ):
+            obs.rtl_ack_accepted = True
+        if ap is not None and ap.custom_mode == rtl_mode:
+            obs.rtl_mode_adapter = True
+        if ap is not None and obs.rtl_mode_adapter and not ap.armed:
+            obs.adapter_disarmed = True
+        if math.isfinite(alt):
+            obs.min_altitude_m = min(obs.min_altitude_m, alt)
+            obs.final_altitude_m = alt
+        if ext is not None and ext.is_landing:
+            obs.ext_state_landing_seen = True
+        if ext is not None and ext.is_on_ground and obs.gcs_disarmed:
+            obs.ext_state_on_ground_final = True
+        for txt in ap_texts:
+            if is_disarming_text(txt):
+                obs.disarm_statustext_adapter = True
+        _ingest_pta_rtl_messages(
+            obs,
+            _drain_messages(master),
+            target_system=master.target_system,
+            rtl_custom_mode=rtl_mode,
+            t0=t_rtl_wall,
+        )
+        _record_pta_fence_status(obs, [], target_system=master.target_system, fence_status=fs)
+        if obs.gcs_disarmed and obs.adapter_disarmed and disarm_hold_until is None:
+            disarm_hold_until = time.monotonic() + 1.5
+        if disarm_hold_until is not None and time.monotonic() >= disarm_hold_until:
+            break
+        time.sleep(0.1)
+
+    obs.rtl_mode_stays_rtl = obs.rtl_mode_gcs and not obs.gcs_rtl_mode_exited
+    with runner.lock:
+        adapter_a.poll()
+        ext_final = adapter_a.extended_sys_state()
+        if ext_final is not None and ext_final.is_on_ground:
+            obs.ext_state_on_ground_final = True
+        st_final = adapter_a.system_time()
+        if st_final is not None:
+            obs.system_time_rollback_count = st_final.rollback_count
+            obs.system_time_max_rollback_ms = st_final.max_rollback_ms
+        obs.adapter_statustexts = [s.text for s in adapter_a.status_texts()]
+        obs.adapter_framing_errors_delta = adapter_a.framing_error_count - framing_errors_before
+        obs.adapter_unknown_msgid_count = adapter_a.unknown_msgid_count
+        obs.adapter_decode_counter_consistent = (
+            adapter_a.decode_error_count
+            == adapter_a.unknown_msgid_count
+            + adapter_a.framing_error_count
+            + adapter_a.signature_error_count
+        )
+        captured_frames = recorder.frames()
+        obs.captured_frame_count = len(captured_frames)
+        obs.captured_frames_dropped = recorder.frames_dropped
+
+    # Phase 4: Black-box RecordingTransport -> dumps_capture_json -> loads_capture_envelope ->
+    # privacy strip check (keep 36 & 62, drop 148 & 2 & geo) -> exact ReplayTransport audit parity.
+    capture_json = dumps_capture_json(
+        captured_frames,
+        synthetic=True,
+        metadata={"scenario": "pilot_takeover_actuator", "profile": report.profile},
+    )
+    envelope = loads_capture_envelope(capture_json)
+    obs.capture_envelope_roundtrip_ok = (
+        envelope.frames == captured_frames
+        and envelope.synthetic is True
+        and envelope.metadata.get("scenario") == "pilot_takeover_actuator"
+    )
+
+    filtered = filter_capture_frames_for_strip(captured_frames)
+    kept_msgids: set[int] = set()
+    for kf in filtered.kept_frames:
+        for pkt in iter_wire_packets(kf.data):
+            if pkt.msgid is not None:
+                kept_msgids.add(pkt.msgid)
+    obs.privacy_strip_policy_ok = (
+        MSG_SERVO_OUTPUT_RAW in kept_msgids
+        and MSG_NAV_CONTROLLER_OUTPUT in kept_msgids
+        and MSG_AUTOPILOT_VERSION not in kept_msgids
+        and MSG_SYSTEM_TIME not in kept_msgids
+        and filtered.stripped_global_position_frames > 0
+        and filtered.stripped_unallowlisted_or_malformed_frames > 0
+    )
+
+    replay_transport = ReplayTransport(envelope.frames)
+    replay_args = dict(adapter_arguments())
+    replay_args["clock"] = replay_transport.now
+    replay_args["heartbeat_interval_s"] = None
+    replay_adapter = MavlinkAdapter(replay_transport, **replay_args)
+    replay_adapter.hover_speed_mps = 1.0
+    replay_sup = SafetySupervisor(
+        wide_env,
+        suppress_non_guided=True,
+        guided_custom_mode=guided_mode,
+        max_servo_saturation_us=PILOT_TAKEOVER_SATURATION_US,
+        max_saturated_motors=1,
+        servo_motor_channels=4,
+        require_firmware_capabilities=PILOT_TAKEOVER_REQUIRED_CAPS,
+        max_system_time_rollback_ms=0,
+        record_decisions=True,
+    )
+
+    replay_peak_m1 = 0
+    replay_saw_nav = False
+    replay_saw_loiter = False
+
+    def _observe_pta_replay() -> None:
+        nonlocal replay_peak_m1, replay_saw_nav, replay_saw_loiter
+        so_r = replay_adapter.servo_output_raw()
+        if so_r is not None and so_r.servos[0] > replay_peak_m1:
+            replay_peak_m1 = so_r.servos[0]
+        if replay_adapter.nav_controller_output() is not None:
+            replay_saw_nav = True
+        ap_r = replay_adapter.autopilot_state()
+        if ap_r is not None and ap_r.custom_mode == loiter_mode:
+            replay_saw_loiter = True
+
+    for step_t, cmd in live_step_schedule:
+        while (
+            replay_transport.next_inbound_t_s is not None
+            and replay_transport.next_inbound_t_s <= step_t
+        ):
+            replay_transport.advance_to(replay_transport.next_inbound_t_s)
+            replay_adapter.poll(max_datagrams=4096)
+            _observe_pta_replay()
+        if step_t > replay_transport.now():
+            replay_transport.advance_to(step_t)
+        replay_sup.step_adapter(replay_adapter, cmd, now=replay_transport.now())
+        _observe_pta_replay()
+
+    while not replay_transport.exhausted:
+        nxt = replay_transport.next_inbound_t_s
+        assert nxt is not None
+        if nxt > replay_transport.now():
+            replay_transport.advance_to(nxt)
+        replay_adapter.poll(max_datagrams=4096)
+        _observe_pta_replay()
+
+    replay_av = replay_adapter.autopilot_version()
+    replay_st = replay_adapter.system_time()
+    obs.replay_telemetry_parity_ok = (
+        replay_av is not None
+        and (replay_av.fw_major, replay_av.fw_minor, replay_av.fw_patch)
+        == profile.expected_fw_version
+        and replay_av.has_capabilities(PILOT_TAKEOVER_REQUIRED_CAPS)
+        and replay_st is not None
+        and replay_st.rollback_count == 0
+        and replay_saw_nav
+        and replay_saw_loiter
+        and replay_peak_m1 >= PILOT_TAKEOVER_SATURATION_US
+    )
+    obs.replay_framing_errors = replay_adapter.framing_error_count
+    replay_ap = replay_adapter.autopilot_state()
+    obs.replay_disarmed_final = replay_ap is not None and not replay_ap.armed
+
+    live_audit = main_sup.audit_summary(include_decisions=True)
+    replay_audit = replay_sup.audit_summary(include_decisions=True)
+    json.dumps(live_audit, allow_nan=False)
+    json.dumps(replay_audit, allow_nan=False)
+    forbidden_keys = {
+        "lat",
+        "lon",
+        "latitude",
+        "longitude",
+        "lat_deg",
+        "lon_deg",
+        "uid",
+        "uid2",
+        "time_unix_usec",
+    }
+    obs.audit_privacy_clean = not (
+        (_collect_dict_keys(live_audit) | _collect_dict_keys(replay_audit)) & forbidden_keys
+    )
+    obs.replay_audit_parity_exact = pilot_takeover_actuator_decisions_match(
+        live_audit, replay_audit, len(live_step_schedule)
+    )
+
+    if obs.disarm_s is not None:
+        report.timing("pta_auto_disarm_s", obs.disarm_s)
+    report.metric("pta_nominal_hover_max_motor_us", obs.nominal_hover_max_motor_us)
+    report.metric("pta_saturated_motor1_peak_us", obs.saturated_motor1_peak_us)
+    report.metric("pta_post_recovery_motor1_us", obs.post_recovery_motor1_us)
+    report.metric("pta_replay_peak_m1_us", replay_peak_m1)
+    report.metric("pta_captured_frame_count", obs.captured_frame_count)
+    report.metric("pta_captured_frames_dropped", obs.captured_frames_dropped)
+    report.metric("pta_stripped_global_pos_frames", filtered.stripped_global_position_frames)
+    report.metric("pta_live_audit_summary", main_sup.audit_summary(include_decisions=False))
+    report.metric("pta_replay_audit_summary", replay_sup.audit_summary(include_decisions=False))
+    report.metric("pta_framing_errors_delta", obs.adapter_framing_errors_delta)
+    report.metric("pta_unknown_msgid_count", obs.adapter_unknown_msgid_count)
+    report.metric("pta_statustexts", obs.statustexts[-25:])
+    report.metric("pta_adapter_statustexts", obs.adapter_statustexts[-25:])
+    if capture_out is not None or audit_out is not None:
+        write_param_audit_replay_exports(
+            captured_frames=captured_frames,
+            live_audit=live_audit,
+            live_step_schedule=live_step_schedule,
+            profile=report.profile,
+            scenario="pilot_takeover_actuator",
+            capture_out=capture_out,
+            capture_strip_global=capture_strip_global,
+            audit_out=audit_out,
+        )
+        if capture_out is not None:
+            report.paths["capture_out"] = str(Path(capture_out).resolve())
+        if audit_out is not None:
+            report.paths["audit_out"] = str(Path(audit_out).resolve())
+    report.require(
+        "pta_response_complete", evaluate_pilot_takeover_actuator_observation(report, obs)
+    )
+
+
 def finish_adapter_a(
     report: Report, poller: Poller, adapter: MavlinkAdapter, transport: AltitudeRefreshTransport
 ) -> None:
@@ -13729,7 +14781,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             selective_drop = SelectiveDropTransport(impaired, lock=lock)
             transport = AltitudeRefreshTransport(selective_drop, lock=lock)
             adapter_a = MavlinkAdapter(transport, **adapter_arguments())
-        elif args.scenario == "param_audit_replay":
+        elif args.scenario in EXPORT_CAPABLE_SCENARIOS:
             transport = AltitudeRefreshTransport(udp_transport, lock=lock)
             recorder = RecordingTransport(transport, lock=lock)
             adapter_a = MavlinkAdapter(recorder, **adapter_arguments())
@@ -13772,6 +14824,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             "impaired_escalation",
             "health_gates",
             "param_audit_replay",
+            "pilot_takeover_actuator",
         ):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
@@ -13837,6 +14890,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.health_gates_params(report)
         elif args.scenario == "param_audit_replay":
             runner.param_audit_replay_params(report)
+        elif args.scenario == "pilot_takeover_actuator":
+            runner.pilot_takeover_actuator_params(report)
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
             finish_adapter_a(report, poller_a, adapter_a, transport)
@@ -13973,6 +15028,31 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         if args.scenario == "param_audit_replay":
             assert recorder is not None
             run_param_audit_replay_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                recorder,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+                capture_out=(
+                    Path(args.capture_out)
+                    if getattr(args, "capture_out", None) is not None
+                    else None
+                ),
+                capture_strip_global=bool(getattr(args, "capture_strip_global", False)),
+                audit_out=(
+                    Path(args.audit_out)
+                    if getattr(args, "audit_out", None) is not None
+                    else None
+                ),
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "pilot_takeover_actuator":
+            assert recorder is not None
+            run_pilot_takeover_actuator_phase(
                 runner,
                 report,
                 adapter_a,

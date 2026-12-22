@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -2123,8 +2124,8 @@ def test_subprocess_cli_end_to_end_exit_codes_and_help(tmp_path: Path) -> None:
     assert "Traceback" not in r_usage.stderr
 
 
-def test_inspect_all_25_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
-    """Verify wire_summary recognizes all 25 known MAVLink 2 bridge message IDs."""
+def test_inspect_all_29_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
+    """Verify wire_summary recognizes all 29 known MAVLink 2 bridge message IDs."""
     seq = 0
 
     def nxt() -> int:
@@ -2133,15 +2134,24 @@ def test_inspect_all_25_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         seq = (seq + 1) % 256
         return v
 
+    caps = (
+        bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2
+        | bridge.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+        | bridge.MAV_PROTOCOL_CAPABILITY_MISSION_FENCE
+    )
+    fsw = (4 << 24) | (6 << 16) | (3 << 8) | bridge.FIRMWARE_VERSION_TYPE_OFFICIAL
     frames = [
         bridge.CapturedFrame(0.00, "in", bridge.encode_heartbeat(seq=nxt(), custom_mode=4, base_mode=0x81)),
         bridge.CapturedFrame(0.01, "in", bridge.encode_sys_status(seq=nxt(), voltage_battery=12200, battery_remaining=90)),
+        bridge.CapturedFrame(0.015, "in", bridge.encode_system_time(seq=nxt(), time_unix_usec=1700000000000000, time_boot_ms=1000)),
         bridge.CapturedFrame(0.02, "out", bridge.encode_param_request_read(seq=0, param_id="ARMING_CHECK")),
         bridge.CapturedFrame(0.03, "in", bridge.encode_param_value(seq=nxt(), param_id="ARMING_CHECK", param_value=1.0)),
         bridge.CapturedFrame(0.04, "in", bridge.encode_gps_raw_int(seq=nxt(), fix_type=3, lat=1, lon=2, satellites_visible=12)),
         bridge.CapturedFrame(0.05, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=50)),
         bridge.CapturedFrame(0.06, "in", bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=60, x=0.0, y=0.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0)),
         bridge.CapturedFrame(0.07, "in", bridge.encode_global_position_int(seq=nxt(), lat=1, lon=2)),
+        bridge.CapturedFrame(0.075, "in", bridge.encode_servo_output_raw(seq=nxt(), time_usec=75000, port=0, servos=(1500, 1620, 1510, 1490))),
+        bridge.CapturedFrame(0.078, "in", bridge.encode_nav_controller_output(seq=nxt(), xtrack_error=-1.25, wp_dist=10)),
         bridge.CapturedFrame(0.08, "in", bridge.encode_rc_channels(seq=nxt(), time_boot_ms=80, channels=[1500] * 8)),
         bridge.CapturedFrame(0.09, "in", bridge.encode_vfr_hud(seq=nxt(), airspeed=1.0, groundspeed=1.5)),
         bridge.CapturedFrame(0.10, "out", bridge.encode_command_long(seq=1, command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)),
@@ -2159,6 +2169,7 @@ def test_inspect_all_25_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.14, "in", bridge.encode_distance_sensor(seq=nxt(), current_distance=300)),
         bridge.CapturedFrame(0.15, "in", bridge.encode_altitude(seq=nxt(), time_usec=150_000, altitude_relative=3.0, compid=190)),
         bridge.CapturedFrame(0.16, "in", bridge.encode_battery_status(seq=nxt(), id=0, battery_remaining=88)),
+        bridge.CapturedFrame(0.165, "in", bridge.encode_autopilot_version(seq=nxt(), capabilities=caps, flight_sw_version=fsw, flight_custom_version=b"92b0cd78", uid=0xDEADBEEF, uid2=b"\xBB" * 18)),
         bridge.CapturedFrame(0.17, "in", bridge.encode_fence_status(seq=nxt(), breach_status=0)),
         bridge.CapturedFrame(0.18, "in", bridge.encode_ekf_status_report(seq=nxt(), flags=bridge.EKF_ATTITUDE | bridge.EKF_VELOCITY_HORIZ | bridge.EKF_POS_HORIZ_ABS)),
         bridge.CapturedFrame(0.19, "in", bridge.encode_vibration(seq=nxt(), vibration_x=1.0)),
@@ -2168,11 +2179,26 @@ def test_inspect_all_25_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.23, "out", bridge.encode_setup_signing(seq=3, secret_key=b"\x11" * 32, initial_timestamp=100)),
         bridge.CapturedFrame(0.24, "out", bridge.encode_obstacle_distance(seq=4, distances=(500,) * 72)),
     ]
-    cap_path = _write_capture(tmp_path / "all25.json", frames)
+    cap_path = _write_capture(tmp_path / "all29.json", frames)
     res_match = blackbox.inspect_capture(cap_path, guided_custom_mode=4)
-    assert len(res_match["wire_summary"]["known_msgids"]) == 25
+    assert len(res_match["wire_summary"]["known_msgids"]) == 29
     assert set(res_match["wire_summary"]["known_msgids"].keys()) == set(bridge.MESSAGE_NAMES.values())
     assert res_match["adapter_diagnostics"]["autopilot_state"]["guided_ready"] is True
+    assert res_match["autopilot_version"] == {
+        "fw_version": "4.6.3",
+        "fw_type": bridge.FIRMWARE_VERSION_TYPE_OFFICIAL,
+        "flight_custom_version_hex": b"92b0cd78".hex(),
+        "capabilities": caps,
+    }
+    tb = res_match["telemetry_bounds"]
+    assert tb["max_servo_raw_us"] == 1620
+    assert tb["nav_max_xtrack_error_m"] == pytest.approx(1.25)
+    assert tb["system_time_max_rollback_ms"] == 0
+    assert tb["system_time_rollback_count"] == 0
+    # Privacy: zero uid/uid2/time_unix_usec/lat/lon keys anywhere in inspect report.
+    report_json = json.dumps(res_match, allow_nan=False)
+    for forbidden in ('"uid"', '"uid2"', '"time_unix_usec"', '"lat"', '"lon"'):
+        assert forbidden not in report_json
 
     res_other = blackbox.inspect_capture(cap_path, guided_custom_mode=6)
     assert res_other["adapter_diagnostics"]["autopilot_state"]["guided_ready"] is False
@@ -2390,7 +2416,7 @@ def test_inspect_ignores_nan_altitude_and_local_pos_frames(tmp_path: Path) -> No
 
 
 def test_wire_summary_walks_v2_zero_length_payload_concat(tmp_path: Path) -> None:
-    # Minimal MAVLink 2 frame with payload_len == 0 (10-byte header + 2-byte CRC, msgid 0)
+    # MAVLink 2 payload_len == 0 is rejected fail-closed as malformed (aligned with decode_frame).
     v2_len0 = bytes((bridge.MAVLINK_V2_STX, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0))
     hb = bridge.encode_heartbeat(seq=1)
     cap_path = _write_capture(
@@ -2399,9 +2425,22 @@ def test_wire_summary_walks_v2_zero_length_payload_concat(tmp_path: Path) -> Non
     )
     res = blackbox.inspect_capture(cap_path)
     ws = res["wire_summary"]
-    assert ws["mavlink_v2_packets"] == 2
-    assert ws["malformed_packets"] == 0
-    assert ws["known_msgids"]["HEARTBEAT"]["count"] == 2
+    assert ws["mavlink_v2_packets"] == 0
+    assert ws["malformed_packets"] == 1
+
+    # Valid concatenated MAVLink 2 frames (including minimal 1-byte zero-trimmed payload) walk cleanly.
+    hb_min = bridge.encode_heartbeat(
+        seq=0, custom_mode=0, type=0, autopilot=0, base_mode=0, system_status=0, mavlink_version=0
+    )
+    cap_ok = _write_capture(
+        tmp_path / "v2_concat.json",
+        [bridge.CapturedFrame(0.0, "in", hb_min + hb)],
+    )
+    res_ok = blackbox.inspect_capture(cap_ok)
+    ws_ok = res_ok["wire_summary"]
+    assert ws_ok["mavlink_v2_packets"] == 2
+    assert ws_ok["malformed_packets"] == 0
+    assert ws_ok["known_msgids"]["HEARTBEAT"]["count"] == 2
 
 
 def test_audit_validation_enforces_ring_buffer_and_seq_invariants() -> None:
@@ -2620,6 +2659,7 @@ def test_strip_geo_preserves_order_and_neg_zero_and_depth_300_file(
         ["inspect", str(cap_depth300)],
         ["strip", str(depth300_path), "--output", str(tmp_path / "out1.json")],
         ["strip", str(cap_depth300), "--output", str(tmp_path / "out2.json")],
+        ["evaluate", str(cap_depth300)],
         ["evaluate", str(valid_cap), "--schedule", str(depth300_path)],
         ["diff", str(valid_audit), str(depth300_path)],
         ["diff", str(valid_audit), str(audit_depth300)],
@@ -2628,3 +2668,296 @@ def test_strip_geo_preserves_order_and_neg_zero_and_depth_300_file(
         captured = capsys.readouterr()
         assert rc == 2, f"expected exit 2 for {argv}"
         assert "Traceback" not in captured.err
+
+
+def test_wave15_strip_keeps_36_62_drops_148_2_and_single_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hb = bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)
+    so = bridge.encode_servo_output_raw(seq=1, port=0, servos=(1500, 1520, 1510, 1490))
+    nav = bridge.encode_nav_controller_output(seq=2, xtrack_error=0.75)
+    av = bridge.encode_autopilot_version(
+        seq=3,
+        capabilities=bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2,
+        flight_sw_version=(4 << 24) | (6 << 16) | (3 << 8) | 255,
+        uid=0x1122334455667788,
+        uid2=b"\xCC" * 18,
+    )
+    st = bridge.encode_system_time(seq=4, time_unix_usec=1700000000999999, time_boot_ms=2500)
+    cap_path = _write_capture(
+        tmp_path / "privacy29.json",
+        [
+            bridge.CapturedFrame(0.0, "in", hb),
+            bridge.CapturedFrame(0.1, "in", so),
+            bridge.CapturedFrame(0.2, "in", nav),
+            bridge.CapturedFrame(0.3, "in", av),
+            bridge.CapturedFrame(0.4, "in", st),
+        ],
+    )
+    out_path = tmp_path / "stripped29.json"
+    receipt = blackbox.strip_capture(cap_path, out_path)
+    assert receipt["input_frames"] == 5
+    assert receipt["output_frames"] == 3
+    assert receipt["stripped_global_position_frames"] == 0
+    assert receipt["stripped_secret_frames"] == 0
+    assert receipt["stripped_unallowlisted_or_malformed_frames"] == 2
+    stripped_text = out_path.read_text(encoding="utf-8")
+    assert (b"\xCC" * 18).hex() not in stripped_text.lower()
+    reloaded = bridge.loads_capture_envelope(stripped_text)
+    assert [f.data for f in reloaded.frames] == [hb, so, nav]
+
+    # Single-parse verification: inspect_capture invokes json.loads exactly ONCE.
+    orig_loads = json.loads
+    calls = 0
+
+    def counting_loads(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return orig_loads(*args, **kwargs)
+
+    monkeypatch.setattr(bridge.json, "loads", counting_loads)
+    monkeypatch.setattr(blackbox.json, "loads", counting_loads)
+    blackbox.inspect_capture(cap_path)
+    assert calls == 1
+
+
+def test_wave15_evaluate_new_gate_flags_help_and_escaped_text(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    req_caps = (
+        bridge.MAV_PROTOCOL_CAPABILITY_MAVLINK2
+        | bridge.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
+    )
+    frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_local_position_ned(seq=1, time_boot_ms=100, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_altitude(seq=2, time_usec=100_000, altitude_relative=5.0, compid=190)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_autopilot_version(seq=3, capabilities=req_caps, flight_sw_version=(4 << 24) | (6 << 16) | (3 << 8) | 255)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_servo_output_raw(seq=4, servos=(1500, 1500, 1500, 1500))),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_system_time(seq=5, time_boot_ms=1000)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_heartbeat(seq=6, custom_mode=4, base_mode=0x89)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_local_position_ned(seq=7, time_boot_ms=600, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_altitude(seq=8, time_usec=600_000, altitude_relative=5.0, compid=190)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_servo_output_raw(seq=9, servos=(1950, 1500, 1500, 1500))),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_system_time(seq=10, time_boot_ms=400)),
+    ]
+    cap_path = _write_capture(tmp_path / "gates29.json", frames)
+    rc = blackbox.main(
+        [
+            "evaluate",
+            str(cap_path),
+            "--sample-hz",
+            "2.0",
+            "--max-servo-saturation-us",
+            "1900",
+            "--max-saturated-motors",
+            "1",
+            "--servo-motor-channels",
+            "4",
+            "--require-firmware-capabilities",
+            str(req_caps),
+            "--max-system-time-rollback-ms",
+            "0",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    audit = json.loads(capsys.readouterr().out)
+    assert audit["total_decisions"] == 2
+    assert audit["passed_decisions"] == 1
+    assert audit["clamped_decisions"] == 1
+    assert audit["reason_counts"]["servo_output_saturated"] == 1
+    assert audit["reason_counts"]["system_time_rollback"] == 1
+
+    # Escaping of untrusted reason_counts keys in text formatters.
+    evil_audit = {
+        **sup.SafetySupervisor(record_decisions=True).audit_summary(include_decisions=False),
+        "reason_counts": {"bad\x1b[31m\nreason": 1},
+    }
+    eval_txt = blackbox._format_evaluate_text(evil_audit)
+    assert "\x1b" not in eval_txt and "\\x1b[31m\\x0areason=1" in eval_txt
+    diff_res = blackbox.diff_audits(
+        sup.SafetySupervisor(record_decisions=True).audit_summary(include_decisions=False),
+        evil_audit,
+    )
+    diff_txt = blackbox._format_diff_text(diff_res)
+    assert "\x1b" not in diff_txt and "\\x1b[31m\\x0areason" in diff_txt
+    assert os.replace in os.supports_dir_fd or blackbox._SUPPORTS_DIR_FD is False
+
+    # Every CLI flag across all subcommands must carry non-empty help text.
+    parser = blackbox.build_parser()
+    for action in parser._actions:
+        if hasattr(action, "choices") and isinstance(action.choices, dict):
+            for sub_p in action.choices.values():
+                for sub_act in sub_p._actions:
+                    if sub_act.option_strings:
+                        assert isinstance(sub_act.help, str) and sub_act.help.strip(), sub_act.option_strings
+
+
+def test_wave15_r1_review_hardening_zero_len_multiport_privacy_and_help(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TDD coverage for Wave 15 Round 1 findings I-2, I-3, I-4, M-2, M-3."""
+    # I-2: zero-length payload_len==0 MAVLink 2 frames (msgid=0 malformed, msgid=24 global-position).
+    z0 = bytes([bridge.MAVLINK_V2_STX, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0])
+    z24 = bytes([bridge.MAVLINK_V2_STX, 0, 0, 0, 2, 1, 1, 24, 0, 0, 0, 0])
+    hb = bridge.encode_heartbeat(seq=3)
+    cap_z = _write_capture(
+        tmp_path / "zero_len.json",
+        [
+            bridge.CapturedFrame(0.0, "in", z0),
+            bridge.CapturedFrame(0.1, "in", z24),
+            bridge.CapturedFrame(0.2, "in", hb),
+        ],
+    )
+    insp_z = blackbox.inspect_capture(cap_z)
+    assert insp_z["wire_summary"]["malformed_packets"] == 2
+    assert insp_z["wire_summary"]["mavlink_v2_packets"] == 1
+
+    strip_z = blackbox.strip_capture(cap_z, tmp_path / "zero_len_stripped.json")
+    assert strip_z["output_frames"] == 1
+    assert strip_z["stripped_global_position_frames"] == 1
+    assert strip_z["stripped_unallowlisted_or_malformed_frames"] == 1
+
+    # I-3: multi-port SERVO_OUTPUT_RAW (port=0 + port=1) tracked across ALL ports in inspect_capture().
+    cap_ports = _write_capture(
+        tmp_path / "multiport.json",
+        [
+            bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=1)),
+            bridge.CapturedFrame(
+                0.1, "in", bridge.encode_servo_output_raw(seq=2, port=0, servos=(1600, 1550, 1540, 1530))
+            ),
+            bridge.CapturedFrame(
+                0.2, "in", bridge.encode_servo_output_raw(seq=3, port=1, servos=(1920, 1500, 1500, 1500))
+            ),
+        ],
+    )
+    insp_ports = blackbox.inspect_capture(cap_ports)
+    assert insp_ports["telemetry_bounds"]["max_servo_raw_us"] == 1920
+
+    # I-4: untrusted metadata containing uid / UID2 / Time_Unix_Usec (nested & mixed case)
+    # scrubbed by BOTH inspect and strip without inflating redacted_metadata_geo_keys.
+    meta_cap = tmp_path / "privacy_meta.json"
+    meta_cap.write_text(
+        bridge.dumps_capture_json(
+            [bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=1))],
+            metadata={
+                "safe": "ok",
+                "uid": 99999,
+                "UID2": "deadbeef",
+                "Time_Unix_Usec": 1700000000000000,
+                "lat": 26.37,
+                "nested": [
+                    {"uid": 1, "keep": True},
+                    {"uid2": "cafe", "time_unix_usec": 42, "LON": -80.1},
+                ],
+            },
+        ),
+        encoding="utf-8",
+    )
+    insp_priv = blackbox.inspect_capture(meta_cap)
+    assert insp_priv["privacy"]["redacted_metadata_geo_keys"] == 2
+    assert insp_priv["capture_metadata"] == {
+        "safe": "ok",
+        "nested": [{"keep": True}, {}],
+    }
+    stripped_priv_path = tmp_path / "privacy_meta_stripped.json"
+    strip_priv = blackbox.strip_capture(meta_cap, stripped_priv_path)
+    assert strip_priv["redacted_metadata_geo_keys"] == 2
+    stripped_obj = json.loads(stripped_priv_path.read_text(encoding="utf-8"))
+    assert stripped_obj["metadata"] == {
+        "safe": "ok",
+        "nested": [{"keep": True}, {}],
+    }
+
+    def _all_lower_keys(obj: object) -> set[str]:
+        out: set[str] = set()
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                out.add(str(k).lower())
+                out |= _all_lower_keys(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                out |= _all_lower_keys(item)
+        return out
+
+    forbidden_all = blackbox.FORBIDDEN_GEO_KEYS | {"uid", "uid2", "time_unix_usec"}
+    assert not (_all_lower_keys(insp_priv) & forbidden_all)
+    assert not (_all_lower_keys(stripped_obj) & forbidden_all)
+
+    # M-2: os.fsync(dir_fd) ignores EBADF / EOPNOTSUPP / ENOTSUP cleanly on POSIX atomic writes.
+    if blackbox._SUPPORTS_DIR_FD:
+        real_fsync = os.fsync
+        for ignored_err in (
+            errno.EBADF,
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+        ):
+            def _dir_fsync_fail(fd: int, _err=ignored_err) -> None:
+                # Fail only on directory fds; allow regular file fsync to proceed.
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(_err, "unsupported dir fsync")
+                real_fsync(fd)
+
+            monkeypatch.setattr(os, "fsync", _dir_fsync_fail)
+            out_f = tmp_path / f"fsync_{ignored_err}.txt"
+            blackbox.atomic_write_text(out_f, "ok\n", label="test")
+            assert out_f.read_text(encoding="utf-8") == "ok\n"
+        monkeypatch.setattr(os, "fsync", real_fsync)
+
+    # M-3: strip --help warns that IDs 148 & 2 remove firmware-capability / clock-rollback telemetry.
+    parser = blackbox.build_parser()
+    strip_sub = next(
+        a.choices["strip"]
+        for a in parser._actions
+        if hasattr(a, "choices") and isinstance(a.choices, dict) and "strip" in a.choices
+    )
+    desc = strip_sub.description or ""
+    assert "--require-firmware-capabilities" in desc
+    assert "--max-system-time-rollback-ms" in desc
+
+
+def test_wave15_r2_privacy_guards_on_diff_serializers_and_strip_docs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TDD coverage for Wave 15 Round 2 Important #2 and Minor #2."""
+    clean_audit = sup.SafetySupervisor(record_decisions=True).audit_summary(
+        include_decisions=False
+    )
+    clean_path = tmp_path / "clean_audit.json"
+    clean_path.write_text(json.dumps(clean_audit), encoding="utf-8")
+
+    for bad_key in ("uid", "UID2", "time_unix_usec"):
+        bad_audit = {
+            **clean_audit,
+            "reason_counts": {bad_key: 1},
+        }
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox.diff_audits(clean_audit, bad_audit)
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox._dumps_strict_json({bad_key: 1})
+        with pytest.raises(blackbox.BlackboxError, match="privacy"):
+            blackbox._dumps_bounded_json({bad_key: 1}, max_bytes=4096, label="test")
+
+        bad_path = tmp_path / f"bad_{bad_key}.json"
+        bad_path.write_text(json.dumps(bad_audit), encoding="utf-8")
+        rc = blackbox.main(["diff", str(clean_path), str(bad_path), "--json"])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert captured.out == ""
+        assert "privacy" in captured.err.lower()
+
+    # Minor #2: strip_capture docstring & CLI strip description mention uid/uid2/time_unix_usec
+    # and ID 148/2 evaluate caveats.
+    doc = blackbox.strip_capture.__doc__ or ""
+    for token in ("uid", "uid2", "time_unix_usec", "148", "2"):
+        assert token in doc
+    parser = blackbox.build_parser()
+    strip_sub = next(
+        a.choices["strip"]
+        for a in parser._actions
+        if hasattr(a, "choices") and isinstance(a.choices, dict) and "strip" in a.choices
+    )
+    desc = strip_sub.description or ""
+    for token in ("uid", "uid2", "time_unix_usec"):
+        assert token in desc

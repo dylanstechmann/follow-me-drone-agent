@@ -77,6 +77,13 @@ failure. Separate opt-in tests cover:
   local-only `SafetyDecisionRecord` / `audit_summary()` trail, RTL touchdown/auto-disarm with
   zero fence breach, and black-box `RecordingTransport` JSON capture -> privacy strip ->
   deterministic offline `ReplayTransport` parity (`--scenario param_audit_replay`)
+- 29-message bridge firmware/capability (`AUTOPILOT_VERSION` 148), nav/actuator/clock
+  telemetry (`NAV_CONTROLLER_OUTPUT` 62, `SERVO_OUTPUT_RAW` 36, `SYSTEM_TIME` 2), live
+  `FLTMODE_CH 5` pilot RC takeover (`GUIDED -> LOITER -> GUIDED`) with `autopilot_non_guided`
+  clamping and resumption, `SIM_ENGINE_FAIL 0` + partial `SIM_ENGINE_MUL` motor saturation
+  gating (`servo_output_saturated`) and recovery, RTL touchdown/auto-disarm with zero fence
+  breach, and `RecordingTransport -> loads_capture_envelope() -> ReplayTransport` exact audit
+  parity (`--scenario pilot_takeover_actuator`)
 - external SIGTERM cleanup once SITL is running, and early SIGTERM report writing.
 """
 
@@ -1171,3 +1178,56 @@ PARAM_AUDIT_REPLAY_REQUIRED_CHECKS = (
 
 def test_live_sitl_param_audit_replay_gate() -> None:
     _run_failsafe_gate("param_audit_replay", PARAM_AUDIT_REPLAY_REQUIRED_CHECKS)
+
+
+PILOT_TAKEOVER_ACTUATOR_REQUIRED_CHECKS = (
+    "pta_params_applied",
+    "pta_param_arming_check",
+    "pta_param_fence_enable",
+    "pta_param_fence_radius",
+    "pta_param_fs_thr_enable",
+    "pta_param_fs_gcs_enable",
+    "pta_param_fltmode_ch",
+    "pta_param_fltmode1",
+    "pta_param_fltmode4",
+    "pta_param_sr1_ext_stat",
+    "pta_modes_available",
+    "pta_autopilot_version_and_capabilities",
+    "pta_interval_acks_accepted",
+    "pta_nav_and_servo_streams_live",
+    "pta_system_time_monotonic",
+    "pta_ground_landed_state",
+    "pta_checked_arm_accepted",
+    "pta_in_air_landed_state",
+    "pta_baseline_guided_follow_pass",
+    "pta_pilot_takeover_loiter_mode",
+    "pta_pilot_takeover_clamped",
+    "pta_pilot_return_guided_resumed",
+    "pta_motor_saturation_gate",
+    "pta_motor_recovery_resumed",
+    "pta_altitude_before_rtl_4m",
+    "pta_rtl_ack_accepted",
+    "pta_rtl_mode_confirmed",
+    "pta_descended_to_touchdown",
+    "pta_ext_state_landing_seen",
+    "pta_ext_state_on_ground_final",
+    "pta_sim_hit_ground",
+    "pta_disarm_statustext_gcs",
+    "pta_disarm_statustext_adapter",
+    "pta_gcs_auto_disarmed",
+    "pta_adapter_auto_disarmed",
+    "pta_auto_disarm_time",
+    "pta_no_fence_breach",
+    "pta_capture_envelope_and_privacy_strip",
+    "pta_replay_telemetry_parity",
+    "pta_replay_audit_parity_exact",
+    "pta_replay_framing_errors_zero",
+    "pta_audit_privacy_clean",
+    "pta_adapter_framing_errors_zero",
+    "pta_adapter_unknown_msgid_split",
+    "pta_response_complete",
+)
+
+
+def test_live_sitl_pilot_takeover_actuator_gate() -> None:
+    _run_failsafe_gate("pilot_takeover_actuator", PILOT_TAKEOVER_ACTUATOR_REQUIRED_CHECKS)

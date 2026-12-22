@@ -4,8 +4,8 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against two pinned ArduPilot Copter SITL builds through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twenty-five
-messages (twenty-four `common`-dialect messages plus the bridge's `ardupilotmega`-dialect
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twenty-nine
+messages (twenty-eight `common`-dialect messages plus the bridge's `ardupilotmega`-dialect
 message, `EKF_STATUS_REPORT` 193, added because ArduCopter 4.5.7 and 4.6.3 emit ID 193 and
 do not emit PX4-only `ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
 a loopback-only UDP transport, deterministic test/SITL transport wrappers
@@ -40,7 +40,7 @@ import struct
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
@@ -53,6 +53,8 @@ SYNTHETIC_PRE_SITL: Final[bool] = True
 FLIGHT_READY: Final[bool] = False
 
 MAVLINK_V2_STX: Final[int] = 0xFD
+MAVLINK_V1_STX: Final[int] = 0xFE
+MAVLINK_V1_HEADER_LEN: Final[int] = 6
 HEADER_LEN: Final[int] = 10
 CHECKSUM_LEN: Final[int] = 2
 MAX_FRAME_LEN: Final[int] = 280
@@ -60,12 +62,15 @@ MAX_PAYLOAD_LEN: Final[int] = 255
 
 MSG_HEARTBEAT: Final[int] = 0
 MSG_SYS_STATUS: Final[int] = 1
+MSG_SYSTEM_TIME: Final[int] = 2
 MSG_PARAM_REQUEST_READ: Final[int] = 20
 MSG_PARAM_VALUE: Final[int] = 22
 MSG_GPS_RAW_INT: Final[int] = 24
 MSG_ATTITUDE: Final[int] = 30
 MSG_LOCAL_POSITION_NED: Final[int] = 32
 MSG_GLOBAL_POSITION_INT: Final[int] = 33
+MSG_SERVO_OUTPUT_RAW: Final[int] = 36
+MSG_NAV_CONTROLLER_OUTPUT: Final[int] = 62
 MSG_RC_CHANNELS: Final[int] = 65
 MSG_VFR_HUD: Final[int] = 74
 MSG_COMMAND_LONG: Final[int] = 76
@@ -75,6 +80,7 @@ MSG_POWER_STATUS: Final[int] = 125
 MSG_DISTANCE_SENSOR: Final[int] = 132
 MSG_ALTITUDE: Final[int] = 141
 MSG_BATTERY_STATUS: Final[int] = 147
+MSG_AUTOPILOT_VERSION: Final[int] = 148
 MSG_FENCE_STATUS: Final[int] = 162
 MSG_EKF_STATUS_REPORT: Final[int] = 193
 MSG_VIBRATION: Final[int] = 241
@@ -83,6 +89,22 @@ MSG_EXTENDED_SYS_STATE: Final[int] = 245
 MSG_STATUSTEXT: Final[int] = 253
 MSG_SETUP_SIGNING: Final[int] = 256
 MSG_OBSTACLE_DISTANCE: Final[int] = 330
+
+SERVO_OUTPUT_CHANNELS: Final[int] = 16
+AUTOPILOT_CUSTOM_VERSION_LEN: Final[int] = 8
+AUTOPILOT_UID2_LEN: Final[int] = 18
+
+FIRMWARE_VERSION_TYPE_DEV: Final[int] = 0
+FIRMWARE_VERSION_TYPE_ALPHA: Final[int] = 64
+FIRMWARE_VERSION_TYPE_BETA: Final[int] = 128
+FIRMWARE_VERSION_TYPE_RC: Final[int] = 192
+FIRMWARE_VERSION_TYPE_OFFICIAL: Final[int] = 255
+
+MAV_PROTOCOL_CAPABILITY_MISSION_INT: Final[int] = 4
+MAV_PROTOCOL_CAPABILITY_COMMAND_INT: Final[int] = 8
+MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 128
+MAV_PROTOCOL_CAPABILITY_MAVLINK2: Final[int] = 8192
+MAV_PROTOCOL_CAPABILITY_MISSION_FENCE: Final[int] = 16384
 
 MAVLINK_IFLAG_SIGNED: Final[int] = 0x01
 SIGNATURE_LEN: Final[int] = 13
@@ -114,6 +136,7 @@ MAV_POWER_STATUS_CHANGED: Final[int] = 32
 
 CAPTURE_SCHEMA: Final[str] = "follow-me-mavlink-capture/1"
 DEFAULT_MAX_CAPTURED_FRAMES: Final[int] = 50_000
+_MAX_CAPTURE_JSON_DEPTH: Final[int] = 256
 _GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
     {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
 )
@@ -126,6 +149,7 @@ MAV_TYPE_GCS: Final[int] = 6
 MAV_AUTOPILOT_GENERIC: Final[int] = 0
 MAV_AUTOPILOT_INVALID: Final[int] = 8
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED: Final[int] = 0x01
+MAV_MODE_FLAG_GUIDED_ENABLED: Final[int] = 0x08
 MAV_MODE_FLAG_SAFETY_ARMED: Final[int] = 0x80
 MAV_STATE_ACTIVE: Final[int] = 4
 MAV_CMD_NAV_RETURN_TO_LAUNCH: Final[int] = 20
@@ -312,6 +336,14 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         43,
         124,
     ),
+    MSG_SYSTEM_TIME: _MessageDef(
+        MSG_SYSTEM_TIME,
+        "SYSTEM_TIME",
+        "<QI",
+        ("time_unix_usec", "time_boot_ms"),
+        12,
+        137,
+    ),
     MSG_PARAM_REQUEST_READ: _MessageDef(
         MSG_PARAM_REQUEST_READ,
         "PARAM_REQUEST_READ",
@@ -384,6 +416,52 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ("time_boot_ms", "lat", "lon", "alt", "relative_alt", "vx", "vy", "vz", "hdg"),
         28,
         104,
+    ),
+    # Full MAVLink 2 common dialect layout (37B, including servo9_raw..servo16_raw
+    # extension fields; 21B base payloads decode cleanly via MAVLink 2 zero-extension).
+    MSG_SERVO_OUTPUT_RAW: _MessageDef(
+        MSG_SERVO_OUTPUT_RAW,
+        "SERVO_OUTPUT_RAW",
+        "<I8HB8H",
+        (
+            "time_usec",
+            "servo1_raw",
+            "servo2_raw",
+            "servo3_raw",
+            "servo4_raw",
+            "servo5_raw",
+            "servo6_raw",
+            "servo7_raw",
+            "servo8_raw",
+            "port",
+            "servo9_raw",
+            "servo10_raw",
+            "servo11_raw",
+            "servo12_raw",
+            "servo13_raw",
+            "servo14_raw",
+            "servo15_raw",
+            "servo16_raw",
+        ),
+        37,
+        222,
+    ),
+    MSG_NAV_CONTROLLER_OUTPUT: _MessageDef(
+        MSG_NAV_CONTROLLER_OUTPUT,
+        "NAV_CONTROLLER_OUTPUT",
+        "<5fhhH",
+        (
+            "nav_roll",
+            "nav_pitch",
+            "alt_error",
+            "aspd_error",
+            "xtrack_error",
+            "nav_bearing",
+            "target_bearing",
+            "wp_dist",
+        ),
+        26,
+        183,
     ),
     MSG_RC_CHANNELS: _MessageDef(
         MSG_RC_CHANNELS,
@@ -535,6 +613,35 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         array_fields=(
             ("voltages", BATTERY_VOLTAGES_LEN),
             ("voltages_ext", BATTERY_VOLTAGES_EXT_LEN),
+        ),
+    ),
+    # Full MAVLink 2 common dialect layout (78B, including uid2[18] extension;
+    # 60B base payloads decode cleanly via MAVLink 2 zero-extension).
+    MSG_AUTOPILOT_VERSION: _MessageDef(
+        MSG_AUTOPILOT_VERSION,
+        "AUTOPILOT_VERSION",
+        "<QQIIIIHH8s8s8s18s",
+        (
+            "capabilities",
+            "uid",
+            "flight_sw_version",
+            "middleware_sw_version",
+            "os_sw_version",
+            "board_version",
+            "vendor_id",
+            "product_id",
+            "flight_custom_version",
+            "middleware_custom_version",
+            "os_custom_version",
+            "uid2",
+        ),
+        78,
+        178,
+        bytes_fields=(
+            ("flight_custom_version", AUTOPILOT_CUSTOM_VERSION_LEN),
+            ("middleware_custom_version", AUTOPILOT_CUSTOM_VERSION_LEN),
+            ("os_custom_version", AUTOPILOT_CUSTOM_VERSION_LEN),
+            ("uid2", AUTOPILOT_UID2_LEN),
         ),
     ),
     MSG_FENCE_STATUS: _MessageDef(
@@ -1615,6 +1722,102 @@ class PowerStatus:
         return bool(self.flags & MAV_POWER_STATUS_CHANGED)
 
 
+@dataclass(frozen=True)
+class ServoOutputRaw:
+    """Read-only SERVO_OUTPUT_RAW (ID 36) snapshot decoded from accepted autopilot frames."""
+
+    time_usec: int
+    port: int
+    servos: tuple[int, ...]
+    received_s: float
+
+    @property
+    def updated_s(self) -> float:
+        return self.received_s
+
+    @property
+    def max_servo_raw_us(self) -> int:
+        return max(self.servos) if self.servos else 0
+
+
+@dataclass(frozen=True)
+class AutopilotVersion:
+    """Read-only AUTOPILOT_VERSION (ID 148) snapshot (hardware uid/uid2 intentionally omitted)."""
+
+    capabilities: int
+    flight_sw_version: int
+    fw_major: int
+    fw_minor: int
+    fw_patch: int
+    fw_type: int
+    flight_custom_version_hex: str
+    vendor_id: int
+    product_id: int
+    received_s: float
+
+    @property
+    def updated_s(self) -> float:
+        return self.received_s
+
+    @property
+    def fw_version_str(self) -> str:
+        return f"{self.fw_major}.{self.fw_minor}.{self.fw_patch}"
+
+    @property
+    def flight_custom_version_ascii(self) -> str | None:
+        raw = bytes.fromhex(self.flight_custom_version_hex).split(b"\x00", 1)[0]
+        if not raw or any(byte < 0x20 or byte > 0x7E for byte in raw):
+            return None
+        return raw.decode("ascii")
+
+    def has_capabilities(self, required_mask: int) -> bool:
+        _check_int(required_mask, "required_mask", 1, 0xFFFFFFFFFFFFFFFF)
+        return (self.capabilities & required_mask) == required_mask
+
+
+@dataclass(frozen=True)
+class NavControllerOutput:
+    """Read-only NAV_CONTROLLER_OUTPUT (ID 62) snapshot decoded from accepted autopilot frames."""
+
+    nav_roll_deg: float
+    nav_pitch_deg: float
+    nav_bearing_deg: int
+    target_bearing_deg: int
+    wp_dist_m: int
+    alt_error_m: float
+    aspd_error_mps: float
+    xtrack_error_m: float
+    received_s: float
+
+    @property
+    def updated_s(self) -> float:
+        return self.received_s
+
+
+@dataclass(frozen=True)
+class SystemTime:
+    """Read-only SYSTEM_TIME (ID 2) snapshot tracking monotonic boot-clock rollbacks."""
+
+    time_unix_usec: int
+    time_boot_ms: int
+    max_rollback_ms: int
+    rollback_count: int
+    received_s: float
+
+    @property
+    def updated_s(self) -> float:
+        return self.received_s
+
+
+@dataclass(frozen=True)
+class AltitudeSnapshot:
+    """Read-only altitude snapshot updated only on valid finite LOCAL_POSITION_NED or ALTITUDE."""
+
+    altitude_m: float
+    source: str
+    updated_s: float
+
+
 def _normalize_heading_deg(rad: float) -> float:
     deg = math.degrees(rad % math.tau)
     return 0.0 if deg >= 360.0 else deg
@@ -2407,48 +2610,181 @@ _CAPTURE_FRAME_KEYS: Final[frozenset[str]] = frozenset({"t_s", "direction", "hex
 _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
 
 
-_MAVLINK_V1_STX: Final[int] = 0xFE
-_MAVLINK_V1_HEADER_LEN: Final[int] = 6
+_MAVLINK_V1_STX: Final[int] = MAVLINK_V1_STX
+_MAVLINK_V1_HEADER_LEN: Final[int] = MAVLINK_V1_HEADER_LEN
+
+
+@dataclass(frozen=True)
+class WirePacket:
+    """One framing-level MAVLink v1/v2 packet yielded by `iter_wire_packets()`."""
+
+    version: int
+    msgid: int | None
+    sysid: int | None
+    compid: int | None
+    seq: int | None
+    payload_len: int
+    payload: bytes
+    signed: bool
+    incompat_flags: int
+    malformed: bool
+    truncated: bool
+
+
+def iter_wire_packets(data: bytes) -> Iterator[WirePacket]:
+    """Walk single or concatenated MAVLink 2 (0xFD) and MAVLink 1 (0xFE) packets fail-closed.
+
+    Validates `data` eagerly (raising `FrameError` before iteration on invalid types) and
+    snapshots immutable `bytes(data)` before iterating so later caller mutation of a
+    `bytearray` cannot alter yielded packets. Surfaces header `msgid` even on truncated frames,
+    zero-length MAVLink 2 payloads, or frames with unsupported `incompat_flags` (marking
+    `malformed=True`) before halting iteration, so privacy/security scanners classify malformed
+    geo or secret frames fail-closed.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise FrameError("data must be bytes")
+    return _iter_wire_packets(bytes(data))
+
+
+def _iter_wire_packets(raw: bytes) -> Iterator[WirePacket]:
+    offset = 0
+    n = len(raw)
+    while offset < n:
+        stx = raw[offset]
+        if stx == MAVLINK_V2_STX:
+            if offset + HEADER_LEN > n:
+                yield WirePacket(
+                    version=2,
+                    msgid=None,
+                    sysid=None,
+                    compid=None,
+                    seq=None,
+                    payload_len=0,
+                    payload=b"",
+                    signed=False,
+                    incompat_flags=0,
+                    malformed=True,
+                    truncated=True,
+                )
+                return
+            payload_len = raw[offset + 1]
+            incompat_flags = raw[offset + 2]
+            seq = raw[offset + 4]
+            sysid = raw[offset + 5]
+            compid = raw[offset + 6]
+            msgid = int.from_bytes(raw[offset + 7 : offset + 10], "little")
+            is_signed = bool(incompat_flags & MAVLINK_IFLAG_SIGNED)
+            sig_len = SIGNATURE_LEN if is_signed else 0
+            frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
+            is_truncated = offset + frame_len > n
+            if payload_len < 1 or (incompat_flags & ~MAVLINK_IFLAG_SIGNED) or is_truncated:
+                yield WirePacket(
+                    version=2,
+                    msgid=msgid,
+                    sysid=sysid,
+                    compid=compid,
+                    seq=seq,
+                    payload_len=payload_len,
+                    payload=b"",
+                    signed=is_signed,
+                    incompat_flags=incompat_flags,
+                    malformed=True,
+                    truncated=is_truncated,
+                )
+                return
+            payload = raw[offset + HEADER_LEN : offset + HEADER_LEN + payload_len]
+            yield WirePacket(
+                version=2,
+                msgid=msgid,
+                sysid=sysid,
+                compid=compid,
+                seq=seq,
+                payload_len=payload_len,
+                payload=payload,
+                signed=is_signed,
+                incompat_flags=incompat_flags,
+                malformed=False,
+                truncated=False,
+            )
+            offset += frame_len
+        elif stx == MAVLINK_V1_STX:
+            if offset + MAVLINK_V1_HEADER_LEN > n:
+                yield WirePacket(
+                    version=1,
+                    msgid=None,
+                    sysid=None,
+                    compid=None,
+                    seq=None,
+                    payload_len=0,
+                    payload=b"",
+                    signed=False,
+                    incompat_flags=0,
+                    malformed=True,
+                    truncated=True,
+                )
+                return
+            payload_len = raw[offset + 1]
+            seq = raw[offset + 2]
+            sysid = raw[offset + 3]
+            compid = raw[offset + 4]
+            msgid = raw[offset + 5]
+            frame_len = MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
+            if offset + frame_len > n:
+                yield WirePacket(
+                    version=1,
+                    msgid=msgid,
+                    sysid=sysid,
+                    compid=compid,
+                    seq=seq,
+                    payload_len=payload_len,
+                    payload=b"",
+                    signed=False,
+                    incompat_flags=0,
+                    malformed=True,
+                    truncated=True,
+                )
+                return
+            payload = raw[
+                offset + MAVLINK_V1_HEADER_LEN : offset + MAVLINK_V1_HEADER_LEN + payload_len
+            ]
+            yield WirePacket(
+                version=1,
+                msgid=msgid,
+                sysid=sysid,
+                compid=compid,
+                seq=seq,
+                payload_len=payload_len,
+                payload=payload,
+                signed=False,
+                incompat_flags=0,
+                malformed=False,
+                truncated=False,
+            )
+            offset += frame_len
+        else:
+            yield WirePacket(
+                version=0,
+                msgid=None,
+                sysid=None,
+                compid=None,
+                seq=None,
+                payload_len=0,
+                payload=b"",
+                signed=False,
+                incompat_flags=0,
+                malformed=True,
+                truncated=False,
+            )
+            return
 
 
 def _datagram_has_global_position(data: bytes) -> bool:
     """Return True if any MAVLink 2 (0xFD) or MAVLink 1 (0xFE) frame in `data` is global-position.
 
-    Walks all concatenated frames in a datagram (including signed MAVLink 2 frames) and
-    checks the header message ID before length-truncation checks so even truncated
-    global-position frames are detected fail-closed.
+    Walks all concatenated frames in a datagram (including signed MAVLink 2 frames) via
+    `iter_wire_packets()` so even truncated global-position frames are detected fail-closed.
     """
-    offset = 0
-    n = len(data)
-    while offset < n:
-        stx = data[offset]
-        if stx == MAVLINK_V2_STX:
-            if offset + HEADER_LEN > n:
-                break
-            payload_len = data[offset + 1]
-            incompat_flags = data[offset + 2]
-            msgid = int.from_bytes(data[offset + 7 : offset + 10], "little")
-            if msgid in _GLOBAL_POSITION_MSGIDS:
-                return True
-            sig_len = SIGNATURE_LEN if (incompat_flags & MAVLINK_IFLAG_SIGNED) else 0
-            frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
-            if offset + frame_len > n:
-                break
-            offset += frame_len
-        elif stx == _MAVLINK_V1_STX:
-            if offset + _MAVLINK_V1_HEADER_LEN > n:
-                break
-            payload_len = data[offset + 1]
-            msgid = data[offset + 5]
-            if msgid in _GLOBAL_POSITION_MSGIDS:
-                return True
-            frame_len = _MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
-            if offset + frame_len > n:
-                break
-            offset += frame_len
-        else:
-            break
-    return False
+    return any(pkt.msgid in _GLOBAL_POSITION_MSGIDS for pkt in iter_wire_packets(data))
 
 
 def _check_non_negative_finite(value: object, name: str) -> float:
@@ -2463,9 +2799,38 @@ def _check_non_negative_finite(value: object, name: str) -> float:
     return 0.0 if out == 0.0 else out
 
 
+def _check_capture_json_depth(
+    value: object, *, max_depth: int = _MAX_CAPTURE_JSON_DEPTH
+) -> None:
+    """Iteratively verify JSON container nesting does not exceed `max_depth`."""
+    if not isinstance(value, (Mapping, list, tuple)):
+        return
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("capture JSON nesting depth exceeds limit")
+        if isinstance(cur, Mapping):
+            child_depth = depth + 1
+            for item in cur.values():
+                if child_depth > max_depth:
+                    raise ValueError("capture JSON nesting depth exceeds limit")
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, child_depth))
+        elif isinstance(cur, (list, tuple)):
+            child_depth = depth + 1
+            for item in cur:
+                if child_depth > max_depth:
+                    raise ValueError("capture JSON nesting depth exceeds limit")
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, child_depth))
+
+
 def _check_json_safe(
-    value: object, name: str, _seen: set[int] | None = None
+    value: object, name: str, _seen: set[int] | None = None, _depth: int = 0
 ) -> object:
+    if _depth > _MAX_CAPTURE_JSON_DEPTH:
+        raise ValueError("capture JSON nesting depth exceeds limit")
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
@@ -2480,7 +2845,7 @@ def _check_json_safe(
         seen.add(obj_id)
         try:
             return [
-                _check_json_safe(item, f"{name}[{idx}]", seen)
+                _check_json_safe(item, f"{name}[{idx}]", seen, _depth + 1)
                 for idx, item in enumerate(value)
             ]
         finally:
@@ -2496,7 +2861,7 @@ def _check_json_safe(
             for k, v in value.items():
                 if not isinstance(k, str):
                     raise ValueError(f"{name} keys must be strings")
-                out[k] = _check_json_safe(v, f"{name}.{k}", seen)
+                out[k] = _check_json_safe(v, f"{name}.{k}", seen, _depth + 1)
             return out
         finally:
             seen.remove(obj_id)
@@ -2735,7 +3100,7 @@ def export_capture_dict(
     if metadata is not None:
         if not isinstance(metadata, Mapping):
             raise ValueError("metadata must be a mapping or None")
-        clean_meta = _check_json_safe(metadata, "metadata")  # type: ignore[assignment]
+        clean_meta = _check_json_safe(metadata, "metadata", _depth=1)  # type: ignore[assignment]
     exported: list[dict[str, object]] = []
     inbound_count = 0
     outbound_count = 0
@@ -2797,13 +3162,24 @@ def dumps_capture_json(
     return json.dumps(payload, allow_nan=False, indent=indent, sort_keys=True)
 
 
-def loads_capture_json(
+@dataclass(frozen=True)
+class CaptureEnvelope:
+    """Validated `follow-me-mavlink-capture/1` envelope returned by `loads_capture_envelope()`."""
+
+    frames: tuple[CapturedFrame, ...]
+    synthetic: bool
+    metadata: Mapping[str, object]
+    contains_global_position_frames: bool
+    stripped_global_position_frames: int
+
+
+def loads_capture_envelope(
     text: str,
     *,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
     strict_monotonic: bool = True,
-) -> tuple[CapturedFrame, ...]:
-    """Strictly parse and validate a `follow-me-mavlink-capture/1` JSON string."""
+) -> CaptureEnvelope:
+    """Strictly parse and validate a `follow-me-mavlink-capture/1` JSON string in a single pass."""
     if not isinstance(text, str):
         raise ValueError("capture JSON must be a string")
     _check_int(max_frames, "max_frames", 1, 1_000_000)
@@ -2816,8 +3192,11 @@ def loads_capture_json(
             parse_float=_parse_finite_json_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+    except RecursionError as exc:
+        raise ValueError("capture JSON nesting depth exceeds limit") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid capture JSON: {exc}") from exc
+    _check_capture_json_depth(payload)
     if not isinstance(payload, dict):
         raise ValueError("capture JSON root must be an object")
     keys = set(payload.keys())
@@ -2905,7 +3284,25 @@ def loads_capture_json(
         raise ValueError(
             "capture stripped_global_position_frames > 0 contradicts contains_global_position_frames=true"
         )
-    return tuple(out)
+    return CaptureEnvelope(
+        frames=tuple(out),
+        synthetic=payload["synthetic"],
+        metadata=payload["metadata"],
+        contains_global_position_frames=contains_global,
+        stripped_global_position_frames=payload["stripped_global_position_frames"],
+    )
+
+
+def loads_capture_json(
+    text: str,
+    *,
+    max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
+    strict_monotonic: bool = True,
+) -> tuple[CapturedFrame, ...]:
+    """Strictly parse and validate a `follow-me-mavlink-capture/1` JSON string."""
+    return loads_capture_envelope(
+        text, max_frames=max_frames, strict_monotonic=strict_monotonic
+    ).frames
 
 
 class ReplayTransport:
@@ -3101,7 +3498,10 @@ class MavlinkAdapter:
     `battery_status()`/`battery_statuses()`/`battery_status_fresh()`,
     `ekf_status()`/`ekf_status_fresh()`, `vibration()`/`vibration_fresh()`,
     `param_value()`/`param_values()`/`param_value_fresh()`,
-    `vfr_hud()`/`vfr_hud_fresh()`, `power_status()`/`power_status_fresh()`, and
+    `vfr_hud()`/`vfr_hud_fresh()`, `power_status()`/`power_status_fresh()`,
+    `servo_output_raw()`/`servo_output_raw_fresh()`, `autopilot_version()`,
+    `nav_controller_output()`/`nav_controller_output_fresh()`,
+    `system_time()`/`system_time_fresh()`, `altitude_snapshot()`, and
     `last_status_text()`/`status_texts()`
     expose autopilot telemetry without changing kill semantics. Opt-in
     `request_return_to_launch()`, `request_land()`, `request_mode()`,
@@ -3169,6 +3569,7 @@ class MavlinkAdapter:
         self._clock = clock
         self._last_pose = Pose(0.0, 0.0, 0.0)
         self._altitude_m = 0.0
+        self._altitude_snapshot: AltitudeSnapshot | None = None
         self._last_heartbeat_s: float | None = None
         self._last_heartbeat_sent_s: float | None = None
         self._last_position_s: float | None = None
@@ -3189,6 +3590,14 @@ class MavlinkAdapter:
         self._param_values: dict[str, ParamValue] = {}
         self._vfr_hud: VfrHud | None = None
         self._power_status: PowerStatus | None = None
+        self._servo_outputs: dict[int, ServoOutputRaw] = {}
+        self._autopilot_version: AutopilotVersion | None = None
+        self._nav_controller_output: NavControllerOutput | None = None
+        self._system_time: SystemTime | None = None
+        self._system_time_last_boot_ms: int | None = None
+        self._system_time_high_water_boot_ms: int | None = None
+        self._system_time_max_rollback_ms: int = 0
+        self._system_time_rollback_count: int = 0
         self._gps_raw: GpsRaw | None = None
         self._global_position: GlobalPosition | None = None
         self._extended_sys_state: ExtendedSysState | None = None
@@ -3658,19 +4067,33 @@ class MavlinkAdapter:
                 north=x,
                 heading_deg=heading_deg,
             )
-            self._altitude_m = -z
+            alt_val = 0.0 if z == 0.0 else float(-z)
+            self._altitude_m = alt_val
             self._last_position_s = now
+            with self._lock:
+                self._altitude_snapshot = AltitudeSnapshot(
+                    altitude_m=alt_val,
+                    source="local_position_ned",
+                    updated_s=now,
+                )
         elif frame.msgid == MSG_ALTITUDE:
             # Prefer relative, then local; if neither is finite keep the previous altitude.
             relative = frame.fields["altitude_relative"]
             local = frame.fields["altitude_local"]
             if math.isfinite(relative):
-                self._altitude_m = relative
+                alt_val = 0.0 if relative == 0.0 else float(relative)
             elif math.isfinite(local):
-                self._altitude_m = local
+                alt_val = 0.0 if local == 0.0 else float(local)
             else:
                 return
+            self._altitude_m = alt_val
             self._last_altitude_s = now
+            with self._lock:
+                self._altitude_snapshot = AltitudeSnapshot(
+                    altitude_m=alt_val,
+                    source="altitude",
+                    updated_s=now,
+                )
         elif frame.msgid == MSG_RC_CHANNELS:
             if self.kill_channel is None:
                 return
@@ -3911,6 +4334,94 @@ class MavlinkAdapter:
             )
             with self._lock:
                 self._power_status = ps_snap
+        elif frame.msgid == MSG_SERVO_OUTPUT_RAW:
+            if not self._is_autopilot_source(frame):
+                return
+            port = int(frame.fields["port"])
+            servos = tuple(
+                int(frame.fields[f"servo{i}_raw"]) for i in range(1, SERVO_OUTPUT_CHANNELS + 1)
+            )
+            so_snap = ServoOutputRaw(
+                time_usec=int(frame.fields["time_usec"]),
+                port=port,
+                servos=servos,
+                received_s=now,
+            )
+            with self._lock:
+                self._servo_outputs[port] = so_snap
+        elif frame.msgid == MSG_AUTOPILOT_VERSION:
+            if not self._is_autopilot_source(frame):
+                return
+            raw_custom = frame.fields["flight_custom_version"]
+            if not isinstance(raw_custom, bytes):
+                return
+            fsw = int(frame.fields["flight_sw_version"])
+            av_snap = AutopilotVersion(
+                capabilities=int(frame.fields["capabilities"]),
+                flight_sw_version=fsw,
+                fw_major=(fsw >> 24) & 0xFF,
+                fw_minor=(fsw >> 16) & 0xFF,
+                fw_patch=(fsw >> 8) & 0xFF,
+                fw_type=fsw & 0xFF,
+                flight_custom_version_hex=raw_custom.hex(),
+                vendor_id=int(frame.fields["vendor_id"]),
+                product_id=int(frame.fields["product_id"]),
+                received_s=now,
+            )
+            with self._lock:
+                self._autopilot_version = av_snap
+        elif frame.msgid == MSG_NAV_CONTROLLER_OUTPUT:
+            if not self._is_autopilot_source(frame):
+                return
+            nav_roll = frame.fields["nav_roll"]
+            nav_pitch = frame.fields["nav_pitch"]
+            alt_error = frame.fields["alt_error"]
+            aspd_error = frame.fields["aspd_error"]
+            xtrack_error = frame.fields["xtrack_error"]
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in (nav_roll, nav_pitch, alt_error, aspd_error, xtrack_error)
+            ):
+                return
+            nav_snap = NavControllerOutput(
+                nav_roll_deg=float(nav_roll),
+                nav_pitch_deg=float(nav_pitch),
+                nav_bearing_deg=int(frame.fields["nav_bearing"]),
+                target_bearing_deg=int(frame.fields["target_bearing"]),
+                wp_dist_m=int(frame.fields["wp_dist"]),
+                alt_error_m=float(alt_error),
+                aspd_error_mps=float(aspd_error),
+                xtrack_error_m=float(xtrack_error),
+                received_s=now,
+            )
+            with self._lock:
+                self._nav_controller_output = nav_snap
+        elif frame.msgid == MSG_SYSTEM_TIME:
+            if not self._is_autopilot_source(frame):
+                return
+            time_unix_usec = int(frame.fields["time_unix_usec"])
+            time_boot_ms = int(frame.fields["time_boot_ms"])
+            with self._lock:
+                if self._system_time_last_boot_ms is None:
+                    self._system_time_last_boot_ms = time_boot_ms
+                    self._system_time_high_water_boot_ms = time_boot_ms
+                else:
+                    assert self._system_time_high_water_boot_ms is not None
+                    if time_boot_ms < self._system_time_last_boot_ms:
+                        rollback_ms = self._system_time_high_water_boot_ms - time_boot_ms
+                        self._system_time_rollback_count += 1
+                        if rollback_ms > self._system_time_max_rollback_ms:
+                            self._system_time_max_rollback_ms = rollback_ms
+                    elif time_boot_ms > self._system_time_high_water_boot_ms:
+                        self._system_time_high_water_boot_ms = time_boot_ms
+                    self._system_time_last_boot_ms = time_boot_ms
+                self._system_time = SystemTime(
+                    time_unix_usec=time_unix_usec,
+                    time_boot_ms=time_boot_ms,
+                    max_rollback_ms=self._system_time_max_rollback_ms,
+                    rollback_count=self._system_time_rollback_count,
+                    received_s=now,
+                )
         elif frame.msgid == MSG_STATUSTEXT:
             if not self._is_autopilot_source(frame):
                 return
@@ -4050,6 +4561,11 @@ class MavlinkAdapter:
     def altitude_m(self) -> float:
         """Last decoded altitude; defaults to 0.0 until telemetry arrives."""
         return self._altitude_m
+
+    def altitude_snapshot(self) -> AltitudeSnapshot | None:
+        """Read-only altitude snapshot updated only on finite LOCAL_POSITION_NED or ALTITUDE."""
+        with self._lock:
+            return self._altitude_snapshot
 
     def attitude_fresh(self, now: float | None = None) -> bool:
         """True when a finite ATTITUDE yaw frame arrived within `stale_after_s`."""
@@ -4274,6 +4790,85 @@ class MavlinkAdapter:
         with self._lock:
             ps = self._power_status
         return ps is not None and current - ps.updated_s <= limit
+
+    def servo_output_raw(self, port: int = 0) -> ServoOutputRaw | None:
+        """Read-only SERVO_OUTPUT_RAW snapshot for `port` from accepted autopilot, or None."""
+        _check_int(port, "port", 0, 255)
+        with self._lock:
+            return self._servo_outputs.get(port)
+
+    def servo_outputs(self) -> dict[int, ServoOutputRaw]:
+        """Shallow copy of all per-port SERVO_OUTPUT_RAW snapshots from accepted autopilot."""
+        with self._lock:
+            return dict(self._servo_outputs)
+
+    def servo_output_raw_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        port: int = 0,
+        now: float | None = None,
+    ) -> bool:
+        """True when a SERVO_OUTPUT_RAW snapshot for `port` arrived within `max_age_s`."""
+        _check_int(port, "port", 0, 255)
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            so = self._servo_outputs.get(port)
+        return so is not None and current - so.received_s <= limit
+
+    def autopilot_version(self) -> AutopilotVersion | None:
+        """Read-only AUTOPILOT_VERSION snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._autopilot_version
+
+    def nav_controller_output(self) -> NavControllerOutput | None:
+        """Read-only NAV_CONTROLLER_OUTPUT snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._nav_controller_output
+
+    def nav_controller_output_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a finite NAV_CONTROLLER_OUTPUT snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            nav = self._nav_controller_output
+        return nav is not None and current - nav.received_s <= limit
+
+    def system_time(self) -> SystemTime | None:
+        """Read-only SYSTEM_TIME snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._system_time
+
+    def system_time_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a SYSTEM_TIME snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            st = self._system_time
+        return st is not None and current - st.received_s <= limit
 
     def last_status_text(self) -> StatusText | None:
         """Read-only latest STATUSTEXT snapshot from the accepted autopilot, or None."""
@@ -5695,6 +6290,159 @@ def encode_power_status(
     return encode_message(
         MSG_POWER_STATUS,
         (vcc, vservo, flags),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_system_time(
+    *,
+    seq: int,
+    time_unix_usec: int = 0,
+    time_boot_ms: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode SYSTEM_TIME (ID 2, 12-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_unix_usec, "time_unix_usec", 0, 0xFFFFFFFFFFFFFFFF)
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    return encode_message(
+        MSG_SYSTEM_TIME,
+        (time_unix_usec, time_boot_ms),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_servo_output_raw(
+    *,
+    seq: int,
+    time_usec: int = 0,
+    port: int = 0,
+    servos: Sequence[int] = (),
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode SERVO_OUTPUT_RAW (ID 36, 37-byte full / 21-byte base MAVLink 2 common layout)."""
+    _check_int(time_usec, "time_usec", 0, 0xFFFFFFFF)
+    _check_int(port, "port", 0, 255)
+    if not isinstance(servos, Sequence) or isinstance(
+        servos, (str, bytes, bytearray, memoryview)
+    ):
+        raise FrameError(f"servos must be a sequence of up to {SERVO_OUTPUT_CHANNELS} integers")
+    if len(servos) > SERVO_OUTPUT_CHANNELS:
+        raise FrameError(f"servos must contain at most {SERVO_OUTPUT_CHANNELS} values")
+    values = [
+        _check_int(val, f"servos[{idx}]", 0, 0xFFFF) for idx, val in enumerate(servos)
+    ]
+    values.extend([0] * (SERVO_OUTPUT_CHANNELS - len(values)))
+    return encode_message(
+        MSG_SERVO_OUTPUT_RAW,
+        (time_usec, *values[:8], port, *values[8:]),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_nav_controller_output(
+    *,
+    seq: int,
+    nav_roll: float = 0.0,
+    nav_pitch: float = 0.0,
+    nav_bearing: int = 0,
+    target_bearing: int = 0,
+    wp_dist: int = 0,
+    alt_error: float = 0.0,
+    aspd_error: float = 0.0,
+    xtrack_error: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode NAV_CONTROLLER_OUTPUT (ID 62, 26-byte MAVLink 2 common dialect layout)."""
+    roll_f = _check_finite_float32(nav_roll, "nav_roll")
+    pitch_f = _check_finite_float32(nav_pitch, "nav_pitch")
+    alt_f = _check_finite_float32(alt_error, "alt_error")
+    aspd_f = _check_finite_float32(aspd_error, "aspd_error")
+    xtrack_f = _check_finite_float32(xtrack_error, "xtrack_error")
+    _check_int(nav_bearing, "nav_bearing", -0x8000, 0x7FFF)
+    _check_int(target_bearing, "target_bearing", -0x8000, 0x7FFF)
+    _check_int(wp_dist, "wp_dist", 0, 0xFFFF)
+    return encode_message(
+        MSG_NAV_CONTROLLER_OUTPUT,
+        (roll_f, pitch_f, alt_f, aspd_f, xtrack_f, nav_bearing, target_bearing, wp_dist),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_autopilot_version(
+    *,
+    seq: int,
+    capabilities: int = 0,
+    flight_sw_version: int = 0,
+    middleware_sw_version: int = 0,
+    os_sw_version: int = 0,
+    board_version: int = 0,
+    flight_custom_version: bytes | bytearray = b"",
+    middleware_custom_version: bytes | bytearray = b"",
+    os_custom_version: bytes | bytearray = b"",
+    vendor_id: int = 0,
+    product_id: int = 0,
+    uid: int = 0,
+    uid2: bytes | bytearray = b"",
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode AUTOPILOT_VERSION (ID 148, 78-byte full / 60-byte base MAVLink 2 common layout)."""
+    _check_int(capabilities, "capabilities", 0, 0xFFFFFFFFFFFFFFFF)
+    _check_int(uid, "uid", 0, 0xFFFFFFFFFFFFFFFF)
+    _check_int(flight_sw_version, "flight_sw_version", 0, 0xFFFFFFFF)
+    _check_int(middleware_sw_version, "middleware_sw_version", 0, 0xFFFFFFFF)
+    _check_int(os_sw_version, "os_sw_version", 0, 0xFFFFFFFF)
+    _check_int(board_version, "board_version", 0, 0xFFFFFFFF)
+    _check_int(vendor_id, "vendor_id", 0, 0xFFFF)
+    _check_int(product_id, "product_id", 0, 0xFFFF)
+    raw_fields: list[bytes] = []
+    for name, val, limit in (
+        ("flight_custom_version", flight_custom_version, AUTOPILOT_CUSTOM_VERSION_LEN),
+        ("middleware_custom_version", middleware_custom_version, AUTOPILOT_CUSTOM_VERSION_LEN),
+        ("os_custom_version", os_custom_version, AUTOPILOT_CUSTOM_VERSION_LEN),
+        ("uid2", uid2, AUTOPILOT_UID2_LEN),
+    ):
+        if not isinstance(val, (bytes, bytearray)):
+            raise FrameError(f"{name} must be bytes")
+        bval = bytes(val)
+        if len(bval) > limit:
+            raise FrameError(f"{name} length {len(bval)} exceeds {limit}")
+        raw_fields.append(bval)
+    return encode_message(
+        MSG_AUTOPILOT_VERSION,
+        (
+            capabilities,
+            uid,
+            flight_sw_version,
+            middleware_sw_version,
+            os_sw_version,
+            board_version,
+            vendor_id,
+            product_id,
+            raw_fields[0],
+            raw_fields[1],
+            raw_fields[2],
+            raw_fields[3],
+        ),
         seq=seq,
         sysid=sysid,
         compid=compid,

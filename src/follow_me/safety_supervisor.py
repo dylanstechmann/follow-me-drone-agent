@@ -13,6 +13,7 @@ altering sim.py's 2D defaults.
 import inspect
 import math
 from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
@@ -38,6 +39,62 @@ SAFETY_AUDIT_SCHEMA: Final[str] = "follow-me-safety-audit/1"
 DEFAULT_MAX_DECISION_LOG: Final[int] = 10_000
 _EDGE_TOL: Final[float] = 1e-9
 _EPS: Final[float] = 1e-9
+_MAX_AUDIT_JSON_DEPTH: Final[int] = 256
+_FORBIDDEN_GEO_KEYS: Final[frozenset[str]] = frozenset(
+    {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
+)
+_AUDIT_BASE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "synthetic",
+        "flight_ready",
+        "record_decisions",
+        "max_decision_log",
+        "total_decisions",
+        "retained_decisions",
+        "dropped_decisions",
+        "clamped_decisions",
+        "passed_decisions",
+        "kill_latched_decisions",
+        "reason_counts",
+        "escalation",
+    }
+)
+_AUDIT_TOTAL_KEYS: Final[tuple[str, ...]] = (
+    "total_decisions",
+    "retained_decisions",
+    "dropped_decisions",
+    "clamped_decisions",
+    "passed_decisions",
+    "kill_latched_decisions",
+)
+_AUDIT_ESCALATION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "kill_latched",
+        "kill_cause",
+        "rtl_requested",
+        "land_requested",
+        "escalation_attempts",
+        "escalation_confirmed",
+        "escalation_exhausted",
+        "escalation_last_ack_result",
+    }
+)
+_AUDIT_DECISION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "seq",
+        "timestamp_s",
+        "pose_en_m",
+        "altitude_m",
+        "raw_command",
+        "safe_command",
+        "clamped",
+        "kill_latched",
+        "reasons",
+    }
+)
+_POSE_EN_KEYS: Final[frozenset[str]] = frozenset({"east_m", "north_m", "heading_deg"})
+_CMD_KEYS: Final[frozenset[str]] = frozenset({"yaw", "forward", "climb"})
 
 
 def _is_finite_number(value: object) -> bool:
@@ -538,6 +595,239 @@ class SafetyDecisionRecord:
         }
 
 
+def _escape_audit_key(seg: object) -> str:
+    text = str(seg)
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or not ch.isprintable():
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _check_audit_int(
+    value: object,
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}")
+    return value
+
+
+def _check_audit_optional_finite(value: object, name: str) -> None:
+    if value is None:
+        return
+    if not _is_finite_number(value):
+        raise ValueError(f"{name} must be a finite number or null")
+
+
+def _format_audit_geo_path(node: tuple[object, str, object] | None) -> str:
+    parts: list[str] = []
+    cur = node
+    while cur is not None:
+        parent, sep, seg = cur
+        escaped = _escape_audit_key(seg)
+        if sep == "[":
+            parts.append(f"[{escaped}]")
+        elif sep:
+            parts.append(f"{sep}{escaped}")
+        else:
+            parts.append(escaped)
+        cur = parent  # type: ignore[assignment]
+    parts.reverse()
+    return "".join(parts)
+
+
+def _assert_audit_no_geo_keys(payload: object, root_label: str) -> None:
+    if not isinstance(payload, (Mapping, list, tuple)):
+        return
+    stack: list[tuple[object, tuple[object, str, object], int]] = [
+        (payload, (None, "", root_label), 0)
+    ]
+    while stack:
+        current, node, depth = stack.pop()
+        if depth > _MAX_AUDIT_JSON_DEPTH:
+            raise ValueError("JSON nesting depth exceeds limit")
+        if isinstance(current, Mapping):
+            child_depth = depth + 1
+            for key, value in current.items():
+                if isinstance(key, str) and key.lower() in _FORBIDDEN_GEO_KEYS:
+                    full_path = _format_audit_geo_path((node, ".", key))
+                    raise ValueError(
+                        f"forbidden geographic key {_escape_audit_key(key)!r} detected at {full_path}"
+                    )
+                if child_depth > _MAX_AUDIT_JSON_DEPTH:
+                    raise ValueError("JSON nesting depth exceeds limit")
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append((value, (node, ".", key), child_depth))
+        elif isinstance(current, (list, tuple)):
+            child_depth = depth + 1
+            for idx, item in enumerate(current):
+                if child_depth > _MAX_AUDIT_JSON_DEPTH:
+                    raise ValueError("JSON nesting depth exceeds limit")
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, (node, "[", idx), child_depth))
+
+
+def validate_safety_audit(
+    obj: object,
+    *,
+    label: str = "audit",
+    require_decisions: bool = False,
+) -> dict[str, object]:
+    """Single authoritative validator for `follow-me-safety-audit/1` objects.
+
+    Enforces exact schema, `flight_ready is False`, non-bool non-negative integer
+    count and ring-buffer invariants, escalation schema, strictly increasing
+    `decisions[i].seq`, finite/null floats, and recursive zero `lat`/`lon` keys.
+    Raises `ValueError` on any violation.
+    """
+    if not isinstance(require_decisions, bool):
+        raise ValueError("require_decisions must be a bool")
+    if not isinstance(obj, dict):
+        raise ValueError(f"{label} root must be a JSON object")
+    _assert_audit_no_geo_keys(obj, label)
+    keys = set(obj.keys())
+    missing = _AUDIT_BASE_KEYS - keys
+    extra = keys - (_AUDIT_BASE_KEYS | {"decisions"})
+    if missing:
+        raise ValueError(f"{label} missing keys: {sorted(missing)}")
+    if extra:
+        raise ValueError(f"{label} has unexpected keys: {sorted(extra)}")
+    if obj["schema"] != SAFETY_AUDIT_SCHEMA:
+        raise ValueError(f"{label} unsupported schema: {obj['schema']!r}")
+    if not isinstance(obj["synthetic"], bool):
+        raise ValueError(f"{label}.synthetic must be a bool")
+    if obj["flight_ready"] is not False:
+        raise ValueError(f"{label}.flight_ready must be false")
+    if not isinstance(obj["record_decisions"], bool):
+        raise ValueError(f"{label}.record_decisions must be a bool")
+    max_log = _check_audit_int(
+        obj["max_decision_log"], f"{label}.max_decision_log", minimum=1, maximum=1_000_000
+    )
+
+    totals: dict[str, int] = {}
+    for key in _AUDIT_TOTAL_KEYS:
+        totals[key] = _check_audit_int(obj[key], f"{label}.{key}", minimum=0)
+    if obj["record_decisions"] is False and totals["total_decisions"] != 0:
+        raise ValueError(f"{label} record_decisions=false contradicts total_decisions > 0")
+    if totals["clamped_decisions"] + totals["passed_decisions"] != totals["total_decisions"]:
+        raise ValueError(f"{label} clamped_decisions + passed_decisions != total_decisions")
+    if totals["retained_decisions"] + totals["dropped_decisions"] != totals["total_decisions"]:
+        raise ValueError(f"{label} retained_decisions + dropped_decisions != total_decisions")
+    if totals["retained_decisions"] > max_log:
+        raise ValueError(f"{label} retained_decisions exceeds max_decision_log")
+    if totals["dropped_decisions"] > 0 and totals["retained_decisions"] != max_log:
+        raise ValueError(
+            f"{label} dropped_decisions > 0 requires retained_decisions == max_decision_log"
+        )
+    if totals["kill_latched_decisions"] > totals["clamped_decisions"]:
+        raise ValueError(f"{label} kill_latched_decisions exceeds clamped_decisions")
+
+    raw_reasons = obj["reason_counts"]
+    if not isinstance(raw_reasons, dict):
+        raise ValueError(f"{label}.reason_counts must be an object")
+    for r_key, r_val in raw_reasons.items():
+        if not isinstance(r_key, str) or not r_key:
+            raise ValueError(f"{label}.reason_counts keys must be non-empty strings")
+        _check_audit_int(r_val, f"{label}.reason_counts[{r_key!r}]", minimum=0)
+
+    esc = obj["escalation"]
+    if not isinstance(esc, dict) or set(esc.keys()) != _AUDIT_ESCALATION_KEYS:
+        raise ValueError(f"{label}.escalation has invalid keys")
+    for bool_key in (
+        "kill_latched",
+        "rtl_requested",
+        "land_requested",
+        "escalation_confirmed",
+        "escalation_exhausted",
+    ):
+        if not isinstance(esc[bool_key], bool):
+            raise ValueError(f"{label}.escalation.{bool_key} must be a bool")
+    if esc["kill_cause"] is not None and not isinstance(esc["kill_cause"], str):
+        raise ValueError(f"{label}.escalation.kill_cause must be a string or null")
+    _check_audit_int(esc["escalation_attempts"], f"{label}.escalation.escalation_attempts", minimum=0)
+    if esc["escalation_last_ack_result"] is not None:
+        _check_audit_int(
+            esc["escalation_last_ack_result"],
+            f"{label}.escalation.escalation_last_ack_result",
+        )
+
+    if "decisions" in obj:
+        decs = obj["decisions"]
+        if not isinstance(decs, list):
+            raise ValueError(f"{label}.decisions must be a list")
+        if len(decs) != totals["retained_decisions"]:
+            raise ValueError(
+                f"{label}.decisions length ({len(decs)}) != retained_decisions ({totals['retained_decisions']})"
+            )
+        prev_seq: int | None = None
+        for idx, item in enumerate(decs):
+            if not isinstance(item, dict) or set(item.keys()) != _AUDIT_DECISION_KEYS:
+                raise ValueError(f"{label}.decisions[{idx}] has invalid keys")
+            seq_val = _check_audit_int(
+                item["seq"],
+                f"{label}.decisions[{idx}].seq",
+                minimum=1,
+                maximum=totals["total_decisions"],
+            )
+            if prev_seq is not None and seq_val <= prev_seq:
+                raise ValueError(
+                    f"{label}.decisions[{idx}].seq ({seq_val}) must be strictly increasing"
+                )
+            prev_seq = seq_val
+            _check_audit_optional_finite(
+                item["timestamp_s"], f"{label}.decisions[{idx}].timestamp_s"
+            )
+            _check_audit_optional_finite(
+                item["altitude_m"], f"{label}.decisions[{idx}].altitude_m"
+            )
+            pose = item["pose_en_m"]
+            if not isinstance(pose, dict) or set(pose.keys()) != _POSE_EN_KEYS:
+                raise ValueError(f"{label}.decisions[{idx}].pose_en_m has invalid keys")
+            for pk in _POSE_EN_KEYS:
+                _check_audit_optional_finite(
+                    pose[pk], f"{label}.decisions[{idx}].pose_en_m.{pk}"
+                )
+            for cmd_key in ("raw_command", "safe_command"):
+                cobj = item[cmd_key]
+                if not isinstance(cobj, dict) or set(cobj.keys()) != _CMD_KEYS:
+                    raise ValueError(f"{label}.decisions[{idx}].{cmd_key} has invalid keys")
+                for ck in _CMD_KEYS:
+                    _check_audit_optional_finite(
+                        cobj[ck], f"{label}.decisions[{idx}].{cmd_key}.{ck}"
+                    )
+            if not isinstance(item["clamped"], bool):
+                raise ValueError(f"{label}.decisions[{idx}].clamped must be a bool")
+            if not isinstance(item["kill_latched"], bool):
+                raise ValueError(f"{label}.decisions[{idx}].kill_latched must be a bool")
+            reasons = item["reasons"]
+            if not isinstance(reasons, list) or not all(
+                isinstance(r, str) and bool(r) for r in reasons
+            ):
+                raise ValueError(
+                    f"{label}.decisions[{idx}].reasons must be a list of non-empty strings"
+                )
+    elif require_decisions:
+        raise ValueError(f"{label} must include 'decisions'")
+
+    return obj
+
+
 class SafetySupervisor:
     """SITL-exercised command filter enforcing geofence, altitude bounds, and latching manual kill."""
 
@@ -571,6 +861,11 @@ class SafetySupervisor:
         max_gps_hdop: float | None = None,
         max_gps_h_acc_m: float | None = None,
         min_board_voltage_v: float | None = None,
+        max_servo_saturation_us: int | None = None,
+        max_saturated_motors: int = 1,
+        servo_motor_channels: int = 4,
+        require_firmware_capabilities: int | None = None,
+        max_system_time_rollback_ms: int | None = None,
         record_decisions: bool = False,
         max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
     ) -> None:
@@ -682,6 +977,40 @@ class SafetySupervisor:
             min_board_voltage_v = _check_finite_positive(
                 min_board_voltage_v, "min_board_voltage_v"
             )
+        if max_servo_saturation_us is not None and (
+            isinstance(max_servo_saturation_us, bool)
+            or not isinstance(max_servo_saturation_us, int)
+            or not 1000 <= max_servo_saturation_us <= 2500
+        ):
+            raise ValueError("max_servo_saturation_us must be an integer in 1000..2500")
+        if (
+            isinstance(max_saturated_motors, bool)
+            or not isinstance(max_saturated_motors, int)
+            or not 1 <= max_saturated_motors <= 16
+        ):
+            raise ValueError("max_saturated_motors must be an integer in 1..16")
+        if (
+            isinstance(servo_motor_channels, bool)
+            or not isinstance(servo_motor_channels, int)
+            or not 1 <= servo_motor_channels <= 16
+        ):
+            raise ValueError("servo_motor_channels must be an integer in 1..16")
+        if max_saturated_motors > servo_motor_channels:
+            raise ValueError("max_saturated_motors must be <= servo_motor_channels")
+        if require_firmware_capabilities is not None and (
+            isinstance(require_firmware_capabilities, bool)
+            or not isinstance(require_firmware_capabilities, int)
+            or not 1 <= require_firmware_capabilities <= 0xFFFFFFFFFFFFFFFF
+        ):
+            raise ValueError(
+                "require_firmware_capabilities must be an integer in 1..0xFFFFFFFFFFFFFFFF"
+            )
+        if max_system_time_rollback_ms is not None and (
+            isinstance(max_system_time_rollback_ms, bool)
+            or not isinstance(max_system_time_rollback_ms, int)
+            or max_system_time_rollback_ms < 0
+        ):
+            raise ValueError("max_system_time_rollback_ms must be a non-negative integer")
         if not isinstance(record_decisions, bool):
             raise ValueError("record_decisions must be a bool")
         if (
@@ -715,6 +1044,11 @@ class SafetySupervisor:
         self.max_gps_hdop = max_gps_hdop
         self.max_gps_h_acc_m = max_gps_h_acc_m
         self.min_board_voltage_v = min_board_voltage_v
+        self.max_servo_saturation_us = max_servo_saturation_us
+        self.max_saturated_motors = max_saturated_motors
+        self.servo_motor_channels = servo_motor_channels
+        self.require_firmware_capabilities = require_firmware_capabilities
+        self.max_system_time_rollback_ms = max_system_time_rollback_ms
         self.record_decisions = record_decisions
         self.max_decision_log = max_decision_log
         self._decision_log: deque[SafetyDecisionRecord] = deque(maxlen=max_decision_log)
@@ -946,6 +1280,12 @@ class SafetySupervisor:
         gps_h_acc_m: float | None = None,
         board_voltage_v: float | None = None,
         power_status_stale: bool = False,
+        servo_outputs_us: Sequence[int] | None = None,
+        servo_output_stale: bool = False,
+        firmware_capabilities: int | None = None,
+        system_time_rollback_ms: int | None = None,
+        system_time_rollback_count: int = 0,
+        system_time_stale: bool = False,
         timestamp_s: float | None = None,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
@@ -1005,6 +1345,35 @@ class SafetySupervisor:
             raise ValueError("gps_telemetry_stale must be a bool")
         if not isinstance(power_status_stale, bool):
             raise ValueError("power_status_stale must be a bool")
+        if not isinstance(servo_output_stale, bool):
+            raise ValueError("servo_output_stale must be a bool")
+        if servo_outputs_us is not None:
+            if not isinstance(servo_outputs_us, Sequence) or isinstance(
+                servo_outputs_us, (str, bytes, bytearray, memoryview)
+            ):
+                raise ValueError("servo_outputs_us must be a sequence of integers or None")
+            for idx, val in enumerate(servo_outputs_us):
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"servo_outputs_us[{idx}] must be an integer")
+        if firmware_capabilities is not None and (
+            isinstance(firmware_capabilities, bool)
+            or not isinstance(firmware_capabilities, int)
+            or firmware_capabilities < 0
+        ):
+            raise ValueError("firmware_capabilities must be a non-negative integer or None")
+        if not isinstance(system_time_stale, bool):
+            raise ValueError("system_time_stale must be a bool")
+        if system_time_rollback_ms is not None and (
+            isinstance(system_time_rollback_ms, bool)
+            or not isinstance(system_time_rollback_ms, int)
+        ):
+            raise ValueError("system_time_rollback_ms must be an integer or None")
+        if (
+            isinstance(system_time_rollback_count, bool)
+            or not isinstance(system_time_rollback_count, int)
+            or system_time_rollback_count < 0
+        ):
+            raise ValueError("system_time_rollback_count must be a non-negative integer")
         if battery_remaining_pct is not None and (
             isinstance(battery_remaining_pct, bool)
             or not isinstance(battery_remaining_pct, int)
@@ -1229,6 +1598,40 @@ class SafetySupervisor:
                 health_reasons.append("power_status_stale")
             elif float(board_voltage_v) < self.min_board_voltage_v - _EDGE_TOL:
                 health_reasons.append("board_voltage_low")
+        if self.max_servo_saturation_us is not None:
+            if (
+                servo_output_stale
+                or servo_outputs_us is None
+                or len(servo_outputs_us) < self.servo_motor_channels
+            ):
+                health_reasons.append("servo_output_stale")
+            else:
+                motor_vals = servo_outputs_us[: self.servo_motor_channels]
+                if any(v < 0 or v > 0xFFFF for v in motor_vals):
+                    health_reasons.append("servo_output_stale")
+                elif (
+                    sum(1 for v in motor_vals if v >= self.max_servo_saturation_us)
+                    >= self.max_saturated_motors
+                ):
+                    health_reasons.append("servo_output_saturated")
+        if self.require_firmware_capabilities is not None:
+            if firmware_capabilities is None:
+                health_reasons.append("autopilot_version_missing")
+            elif (
+                firmware_capabilities & self.require_firmware_capabilities
+            ) != self.require_firmware_capabilities:
+                health_reasons.append("autopilot_capabilities_missing")
+        if self.max_system_time_rollback_ms is not None:
+            if (
+                system_time_stale
+                or system_time_rollback_ms is None
+                or system_time_rollback_ms < 0
+            ):
+                health_reasons.append("system_time_stale")
+            elif system_time_rollback_ms > self.max_system_time_rollback_ms or (
+                self.max_system_time_rollback_ms == 0 and system_time_rollback_count > 0
+            ):
+                health_reasons.append("system_time_rollback")
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
@@ -1908,6 +2311,85 @@ class SafetySupervisor:
                     else:
                         power_status_stale = True
 
+        servo_outputs_us: tuple[int, ...] | None = None
+        servo_output_stale = False
+        if self.max_servo_saturation_us is not None:
+            so_getter = getattr(adapter, "servo_output_raw", None)
+            so = None
+            if callable(so_getter):
+                try:
+                    so = so_getter()
+                except TypeError:
+                    try:
+                        so = so_getter(0)
+                    except TypeError:
+                        so = None
+            if so is None:
+                servo_output_stale = True
+            else:
+                so_fresh_getter = getattr(adapter, "servo_output_raw_fresh", None)
+                if callable(so_fresh_getter):
+                    so_fresh = _call_health_fresh(so_fresh_getter, current, fallback_pos_arg=0)
+                else:
+                    so_fresh = True
+                if so_fresh is not True:
+                    servo_output_stale = True
+                else:
+                    raw_servos = getattr(so, "servos", None)
+                    if (
+                        isinstance(raw_servos, Sequence)
+                        and not isinstance(raw_servos, (str, bytes, bytearray, memoryview))
+                        and len(raw_servos) >= self.servo_motor_channels
+                        and all(
+                            not isinstance(v, bool) and isinstance(v, int)
+                            for v in raw_servos[: self.servo_motor_channels]
+                        )
+                    ):
+                        servo_outputs_us = tuple(raw_servos[: self.servo_motor_channels])
+                    else:
+                        servo_output_stale = True
+
+        firmware_capabilities: int | None = None
+        if self.require_firmware_capabilities is not None:
+            av_getter = getattr(adapter, "autopilot_version", None)
+            av = av_getter() if callable(av_getter) else None
+            if av is not None:
+                raw_caps = getattr(av, "capabilities", None)
+                if not isinstance(raw_caps, bool) and isinstance(raw_caps, int) and raw_caps >= 0:
+                    firmware_capabilities = raw_caps
+
+        system_time_rollback_ms: int | None = None
+        system_time_rollback_count = 0
+        system_time_stale = False
+        if self.max_system_time_rollback_ms is not None:
+            st_getter = getattr(adapter, "system_time", None)
+            st = st_getter() if callable(st_getter) else None
+            if st is None:
+                system_time_stale = True
+            else:
+                st_fresh_getter = getattr(adapter, "system_time_fresh", None)
+                if callable(st_fresh_getter):
+                    st_fresh = _call_health_fresh(st_fresh_getter, current)
+                else:
+                    st_fresh = True
+                if st_fresh is not True:
+                    system_time_stale = True
+                else:
+                    raw_rb = getattr(st, "max_rollback_ms", None)
+                    raw_cnt = getattr(st, "rollback_count", None)
+                    if (
+                        not isinstance(raw_rb, bool)
+                        and isinstance(raw_rb, int)
+                        and raw_rb >= 0
+                        and not isinstance(raw_cnt, bool)
+                        and isinstance(raw_cnt, int)
+                        and raw_cnt >= 0
+                    ):
+                        system_time_rollback_ms = raw_rb
+                        system_time_rollback_count = raw_cnt
+                    else:
+                        system_time_stale = True
+
         kill_getter = adapter.manual_kill_active
         manual_kill = (
             kill_getter(now=current)
@@ -1952,6 +2434,12 @@ class SafetySupervisor:
             gps_h_acc_m=gps_h_acc_m,
             board_voltage_v=board_voltage_v,
             power_status_stale=power_status_stale,
+            servo_outputs_us=servo_outputs_us,
+            servo_output_stale=servo_output_stale,
+            firmware_capabilities=firmware_capabilities,
+            system_time_rollback_ms=system_time_rollback_ms,
+            system_time_rollback_count=system_time_rollback_count,
+            system_time_stale=system_time_stale,
             timestamp_s=current,
         )
         if self._land_requested and not safe.kill_latched:

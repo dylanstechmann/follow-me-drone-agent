@@ -35,28 +35,25 @@ from typing import Any, Final
 from follow_me.controller import Command
 from follow_me.safety_supervisor import (
     DEFAULT_MAX_DECISION_LOG,
-    SAFETY_AUDIT_SCHEMA,
     SafetyEnvelope,
     SafetySupervisor,
+    validate_safety_audit,
 )
 from follow_me.sitl_bridge import (
-    CAPTURE_SCHEMA,
-    CHECKSUM_LEN,
+    CaptureEnvelope,
     CapturedFrame,
     DEFAULT_CLIMB_SPEED_MPS,
     DEFAULT_HOVER_SPEED_MPS,
     DEFAULT_MAX_CAPTURED_FRAMES,
     DEFAULT_STALE_AFTER_S,
     DEFAULT_YAW_RATE_DPS,
-    HEADER_LEN,
     KILL_THRESHOLD_US,
-    MAVLINK_IFLAG_SIGNED,
-    MAVLINK_V2_STX,
     MAV_CMD_DO_SET_MODE,
     MAV_CMD_NAV_LAND,
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
     MAV_CMD_REQUEST_MESSAGE,
     MAV_CMD_SET_MESSAGE_INTERVAL,
+    MAV_MODE_FLAG_GUIDED_ENABLED,
     MESSAGE_LENGTHS,
     MESSAGE_NAMES,
     MSG_ALTITUDE,
@@ -73,14 +70,17 @@ from follow_me.sitl_bridge import (
     MSG_HEARTBEAT,
     MSG_HOME_POSITION,
     MSG_LOCAL_POSITION_NED,
+    MSG_NAV_CONTROLLER_OUTPUT,
     MSG_OBSTACLE_DISTANCE,
     MSG_PARAM_REQUEST_READ,
     MSG_PARAM_VALUE,
     MSG_POWER_STATUS,
     MSG_RC_CHANNELS,
+    MSG_SERVO_OUTPUT_RAW,
     MSG_SETUP_SIGNING,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
     MSG_STATUSTEXT,
+    MSG_SYSTEM_TIME,
     MSG_SYS_STATUS,
     MSG_VFR_HUD,
     MSG_VIBRATION,
@@ -88,11 +88,10 @@ from follow_me.sitl_bridge import (
     MavlinkError,
     MavlinkSigning,
     ReplayTransport,
-    SIGNATURE_LEN,
     SIGNATURE_SECRET_KEY_LEN,
-    decode_frame,
     export_capture_dict,
-    loads_capture_json,
+    iter_wire_packets,
+    loads_capture_envelope,
 )
 
 INSPECT_SCHEMA: Final[str] = "follow-me-mavlink-inspect/1"
@@ -123,13 +122,28 @@ _UNSET: Final[object] = object()
 FORBIDDEN_GEO_KEYS: Final[frozenset[str]] = frozenset(
     {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
 )
+_FORBIDDEN_PRIVACY_METADATA_KEYS: Final[frozenset[str]] = frozenset(
+    {"uid", "uid2", "time_unix_usec"}
+)
+_IGNORED_DIR_FSYNC_ERRNOS: Final[frozenset[int]] = frozenset(
+    {
+        errno.EINVAL,
+        errno.EROFS,
+        errno.EBADF,
+        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+        getattr(errno, "ENOTSUP", errno.EINVAL),
+    }
+)
 
 # Fail-closed privacy & secret stripping sets:
 # - Known global-position frames (IDs 24, 33, 242) are counted as global-position strips.
 # - SETUP_SIGNING (ID 256) carries a plaintext 32-byte signing secret and is always dropped.
-# - Only explicitly audited non-geo, non-secret known messages (plus non-geo COMMAND_LONG
-#   commands with zeroed param5/param6) survive stripping; all unknown/dialect messages
-#   (e.g. AHRS2 178, SIMSTATE 164, GPS_GLOBAL_ORIGIN 49) and malformed/garbage frames drop.
+# - AUTOPILOT_VERSION (ID 148, board hardware uid/uid2) and SYSTEM_TIME (ID 2, wall-clock
+#   Unix epoch time_unix_usec) stay excluded from `_STRIP_SAFE_MSGIDS` (fail-closed stripped).
+# - Only explicitly audited non-geo, non-secret known messages (including SERVO_OUTPUT_RAW 36
+#   and NAV_CONTROLLER_OUTPUT 62, plus non-geo COMMAND_LONG commands with zeroed param5/param6)
+#   survive stripping; all unknown/dialect messages (e.g. AHRS2 178, SIMSTATE 164,
+#   GPS_GLOBAL_ORIGIN 49) and malformed/garbage frames drop.
 _STRIP_GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
     {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
 )
@@ -141,6 +155,8 @@ _STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
         MSG_PARAM_VALUE,
         MSG_ATTITUDE,
         MSG_LOCAL_POSITION_NED,
+        MSG_SERVO_OUTPUT_RAW,
+        MSG_NAV_CONTROLLER_OUTPUT,
         MSG_RC_CHANNELS,
         MSG_VFR_HUD,
         MSG_COMMAND_ACK,
@@ -167,9 +183,6 @@ _SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
     }
 )
 
-MAVLINK_V1_STX: Final[int] = 0xFE
-MAVLINK_V1_HEADER_LEN: Final[int] = 6
-_MAV_MODE_FLAG_GUIDED_ENABLED: Final[int] = 0x08
 _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
 
 _SUPPORTS_DIR_FD: Final[bool] = (
@@ -178,27 +191,10 @@ _SUPPORTS_DIR_FD: Final[bool] = (
     and os.open in os.supports_dir_fd
     and os.mkdir in os.supports_dir_fd
     and os.unlink in os.supports_dir_fd
-    and os.rename in os.supports_dir_fd
+    and os.replace in os.supports_dir_fd
     and os.stat in os.supports_dir_fd
 )
 
-_AUDIT_BASE_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "schema",
-        "synthetic",
-        "flight_ready",
-        "record_decisions",
-        "max_decision_log",
-        "total_decisions",
-        "retained_decisions",
-        "dropped_decisions",
-        "clamped_decisions",
-        "passed_decisions",
-        "kill_latched_decisions",
-        "reason_counts",
-        "escalation",
-    }
-)
 _AUDIT_TOTAL_KEYS: Final[tuple[str, ...]] = (
     "total_decisions",
     "retained_decisions",
@@ -219,21 +215,6 @@ _AUDIT_ESCALATION_KEYS: Final[frozenset[str]] = frozenset(
         "escalation_last_ack_result",
     }
 )
-_AUDIT_DECISION_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "seq",
-        "timestamp_s",
-        "pose_en_m",
-        "altitude_m",
-        "raw_command",
-        "safe_command",
-        "clamped",
-        "kill_latched",
-        "reasons",
-    }
-)
-_POSE_EN_KEYS: Final[frozenset[str]] = frozenset({"east_m", "north_m", "heading_deg"})
-_CMD_KEYS: Final[frozenset[str]] = frozenset({"yaw", "forward", "climb"})
 _STEP_SCHEDULE_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"t_s", "yaw", "forward", "climb"})
 _STEP_SCHEDULE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
     {"t_s", "yaw", "forward", "climb", "request_return_home"}
@@ -322,12 +303,6 @@ def _check_finite_float(
     if maximum is not None and out > maximum:
         raise BlackboxError(f"{name} must be <= {maximum}")
     return _normalize_zero(out)
-
-
-def _check_optional_finite_float(value: object, name: str) -> float | None:
-    if value is None:
-        return None
-    return _check_finite_float(value, name)
 
 
 def _reject_json_constant(token: str) -> object:
@@ -686,6 +661,11 @@ def atomic_write_pairs(items: Sequence[tuple[Path | str, str, str]]) -> None:
                     dst_dir_fd=entry.dir_fd,
                 )
                 entry.committed = True
+                try:
+                    os.fsync(entry.dir_fd)
+                except OSError as exc:
+                    if exc.errno not in _IGNORED_DIR_FSYNC_ERRNOS:
+                        raise
         except BlackboxError:
             raise
         except OSError as exc:
@@ -804,8 +784,14 @@ def _format_geo_path(node: tuple[Any, str, object] | None) -> str:
     return "".join(parts)
 
 
-def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
-    """Iteratively enforce zero forbidden geographic keys and bounded depth before emitting JSON."""
+def _assert_no_forbidden_keys(
+    payload: object,
+    forbidden_keys: frozenset[str],
+    *,
+    kind_label: str,
+    _path: str = "root",
+) -> None:
+    """Iteratively enforce zero forbidden keys and bounded depth before emitting JSON."""
     if not isinstance(payload, (Mapping, list, tuple)):
         return
     stack: list[tuple[object, tuple[Any, str, object], int]] = [
@@ -818,10 +804,10 @@ def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
         if isinstance(current, Mapping):
             child_depth = depth + 1
             for key, value in current.items():
-                if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
+                if isinstance(key, str) and key.lower() in forbidden_keys:
                     full_path = _format_geo_path((node, ".", key))
                     raise BlackboxError(
-                        f"forbidden geographic key {_escape_path_segment(key)!r} detected at {full_path}"
+                        f"forbidden {kind_label} key {_escape_path_segment(key)!r} detected at {full_path}"
                     )
                 if child_depth > MAX_JSON_DEPTH:
                     raise BlackboxError("JSON nesting depth exceeds limit")
@@ -836,11 +822,32 @@ def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
                     stack.append((item, (node, "[", idx), child_depth))
 
 
+def assert_no_forbidden_geo_keys(payload: object, _path: str = "root") -> None:
+    """Iteratively enforce zero forbidden geographic keys and bounded depth before emitting JSON."""
+    _assert_no_forbidden_keys(
+        payload, FORBIDDEN_GEO_KEYS, kind_label="geographic", _path=_path
+    )
+
+
+def _assert_no_forbidden_privacy_keys(payload: object, _path: str = "root") -> None:
+    """Iteratively enforce zero forbidden hardware/wall-clock privacy keys before emitting JSON."""
+    _assert_no_forbidden_keys(
+        payload,
+        _FORBIDDEN_PRIVACY_METADATA_KEYS,
+        kind_label="privacy",
+        _path=_path,
+    )
+
+
 _assert_no_forbidden_geo_keys = assert_no_forbidden_geo_keys
 
 
 def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
-    """Iteratively remove any forbidden geographic keys from untrusted capture metadata."""
+    """Iteratively remove forbidden geo and hardware/wall-clock privacy keys from capture metadata.
+
+    Returns `(cleaned, removed_geo_count)` so `redacted_metadata_geo_keys` retains its exact
+    geographic-key count semantics while `uid`/`uid2`/`time_unix_usec` are also scrubbed.
+    """
     removed = 0
     root_holder: list[object] = [None]
     stack: list[tuple[Any, Any, object, int]] = [(root_holder, 0, payload, 0)]
@@ -853,9 +860,13 @@ def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
             container[slot] = new_dict
             kept: list[tuple[str, object]] = []
             for key, sub_val in value.items():
-                if isinstance(key, str) and key.lower() in FORBIDDEN_GEO_KEYS:
-                    removed += 1
-                    continue
+                if isinstance(key, str):
+                    low = key.lower()
+                    if low in FORBIDDEN_GEO_KEYS:
+                        removed += 1
+                        continue
+                    if low in _FORBIDDEN_PRIVACY_METADATA_KEYS:
+                        continue
                 k_str = str(key)
                 new_dict[k_str] = None
                 kept.append((k_str, sub_val))
@@ -877,6 +888,7 @@ def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
 
 def _dumps_strict_json(payload: object) -> str:
     assert_no_forbidden_geo_keys(payload)
+    _assert_no_forbidden_privacy_keys(payload)
     try:
         return json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
     except (TypeError, ValueError, RecursionError) as exc:
@@ -884,8 +896,9 @@ def _dumps_strict_json(payload: object) -> str:
 
 
 def _dumps_bounded_json(payload: object, *, max_bytes: int, label: str) -> str:
-    """Serialize strict geo-free JSON within `max_bytes`, falling back to compact separators."""
+    """Serialize strict geo/privacy-free JSON within `max_bytes`, falling back to compact JSON."""
     assert_no_forbidden_geo_keys(payload)
+    _assert_no_forbidden_privacy_keys(payload)
     try:
         pretty = json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
     except (TypeError, ValueError, RecursionError) as exc:
@@ -959,31 +972,13 @@ def _load_capture_file(
     path: Path | str,
     *,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
-    include_header: bool = True,
-) -> tuple[tuple[CapturedFrame, ...], dict[str, Any] | None]:
+) -> CaptureEnvelope:
     _check_int(max_frames, "--max-frames", minimum=1, maximum=1_000_000)
     text = _read_bounded_text(path, max_bytes=MAX_CAPTURE_BYTES, label="capture file")
-    header: dict[str, Any] | None = None
-    if include_header:
-        root = _loads_strict_json(text, label="capture")
-        if not isinstance(root, dict):
-            raise BlackboxError("capture JSON root must be an object")
-        if root.get("schema") != CAPTURE_SCHEMA:
-            raise BlackboxError(f"unsupported capture schema: {root.get('schema')!r}")
-        header = {
-            "synthetic": root.get("synthetic"),
-            "metadata": root.get("metadata"),
-            "contains_global_position_frames": root.get("contains_global_position_frames"),
-            "stripped_global_position_frames": root.get("stripped_global_position_frames"),
-        }
-        del root
     try:
-        frames = loads_capture_json(text, max_frames=max_frames)
-    except RecursionError as exc:
-        raise BlackboxError("capture JSON nesting depth exceeds limit") from exc
+        return loads_capture_envelope(text, max_frames=max_frames)
     except ValueError as exc:
         raise BlackboxError(str(exc)) from exc
-    return frames, header
 
 
 def _is_safe_command_long_payload(payload: bytes) -> bool:
@@ -1015,86 +1010,43 @@ def filter_capture_frames_for_strip(
     for idx, frame in enumerate(frames):
         if not isinstance(frame, CapturedFrame):
             raise BlackboxError(f"frames[{idx}] must be a CapturedFrame")
-        data = frame.data
-        n = len(data)
-        offset = 0
         packets = 0
         saw_global = False
         saw_secret = False
         saw_unallowlisted = False
 
-        while offset < n:
-            stx = data[offset]
-            if stx == MAVLINK_V2_STX:
-                if offset + HEADER_LEN > n:
-                    saw_unallowlisted = True
-                    break
-                payload_len = data[offset + 1]
-                incompat_flags = data[offset + 2]
-                msgid = int.from_bytes(data[offset + 7 : offset + 10], "little")
-                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
-                    saw_global = True
-                elif msgid == MSG_SETUP_SIGNING:
-                    saw_secret = True
-                if incompat_flags & ~MAVLINK_IFLAG_SIGNED:
-                    saw_unallowlisted = True
-                    break
-                sig_len = SIGNATURE_LEN if (incompat_flags & MAVLINK_IFLAG_SIGNED) else 0
-                frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
-                if offset + frame_len > n:
-                    saw_unallowlisted = True
+        for pkt in iter_wire_packets(frame.data):
+            if pkt.msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
+                saw_global = True
+                if pkt.malformed:
                     break
                 packets += 1
-                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
-                    saw_global = True
-                elif msgid == MSG_SETUP_SIGNING:
-                    saw_secret = True
-                elif msgid == MSG_COMMAND_LONG:
-                    payload = data[offset + HEADER_LEN : offset + HEADER_LEN + payload_len]
-                    if not _is_safe_command_long_payload(payload):
-                        saw_unallowlisted = True
-                elif msgid in _STRIP_SAFE_MSGIDS:
-                    if payload_len > MESSAGE_LENGTHS[msgid]:
-                        saw_unallowlisted = True
-                else:
-                    saw_unallowlisted = True
-                offset += frame_len
-            elif stx == MAVLINK_V1_STX:
-                if offset + MAVLINK_V1_HEADER_LEN > n:
-                    saw_unallowlisted = True
-                    break
-                payload_len = data[offset + 1]
-                msgid = data[offset + 5]
-                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
-                    saw_global = True
-                frame_len = MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
-                if offset + frame_len > n:
-                    saw_unallowlisted = True
+                continue
+            if pkt.msgid == MSG_SETUP_SIGNING:
+                saw_secret = True
+                if pkt.malformed:
                     break
                 packets += 1
-                if msgid in _STRIP_GLOBAL_POSITION_MSGIDS:
-                    saw_global = True
-                elif msgid == MSG_COMMAND_LONG:
-                    payload = data[
-                        offset + MAVLINK_V1_HEADER_LEN : offset + MAVLINK_V1_HEADER_LEN + payload_len
-                    ]
-                    if not _is_safe_command_long_payload(payload):
-                        saw_unallowlisted = True
-                elif msgid in _STRIP_SAFE_MSGIDS:
-                    if payload_len > MESSAGE_LENGTHS[msgid]:
-                        saw_unallowlisted = True
-                else:
-                    saw_unallowlisted = True
-                offset += frame_len
-            else:
+                continue
+            if pkt.malformed:
                 saw_unallowlisted = True
                 break
+            packets += 1
+            if pkt.msgid == MSG_COMMAND_LONG:
+                if not _is_safe_command_long_payload(pkt.payload):
+                    saw_unallowlisted = True
+            elif pkt.msgid in _STRIP_SAFE_MSGIDS:
+                assert pkt.msgid is not None
+                if pkt.payload_len > MESSAGE_LENGTHS[pkt.msgid]:
+                    saw_unallowlisted = True
+            else:
+                saw_unallowlisted = True
 
         if saw_global:
             stripped_global += 1
         elif saw_secret:
             stripped_secret += 1
-        elif saw_unallowlisted or packets == 0 or offset != n:
+        elif saw_unallowlisted or packets == 0:
             stripped_other += 1
         else:
             kept.append(frame)
@@ -1124,57 +1076,23 @@ def _walk_wire_summary(frames: Sequence[CapturedFrame]) -> dict[str, Any]:
             inbound_count += 1
         else:
             outbound_count += 1
-        data = frame.data
-        offset = 0
-        n = len(data)
-        while offset < n:
-            stx = data[offset]
-            if stx == MAVLINK_V2_STX:
-                if offset + HEADER_LEN > n:
-                    malformed_packets += 1
-                    break
-                payload_len = data[offset + 1]
-                incompat_flags = data[offset + 2]
-                if incompat_flags & ~MAVLINK_IFLAG_SIGNED:
-                    malformed_packets += 1
-                    break
-                is_signed = bool(incompat_flags & MAVLINK_IFLAG_SIGNED)
-                sig_len = SIGNATURE_LEN if is_signed else 0
-                frame_len = HEADER_LEN + payload_len + CHECKSUM_LEN + sig_len
-                if offset + frame_len > n:
-                    malformed_packets += 1
-                    break
-                msgid = int.from_bytes(data[offset + 7 : offset + 10], "little")
-                mavlink_v2_packets += 1
-                if is_signed:
-                    signed_packets += 1
-                else:
-                    unsigned_packets += 1
-                if msgid in MESSAGE_NAMES:
-                    known_counts[msgid] = known_counts.get(msgid, 0) + 1
-                else:
-                    unknown_counts[msgid] = unknown_counts.get(msgid, 0) + 1
-                offset += frame_len
-            elif stx == MAVLINK_V1_STX:
-                if offset + MAVLINK_V1_HEADER_LEN > n:
-                    malformed_packets += 1
-                    break
-                payload_len = data[offset + 1]
-                frame_len = MAVLINK_V1_HEADER_LEN + payload_len + CHECKSUM_LEN
-                if offset + frame_len > n:
-                    malformed_packets += 1
-                    break
-                msgid = data[offset + 5]
-                mavlink_v1_packets += 1
-                unsigned_packets += 1
-                if msgid in MESSAGE_NAMES:
-                    known_counts[msgid] = known_counts.get(msgid, 0) + 1
-                else:
-                    unknown_counts[msgid] = unknown_counts.get(msgid, 0) + 1
-                offset += frame_len
-            else:
+        for pkt in iter_wire_packets(frame.data):
+            if pkt.malformed:
                 malformed_packets += 1
                 break
+            if pkt.version == 2:
+                mavlink_v2_packets += 1
+            elif pkt.version == 1:
+                mavlink_v1_packets += 1
+            if pkt.signed:
+                signed_packets += 1
+            else:
+                unsigned_packets += 1
+            assert pkt.msgid is not None
+            if pkt.msgid in MESSAGE_NAMES:
+                known_counts[pkt.msgid] = known_counts.get(pkt.msgid, 0) + 1
+            else:
+                unknown_counts[pkt.msgid] = unknown_counts.get(pkt.msgid, 0) + 1
 
     first_t_s: float | None = _normalize_zero(frames[0].t_s) if frames else None
     last_t_s: float | None = _normalize_zero(frames[-1].t_s) if frames else None
@@ -1300,9 +1218,9 @@ def inspect_capture(
         signing_key_file=signing_key_file,
         signing_accept_unsigned=signing_accept_unsigned,
     )
-    frames, header = _load_capture_file(path, max_frames=max_frames, include_header=True)
-    assert header is not None
-    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(header["metadata"])
+    envelope = _load_capture_file(path, max_frames=max_frames)
+    frames = envelope.frames
+    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(envelope.metadata)
     assert isinstance(clean_meta, dict)
 
     wire_summary = _walk_wire_summary(frames)
@@ -1340,6 +1258,10 @@ def inspect_capture(
     max_ekf_var: float | None = None
     ekf_unhealthy_samples = 0
     fence_breach_samples = 0
+    max_servo_raw_us: int | None = None
+    nav_max_xtrack_error_m: float | None = None
+    system_time_max_rollback_ms: int | None = None
+    system_time_rollback_count = 0
     statustexts: list[dict[str, Any]] = []
     statustexts_truncated = False
 
@@ -1347,14 +1269,18 @@ def inspect_capture(
         if frame.t_s > replay_transport.now():
             replay_transport.advance_to(frame.t_s)
         prev_decoded = adapter.frames_decoded
-        peek_msgid: int | None = None
-        if len(frame.data) >= HEADER_LEN and frame.data[0] == MAVLINK_V2_STX:
-            peek_msgid = int.from_bytes(frame.data[7:10], "little")
+        first_pkt = next(iter_wire_packets(frame.data), None)
+        peek_msgid: int | None = (
+            first_pkt.msgid
+            if first_pkt is not None and first_pkt.version == 2 and not first_pkt.malformed
+            else None
+        )
 
         # Snapshot only the single getter relevant to `peek_msgid` to avoid per-frame dict copies.
         prev_snapshot: Any = None
-        decoded_alt_peek = None
-        if peek_msgid == MSG_VFR_HUD:
+        if peek_msgid in (MSG_LOCAL_POSITION_NED, MSG_ALTITUDE):
+            prev_snapshot = adapter.altitude_snapshot()
+        elif peek_msgid == MSG_VFR_HUD:
             prev_snapshot = adapter.vfr_hud()
         elif peek_msgid == MSG_SYS_STATUS:
             prev_snapshot = adapter.sys_status()
@@ -1372,16 +1298,14 @@ def inspect_capture(
             prev_snapshot = adapter.ekf_status()
         elif peek_msgid == MSG_FENCE_STATUS:
             prev_snapshot = adapter.fence_status()
+        elif peek_msgid == MSG_SERVO_OUTPUT_RAW:
+            prev_snapshot = adapter.servo_outputs()
+        elif peek_msgid == MSG_NAV_CONTROLLER_OUTPUT:
+            prev_snapshot = adapter.nav_controller_output()
+        elif peek_msgid == MSG_SYSTEM_TIME:
+            prev_snapshot = adapter.system_time()
         elif peek_msgid == MSG_STATUSTEXT:
             prev_snapshot = adapter.last_reassembled_status_text()
-        elif peek_msgid in (MSG_LOCAL_POSITION_NED, MSG_ALTITUDE) and signing is not None:
-            # Signed streams commit timestamps during poll(); peek before poll with commit=False.
-            try:
-                decoded_alt_peek = decode_frame(
-                    frame.data, signing=signing, commit_signature=False
-                )
-            except MavlinkError:
-                decoded_alt_peek = None
 
         adapter.poll(max_datagrams=1)
 
@@ -1390,31 +1314,10 @@ def inspect_capture(
 
         if peek_msgid == MSG_HEARTBEAT:
             heartbeat_count += 1
-        elif peek_msgid == MSG_LOCAL_POSITION_NED:
-            if decoded_alt_peek is None and signing is None:
-                try:
-                    decoded_alt_peek = decode_frame(frame.data)
-                except MavlinkError:
-                    decoded_alt_peek = None
-            if decoded_alt_peek is not None and all(
-                math.isfinite(decoded_alt_peek.fields[k]) for k in ("x", "y", "z")
-            ):
-                alt = adapter.altitude_m()
-                if math.isfinite(alt):
-                    alt_min, alt_max = _update_bounds(alt_min, alt_max, alt)
-        elif peek_msgid == MSG_ALTITUDE:
-            if decoded_alt_peek is None and signing is None:
-                try:
-                    decoded_alt_peek = decode_frame(frame.data)
-                except MavlinkError:
-                    decoded_alt_peek = None
-            if decoded_alt_peek is not None and (
-                math.isfinite(decoded_alt_peek.fields["altitude_relative"])
-                or math.isfinite(decoded_alt_peek.fields["altitude_local"])
-            ):
-                alt = adapter.altitude_m()
-                if math.isfinite(alt):
-                    alt_min, alt_max = _update_bounds(alt_min, alt_max, alt)
+        elif peek_msgid in (MSG_LOCAL_POSITION_NED, MSG_ALTITUDE):
+            alt_snap = adapter.altitude_snapshot()
+            if alt_snap is not None and alt_snap is not prev_snapshot and math.isfinite(alt_snap.altitude_m):
+                alt_min, alt_max = _update_bounds(alt_min, alt_max, alt_snap.altitude_m)
         elif peek_msgid == MSG_VFR_HUD:
             hud = adapter.vfr_hud()
             if hud is not None and hud is not prev_snapshot:
@@ -1487,6 +1390,26 @@ def inspect_capture(
             fs = adapter.fence_status()
             if fs is not None and fs is not prev_snapshot and fs.breach_status != 0:
                 fence_breach_samples += 1
+        elif peek_msgid == MSG_SERVO_OUTPUT_RAW:
+            prev_so = prev_snapshot
+            for port, so in adapter.servo_outputs().items():
+                if so is prev_so.get(port):
+                    continue
+                peak_us = so.max_servo_raw_us
+                max_servo_raw_us = (
+                    peak_us if max_servo_raw_us is None else max(max_servo_raw_us, peak_us)
+                )
+        elif peek_msgid == MSG_NAV_CONTROLLER_OUTPUT:
+            nav = adapter.nav_controller_output()
+            if nav is not None and nav is not prev_snapshot and math.isfinite(nav.xtrack_error_m):
+                nav_max_xtrack_error_m = _update_max(
+                    nav_max_xtrack_error_m, abs(nav.xtrack_error_m)
+                )
+        elif peek_msgid == MSG_SYSTEM_TIME:
+            st = adapter.system_time()
+            if st is not None and st is not prev_snapshot:
+                system_time_max_rollback_ms = st.max_rollback_ms
+                system_time_rollback_count = st.rollback_count
         elif peek_msgid == MSG_STATUSTEXT:
             reass = adapter.last_reassembled_status_text()
             if reass is not None and reass is not prev_snapshot:
@@ -1509,13 +1432,25 @@ def inspect_capture(
         if guided_custom_mode is not None:
             guided_ready = bool(ap.armed and ap.custom_mode == guided_custom_mode)
         else:
-            guided_ready = bool(ap.armed and ((ap.base_mode & _MAV_MODE_FLAG_GUIDED_ENABLED) != 0))
+            guided_ready = bool(ap.armed and ((ap.base_mode & MAV_MODE_FLAG_GUIDED_ENABLED) != 0))
         ap_dict = {
             "armed": ap.armed,
             "base_mode": ap.base_mode,
             "custom_mode": ap.custom_mode,
             "guided_ready": guided_ready,
             "system_status": ap.system_status,
+        }
+
+    av = adapter.autopilot_version()
+    if av is None:
+        av_dict: dict[str, Any] | None = None
+    else:
+        # Privacy: expose only firmware/capability metadata; hardware uid/uid2 never emitted.
+        av_dict = {
+            "fw_version": av.fw_version_str,
+            "fw_type": av.fw_type,
+            "flight_custom_version_hex": av.flight_custom_version_hex,
+            "capabilities": av.capabilities,
         }
 
     parameters = {
@@ -1535,7 +1470,7 @@ def inspect_capture(
 
     report: dict[str, Any] = {
         "schema": INSPECT_SCHEMA,
-        "synthetic": bool(header["synthetic"]),
+        "synthetic": bool(envelope.synthetic),
         "flight_ready": False,
         "capture_metadata": clean_meta,
         "wire_summary": wire_summary,
@@ -1557,6 +1492,7 @@ def inspect_capture(
             "manual_kill_cause": manual_kill_cause,
             "autopilot_state": ap_dict,
         },
+        "autopilot_version": av_dict,
         "parameters": parameters,
         "statustexts": statustexts,
         "statustexts_truncated": statustexts_truncated,
@@ -1575,15 +1511,20 @@ def inspect_capture(
             "max_ekf_variance": max_ekf_var,
             "ekf_unhealthy_samples": ekf_unhealthy_samples,
             "fence_breach_samples": fence_breach_samples,
+            "max_servo_raw_us": max_servo_raw_us,
+            "nav_max_xtrack_error_m": nav_max_xtrack_error_m,
+            "system_time_max_rollback_ms": system_time_max_rollback_ms,
+            "system_time_rollback_count": system_time_rollback_count,
         },
         "privacy": {
-            "contains_global_position_frames": bool(header["contains_global_position_frames"]),
-            "stripped_global_position_frames": int(header["stripped_global_position_frames"]),
+            "contains_global_position_frames": bool(envelope.contains_global_position_frames),
+            "stripped_global_position_frames": int(envelope.stripped_global_position_frames),
             "redacted_metadata_geo_keys": redacted_meta_geo_keys,
             "audit_output_geo_free": True,
         },
     }
     assert_no_forbidden_geo_keys(report)
+    _assert_no_forbidden_privacy_keys(report)
     return report
 
 
@@ -1593,18 +1534,22 @@ def strip_capture(
     *,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
 ) -> dict[str, Any]:
-    """Fail-closed strip of geo frames (24/33/242), signing secrets (256), unknown/malformed frames,
-    geo-bearing COMMAND_LONG frames, and forbidden geo metadata keys.
+    """Fail-closed strip of geo frames (24/33/242), signing secrets (256), privacy-sensitive
+    hardware/wall-clock frames (148 AUTOPILOT_VERSION, 2 SYSTEM_TIME), unknown/malformed frames,
+    geo-bearing COMMAND_LONG frames, and forbidden geo (`lat`/`lon`/...) and hardware/wall-clock
+    privacy (`uid`/`uid2`/`time_unix_usec`) metadata keys.
 
-    Warning: stripping `GPS_RAW_INT` (ID 24) also removes GNSS fix/satellite/HDOP/`h_acc`
-    telemetry, so GNSS-gated `evaluate` parity requires the unstripped capture.
+    Warning: stripping `GPS_RAW_INT` (ID 24) removes GNSS fix/satellite/HDOP/`h_acc` telemetry,
+    and stripping `AUTOPILOT_VERSION` (ID 148) and `SYSTEM_TIME` (ID 2) removes telemetry
+    required for `--require-firmware-capabilities` and `--max-system-time-rollback-ms`, so
+    gated `evaluate` parity requires the unstripped capture.
     """
     validate_output_destination(output_path, label="stripped capture")
-    frames, header = _load_capture_file(input_path, max_frames=max_frames, include_header=True)
-    assert header is not None
-    prior_stripped = int(header["stripped_global_position_frames"])
-    synthetic_flag = bool(header["synthetic"])
-    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(header["metadata"])
+    envelope = _load_capture_file(input_path, max_frames=max_frames)
+    frames = envelope.frames
+    prior_stripped = int(envelope.stripped_global_position_frames)
+    synthetic_flag = bool(envelope.synthetic)
+    clean_meta, redacted_meta_geo_keys = _strip_forbidden_geo_keys(envelope.metadata)
     assert isinstance(clean_meta, dict)
 
     filtered = filter_capture_frames_for_strip(frames)
@@ -1618,13 +1563,15 @@ def strip_capture(
         raise BlackboxError("stripped capture unexpectedly reports global position frames")
     total_global_stripped = prior_stripped + filtered.stripped_global_position_frames
     exported["stripped_global_position_frames"] = total_global_stripped
+    assert_no_forbidden_geo_keys(exported)
+    _assert_no_forbidden_privacy_keys(exported)
 
     stripped_json = _dumps_bounded_json(
         exported, max_bytes=MAX_CAPTURE_BYTES, label="stripped capture"
     )
     # Round-trip validate via strict parser before touching destination.
     try:
-        reloaded = loads_capture_json(stripped_json, max_frames=max_frames)
+        reloaded = loads_capture_envelope(stripped_json, max_frames=max_frames).frames
     except ValueError as exc:
         raise BlackboxError(f"stripped capture failed round-trip validation: {exc}") from exc
     if len(reloaded) != exported["frame_count"]:
@@ -1649,6 +1596,7 @@ def strip_capture(
         "contains_global_position_frames": False,
     }
     assert_no_forbidden_geo_keys(receipt)
+    _assert_no_forbidden_privacy_keys(receipt)
     return receipt
 
 
@@ -1658,141 +1606,11 @@ def _validate_audit_dict(
     label: str = "audit",
     require_decisions: bool = False,
 ) -> dict[str, Any]:
-    """Strictly validate a `follow-me-safety-audit/1` dict (fail-closed, zero geo keys)."""
-    if not isinstance(obj, dict):
-        raise BlackboxError(f"{label} root must be a JSON object")
-    assert_no_forbidden_geo_keys(obj, _path=label)
-    keys = set(obj.keys())
-    missing = _AUDIT_BASE_KEYS - keys
-    extra = keys - (_AUDIT_BASE_KEYS | {"decisions"})
-    if missing:
-        raise BlackboxError(f"{label} missing keys: {sorted(missing)}")
-    if extra:
-        raise BlackboxError(f"{label} has unexpected keys: {sorted(extra)}")
-    if obj["schema"] != SAFETY_AUDIT_SCHEMA:
-        raise BlackboxError(f"{label} unsupported schema: {obj['schema']!r}")
-    if not isinstance(obj["synthetic"], bool):
-        raise BlackboxError(f"{label}.synthetic must be a bool")
-    if obj["flight_ready"] is not False:
-        raise BlackboxError(f"{label}.flight_ready must be false")
-    if not isinstance(obj["record_decisions"], bool):
-        raise BlackboxError(f"{label}.record_decisions must be a bool")
-    max_log = _check_int(
-        obj["max_decision_log"], f"{label}.max_decision_log", minimum=1, maximum=1_000_000
-    )
-
-    totals: dict[str, int] = {}
-    for key in _AUDIT_TOTAL_KEYS:
-        totals[key] = _check_int(obj[key], f"{label}.{key}", minimum=0)
-    if obj["record_decisions"] is False and totals["total_decisions"] != 0:
-        raise BlackboxError(f"{label} record_decisions=false contradicts total_decisions > 0")
-    if totals["clamped_decisions"] + totals["passed_decisions"] != totals["total_decisions"]:
-        raise BlackboxError(
-            f"{label} clamped_decisions + passed_decisions != total_decisions"
-        )
-    if totals["retained_decisions"] + totals["dropped_decisions"] != totals["total_decisions"]:
-        raise BlackboxError(
-            f"{label} retained_decisions + dropped_decisions != total_decisions"
-        )
-    if totals["retained_decisions"] > max_log:
-        raise BlackboxError(f"{label} retained_decisions exceeds max_decision_log")
-    if totals["dropped_decisions"] > 0 and totals["retained_decisions"] != max_log:
-        raise BlackboxError(
-            f"{label} dropped_decisions > 0 requires retained_decisions == max_decision_log"
-        )
-    if totals["kill_latched_decisions"] > totals["clamped_decisions"]:
-        raise BlackboxError(f"{label} kill_latched_decisions exceeds clamped_decisions")
-
-    raw_reasons = obj["reason_counts"]
-    if not isinstance(raw_reasons, dict):
-        raise BlackboxError(f"{label}.reason_counts must be an object")
-    for r_key, r_val in raw_reasons.items():
-        if not isinstance(r_key, str) or not r_key:
-            raise BlackboxError(f"{label}.reason_counts keys must be non-empty strings")
-        _check_int(r_val, f"{label}.reason_counts[{r_key!r}]", minimum=0)
-
-    esc = obj["escalation"]
-    if not isinstance(esc, dict) or set(esc.keys()) != _AUDIT_ESCALATION_KEYS:
-        raise BlackboxError(f"{label}.escalation has invalid keys")
-    for bool_key in (
-        "kill_latched",
-        "rtl_requested",
-        "land_requested",
-        "escalation_confirmed",
-        "escalation_exhausted",
-    ):
-        if not isinstance(esc[bool_key], bool):
-            raise BlackboxError(f"{label}.escalation.{bool_key} must be a bool")
-    if esc["kill_cause"] is not None and not isinstance(esc["kill_cause"], str):
-        raise BlackboxError(f"{label}.escalation.kill_cause must be a string or null")
-    _check_int(esc["escalation_attempts"], f"{label}.escalation.escalation_attempts", minimum=0)
-    if esc["escalation_last_ack_result"] is not None:
-        _check_int(
-            esc["escalation_last_ack_result"],
-            f"{label}.escalation.escalation_last_ack_result",
-        )
-
-    if "decisions" in obj:
-        decs = obj["decisions"]
-        if not isinstance(decs, list):
-            raise BlackboxError(f"{label}.decisions must be a list")
-        if len(decs) != totals["retained_decisions"]:
-            raise BlackboxError(
-                f"{label}.decisions length ({len(decs)}) != retained_decisions ({totals['retained_decisions']})"
-            )
-        prev_seq: int | None = None
-        for idx, item in enumerate(decs):
-            if not isinstance(item, dict) or set(item.keys()) != _AUDIT_DECISION_KEYS:
-                raise BlackboxError(f"{label}.decisions[{idx}] has invalid keys")
-            seq_val = _check_int(
-                item["seq"],
-                f"{label}.decisions[{idx}].seq",
-                minimum=1,
-                maximum=totals["total_decisions"],
-            )
-            if prev_seq is not None and seq_val <= prev_seq:
-                raise BlackboxError(
-                    f"{label}.decisions[{idx}].seq ({seq_val}) must be strictly increasing"
-                )
-            prev_seq = seq_val
-            _check_optional_finite_float(
-                item["timestamp_s"], f"{label}.decisions[{idx}].timestamp_s"
-            )
-            _check_optional_finite_float(
-                item["altitude_m"], f"{label}.decisions[{idx}].altitude_m"
-            )
-            pose = item["pose_en_m"]
-            if not isinstance(pose, dict) or set(pose.keys()) != _POSE_EN_KEYS:
-                raise BlackboxError(f"{label}.decisions[{idx}].pose_en_m has invalid keys")
-            for pk in _POSE_EN_KEYS:
-                _check_optional_finite_float(
-                    pose[pk], f"{label}.decisions[{idx}].pose_en_m.{pk}"
-                )
-            for cmd_key in ("raw_command", "safe_command"):
-                cobj = item[cmd_key]
-                if not isinstance(cobj, dict) or set(cobj.keys()) != _CMD_KEYS:
-                    raise BlackboxError(
-                        f"{label}.decisions[{idx}].{cmd_key} has invalid keys"
-                    )
-                for ck in _CMD_KEYS:
-                    _check_optional_finite_float(
-                        cobj[ck], f"{label}.decisions[{idx}].{cmd_key}.{ck}"
-                    )
-            if not isinstance(item["clamped"], bool):
-                raise BlackboxError(f"{label}.decisions[{idx}].clamped must be a bool")
-            if not isinstance(item["kill_latched"], bool):
-                raise BlackboxError(f"{label}.decisions[{idx}].kill_latched must be a bool")
-            reasons = item["reasons"]
-            if not isinstance(reasons, list) or not all(
-                isinstance(r, str) and bool(r) for r in reasons
-            ):
-                raise BlackboxError(
-                    f"{label}.decisions[{idx}].reasons must be a list of non-empty strings"
-                )
-    elif require_decisions:
-        raise BlackboxError(f"{label} must include non-empty 'decisions' for schedule replay")
-
-    return obj
+    """Delegate `follow-me-safety-audit/1` validation to `safety_supervisor.validate_safety_audit()`."""
+    try:
+        return validate_safety_audit(obj, label=label, require_decisions=require_decisions)
+    except ValueError as exc:
+        raise BlackboxError(str(exc)) from exc
 
 
 def _load_schedule_file(path: Path | str) -> list[tuple[float, Command, bool]]:
@@ -1977,6 +1795,11 @@ def evaluate_capture(
     max_gps_hdop: float | None = None,
     max_gps_h_acc_m: float | None = None,
     min_board_voltage_v: float | None = None,
+    max_servo_saturation_us: int | None = None,
+    max_saturated_motors: int = 1,
+    servo_motor_channels: int = 4,
+    require_firmware_capabilities: int | None = None,
+    max_system_time_rollback_ms: int | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -2082,13 +1905,18 @@ def evaluate_capture(
             max_gps_hdop=max_gps_hdop,
             max_gps_h_acc_m=max_gps_h_acc_m,
             min_board_voltage_v=min_board_voltage_v,
+            max_servo_saturation_us=max_servo_saturation_us,
+            max_saturated_motors=max_saturated_motors,
+            servo_motor_channels=servo_motor_channels,
+            require_firmware_capabilities=require_firmware_capabilities,
+            max_system_time_rollback_ms=max_system_time_rollback_ms,
             record_decisions=True,
             max_decision_log=max_decision_log,
         )
     except ValueError as exc:
         raise BlackboxError(str(exc)) from exc
 
-    frames, _header = _load_capture_file(path, max_frames=max_frames, include_header=False)
+    frames = _load_capture_file(path, max_frames=max_frames).frames
     if schedule_path is not None:
         schedule = _load_schedule_file(schedule_path)
     else:
@@ -2143,6 +1971,7 @@ def evaluate_capture(
         atomic_write_text(output_path, audit_text, label="safety audit")
     else:
         assert_no_forbidden_geo_keys(audit)
+        _assert_no_forbidden_privacy_keys(audit)
     return audit
 
 
@@ -2362,6 +2191,7 @@ def diff_audits(
         "decision_comparison": decision_comparison,
     }
     assert_no_forbidden_geo_keys(result)
+    _assert_no_forbidden_privacy_keys(result)
     return result
 
 
@@ -2435,7 +2265,21 @@ def _format_inspect_text(report: Mapping[str, Any]) -> str:
         bound_parts.append(f"ekf_unhealthy={tb['ekf_unhealthy_samples']}")
     if tb["fence_breach_samples"]:
         bound_parts.append(f"fence_breaches={tb['fence_breach_samples']}")
+    if tb.get("max_servo_raw_us") is not None:
+        bound_parts.append(f"max_servo={tb['max_servo_raw_us']}us")
+    if tb.get("nav_max_xtrack_error_m") is not None:
+        bound_parts.append(f"max_xtrack={tb['nav_max_xtrack_error_m']:.2f}m")
+    if tb.get("system_time_max_rollback_ms") is not None:
+        bound_parts.append(
+            f"clock_rollback={tb['system_time_max_rollback_ms']}ms(n={tb['system_time_rollback_count']})"
+        )
     bounds_str = " ".join(bound_parts) if bound_parts else "none"
+    av = report.get("autopilot_version")
+    av_str = (
+        f" fw={av['fw_version']}(type={av['fw_type']},caps=0x{av['capabilities']:x})"
+        if isinstance(av, Mapping)
+        else ""
+    )
 
     kill_str = (
         f"manual_kill_latched={diag['manual_kill_latched']} "
@@ -2462,7 +2306,7 @@ def _format_inspect_text(report: Mapping[str, Any]) -> str:
             f"wire_seq_gaps={diag['wire_seq_gap_count']} "
             f"statustext_incomplete_dropped={diag['statustext_incomplete_dropped']}"
         ),
-        f"autopilot: {ap_str} {kill_str}",
+        f"autopilot: {ap_str}{av_str} {kill_str}",
         f"bounds: {bounds_str}",
         (
             f"params={len(report['parameters'])} statustexts={len(report['statustexts'])} "
@@ -2496,7 +2340,9 @@ def _format_evaluate_text(audit: Mapping[str, Any]) -> str:
     esc = audit["escalation"]
     reasons = audit["reason_counts"]
     reasons_str = (
-        ",".join(f"{k}={v}" for k, v in sorted(reasons.items())) if reasons else "none"
+        ",".join(f"{_escape_path_segment(k)}={v}" for k, v in sorted(reasons.items()))
+        if reasons
+        else "none"
     )
     return (
         f"schema={audit['schema']} flight_ready={audit['flight_ready']} "
@@ -2522,11 +2368,13 @@ def _format_diff_text(diff: Mapping[str, Any]) -> str:
         totals_parts.append(f"dropped={td['dropped_decisions']['delta']:+d}")
 
     nonzero_reasons = [
-        f"{k}={v['delta']:+d}"
+        f"{_escape_path_segment(k)}={v['delta']:+d}"
         for k, v in sorted(diff["reason_count_deltas"].items())
         if v["delta"] != 0
     ]
     reason_deltas_str = ",".join(nonzero_reasons) if nonzero_reasons else "none"
+    added_escaped = [_escape_path_segment(r) for r in diff["added_reasons"]]
+    removed_escaped = [_escape_path_segment(r) for r in diff["removed_reasons"]]
 
     if dc["status"] == "presence_mismatch":
         dec_line = (
@@ -2543,7 +2391,7 @@ def _format_diff_text(diff: Mapping[str, Any]) -> str:
         f"schema={diff['schema']} flight_ready={diff['flight_ready']} identical={diff['identical']}",
         f"totals_delta: {' '.join(totals_parts)}",
         (
-            f"reasons: added={diff['added_reasons']} removed={diff['removed_reasons']} "
+            f"reasons: added={added_escaped} removed={removed_escaped} "
             f"deltas={reason_deltas_str} "
             f"escalation_changes={sorted(diff['escalation_changes'].keys())}"
         ),
@@ -2737,12 +2585,16 @@ def build_parser() -> _BlackboxParser:
         help="Fail-closed privacy/secret strip of a capture file written atomically.",
         description=(
             "Strip global-position frames (IDs 24/33/242), plaintext signing secrets (ID 256 "
-            "SETUP_SIGNING), unknown/dialect frames (e.g. AHRS2 178, SIMSTATE 164, "
+            "SETUP_SIGNING), privacy-sensitive hardware/wall-clock frames (ID 148 AUTOPILOT_VERSION "
+            "and ID 2 SYSTEM_TIME), unknown/dialect frames (e.g. AHRS2 178, SIMSTATE 164, "
             "GPS_GLOBAL_ORIGIN 49), geo-bearing COMMAND_LONG frames, malformed frames, and "
-            "forbidden geo metadata keys using a fail-closed allowlist, writing atomically "
+            "forbidden geo and hardware/wall-clock privacy metadata keys (lat/lon/..., "
+            "uid/uid2/time_unix_usec) using a fail-closed allowlist, writing atomically "
             "(safe when --output equals input) and emitting follow-me-mavlink-strip/1 "
             "(flight_ready=false). WARNING: stripping ID 24 (GPS_RAW_INT) removes GNSS "
-            "fix/satellite/HDOP/h_acc telemetry, so GNSS-gated `evaluate` parity requires the "
+            "fix/satellite/HDOP/h_acc telemetry, and stripping ID 148 (AUTOPILOT_VERSION) and "
+            "ID 2 (SYSTEM_TIME) removes telemetry required for --require-firmware-capabilities "
+            "and --max-system-time-rollback-ms, so gated `evaluate` parity requires the "
             "unstripped capture. Exit codes: 0 ok, 2 usage/validation/I/O error."
         ),
         formatter_class=fmt,
@@ -2924,6 +2776,36 @@ def build_parser() -> _BlackboxParser:
         type=float,
         default=None,
         help="Fail closed when POWER_STATUS board rail Vcc drops below this voltage in V (> 0)",
+    )
+    p_eval.add_argument(
+        "--max-servo-saturation-us",
+        type=int,
+        default=None,
+        help="Fail closed when at least --max-saturated-motors motor channels reach this PWM in us (1000..2500)",
+    )
+    p_eval.add_argument(
+        "--max-saturated-motors",
+        type=int,
+        default=1,
+        help="Number of saturated motor channels required to trip --max-servo-saturation-us (1..16)",
+    )
+    p_eval.add_argument(
+        "--servo-motor-channels",
+        type=int,
+        default=4,
+        help="Number of leading SERVO_OUTPUT_RAW channels monitored as motors (1..16, >= --max-saturated-motors)",
+    )
+    p_eval.add_argument(
+        "--require-firmware-capabilities",
+        type=int,
+        default=None,
+        help="Fail closed unless AUTOPILOT_VERSION.capabilities contains all bits in this integer bitmask (>= 1)",
+    )
+    p_eval.add_argument(
+        "--max-system-time-rollback-ms",
+        type=int,
+        default=None,
+        help="Fail closed when SYSTEM_TIME.time_boot_ms rolls back past this tolerance in ms (>= 0)",
     )
     p_eval.add_argument(
         "--min-battery-voltage-v",
@@ -3176,6 +3058,11 @@ def main(argv: list[str] | None = None) -> int:
                 max_gps_hdop=ns.max_gps_hdop,
                 max_gps_h_acc_m=ns.max_gps_h_acc_m,
                 min_board_voltage_v=ns.min_board_voltage_v,
+                max_servo_saturation_us=ns.max_servo_saturation_us,
+                max_saturated_motors=ns.max_saturated_motors,
+                servo_motor_channels=ns.servo_motor_channels,
+                require_firmware_capabilities=ns.require_firmware_capabilities,
+                max_system_time_rollback_ms=ns.max_system_time_rollback_ms,
                 min_battery_voltage_v=ns.min_battery_voltage_v,
                 require_battery_ok=ns.require_battery_ok,
                 min_battery_remaining_pct=ns.min_battery_remaining_pct,

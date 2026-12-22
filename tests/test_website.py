@@ -222,8 +222,15 @@ def test_pages_carry_the_honest_framing(site):
         "impaired_escalation",
         "health_gates",
         "param_audit_replay",
+        "pilot_takeover_actuator",
     ):
         assert f"<code>{scenario}</code>" in index_text, scenario
+    matrix_match = re.search(
+        r'<section id="sitl-safety-matrix">.*?<tbody>(.*?)</tbody>', index_text, re.S
+    )
+    assert matrix_match is not None
+    matrix_rows = re.findall(r"<tr>", matrix_match.group(1))
+    assert len(matrix_rows) == 19
     assert "Open gaps" in index_text
     assert "human flight review" in index_text
 
