@@ -370,6 +370,10 @@ function readJsonNumber(text, pos) {
 }
 
 export function scanStrictJson(text, maxDepth = MAX_JSON_DEPTH) {
+  if (typeof text !== "string") throw new Error("Audit file is empty.");
+  if (!Number.isSafeInteger(maxDepth) || maxDepth < 1) {
+    throw new Error("maxDepth must be a positive integer.");
+  }
   const n = text.length;
   let i = skipWs(text, 0);
   if (i >= n) throw new Error("Audit file is empty.");
@@ -1100,34 +1104,15 @@ function validateDiff(obj) {
     };
   };
 
-  const validateDivergence = (d, pfx) => {
-    if (
-      !isPlainObject(d) ||
-      !isNonNegInt(d.index) ||
-      !DIFF_KIND_SET.has(d.kind) ||
-      !Array.isArray(d.fields) || d.fields.length === 0 || !d.fields.every((f) => typeof f === "string" && f.length > 0)
-    ) {
-      throw new Error(`${pfx} is invalid.`);
-    }
-    return {
-      index: d.index,
-      kind: d.kind,
-      fields: [...d.fields],
-      before: validateSnap(d.before ?? null, `${pfx}.before`),
-      after: validateSnap(d.after ?? null, `${pfx}.after`),
-    };
-  };
-
-  const divergences = dc.divergences.map((d, idx) =>
-    validateDivergence(d, `diff.decision_comparison.divergences[${idx}]`),
-  );
-
   if (dc.status === "both_present") {
     if (!isNonNegInt(dc.before_count) || !isNonNegInt(dc.after_count)) {
       throw new Error("diff.decision_comparison both_present requires non-negative integer counts.");
     }
     if (dc.compared_steps !== Math.min(dc.before_count, dc.after_count)) {
       throw new Error("diff.decision_comparison.compared_steps != min(before_count, after_count).");
+    }
+    if (dc.matching_steps > dc.compared_steps) {
+      throw new Error("diff.decision_comparison.matching_steps exceeds compared_steps.");
     }
     if (dc.matching_steps + dc.divergent_steps !== Math.max(dc.before_count, dc.after_count)) {
       throw new Error("diff.decision_comparison matching_steps + divergent_steps != max(before_count, after_count).");
@@ -1136,7 +1121,7 @@ function validateDiff(obj) {
     if (
       dc.before_count !== null || dc.after_count !== null ||
       dc.compared_steps !== 0 || dc.matching_steps !== 0 || dc.divergent_steps !== 0 ||
-      divergences.length !== 0 || dc.divergences_truncated !== false
+      dc.divergences.length !== 0 || dc.divergences_truncated !== false
     ) {
       throw new Error("diff.decision_comparison neither_present must have null/zero counts and empty divergences.");
     }
@@ -1146,11 +1131,56 @@ function validateDiff(obj) {
     if (
       !((hasB && dc.after_count === null) || (dc.before_count === null && hasA)) ||
       dc.compared_steps !== 0 || dc.matching_steps !== 0 || dc.divergent_steps !== 0 ||
-      divergences.length !== 0 || dc.divergences_truncated !== false
+      dc.divergences.length !== 0 || dc.divergences_truncated !== false
     ) {
       throw new Error("diff.decision_comparison presence_mismatch has invalid counts or divergences.");
     }
   }
+
+  const validateDivergence = (d, pfx) => {
+    if (
+      !isPlainObject(d) ||
+      !isNonNegInt(d.index) ||
+      !DIFF_KIND_SET.has(d.kind) ||
+      !Array.isArray(d.fields) || d.fields.length === 0 || !d.fields.every((f) => typeof f === "string" && f.length > 0) ||
+      !Object.hasOwn(d, "before") ||
+      !Object.hasOwn(d, "after")
+    ) {
+      throw new Error(`${pfx} is invalid.`);
+    }
+    const before = validateSnap(d.before, `${pfx}.before`);
+    const after = validateSnap(d.after, `${pfx}.after`);
+    if (d.kind === "mismatch") {
+      if (before === null || after === null) {
+        throw new Error(`${pfx} mismatch requires non-null before and after snapshots.`);
+      }
+      if (d.index >= dc.compared_steps) {
+        throw new Error(`${pfx}.index must be < compared_steps for mismatch.`);
+      }
+    } else {
+      const maxCount = Math.max(dc.before_count, dc.after_count);
+      if (d.index < dc.compared_steps || d.index >= maxCount) {
+        throw new Error(`${pfx}.index must be in [compared_steps, max(before_count, after_count)) for length_mismatch.`);
+      }
+      if ((before !== null) === (after !== null)) {
+        throw new Error(`${pfx} length_mismatch requires exactly one non-null snapshot.`);
+      }
+      if ((before !== null) !== (dc.before_count > dc.after_count)) {
+        throw new Error(`${pfx} length_mismatch non-null snapshot does not match the longer side.`);
+      }
+    }
+    return {
+      index: d.index,
+      kind: d.kind,
+      fields: [...d.fields],
+      before,
+      after,
+    };
+  };
+
+  const divergences = dc.divergences.map((d, idx) =>
+    validateDivergence(d, `diff.decision_comparison.divergences[${idx}]`),
+  );
 
   if (dc.divergences_truncated) {
     if (divergences.length === 0 || divergences.length >= dc.divergent_steps) {
@@ -1279,6 +1309,9 @@ function validateGate(obj) {
     }
     if (c.baseline_identical !== null && typeof c.baseline_identical !== "boolean") {
       throw new Error(`${pfx}.baseline_identical must be a boolean or null.`);
+    }
+    if (c.baseline_identical === false && c.passed === true) {
+      throw new Error(`${pfx}.passed cannot be true when baseline_identical is false.`);
     }
     return {
       id: c.id,
