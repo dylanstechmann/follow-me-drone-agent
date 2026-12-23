@@ -120,6 +120,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         77: 143,
         83: 22,
         84: 143,
+        85: 140,
         125: 203,
         132: 85,
         141: 47,
@@ -156,6 +157,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         77: "COMMAND_ACK",
         83: "ATTITUDE_TARGET",
         84: "SET_POSITION_TARGET_LOCAL_NED",
+        85: "POSITION_TARGET_LOCAL_NED",
         125: "POWER_STATUS",
         132: "DISTANCE_SENSOR",
         141: "ALTITUDE",
@@ -192,6 +194,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         77: 10,
         83: 37,
         84: 53,
+        85: 51,
         125: 6,
         132: 39,
         141: 32,
@@ -10638,7 +10641,7 @@ def test_wave15_r2_depth_boundary_and_eager_iter_wire_packets() -> None:
 
 
 def test_wave18_encode_decode_34msg_and_pymavlink_parity() -> None:
-    assert len(bridge.MESSAGE_NAMES) == 34
+    assert len(bridge.MESSAGE_NAMES) >= 34
     assert bridge.MSG_SCALED_IMU == 26
     assert bridge.MSG_SCALED_PRESSURE == 29
     assert bridge.MSG_MISSION_CURRENT == 42
@@ -10973,3 +10976,315 @@ def test_wave18_adapter_34msg_and_rc_channels_getters_freshness_and_filters() ->
     assert adapter.kill_reason() == "rc"
     # Autopilot _rc_channels snapshot was not overwritten by sysid=2
     assert adapter.rc_channels() is rc
+
+
+def test_wave19_encode_decode_35msg_and_pymavlink_parity() -> None:
+    assert len(bridge.MESSAGE_NAMES) == 35
+    assert bridge.MSG_POSITION_TARGET_LOCAL_NED == 85
+    assert bridge.MAV_FRAME_LOCAL_NED == 1
+
+    # Golden wire vector verified byte-for-byte against pymavlink==2.4.50 ardupilotmega v20 dialect
+    raw_pt = bridge.encode_position_target_local_ned(
+        seq=7,
+        time_boot_ms=45678,
+        coordinate_frame=bridge.MAV_FRAME_LOCAL_NED,
+        type_mask=0x0DC7,
+        x=1.5,
+        y=-2.25,
+        z=-5.0,
+        vx=0.5,
+        vy=-0.75,
+        vz=0.25,
+        afx=0.1,
+        afy=-0.2,
+        afz=0.3,
+        yaw=1.25,
+        yaw_rate=-0.5,
+    )
+    assert (
+        raw_pt.hex()
+        == "fd3300000701015500006eb200000000c03f000010c00000a0c00000003f000040bf0000803ecdcccc3dcdcc4cbe9a99993e0000a03f000000bfc70d01b506"
+    )
+    f_pt = bridge.decode_frame(raw_pt)
+    assert f_pt.msgid == bridge.MSG_POSITION_TARGET_LOCAL_NED
+    assert f_pt.fields["time_boot_ms"] == 45678
+    assert f_pt.fields["coordinate_frame"] == 1
+    assert f_pt.fields["type_mask"] == 0x0DC7
+    assert f_pt.fields["x"] == pytest.approx(1.5)
+    assert f_pt.fields["y"] == pytest.approx(-2.25)
+    assert f_pt.fields["z"] == pytest.approx(-5.0)
+    assert f_pt.fields["vx"] == pytest.approx(0.5)
+    assert f_pt.fields["vy"] == pytest.approx(-0.75)
+    assert f_pt.fields["vz"] == pytest.approx(0.25)
+    assert f_pt.fields["afx"] == pytest.approx(0.1)
+    assert f_pt.fields["afy"] == pytest.approx(-0.2)
+    assert f_pt.fields["afz"] == pytest.approx(0.3)
+    assert f_pt.fields["yaw"] == pytest.approx(1.25)
+    assert f_pt.fields["yaw_rate"] == pytest.approx(-0.5)
+
+    # Oversized payload rejection (52 > 51)
+    with pytest.raises(bridge.FrameError, match="exceeds expected"):
+        bridge.decode_frame(
+            frame_with(bridge.MSG_POSITION_TARGET_LOCAL_NED, b"\x00" * 52, crc_extra=140)
+        )
+
+    # Encoder validation edge cases
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_position_target_local_ned(seq=1, time_boot_ms=-1)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_position_target_local_ned(seq=1, coordinate_frame=256)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_position_target_local_ned(seq=1, type_mask=0x10000)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_position_target_local_ned(seq=1, vx=float("nan"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_position_target_local_ned(seq=1, yaw_rate=float("inf"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_position_target_local_ned(seq=1, x=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_position_target_local_ned(seq=1, z=10**400)
+
+    # Dynamic byte-exact pymavlink parity across all 35 messages when pymavlink is installed
+    try:
+        from pymavlink.dialects.v20 import ardupilotmega as m2_apm
+    except ImportError:
+        m2_apm = None
+    if m2_apm is not None:
+        class _Sink:
+            def write(self, _b: bytes) -> None:
+                pass
+
+        mav = m2_apm.MAVLink(_Sink(), srcSystem=1, srcComponent=1)
+        assert len(bridge._MESSAGES) == 35
+        for msgid, mdef in bridge._MESSAGES.items():
+            cls = m2_apm.mavlink_map[msgid]
+            assert cls.msgname == mdef.name
+            assert cls.crc_extra == mdef.crc_extra
+            assert tuple(cls.ordered_fieldnames) == mdef.field_names
+
+        mav.seq = 7
+        assert (
+            raw_pt
+            == mav.position_target_local_ned_encode(
+                45678,
+                1,
+                0x0DC7,
+                1.5,
+                -2.25,
+                -5.0,
+                0.5,
+                -0.75,
+                0.25,
+                0.1,
+                -0.2,
+                0.3,
+                1.25,
+                -0.5,
+            ).pack(mav)
+        )
+
+
+def test_wave19_adapter_position_target_local_ned_getters_freshness_and_filters() -> None:
+    clock = [20.0]
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=lambda: clock[0], stale_after_s=2.0)
+
+    assert adapter.position_target_local_ned() is None
+    assert not adapter.position_target_local_ned_fresh()
+
+    # Non-autopilot sources ignored
+    transport.inbox.extend([
+        bridge.encode_position_target_local_ned(seq=0, vx=3.0, sysid=2, compid=1),
+        bridge.encode_position_target_local_ned(seq=1, vx=4.0, sysid=1, compid=190),
+    ])
+    adapter.poll()
+    assert adapter.position_target_local_ned() is None
+    assert not adapter.position_target_local_ned_fresh()
+
+    # Accepted autopilot frame populates snapshot accurately
+    transport.inbox.append(
+        bridge.encode_position_target_local_ned(
+            seq=2,
+            time_boot_ms=5000,
+            coordinate_frame=bridge.MAV_FRAME_LOCAL_NED,
+            type_mask=0x05C7,
+            x=1.0,
+            y=2.0,
+            z=-5.0,
+            vx=1.25,
+            vy=-0.5,
+            vz=-0.25,
+            afx=0.0,
+            afy=0.0,
+            afz=0.0,
+            yaw=0.5,
+            yaw_rate=0.1,
+        )
+    )
+    adapter.poll()
+    pt = adapter.position_target_local_ned()
+    assert isinstance(pt, bridge.PositionTargetLocalNed)
+    assert pt.time_boot_ms == 5000
+    assert pt.coordinate_frame == 1
+    assert pt.type_mask == 0x05C7
+    assert pt.x == pytest.approx(1.0)
+    assert pt.y == pytest.approx(2.0)
+    assert pt.z == pytest.approx(-5.0)
+    assert pt.vx == pytest.approx(1.25)
+    assert pt.vy == pytest.approx(-0.5)
+    assert pt.vz == pytest.approx(-0.25)
+    assert pt.yaw == pytest.approx(0.5)
+    assert pt.yaw_rate == pytest.approx(0.1)
+    assert pt.updated_s == 20.0
+    assert adapter.position_target_local_ned_fresh()
+
+    # Non-finite wire floats dropped fail-closed without clobbering prior snapshot
+    nan_pt = frame_with(
+        bridge.MSG_POSITION_TARGET_LOCAL_NED,
+        struct.pack(
+            "<I11fHB",
+            6000,
+            0.0,
+            0.0,
+            0.0,
+            float("nan"),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0x05C7,
+            1,
+        ),
+        crc_extra=140,
+        seq=3,
+    )
+    inf_pt = frame_with(
+        bridge.MSG_POSITION_TARGET_LOCAL_NED,
+        struct.pack(
+            "<I11fHB",
+            6100,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            float("inf"),
+            0x05C7,
+            1,
+        ),
+        crc_extra=140,
+        seq=4,
+    )
+    clock[0] = 21.0
+    transport.inbox.extend([nan_pt, inf_pt])
+    adapter.poll()
+    assert adapter.position_target_local_ned() is pt
+
+    # Freshness expires cleanly after stale_after_s (2.0 s)
+    clock[0] = 22.1
+    assert not adapter.position_target_local_ned_fresh()
+    assert adapter.position_target_local_ned_fresh(max_age_s=5.0)
+    assert adapter.position_target_local_ned_fresh(now=21.5)
+
+
+def test_wave19_attitude_tracking_error_deg_and_adapter_method() -> None:
+    def _euler_to_q(r: float, p: float, y: float) -> tuple[float, float, float, float]:
+        cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
+        cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
+        cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
+        return (
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        )
+
+    # Zero error for identity and antipodal -q
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1.0, 0.0, 0.0, 0.0)) == pytest.approx(0.0, abs=1e-9)
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (-1.0, 0.0, 0.0, 0.0)) == pytest.approx(0.0, abs=1e-9)
+
+    # Pure axis rotations
+    assert bridge.attitude_tracking_error_deg(math.radians(30.0), 0.0, 0.0, (1.0, 0.0, 0.0, 0.0)) == pytest.approx(30.0, abs=1e-6)
+    assert bridge.attitude_tracking_error_deg(0.0, math.radians(-25.0), 0.0, (1.0, 0.0, 0.0, 0.0)) == pytest.approx(25.0, abs=1e-6)
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, math.radians(90.0), (1.0, 0.0, 0.0, 0.0)) == pytest.approx(90.0, abs=1e-6)
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, math.radians(180.0), (1.0, 0.0, 0.0, 0.0)) == pytest.approx(180.0, abs=1e-6)
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, math.radians(-90.0), (1.0, 0.0, 0.0, 0.0)) == pytest.approx(90.0, abs=1e-6)
+
+    # Combined ZYX Euler matches ArduPilot AP_Math/quaternion.cpp exactly (and scales/antipodal)
+    q_ref = _euler_to_q(0.25, -0.35, 1.1)
+    assert bridge.attitude_tracking_error_deg(0.25, -0.35, 1.1, q_ref) == pytest.approx(0.0, abs=1e-5)
+    assert bridge.attitude_tracking_error_deg(0.25, -0.35, 1.1, tuple(-c for c in q_ref)) == pytest.approx(0.0, abs=1e-5)
+    assert bridge.attitude_tracking_error_deg(0.25, -0.35, 1.1, tuple(3.5 * c for c in q_ref)) == pytest.approx(0.0, abs=1e-5)
+    # Huge finite target_q still normalizes via math.hypot without intermediate overflow
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1e200, 0.0, 0.0, 0.0)) == pytest.approx(0.0, abs=1e-6)
+
+    # Fail-closed None on non-finite, bool, oversized int, wrong shape/type, or degenerate norm
+    assert bridge.attitude_tracking_error_deg(float("nan"), 0.0, 0.0, (1.0, 0.0, 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(0.0, float("inf"), 0.0, (1.0, 0.0, 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, -float("inf"), (1.0, 0.0, 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(True, 0.0, 0.0, (1.0, 0.0, 0.0, 0.0)) is None  # type: ignore[arg-type]
+    assert bridge.attitude_tracking_error_deg(10**400, 0.0, 0.0, (1.0, 0.0, 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1.0, float("nan"), 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (True, 0.0, 0.0, 0.0)) is None  # type: ignore[arg-type]
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (10**400, 0.0, 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1.0, 0.0, 0.0)) is None  # type: ignore[arg-type]
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1.0, 0.0, 0.0, 0.0, 0.0)) is None  # type: ignore[arg-type]
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, "1000") is None  # type: ignore[arg-type]
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, None) is None  # type: ignore[arg-type]
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (0.0, 0.0, 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1e-7, 0.0, 0.0, 0.0)) is None
+
+    # Adapter convenience method requires both fresh ATTITUDE and fresh ATTITUDE_TARGET
+    clock = [30.0]
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=lambda: clock[0], stale_after_s=2.0)
+    assert adapter.attitude_tracking_error_deg() is None
+
+    # Only ATTITUDE -> None
+    transport.inbox.append(
+        bridge.encode_attitude(seq=0, time_boot_ms=1000, roll=0.1, pitch=-0.2, yaw=-1.2)
+    )
+    adapter.poll()
+    assert adapter.attitude_tracking_error_deg() is None
+
+    # Add matching ATTITUDE_TARGET (including negative yaw normalization invariance)
+    q_match = _euler_to_q(0.1, -0.2, -1.2)
+    transport.inbox.append(
+        bridge.encode_attitude_target(seq=1, time_boot_ms=1000, q=q_match, thrust=0.5)
+    )
+    adapter.poll()
+    assert adapter.attitude_tracking_error_deg() == pytest.approx(0.0, abs=1e-4)
+
+    # Target shifted by 15 deg in roll
+    q_shifted = _euler_to_q(0.1 + math.radians(15.0), -0.2, -1.2)
+    clock[0] = 30.5
+    transport.inbox.append(
+        bridge.encode_attitude_target(seq=2, time_boot_ms=1500, q=q_shifted, thrust=0.5)
+    )
+    adapter.poll()
+    err = adapter.attitude_tracking_error_deg()
+    assert err is not None and err == pytest.approx(15.0, abs=1e-3)
+
+    # ATTITUDE becomes stale while ATTITUDE_TARGET is still fresh -> None
+    clock[0] = 32.2
+    assert not adapter.attitude_state_fresh()
+    assert adapter.attitude_target_fresh()
+    assert adapter.attitude_tracking_error_deg() is None
+    assert adapter.attitude_tracking_error_deg(max_age_s=5.0) == pytest.approx(15.0, abs=1e-3)
+
+    # Degenerate zero-norm ATTITUDE_TARGET.q -> None
+    clock[0] = 32.3
+    transport.inbox.extend([
+        bridge.encode_attitude(seq=3, time_boot_ms=3300, roll=0.0, pitch=0.0, yaw=0.0),
+        bridge.encode_attitude_target(seq=4, time_boot_ms=3300, q=(0.0, 0.0, 0.0, 0.0), thrust=0.5),
+    ])
+    adapter.poll()
+    assert adapter.attitude_tracking_error_deg() is None
