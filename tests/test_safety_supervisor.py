@@ -3687,3 +3687,257 @@ def test_wave18_sensor_health_stick_override_and_ahrs_gates() -> None:
     assert SafetySupervisor().step_adapter(legacy, cmd).clamped is False
     r_leg = sup_live.step_adapter(legacy, cmd)
     assert set(r_leg.reasons) == {"sys_status_stale", "rc_channels_stale", "ahrs_stale"}
+
+
+def test_wave19_ahrs_error_rp_oversized_int_and_bool_guards() -> None:
+    """Wave 18 R1 Minor #1 regression: oversized ints and bool never crash ahrs_error_rp."""
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.2, 0.6, 0.1)
+
+    sup_on = SafetySupervisor(max_ahrs_error_rp=0.5)
+    assert sup_on.filter(cmd, pose, 5.0, False, ahrs_error_rp=10**400).reasons == ("ahrs_error_rp_high",)
+    assert sup_on.filter(cmd, pose, 5.0, False, ahrs_error_rp=-(10**400)).reasons == ("ahrs_error_rp_high",)
+    with pytest.raises(ValueError, match="ahrs_error_rp"):
+        sup_on.filter(cmd, pose, 5.0, False, ahrs_error_rp=True)  # type: ignore[arg-type]
+
+    sup_off = SafetySupervisor()
+    assert sup_off.filter(cmd, pose, 5.0, False, ahrs_error_rp=10**400).reasons == ("non_finite_input",)
+
+    class _WeirdAhrsAdapter(FakeAutopilot):
+        def __init__(self, err_val: object) -> None:
+            super().__init__(pose, altitude_m=5.0)
+            self._err = err_val
+
+        def ahrs(self) -> object:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(error_rp=self._err)
+
+        def ahrs_fresh(self, now: float | None = None) -> bool:
+            return True
+
+    for weird in (10**400, -(10**400), float("nan"), float("inf"), True, False, "0.1"):
+        res = sup_on.step_adapter(_WeirdAhrsAdapter(weird), cmd)
+        assert res.clamped is True
+        assert res.reasons == ("ahrs_stale",)
+
+
+def test_wave19_attitude_target_thrust_tracking_error_and_imu_accel_gates() -> None:
+    """TDD coverage for Wave 19's 3 opt-in control-authority & IMU SafetySupervisor gates."""
+    from follow_me.safety_supervisor import validate_safety_audit
+
+    def _euler_to_q(r: float, p: float, y: float) -> tuple[float, float, float, float]:
+        cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
+        cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
+        cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
+        return (
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        )
+
+    # 1. Constructor validation (strict non-bool, finite, exact bounds)
+    for bad_thrust in (0.0, -0.1, 1.0001, float("nan"), float("inf"), True, False, 10**400, "0.8"):
+        with pytest.raises(ValueError, match="max_attitude_target_thrust"):
+            SafetySupervisor(max_attitude_target_thrust=bad_thrust)  # type: ignore[arg-type]
+    for bad_err in (0.0, -1.0, 180.0001, float("nan"), float("inf"), True, False, 10**400, "15"):
+        with pytest.raises(ValueError, match="max_attitude_tracking_error_deg"):
+            SafetySupervisor(max_attitude_tracking_error_deg=bad_err)  # type: ignore[arg-type]
+    for bad_imu in (0.0, -0.5, float("nan"), float("inf"), True, False, 10**400, "2.0"):
+        with pytest.raises(ValueError, match="max_imu_accel_g"):
+            SafetySupervisor(max_imu_accel_g=bad_imu)  # type: ignore[arg-type]
+
+    # Exact upper boundaries accepted
+    assert SafetySupervisor(max_attitude_target_thrust=1.0).max_attitude_target_thrust == 1.0
+    assert SafetySupervisor(max_attitude_tracking_error_deg=180.0).max_attitude_tracking_error_deg == 180.0
+    assert SafetySupervisor(max_imu_accel_g=2.5).max_imu_accel_g == 2.5
+
+    # 2. Direct filter() semantics
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.2, 0.6, 0.1)
+
+    sup_thr = SafetySupervisor(max_attitude_target_thrust=0.75)
+    assert sup_thr.filter(cmd, pose, 5.0, False).reasons == ("attitude_target_stale",)
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=0.5, attitude_target_stale=True).reasons == ("attitude_target_stale",)
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=-0.01).reasons == ("attitude_target_thrust_high",)
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=0.76).reasons == ("attitude_target_thrust_high",)
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=float("nan")).reasons == ("attitude_target_thrust_high",)
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=float("inf")).reasons == ("attitude_target_thrust_high",)
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=10**400).reasons == ("attitude_target_thrust_high",)
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=0.75).clamped is False
+    assert sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=0.0).clamped is False
+    with pytest.raises(ValueError, match="attitude_target_thrust"):
+        sup_thr.filter(cmd, pose, 5.0, False, attitude_target_thrust=True)  # type: ignore[arg-type]
+
+    sup_trk = SafetySupervisor(max_attitude_tracking_error_deg=15.0)
+    assert sup_trk.filter(cmd, pose, 5.0, False).reasons == ("attitude_tracking_stale",)
+    assert sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=5.0, attitude_tracking_stale=True).reasons == ("attitude_tracking_stale",)
+    assert sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=-0.1).reasons == ("attitude_tracking_error_high",)
+    assert sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=15.1).reasons == ("attitude_tracking_error_high",)
+    assert sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=float("nan")).reasons == ("attitude_tracking_error_high",)
+    assert sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=10**400).reasons == ("attitude_tracking_error_high",)
+    assert sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=15.0).clamped is False
+    assert sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=0.0).clamped is False
+    with pytest.raises(ValueError, match="attitude_tracking_error_deg"):
+        sup_trk.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=False)  # type: ignore[arg-type]
+
+    sup_imu = SafetySupervisor(max_imu_accel_g=1.8)
+    assert sup_imu.filter(cmd, pose, 5.0, False).reasons == ("scaled_imu_stale",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_accel_g=1.0, scaled_imu_stale=True).reasons == ("scaled_imu_stale",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_accel_g=-0.01).reasons == ("imu_accel_high",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_accel_g=1.81).reasons == ("imu_accel_high",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_accel_g=float("nan")).reasons == ("imu_accel_high",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_accel_g=10**400).reasons == ("imu_accel_high",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_accel_g=1.8).clamped is False
+    with pytest.raises(ValueError, match="imu_accel_g"):
+        sup_imu.filter(cmd, pose, 5.0, False, imu_accel_g=True)  # type: ignore[arg-type]
+
+    # Disabled gates still reject non-finite inputs with non_finite_input
+    sup_off = SafetySupervisor()
+    assert sup_off.filter(cmd, pose, 5.0, False, attitude_target_thrust=10**400).reasons == ("non_finite_input",)
+    assert sup_off.filter(cmd, pose, 5.0, False, attitude_tracking_error_deg=float("nan")).reasons == ("non_finite_input",)
+    assert sup_off.filter(cmd, pose, 5.0, False, imu_accel_g=float("inf")).reasons == ("non_finite_input",)
+
+    # 3. Full step_adapter() integration with real MavlinkAdapter
+    bridge, clk, transport, adapter, next_seq, push_fresh, _ = _make_bridge_harness(200.0)
+    sup_live = SafetySupervisor(
+        max_attitude_target_thrust=0.75,
+        max_attitude_tracking_error_deg=15.0,
+        max_imu_accel_g=1.8,
+        record_decisions=True,
+    )
+    push_fresh(custom_mode=4)
+    r0 = sup_live.step_adapter(adapter, cmd)
+    assert r0.clamped is True
+    assert set(r0.reasons) == {"attitude_target_stale", "attitude_tracking_stale", "scaled_imu_stale"}
+
+    # Healthy baseline -> unclamped pass
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.extend([
+        bridge.encode_attitude(seq=next_seq(), time_boot_ms=1000, roll=0.0, pitch=0.0, yaw=0.0),
+        bridge.encode_attitude_target(seq=next_seq(), time_boot_ms=1000, q=(1.0, 0.0, 0.0, 0.0), thrust=0.50),
+        bridge.encode_scaled_imu(seq=next_seq(), time_boot_ms=1000, xacc=0, yacc=0, zacc=-1000),
+    ])
+    r_ok = sup_live.step_adapter(adapter, cmd)
+    assert r_ok.clamped is False and r_ok.command == cmd
+
+    # Thrust spike -> attitude_target_thrust_high -> recovery
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_attitude_target(seq=next_seq(), time_boot_ms=1100, q=(1.0, 0.0, 0.0, 0.0), thrust=0.86)
+    )
+    r_thr = sup_live.step_adapter(adapter, cmd)
+    assert r_thr.clamped is True and r_thr.reasons == ("attitude_target_thrust_high",)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_attitude_target(seq=next_seq(), time_boot_ms=1200, q=(1.0, 0.0, 0.0, 0.0), thrust=0.50)
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Attitude tracking error spike (25 deg > 15 deg) -> attitude_tracking_error_high -> recovery
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_attitude_target(
+            seq=next_seq(),
+            time_boot_ms=1300,
+            q=_euler_to_q(math.radians(25.0), 0.0, 0.0),
+            thrust=0.55,
+        )
+    )
+    r_trk = sup_live.step_adapter(adapter, cmd)
+    assert r_trk.clamped is True and r_trk.reasons == ("attitude_tracking_error_high",)
+
+    # Degenerate zero-norm target_q -> attitude_tracking_stale fail-closed
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_attitude_target(seq=next_seq(), time_boot_ms=1400, q=(0.0, 0.0, 0.0, 0.0), thrust=0.50)
+    )
+    r_deg = sup_live.step_adapter(adapter, cmd)
+    assert r_deg.clamped is True and r_deg.reasons == ("attitude_tracking_stale",)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_attitude_target(seq=next_seq(), time_boot_ms=1500, q=(1.0, 0.0, 0.0, 0.0), thrust=0.50)
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # IMU specific-force spike (2.2g > 1.8g) -> imu_accel_high -> recovery
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_scaled_imu(seq=next_seq(), time_boot_ms=1600, xacc=0, yacc=0, zacc=-2200)
+    )
+    r_imu = sup_live.step_adapter(adapter, cmd)
+    assert r_imu.clamped is True and r_imu.reasons == ("imu_accel_high",)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_scaled_imu(seq=next_seq(), time_boot_ms=1700, xacc=0, yacc=0, zacc=-1000)
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Audit summary preserves follow-me-safety-audit/1 exact keys
+    audit = sup_live.audit_summary(include_decisions=True)
+    validate_safety_audit(audit, require_decisions=True)
+    assert audit["reason_counts"]["attitude_target_thrust_high"] == 1
+    assert audit["reason_counts"]["attitude_tracking_error_high"] == 1
+    assert audit["reason_counts"]["imu_accel_high"] == 1
+
+    # Legacy duck-typed adapter stays inert when disabled, fails closed when enabled
+    legacy = FakeAutopilot(pose, altitude_m=5.0)
+    assert SafetySupervisor().step_adapter(legacy, cmd).clamped is False
+    r_leg = sup_live.step_adapter(legacy, cmd)
+    assert set(r_leg.reasons) == {
+        "attitude_target_stale",
+        "attitude_tracking_stale",
+        "scaled_imu_stale",
+    }
+
+    # Duck-typed adapter without attitude_tracking_error_deg() computes via attitude()+attitude_target()
+    # and oversized/bool/NaN values fail closed without crashing.
+    from types import SimpleNamespace
+
+    class _DuckControlAdapter(FakeAutopilot):
+        def __init__(self, thrust: object, roll_deg: float, tgt_q: object, accel_g: object) -> None:
+            super().__init__(pose, altitude_m=5.0)
+            self._thrust = thrust
+            self._roll_deg = roll_deg
+            self._tgt_q = tgt_q
+            self._accel_g = accel_g
+
+        def attitude(self) -> object:
+            return SimpleNamespace(roll_deg=self._roll_deg, pitch_deg=0.0, yaw_deg=0.0)
+
+        def attitude_state_fresh(self, now: float | None = None) -> bool:
+            return True
+
+        def attitude_target(self) -> object:
+            return SimpleNamespace(thrust=self._thrust, q=self._tgt_q)
+
+        def attitude_target_fresh(self, now: float | None = None) -> bool:
+            return True
+
+        def scaled_imu(self) -> object:
+            return SimpleNamespace(accel_norm_g=self._accel_g)
+
+        def scaled_imu_fresh(self, now: float | None = None) -> bool:
+            return True
+
+    assert sup_live.step_adapter(_DuckControlAdapter(0.5, 0.0, (1.0, 0.0, 0.0, 0.0), 1.0), cmd).clamped is False
+    r_duck_err = sup_live.step_adapter(_DuckControlAdapter(0.5, 22.0, (1.0, 0.0, 0.0, 0.0), 1.0), cmd)
+    assert r_duck_err.reasons == ("attitude_tracking_error_high",)
+    r_duck_weird = sup_live.step_adapter(_DuckControlAdapter(10**400, 0.0, (0.0, 0.0, 0.0, 0.0), 10**400), cmd)
+    assert set(r_duck_weird.reasons) == {
+        "attitude_target_stale",
+        "attitude_tracking_stale",
+        "scaled_imu_stale",
+    }
