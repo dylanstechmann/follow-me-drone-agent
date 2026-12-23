@@ -53,6 +53,7 @@ from .config import (
     resolve_profile,
     resolve_sitl_paths,
 )
+from .helpers import write_capture_and_audit_exports
 from .params import FENCE_SCENARIO_PARAM_LINES, param_lines
 from .runtime import (
     DefaultCleanupState,
@@ -114,9 +115,11 @@ def parse_args(
         "--capture-out",
         default=None,
         help=(
-            "export follow-me-mavlink-capture/1 JSON (only with --scenario "
-            "param_audit_replay or pilot_takeover_actuator; "
-            "must be a non-symlink regular file distinct from --audit-out)"
+            "export follow-me-mavlink-capture/1 JSON on any of the 18 scenarios "
+            "(must be a non-symlink regular file distinct from --audit-out and --report; "
+            "NOTE: unstripped captures of signed scenarios signed_rtl, link_recovery, "
+            "gps_land_escalation, and impaired_escalation retain deterministic test "
+            "SETUP_SIGNING (ID 256) frames)"
         ),
     )
     parser.add_argument(
@@ -124,11 +127,12 @@ def parse_args(
         action="store_true",
         help=(
             "apply fail-closed privacy/secret allowlist when writing --capture-out "
-            "(strips 24/33/242, SETUP_SIGNING 256, AUTOPILOT_VERSION 148, SYSTEM_TIME 2, "
-            "unknown/dialect & malformed frames; WARNING: stripping ID 24 GPS_RAW_INT removes "
-            "GNSS telemetry, and stripping ID 148 AUTOPILOT_VERSION and ID 2 SYSTEM_TIME removes "
-            "telemetry required for --require-firmware-capabilities and "
-            "--max-system-time-rollback-ms in blackbox evaluate)"
+            "(strips SETUP_SIGNING 256, AUTOPILOT_VERSION 148, SYSTEM_TIME 2, "
+            "global-position IDs 24/33/242, unknown/dialect & malformed frames fail-closed; "
+            "WARNING: stripping ID 24 GPS_RAW_INT removes GNSS telemetry, and stripping "
+            "ID 148 AUTOPILOT_VERSION and ID 2 SYSTEM_TIME removes telemetry required for "
+            "--require-firmware-capabilities and --max-system-time-rollback-ms in "
+            "blackbox evaluate)"
         ),
     )
     parser.add_argument(
@@ -136,8 +140,9 @@ def parse_args(
         default=None,
         help=(
             "export follow-me-safety-audit/1 JSON (only with --scenario "
-            "param_audit_replay or pilot_takeover_actuator; "
-            "must be a non-symlink regular file distinct from --capture-out)"
+            "param_audit_replay or pilot_takeover_actuator; multi-supervisor and "
+            "non-audit scenarios do not emit a single canonical supervisor audit; "
+            "must be a non-symlink regular file distinct from --capture-out and --report)"
         ),
     )
     args = parser.parse_args(argv)
@@ -146,19 +151,17 @@ def parse_args(
     except ValueError as exc:
         parser.error(str(exc))
     args.profile = profile.name
-    if (
-        args.capture_out is not None
-        or args.capture_strip_global
-        or args.audit_out is not None
-    ) and args.scenario not in AUDIT_EXPORT_SCENARIOS:
+    if args.audit_out is not None and args.scenario not in AUDIT_EXPORT_SCENARIOS:
         parser.error(
-            "--capture-out, --capture-strip-global, and --audit-out are only supported "
-            "with --scenario param_audit_replay or pilot_takeover_actuator"
+            "--audit-out is only supported with --scenario param_audit_replay or "
+            "pilot_takeover_actuator (other scenarios do not emit a single canonical "
+            "supervisor audit; --capture-out is supported on all 18 scenarios)"
         )
     if args.capture_strip_global and args.capture_out is None:
         parser.error("--capture-strip-global requires --capture-out")
     validated_cap: Path | None = None
     validated_aud: Path | None = None
+    validated_rep: Path | None = None
     if args.capture_out is not None:
         try:
             validated_cap = validate_output_destination(args.capture_out, label="--capture-out")
@@ -169,6 +172,11 @@ def parse_args(
             validated_aud = validate_output_destination(args.audit_out, label="--audit-out")
         except ValueError as exc:
             parser.error(str(exc))
+    if args.report is not None and (validated_cap is not None or validated_aud is not None):
+        try:
+            validated_rep = validate_output_destination(args.report, label="--report")
+        except ValueError as exc:
+            parser.error(str(exc))
     if validated_cap is not None and validated_aud is not None:
         try:
             check_distinct_output_paths(
@@ -176,6 +184,26 @@ def parse_args(
                 validated_aud,
                 label_a="--capture-out",
                 label_b="--audit-out",
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    if validated_cap is not None and validated_rep is not None:
+        try:
+            check_distinct_output_paths(
+                validated_cap,
+                validated_rep,
+                label_a="--capture-out",
+                label_b="--report",
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    if validated_aud is not None and validated_rep is not None:
+        try:
+            check_distinct_output_paths(
+                validated_aud,
+                validated_rep,
+                label_a="--audit-out",
+                label_b="--report",
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -265,6 +293,49 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
     )
     report.preflight["binary_size"] = binary.stat().st_size if binary.is_file() else 0
 
+    capture_out_arg = getattr(args, "capture_out", None)
+    capture_strip_global = bool(getattr(args, "capture_strip_global", False))
+    audit_out_arg = getattr(args, "audit_out", None)
+    if audit_out_arg is not None and args.scenario not in AUDIT_EXPORT_SCENARIOS:
+        raise HarnessFailure(
+            "--audit-out is only supported with --scenario param_audit_replay or "
+            "pilot_takeover_actuator"
+        )
+    if capture_strip_global and capture_out_arg is None:
+        raise HarnessFailure("--capture-strip-global requires --capture-out")
+    capture_out_path = (
+        validate_output_destination(capture_out_arg, label="--capture-out")
+        if capture_out_arg is not None
+        else None
+    )
+    audit_out_path = (
+        validate_output_destination(audit_out_arg, label="--audit-out")
+        if audit_out_arg is not None
+        else None
+    )
+    if capture_out_path is not None and audit_out_path is not None:
+        check_distinct_output_paths(
+            capture_out_path,
+            audit_out_path,
+            label_a="--capture-out",
+            label_b="--audit-out",
+        )
+    if report.report_path is not None:
+        if capture_out_path is not None:
+            check_distinct_output_paths(
+                capture_out_path,
+                report.report_path,
+                label_a="--capture-out",
+                label_b="--report",
+            )
+        if audit_out_path is not None:
+            check_distinct_output_paths(
+                audit_out_path,
+                report.report_path,
+                label_a="--audit-out",
+                label_b="--report",
+            )
+
     (temp / "harness.parm").write_text("\n".join(param_lines(args.scenario)) + "\n", encoding="utf-8")
     tools_link = temp / "Tools"
     if not tools_link.exists():
@@ -337,26 +408,27 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         impaired: LinkImpairmentTransport | None = None
         selective_drop: SelectiveDropTransport | None = None
         recorder: RecordingTransport | None = None
+        want_capture = (
+            capture_out_path is not None or args.scenario in AUDIT_EXPORT_SCENARIOS
+        )
         udp_transport = UdpTransport(local_port=ports["bridge"])
         if args.scenario == "link_recovery":
             impaired = LinkImpairmentTransport(
                 udp_transport, seed=LINK_RECOVERY_SEED, lock=lock
             )
             transport = AltitudeRefreshTransport(impaired, lock=lock)
-            adapter_a = MavlinkAdapter(transport, **adapter_arguments())
         elif args.scenario == "impaired_escalation":
             impaired = LinkImpairmentTransport(
                 udp_transport, seed=IMPAIRED_ESC_SEED, lock=lock
             )
             selective_drop = SelectiveDropTransport(impaired, lock=lock)
             transport = AltitudeRefreshTransport(selective_drop, lock=lock)
-            adapter_a = MavlinkAdapter(transport, **adapter_arguments())
-        elif args.scenario in AUDIT_EXPORT_SCENARIOS:
+        else:
             transport = AltitudeRefreshTransport(udp_transport, lock=lock)
+        if want_capture:
             recorder = RecordingTransport(transport, lock=lock)
             adapter_a = MavlinkAdapter(recorder, **adapter_arguments())
         else:
-            transport = AltitudeRefreshTransport(udp_transport, lock=lock)
             adapter_a = MavlinkAdapter(transport, **adapter_arguments())
         poller_a = Poller(adapter_a, lock)
         poller_a.start()
@@ -431,6 +503,34 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         report.metric("unknown_frames", transport.unknown_frames)
         with lock:
             framing_errors_at_fresh = adapter_a.framing_error_count
+            if recorder is not None:
+                recorder.clear()
+
+        def _export_universal_capture() -> None:
+            if capture_out_path is None or recorder is None:
+                return
+            with lock:
+                frames_snapshot = recorder.frames()
+                frames_dropped = recorder.frames_dropped
+                av = adapter_a.autopilot_version()
+                if av is None and default_cleanup.adapter_b is not None:
+                    av = default_cleanup.adapter_b.autopilot_version()
+            fw_version = av.fw_version_str if av is not None else None
+            report.metric("capture_frame_count", len(frames_snapshot))
+            report.metric("capture_frames_dropped", frames_dropped)
+            write_capture_and_audit_exports(
+                captured_frames=frames_snapshot,
+                profile=report.profile,
+                scenario=args.scenario,
+                fw_version=fw_version,
+                capture_out=capture_out_path,
+                capture_strip_global=capture_strip_global,
+            )
+            report.paths["capture_out"] = str(capture_out_path.resolve())
+
+        def _finish_with_capture() -> None:
+            _export_universal_capture()
+            finish_adapter_a(report, poller_a, adapter_a, transport)
 
         if args.scenario in FENCE_SCENARIO_PARAM_LINES:
             runner.fence_params(report, args.scenario)
@@ -465,7 +565,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
 
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "polygon":
             run_polygon_phase(
@@ -477,7 +577,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "dynamic_rtl":
             run_dynamic_rtl_phase(
@@ -489,7 +589,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "exclusion":
             run_exclusion_phase(
@@ -501,7 +601,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "signed_rtl":
             run_signed_rtl_phase(
@@ -514,7 +614,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 gcs_heartbeat=gcs_heartbeat,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "gnss_land":
             run_gnss_land_phase(
@@ -526,7 +626,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "link_recovery":
             assert impaired is not None
@@ -541,7 +641,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 gcs_heartbeat=gcs_heartbeat,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "avoidance":
             run_avoidance_phase(
@@ -553,7 +653,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "gps_land_escalation":
             run_gps_land_escalation_phase(
@@ -566,7 +666,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 gcs_heartbeat=gcs_heartbeat,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "impaired_escalation":
             assert impaired is not None and selective_drop is not None
@@ -582,7 +682,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 gcs_heartbeat=gcs_heartbeat,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "health_gates":
             run_health_gates_phase(
@@ -594,7 +694,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "param_audit_replay":
             assert recorder is not None
@@ -607,17 +707,9 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 master,
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
-                capture_out=(
-                    Path(args.capture_out)
-                    if getattr(args, "capture_out", None) is not None
-                    else None
-                ),
-                capture_strip_global=bool(getattr(args, "capture_strip_global", False)),
-                audit_out=(
-                    Path(args.audit_out)
-                    if getattr(args, "audit_out", None) is not None
-                    else None
-                ),
+                capture_out=capture_out_path,
+                capture_strip_global=capture_strip_global,
+                audit_out=audit_out_path,
             )
             finish_adapter_a(report, poller_a, adapter_a, transport)
             return
@@ -632,17 +724,9 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 master,
                 rc,
                 framing_errors_before=framing_errors_at_fresh,
-                capture_out=(
-                    Path(args.capture_out)
-                    if getattr(args, "capture_out", None) is not None
-                    else None
-                ),
-                capture_strip_global=bool(getattr(args, "capture_strip_global", False)),
-                audit_out=(
-                    Path(args.audit_out)
-                    if getattr(args, "audit_out", None) is not None
-                    else None
-                ),
+                capture_out=capture_out_path,
+                capture_strip_global=capture_strip_global,
+                audit_out=audit_out_path,
             )
             finish_adapter_a(report, poller_a, adapter_a, transport)
             return
@@ -666,7 +750,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             run_failsafe_in_air(
                 runner, report, adapter_a, master, args.scenario, rc, gcs_heartbeat
             )
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         runner.guided()
         runner.arm()
@@ -681,7 +765,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 runner.supervisor.envelope.max_radius_m,
             )
             run_fence_phase(runner, report, adapter_a, transport, master)
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         if args.scenario == "altitude":
             runner.setup_supervisor(
@@ -698,7 +782,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
                 ],
             )
             run_altitude_phase(runner, report, adapter_a, master)
-            finish_adapter_a(report, poller_a, adapter_a, transport)
+            _finish_with_capture()
             return
         run_default_phase(
             runner,
@@ -711,6 +795,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             lock,
             default_cleanup,
             recorder=recorder,
+            on_before_close=_export_universal_capture,
         )
     finally:
         mark_cleaning_up(True)

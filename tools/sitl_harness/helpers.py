@@ -9,7 +9,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from follow_me.blackbox import (
+    MAX_CAPTURE_BYTES,
     assert_no_forbidden_geo_keys,
+    assert_no_forbidden_privacy_keys,
     atomic_write_pairs,
     check_distinct_output_paths,
     filter_capture_frames_for_strip,
@@ -398,17 +400,20 @@ def build_exportable_live_audit(
 def write_capture_and_audit_exports(
     *,
     captured_frames: Iterable[object],
-    live_audit: Mapping[str, object],
-    live_step_schedule: Sequence[tuple[float, Command]],
+    live_audit: Mapping[str, object] | None = None,
+    live_step_schedule: Sequence[tuple[float, Command]] | None = None,
     profile: str,
     scenario: str = "param_audit_replay",
+    fw_version: str | None = None,
     capture_out: Path | None = None,
     capture_strip_global: bool = False,
     audit_out: Path | None = None,
 ) -> None:
-    """Atomically write optional capture and safety-audit JSON files for export-capable scenarios."""
+    """Atomically write optional black-box capture and safety-audit JSON files."""
     if capture_strip_global and capture_out is None:
         raise ValueError("--capture-strip-global requires --capture-out")
+    if audit_out is not None and (live_audit is None or live_step_schedule is None):
+        raise ValueError("--audit-out requires live_audit and live_step_schedule")
     validated_cap = (
         validate_output_destination(capture_out, label="--capture-out")
         if capture_out is not None
@@ -428,6 +433,15 @@ def write_capture_and_audit_exports(
         )
     writes: list[tuple[Path, str, str]] = []
     if validated_cap is not None:
+        metadata: dict[str, object] = {
+            "scenario": scenario,
+            "profile": profile,
+            "strip_global_position_frames": bool(capture_strip_global),
+        }
+        if fw_version is not None:
+            metadata["fw_version"] = str(fw_version)
+        assert_no_forbidden_geo_keys(metadata, _path="capture_metadata")
+        assert_no_forbidden_privacy_keys(metadata, _path="capture_metadata")
         frames_tuple = tuple(captured_frames)
         if capture_strip_global:
             filtered = filter_capture_frames_for_strip(frames_tuple)  # type: ignore[arg-type]
@@ -435,12 +449,22 @@ def write_capture_and_audit_exports(
                 filtered.kept_frames,
                 synthetic=True,
                 strip_global_position_frames=True,
-                metadata={"scenario": scenario, "profile": profile},
+                metadata=metadata,
             )
             exported_cap["stripped_global_position_frames"] = (
                 filtered.stripped_global_position_frames
             )
             cap_text = json.dumps(exported_cap, allow_nan=False, indent=2, sort_keys=True) + "\n"
+            if len(cap_text.encode("utf-8")) > MAX_CAPTURE_BYTES:
+                cap_text = (
+                    json.dumps(
+                        exported_cap,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
             loads_capture_envelope(cap_text, max_frames=max(50_000, len(filtered.kept_frames)))
         else:
             cap_text = (
@@ -448,17 +472,30 @@ def write_capture_and_audit_exports(
                     frames_tuple,  # type: ignore[arg-type]
                     synthetic=True,
                     strip_global_position_frames=False,
-                    metadata={"scenario": scenario, "profile": profile},
+                    metadata=metadata,
                     indent=2,
                 )
                 + "\n"
             )
+            if len(cap_text.encode("utf-8")) > MAX_CAPTURE_BYTES:
+                cap_text = (
+                    dumps_capture_json(
+                        frames_tuple,  # type: ignore[arg-type]
+                        synthetic=True,
+                        strip_global_position_frames=False,
+                        metadata=metadata,
+                        indent=None,
+                    )
+                    + "\n"
+                )
         writes.append((validated_cap, cap_text, "--capture-out"))
     if validated_aud is not None:
+        assert live_audit is not None and live_step_schedule is not None
         exported_audit = build_exportable_live_audit(live_audit, live_step_schedule)
         audit_text = json.dumps(exported_audit, allow_nan=False, indent=2, sort_keys=True) + "\n"
         writes.append((validated_aud, audit_text, "--audit-out"))
     if writes:
         atomic_write_pairs(writes)
+
 
 write_param_audit_replay_exports = write_capture_and_audit_exports

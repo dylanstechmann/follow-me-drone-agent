@@ -62,7 +62,7 @@ from ..helpers import (
     _drain_messages,
     _is_autopilot_msg,
     is_disarming_text,
-    write_param_audit_replay_exports,
+    write_capture_and_audit_exports,
 )
 from ..observations_advanced import (
     ParamAuditReplayObservation,
@@ -676,11 +676,15 @@ def run_param_audit_replay_phase(
     report.metric("par_statustexts", obs.statustexts[-25:])
     report.metric("par_adapter_statustexts", obs.adapter_statustexts[-25:])
     if capture_out is not None or audit_out is not None:
-        write_param_audit_replay_exports(
+        with runner.lock:
+            av = adapter_a.autopilot_version()
+        write_capture_and_audit_exports(
             captured_frames=captured_frames,
             live_audit=live_audit,
             live_step_schedule=live_step_schedule,
             profile=report.profile,
+            scenario="param_audit_replay",
+            fw_version=av.fw_version_str if av is not None else None,
             capture_out=capture_out,
             capture_strip_global=capture_strip_global,
             audit_out=audit_out,
@@ -1285,12 +1289,15 @@ def run_pilot_takeover_actuator_phase(
     report.metric("pta_statustexts", obs.statustexts[-25:])
     report.metric("pta_adapter_statustexts", obs.adapter_statustexts[-25:])
     if capture_out is not None or audit_out is not None:
-        write_param_audit_replay_exports(
+        with runner.lock:
+            av = adapter_a.autopilot_version()
+        write_capture_and_audit_exports(
             captured_frames=captured_frames,
             live_audit=live_audit,
             live_step_schedule=live_step_schedule,
             profile=report.profile,
             scenario="pilot_takeover_actuator",
+            fw_version=av.fw_version_str if av is not None else None,
             capture_out=capture_out,
             capture_strip_global=capture_strip_global,
             audit_out=audit_out,
