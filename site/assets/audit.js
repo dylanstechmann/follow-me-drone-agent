@@ -528,7 +528,7 @@ function drawAltitudePlot(container, decisions, tooltip) {
 
   // Horizontal grid lines (3 ticks)
   for (let i = 0; i <= 2; i += 1) {
-    const val = minAlt + (spanAlt * i) / 2;
+    const val = minAlt + (spanAlt / 2) * i;
     const y = sy(val);
     if (!Number.isFinite(y)) continue;
     svg("line", { x1: pad.left, y1: y, x2: pad.left + plotW, y2: y, stroke: "var(--grid)" }, rootSvg);

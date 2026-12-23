@@ -9473,10 +9473,16 @@ def test_wave14_harness_export_flags_parse_args_and_fail_closed(tmp_path: Path) 
     assert args_default_flags.capture_strip_global is False
     assert args_default_flags.audit_out is None
 
-    # Rejected on non-param_audit_replay scenarios (exit 2)
+    # --capture-out is universal across all scenarios (Wave 17), while --audit-out stays gated
+    # to AUDIT_EXPORT_SCENARIOS and --capture-strip-global always requires --capture-out.
+    args_default_cap = harness.parse_args(["--scenario", "default", "--capture-out", str(cap_out)])
+    assert args_default_cap.capture_out == str(cap_out)
+    assert args_default_cap.capture_strip_global is False
+    assert args_default_cap.audit_out is None
+
     for bad_argv in (
-        ["--scenario", "default", "--capture-out", str(cap_out)],
         ["--scenario", "health_gates", "--audit-out", str(audit_out)],
+        ["--scenario", "default", "--audit-out", str(audit_out)],
         ["--scenario", "default", "--capture-strip-global"],
         # --capture-strip-global requires --capture-out
         ["--scenario", "param_audit_replay", "--capture-strip-global"],

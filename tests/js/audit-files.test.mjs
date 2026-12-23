@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   AUDIT_SCHEMA,
@@ -13,6 +14,7 @@ import {
   compareAuditSummaries,
   formatBlackboxDiffCommand,
   parseStrictAuditText,
+  scanStrictJson,
 } from "../../site/assets/audit-files.js";
 
 const mkFile = (name, size = 128) => ({ name, size });
@@ -595,4 +597,239 @@ test("I-4 & M-1..M-3: strict diff/gate verdict reconciliation, inspect invariant
   for (const badTol of [NaN, -1, Infinity, "0"]) {
     assert.throws(() => compareAuditSummaries(a, a, badTol), /floatTol/i);
   }
+});
+
+test("Wave 17 A3 (R2 minors): validateDiff bounds/own-keys, validateGate baseline_identical, scanStrictJson args, and altitude plot overflow guard", () => {
+  const snapA = {
+    seq: 1,
+    timestamp_s: 0.5,
+    clamped: false,
+    kill_latched: false,
+    reasons: [],
+    safe_command: { yaw: 0, forward: 0.5, climb: 0 },
+  };
+  const snapB = {
+    seq: 1,
+    timestamp_s: 0.5,
+    clamped: true,
+    kill_latched: false,
+    reasons: ["board_voltage_low"],
+    safe_command: { yaw: 0, forward: 0, climb: 0 },
+  };
+
+  // Valid length_mismatch diffs (before longer, and after longer) pass
+  const lenBeforeLonger = makeDiff({
+    decision_comparison: {
+      status: "both_present",
+      before_count: 3,
+      after_count: 2,
+      compared_steps: 2,
+      matching_steps: 2,
+      divergent_steps: 1,
+      first_divergence: { index: 2, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null },
+      divergences: [{ index: 2, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null }],
+      divergences_truncated: false,
+    },
+  });
+  assert.equal(classifyAuditPayload(lenBeforeLonger).kind, "diff");
+
+  const lenAfterLonger = makeDiff({
+    decision_comparison: {
+      status: "both_present",
+      before_count: 2,
+      after_count: 3,
+      compared_steps: 2,
+      matching_steps: 2,
+      divergent_steps: 1,
+      first_divergence: { index: 2, kind: "length_mismatch", fields: ["decision_count"], before: null, after: snapB },
+      divergences: [{ index: 2, kind: "length_mismatch", fields: ["decision_count"], before: null, after: snapB }],
+      divergences_truncated: false,
+    },
+  });
+  assert.equal(classifyAuditPayload(lenAfterLonger).kind, "diff");
+
+  // 1. validateDiff: matching_steps > compared_steps rejected; missing own before/after rejected;
+  //    mismatch requires both non-null & index < compared_steps; length_mismatch requires XOR matching longer side & index in [compared_steps, max)
+  const missingAfter = { index: 0, kind: "mismatch", fields: ["clamped"], before: snapA };
+  const missingBefore = { index: 2, kind: "length_mismatch", fields: ["decision_count"], after: snapB };
+  for (const badDiff of [
+    // matching_steps (3) > compared_steps (2) even though matching + divergent == max(4, 2)
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 4,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 3,
+        divergent_steps: 1,
+        first_divergence: { index: 2, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null },
+        divergences: [{ index: 2, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null }],
+        divergences_truncated: false,
+      },
+    }),
+    // Missing own "after" property on mismatch
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 2,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 1,
+        divergent_steps: 1,
+        first_divergence: missingAfter,
+        divergences: [missingAfter],
+        divergences_truncated: false,
+      },
+    }),
+    // Missing own "before" property on length_mismatch
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 2,
+        after_count: 3,
+        compared_steps: 2,
+        matching_steps: 2,
+        divergent_steps: 1,
+        first_divergence: missingBefore,
+        divergences: [missingBefore],
+        divergences_truncated: false,
+      },
+    }),
+    // mismatch with null side
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 2,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 1,
+        divergent_steps: 1,
+        first_divergence: { index: 0, kind: "mismatch", fields: ["clamped"], before: snapA, after: null },
+        divergences: [{ index: 0, kind: "mismatch", fields: ["clamped"], before: snapA, after: null }],
+        divergences_truncated: false,
+      },
+    }),
+    // mismatch with index >= compared_steps
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 2,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 1,
+        divergent_steps: 1,
+        first_divergence: { index: 2, kind: "mismatch", fields: ["clamped"], before: snapA, after: snapB },
+        divergences: [{ index: 2, kind: "mismatch", fields: ["clamped"], before: snapA, after: snapB }],
+        divergences_truncated: false,
+      },
+    }),
+    // length_mismatch with both non-null
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 3,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 2,
+        divergent_steps: 1,
+        first_divergence: { index: 2, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: snapB },
+        divergences: [{ index: 2, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: snapB }],
+        divergences_truncated: false,
+      },
+    }),
+    // length_mismatch with both null
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 3,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 2,
+        divergent_steps: 1,
+        first_divergence: { index: 2, kind: "length_mismatch", fields: ["decision_count"], before: null, after: null },
+        divergences: [{ index: 2, kind: "length_mismatch", fields: ["decision_count"], before: null, after: null }],
+        divergences_truncated: false,
+      },
+    }),
+    // length_mismatch with wrong side populated (before longer, but after populated)
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 3,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 2,
+        divergent_steps: 1,
+        first_divergence: { index: 2, kind: "length_mismatch", fields: ["decision_count"], before: null, after: snapB },
+        divergences: [{ index: 2, kind: "length_mismatch", fields: ["decision_count"], before: null, after: snapB }],
+        divergences_truncated: false,
+      },
+    }),
+    // length_mismatch with index < compared_steps
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 3,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 2,
+        divergent_steps: 1,
+        first_divergence: { index: 1, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null },
+        divergences: [{ index: 1, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null }],
+        divergences_truncated: false,
+      },
+    }),
+    // length_mismatch with index >= max(before_count, after_count)
+    makeDiff({
+      decision_comparison: {
+        status: "both_present",
+        before_count: 3,
+        after_count: 2,
+        compared_steps: 2,
+        matching_steps: 2,
+        divergent_steps: 1,
+        first_divergence: { index: 3, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null },
+        divergences: [{ index: 3, kind: "length_mismatch", fields: ["decision_count"], before: snapA, after: null }],
+        divergences_truncated: false,
+      },
+    }),
+  ]) {
+    assert.throws(() => classifyAuditPayload(badDiff));
+  }
+
+  // 2. validateGate: reject baseline_identical === false && passed === true
+  const baseCase = makeGate().cases[0];
+  assert.throws(
+    () => classifyAuditPayload(makeGate({ cases: [{ ...baseCase, passed: true, failures: [], baseline_identical: false }] })),
+    /baseline_identical/i,
+  );
+  // Failing case with baseline_identical === false is valid
+  assert.equal(
+    classifyAuditPayload(
+      makeGate({
+        passed: false,
+        passed_cases: 0,
+        failed_cases: 1,
+        cases: [{ ...baseCase, passed: false, failures: ["baseline mismatch"], baseline_identical: false }],
+      }),
+    ).kind,
+    "gate",
+  );
+
+  // 3. scanStrictJson: guard direct calls with non-string text or invalid maxDepth
+  for (const badText of [null, undefined, 123, {}, []]) {
+    assert.throws(() => scanStrictJson(badText), /empty/i);
+  }
+  for (const badDepth of [0, -1, 1.5, NaN, Infinity, "10", null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => scanStrictJson("{}", badDepth), /maxDepth/i);
+  }
+  assert.doesNotThrow(() => scanStrictJson("{}", 1));
+
+  // 4. drawAltitudePlot: uses overflow-safe (spanAlt / 2) * i instead of (spanAlt * i) / 2
+  const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
+  assert.ok(auditJsSrc.includes("(spanAlt / 2) * i"), "audit.js must use overflow-safe (spanAlt / 2) * i");
+  assert.ok(!auditJsSrc.includes("(spanAlt * i) / 2"), "audit.js must not multiply spanAlt * i before dividing");
+  const extremeSpan = Number.MAX_VALUE;
+  assert.equal(Number.isFinite((extremeSpan / 2) * 2), true);
+  assert.equal(Number.isFinite((extremeSpan * 2) / 2), false);
 });
