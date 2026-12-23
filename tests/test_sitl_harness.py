@@ -432,16 +432,26 @@ def test_report_harness_path_invariance_and_sr1_extra_absent(tmp_path: Path) -> 
         assert not any(line.startswith("SR1_EXTRA3") for line in lines), sc
 
 
-def test_wave17_r1_minors_and_wave18_sensor_health_offline_contracts(tmp_path: Path) -> None:
+def test_wave17_r1_minors_and_wave18_sensor_health_offline_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """TDD coverage for all 6 Wave 17 R1 minor items + Scenario #19 offline contracts."""
-    # Minor 1: _load_shim_offline() does not leave a fake pymavlink stub behind when real pymavlink absent
-    had_real_pymavlink = (
-        "pymavlink" in sys.modules and hasattr(sys.modules["pymavlink"], "__file__")
-    )
+    # Minor 1: _load_shim_offline() pops its injected fake pymavlink stub in `finally`
+    # even when run in a mixed suite where earlier tests may have populated sys.modules.
+    monkeypatch.delitem(sys.modules, "pymavlink", raising=False)
+    monkeypatch.delitem(sys.modules, "pymavlink.mavutil", raising=False)
     shim = _load_shim_offline()
-    if not had_real_pymavlink:
-        assert "pymavlink" not in sys.modules
-        assert "pymavlink.mavutil" not in sys.modules
+    assert "pymavlink" not in sys.modules
+    assert "pymavlink.mavutil" not in sys.modules
+    # Also verify pre-existing pymavlink entries are preserved untouched.
+    sentinel_pkg = types.ModuleType("pymavlink")
+    sentinel_mavutil = types.ModuleType("pymavlink.mavutil")
+    sentinel_pkg.mavutil = sentinel_mavutil
+    monkeypatch.setitem(sys.modules, "pymavlink", sentinel_pkg)
+    monkeypatch.setitem(sys.modules, "pymavlink.mavutil", sentinel_mavutil)
+    _load_shim_offline()
+    assert sys.modules["pymavlink"] is sentinel_pkg
+    assert sys.modules["pymavlink.mavutil"] is sentinel_mavutil
 
     # Minor 4: reset_stop_state() clears _CLEANING_UP and _STOP_SIGNAL cleanly
     import sitl_harness.runtime as rt

@@ -230,6 +230,7 @@ def test_pages_carry_the_honest_framing(site):
         "health_gates",
         "param_audit_replay",
         "pilot_takeover_actuator",
+        "sensor_health_stick_override",
     ):
         assert f"<code>{scenario}</code>" in index_text, scenario
     matrix_match = re.search(
@@ -237,7 +238,7 @@ def test_pages_carry_the_honest_framing(site):
     )
     assert matrix_match is not None
     matrix_rows = re.findall(r"<tr>", matrix_match.group(1))
-    assert len(matrix_rows) == 19
+    assert len(matrix_rows) == 20
     assert "Open gaps" in index_text
     assert "human flight review" in index_text
 
