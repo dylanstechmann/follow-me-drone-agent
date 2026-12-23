@@ -5200,3 +5200,63 @@ def test_wave20_r1_sweep_regex_hidden_case_collision_types_wire_thresholds_and_s
         "read:03_c",
         "eval:2",
     ]
+
+
+def test_wave20_r2_minors_memoryview_filter_and_isolated_fd_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close Wave 20 R2 minors: reject memoryview reason filters and isolate os.close in sweep_capture_dir."""
+    # 1. memoryview rejected directly and via sweep_capture_dir
+    with pytest.raises(blackbox.BlackboxError, match="sequence of non-empty strings"):
+        blackbox._normalize_reason_filter(memoryview(b"abc"), "--require-reason")  # type: ignore[arg-type]
+
+    cap_dir = tmp_path / "caps"
+    cap_dir.mkdir()
+    base_dir = tmp_path / "bases"
+    base_dir.mkdir()
+    frames = _make_sweep_capture_frames()
+    _write_capture(cap_dir / "c1.json", frames)
+    base_audit = blackbox.evaluate_capture(cap_dir / "c1.json", sample_hz=2.0)
+    (base_dir / "c1.json").write_text(json.dumps(base_audit), encoding="utf-8")
+
+    with pytest.raises(blackbox.BlackboxError, match="sequence of non-empty strings"):
+        blackbox.sweep_capture_dir(cap_dir, require_reasons=memoryview(b"abc"))  # type: ignore[arg-type]
+    with pytest.raises(blackbox.BlackboxError, match="sequence of non-empty strings"):
+        blackbox.sweep_capture_dir(cap_dir, forbid_reasons=memoryview(b"abc"))  # type: ignore[arg-type]
+
+    # 2. Fault-inject os.close(base_fd) raising OSError: cap_fd must still close,
+    #    and any unwinding BlackboxError must NOT be masked.
+    if blackbox._SUPPORTS_DIR_FD:
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        orig_open = os.open
+        orig_close = os.close
+
+        def _spy_open(*args, **kwargs):  # type: ignore[no-untyped-def]
+            fd = orig_open(*args, **kwargs)
+            if len(args) >= 2 and (args[1] & getattr(os, "O_DIRECTORY", 0)):
+                opened_fds.append(fd)
+            return fd
+
+        def _faulty_close(fd: int) -> None:
+            closed_fds.append(fd)
+            orig_close(fd)
+            if len(opened_fds) >= 2 and fd == opened_fds[1]:
+                raise OSError("injected close(base_fd) failure")
+
+        # 2a. Normal sweep succeeds even when os.close(base_fd) raises OSError, and cap_fd is still closed
+        monkeypatch.setattr(os, "open", _spy_open)
+        monkeypatch.setattr(os, "close", _faulty_close)
+        rep = blackbox.sweep_capture_dir(cap_dir, baseline_dir=base_dir, sample_hz=2.0)
+        assert rep["passed"] is True
+        assert len(opened_fds) == 2
+        assert opened_fds[0] in closed_fds and opened_fds[1] in closed_fds
+
+        # 2b. Unwinding BlackboxError is preserved (not masked by OSError from close(base_fd))
+        opened_fds.clear()
+        closed_fds.clear()
+        (base_dir / "c1.json").write_text("{corrupt", encoding="utf-8")
+        with pytest.raises(blackbox.BlackboxError, match="invalid JSON"):
+            blackbox.sweep_capture_dir(cap_dir, baseline_dir=base_dir, sample_hz=2.0)
+        assert len(opened_fds) == 2
+        assert opened_fds[0] in closed_fds and opened_fds[1] in closed_fds

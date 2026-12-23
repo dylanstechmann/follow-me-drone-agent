@@ -975,6 +975,9 @@ test("Wave 20: multi-case sweep gate payload validates strictly and audit.js wir
   assert.ok(auditJsSrc.includes("23 message types"), "audit.js must describe 23 message types in inspect example");
   assert.ok(!auditJsSrc.includes("Wave 18"), "audit.js public UI labels must not leak internal wave jargon");
   const gateFn = auditJsSrc.slice(auditJsSrc.indexOf("function renderGateView("), auditJsSrc.indexOf("function main("));
-  assert.ok(gateFn.includes('h("code", { class: "audit-wrap-code" }, c.id)'), "renderGateView must wrap c.id");
+  assert.ok(gateFn.includes('h("code", { class: "audit-case-id" }, c.id)'), "renderGateView must keep c.id single-line via audit-case-id");
   assert.ok(gateFn.includes('h("td", { class: "audit-wrap-code" }, c.failures.length'), "renderGateView must wrap c.failures");
+  const styleCss = readFileSync(new URL("../../site/assets/style.css", import.meta.url), "utf8");
+  assert.ok(styleCss.includes(".audit-wrap-code { overflow-wrap: break-word; }"), "style.css must use break-word (not anywhere) on audit-wrap-code");
+  assert.ok(styleCss.includes(".audit-case-id { white-space: nowrap; }"), "style.css must enforce single-line nowrap on audit-case-id");
 });

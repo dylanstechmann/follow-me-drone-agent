@@ -1309,7 +1309,7 @@ function renderGateView(root, classified) {
       h(
         "tr",
         {},
-        h("td", {}, h("code", { class: "audit-wrap-code" }, c.id)),
+        h("td", {}, h("code", { class: "audit-case-id" }, c.id)),
         h("td", {}, c.passed ? makeChip("PASS", "var(--good)") : makeChip("FAIL", "var(--critical)")),
         h("td", { class: "num" }, `${c.total_decisions} (${c.passed_decisions}/${c.clamped_decisions}/${c.escalated_decisions})`),
         h("td", { class: "num" }, `${c.framing_errors} / ${c.signature_errors} / ${c.unknown_msgid_count}`),

@@ -3492,7 +3492,7 @@ def _read_and_validate_sweep_baseline(
 def _normalize_reason_filter(raw: Sequence[str] | None, field: str) -> list[str]:
     if raw is None:
         return []
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray, memoryview)):
         raise BlackboxError(f"{field} must be a sequence of non-empty strings")
     out: list[str] = []
     for idx, item in enumerate(raw):
@@ -3901,10 +3901,18 @@ def sweep_capture_dir(
             case_results.append(_evaluate_gate_case(case_id, audit, wire_diag, expect))
             del capture_env, baseline_obj, audit
     finally:
-        if base_fd is not None:
-            os.close(base_fd)
-        if cap_fd is not None:
-            os.close(cap_fd)
+        try:
+            if base_fd is not None:
+                try:
+                    os.close(base_fd)
+                except OSError:
+                    pass
+        finally:
+            if cap_fd is not None:
+                try:
+                    os.close(cap_fd)
+                except OSError:
+                    pass
 
     return _build_gate_report(case_results, output_path=output_norm)
 
