@@ -6781,10 +6781,10 @@ def test_wire_seq_gap_separates_unknown_msgids_from_rf_loss() -> None:
         [
             bridge.encode_heartbeat(seq=0, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=1, sysid=1, compid=1),
-            _unknown_v2_frame(116, seq=2, sysid=1, compid=1),
+            _unknown_v2_frame(129, seq=2, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=3, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=4, sysid=1, compid=1),
-            _unknown_v2_frame(116, seq=5, sysid=1, compid=1),
+            _unknown_v2_frame(129, seq=5, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=6, sysid=1, compid=1),
             # Filtered component unknown frame must NOT affect wire-seq tracking.
             _unknown_v2_frame(111, seq=99, sysid=1, compid=2),
