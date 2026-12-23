@@ -91,12 +91,13 @@ def test_shim_reexports_all_130_test_sitl_bridge_symbols_and_acyclic_package() -
     missing = sorted(name for name in accessed if not hasattr(shim, name))
     assert missing == [], f"Shim missing symbols required by tests/test_sitl_bridge.py: {missing}"
 
-    assert len(shim.SCENARIOS) == 20
+    assert len(shim.SCENARIOS) == 21
     assert shim.AUDIT_EXPORT_SCENARIOS == (
         "param_audit_replay",
         "pilot_takeover_actuator",
         "sensor_health_stick_override",
         "wind_authority_attitude_gate",
+        "redundancy_esc_gate",
     )
     assert shim.EXPORT_CAPABLE_SCENARIOS == shim.AUDIT_EXPORT_SCENARIOS
     assert hasattr(shim, "write_capture_and_audit_exports")
@@ -823,3 +824,132 @@ def test_wave19_wind_authority_attitude_gate_offline_contracts() -> None:
         del bad_reasons[drop_reason]
         bad_audit = {**sample_audit, "reason_counts": bad_reasons}
         assert shim.wind_authority_attitude_decisions_match(bad_audit, dict(bad_audit), 3) is False
+
+
+def test_wave21_redundancy_esc_gate_offline_contracts() -> None:
+    """TDD coverage for Scenario #21 (`redundancy_esc_gate`) offline contracts."""
+    shim = _load_shim_offline()
+
+    # Params & mismatch check (SR1_EXTRA2/SR1_EXTRA3 absent)
+    lines = shim.param_lines("redundancy_esc_gate")
+    assert not any(line.startswith("SR1_EXTRA2") for line in lines)
+    assert not any(line.startswith("SR1_EXTRA3") for line in lines)
+    exp = shim.redundancy_esc_gate_expected()
+    assert exp["ARMING_CHECK"] == 1.0
+    assert exp["FENCE_ENABLE"] == 1.0
+    assert shim.redundancy_esc_gate_param_mismatches(exp) == []
+    bad_vals = dict(exp)
+    bad_vals["FENCE_ENABLE"] = 0.0
+    assert len(shim.redundancy_esc_gate_param_mismatches(bad_vals)) == 1
+
+    def _passing_obs():
+        return shim.RedundancyEscObservation(
+            modes_available=True,
+            guided_custom_mode=4,
+            rtl_custom_mode=6,
+            interval_acks_accepted=True,
+            vib_and_noise_params_set=True,
+            streams_live_ground=True,
+            ground_landed_state_seen=True,
+            checked_arm_accepted=True,
+            in_air_landed_state_seen=True,
+            quat_euler_agreement_deg=0.05,
+            baseline_imu_disagreement_g=0.01,
+            baseline_baro_discrepancy_hpa=0.05,
+            baseline_esc_max_rpm=5200,
+            baseline_esc_rpm_imbalance_pct=1.2,
+            baseline_esc_max_temp_c=32,
+            baseline_guided_follow_pass=True,
+            imu2_bias_param_set=True,
+            imu2_peak_disagreement_g=0.41,
+            imu2_disagreement_clamped=True,
+            imu2_recovery_passed=True,
+            baro2_glitch_param_set=True,
+            baro2_peak_discrepancy_hpa=2.8,
+            baro2_discrepancy_clamped=True,
+            baro2_recovery_passed=True,
+            esc_fault_params_set=True,
+            esc_peak_rpm=8500,
+            esc_peak_rpm_imbalance_pct=28.0,
+            esc_imbalance_clamped=True,
+            esc_recovery_passed=True,
+            sim_params_restored=True,
+            altitude_before_rtl_m=5.0,
+            rtl_ack_accepted=True,
+            rtl_mode_gcs=True,
+            rtl_mode_adapter=True,
+            rtl_mode_stays_rtl=True,
+            min_altitude_m=0.05,
+            final_altitude_m=0.05,
+            ext_state_landing_seen=True,
+            ext_state_on_ground_final=True,
+            sim_hit_ground_seen=True,
+            disarm_statustext_gcs=True,
+            disarm_statustext_adapter=True,
+            gcs_disarmed=True,
+            adapter_disarmed=True,
+            disarm_s=12.0,
+            no_fence_breach=True,
+            captured_frame_count=700,
+            captured_frames_dropped=0,
+            capture_envelope_roundtrip_ok=True,
+            privacy_strip_policy_ok=True,
+            replay_telemetry_parity_ok=True,
+            audit_decisions_match=True,
+            replay_framing_errors=0,
+            replay_disarmed_final=True,
+            audit_output_geo_free=True,
+            adapter_framing_errors_delta=0,
+            adapter_unknown_msgid_count=10,
+            adapter_decode_counter_consistent=True,
+        )
+
+    rep_ok = shim.Report()
+    assert shim.evaluate_redundancy_esc_observation(rep_ok, _passing_obs()) is True
+    assert rep_ok.failures == []
+
+    for field_name, bad_val in (
+        ("quat_euler_agreement_deg", 2.5),
+        ("baseline_imu_disagreement_g", 0.30),
+        ("baseline_baro_discrepancy_hpa", 1.2),
+        ("baseline_esc_max_rpm", 0),
+        ("imu2_disagreement_clamped", False),
+        ("imu2_recovery_passed", False),
+        ("baro2_discrepancy_clamped", False),
+        ("baro2_recovery_passed", False),
+        ("esc_imbalance_clamped", False),
+        ("esc_recovery_passed", False),
+        ("sim_params_restored", False),
+        ("audit_decisions_match", False),
+        ("audit_output_geo_free", False),
+        ("privacy_strip_policy_ok", False),
+        ("no_fence_breach", False),
+    ):
+        obs_bad = _passing_obs()
+        setattr(obs_bad, field_name, bad_val)
+        rep_bad = shim.Report()
+        assert shim.evaluate_redundancy_esc_observation(rep_bad, obs_bad) is False, field_name
+
+    # redundancy_esc_decisions_match requires exact parity AND all 3 new clamp reasons
+    sample_audit = {
+        "total_decisions": 3,
+        "clamped_decisions": 3,
+        "passed_decisions": 0,
+        "kill_latched_decisions": 0,
+        "reason_counts": {
+            "imu_disagreement_high": 1,
+            "baro_discrepancy_high": 1,
+            "esc_rpm_imbalance_high": 1,
+        },
+        "decisions": [
+            {"seq": 1, "clamped": True, "kill_latched": False, "reasons": ["imu_disagreement_high"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+            {"seq": 2, "clamped": True, "kill_latched": False, "reasons": ["baro_discrepancy_high"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+            {"seq": 3, "clamped": True, "kill_latched": False, "reasons": ["esc_rpm_imbalance_high"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+        ],
+    }
+    assert shim.redundancy_esc_decisions_match(sample_audit, dict(sample_audit), 3) is True
+    for drop_reason in ("imu_disagreement_high", "baro_discrepancy_high", "esc_rpm_imbalance_high"):
+        bad_reasons = dict(sample_audit["reason_counts"])
+        del bad_reasons[drop_reason]
+        bad_audit = {**sample_audit, "reason_counts": bad_reasons}
+        assert shim.redundancy_esc_decisions_match(bad_audit, dict(bad_audit), 3) is False

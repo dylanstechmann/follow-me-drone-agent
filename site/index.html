@@ -247,6 +247,12 @@
                 <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
               </tr>
               <tr>
+                <td><code>redundancy_esc_gate</code></td>
+                <td>39-message attitude quaternion, dual-IMU disagreement, dual-baro discrepancy &amp; ESC propulsion gate</td>
+                <td>Explicit <code>request_message_interval()</code> for <code>ATTITUDE_QUATERNION</code> (31), <code>SCALED_IMU2</code> (116), <code>SCALED_PRESSURE2</code> (137), and <code>ESC_TELEMETRY_1_TO_4</code> (11030) alongside <code>ATTITUDE</code>/<code>SCALED_IMU</code>/<code>SCALED_PRESSURE</code> (leaving <code>SR1_EXTRA2</code>/<code>SR1_EXTRA3 = 0</code>), hover quaternion-vs-Euler geodesic agreement (<code>&lt; 1.0°</code>), live <code>SIM_ACC2_BIAS_Z 4.0</code> triggering <code>imu_disagreement_high</code> clamp &amp; recovery, live <code>SIM_BAR2_GLITCH 25.0</code> triggering <code>baro_discrepancy_high</code> clamp &amp; recovery, live <code>SIM_ENGINE_FAIL 0</code> + <code>SIM_ENGINE_MUL 0.50</code> driving ESC RPM spread triggering <code>esc_rpm_imbalance_high</code> clamp &amp; recovery, RTL touchdown/auto-disarm with zero fence breach, and <code>RecordingTransport</code> -&gt; <code>blackbox strip</code> -&gt; <code>ReplayTransport</code> exact audit parity with zero geo/privacy leaks</td>
+                <td><span class="chip"><span class="dot" style="background: var(--warning)"></span>Pinned SITL only</span></td>
+              </tr>
+              <tr>
                 <td><strong>Open gaps</strong></td>
                 <td>PX4, other ArduPilot versions, hardware &amp; flight</td>
                 <td>Hardware key provisioning, real lidar/rangefinder/RF/GPS/IMU hardware, real RC receiver &amp; bench kill, real battery sag &amp; aerodynamics, hardware-in-the-loop, tethered flight, and owner/human flight review</td>

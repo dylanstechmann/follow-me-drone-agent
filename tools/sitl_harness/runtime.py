@@ -92,6 +92,8 @@ from .params import (
     sensor_health_stick_override_param_mismatches,
     signed_rtl_expected,
     signed_rtl_param_mismatches,
+    redundancy_esc_gate_expected,
+    redundancy_esc_gate_param_mismatches,
     wind_authority_attitude_gate_expected,
     wind_authority_attitude_gate_param_mismatches,
 )
@@ -1254,6 +1256,25 @@ class Runner:
                 f"waag_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}"
             )
         report.require("waag_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
+    def redundancy_esc_gate_params(
+        self, report: Report
+    ) -> dict[str, float | None]:
+        expected = redundancy_esc_gate_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("redundancy_esc_gate_params", values)
+        mismatches = redundancy_esc_gate_param_mismatches(values)
+        for name, want in expected.items():
+            ok = (
+                values[name] is not None
+                and math.isfinite(values[name])
+                and abs(values[name] - want) <= 0.01
+            )
+            report.check(
+                f"reg_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}"
+            )
+        report.require("reg_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
     def ingest_failsafe(

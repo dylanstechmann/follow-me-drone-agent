@@ -1332,3 +1332,54 @@ def test_live_sitl_wind_authority_attitude_gate() -> None:
     _run_failsafe_gate(
         "wind_authority_attitude_gate", WIND_AUTHORITY_ATTITUDE_GATE_REQUIRED_CHECKS
     )
+
+
+REDUNDANCY_ESC_GATE_REQUIRED_CHECKS = (
+    "reg_params_applied",
+    "reg_param_arming_check",
+    "reg_param_fence_enable",
+    "reg_param_fence_radius",
+    "reg_param_fs_thr_enable",
+    "reg_param_fs_gcs_enable",
+    "reg_param_sr1_ext_stat",
+    "reg_modes_available",
+    "reg_interval_acks_accepted",
+    "reg_vib_and_noise_params_set",
+    "reg_streams_live_ground",
+    "reg_ground_landed_state",
+    "reg_checked_arm_accepted",
+    "reg_in_air_landed_state",
+    "reg_quat_euler_agreement",
+    "reg_baseline_redundancy_and_esc_healthy",
+    "reg_imu2_disagreement_clamped",
+    "reg_imu2_recovery_resumed",
+    "reg_baro2_discrepancy_clamped",
+    "reg_baro2_recovery_resumed",
+    "reg_esc_imbalance_clamped",
+    "reg_esc_recovery_and_params_restored",
+    "reg_altitude_before_rtl_4m",
+    "reg_rtl_ack_accepted",
+    "reg_rtl_mode_confirmed",
+    "reg_descended_to_touchdown",
+    "reg_ext_state_landing_seen",
+    "reg_ext_state_on_ground_final",
+    "reg_sim_hit_ground",
+    "reg_disarm_statustext_gcs",
+    "reg_disarm_statustext_adapter",
+    "reg_gcs_auto_disarmed",
+    "reg_adapter_auto_disarmed",
+    "reg_auto_disarm_time",
+    "reg_no_fence_breach",
+    "reg_capture_and_privacy_strip",
+    "reg_replay_telemetry_parity",
+    "reg_replay_audit_parity_exact",
+    "reg_replay_framing_errors_zero",
+    "reg_audit_output_geo_free",
+    "reg_adapter_framing_errors_zero",
+    "reg_adapter_unknown_msgid_split",
+    "reg_response_complete",
+)
+
+
+def test_live_sitl_redundancy_esc_gate() -> None:
+    _run_failsafe_gate("redundancy_esc_gate", REDUNDANCY_ESC_GATE_REQUIRED_CHECKS)

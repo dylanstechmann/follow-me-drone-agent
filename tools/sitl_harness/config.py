@@ -60,7 +60,7 @@ HARNESS_DESCRIPTION = """Opt-in live ArduPilot SITL gate for the pure-stdlib MAV
 Launches a pinned ArduPilot Copter SITL binary (`--profile copter-4.6.3` default or
 `--profile copter-4.5.7`, also selectable via `FOLLOW_ME_SITL_PROFILE`) in a fresh `/tmp`
 work directory, connects a pymavlink GCS on serial0, and exercises the real
-`Council -> SafetySupervisor -> MavlinkAdapter` pipeline across 20 additive scenarios over
+`Council -> SafetySupervisor -> MavlinkAdapter` pipeline across 21 additive scenarios over
 serial1, writing a JSON pass/fail report (and optional black-box capture / safety-audit JSON).
 
 Nothing here is flight evidence. All runs are synthetic SITL only."""
@@ -154,6 +154,7 @@ SCENARIOS = (
     "pilot_takeover_actuator",
     "sensor_health_stick_override",
     "wind_authority_attitude_gate",
+    "redundancy_esc_gate",
 )
 
 AUDIT_EXPORT_SCENARIOS = (
@@ -161,6 +162,7 @@ AUDIT_EXPORT_SCENARIOS = (
     "pilot_takeover_actuator",
     "sensor_health_stick_override",
     "wind_authority_attitude_gate",
+    "redundancy_esc_gate",
 )
 EXPORT_CAPABLE_SCENARIOS = AUDIT_EXPORT_SCENARIOS
 
@@ -644,6 +646,52 @@ WIND_AUTHORITY_ACC_RND_MPS2 = 12.0
 WIND_AUTHORITY_VIB_FREQ_Z_HZ = 4.0
 
 WIND_AUTHORITY_DISARM_LIMIT_S = 45.0
+
+REDUNDANCY_ESC_ATT_QUAT_INTERVAL_US = 100_000
+
+REDUNDANCY_ESC_ATTITUDE_INTERVAL_US = 100_000
+
+REDUNDANCY_ESC_IMU_INTERVAL_US = 100_000
+
+REDUNDANCY_ESC_IMU2_INTERVAL_US = 100_000
+
+REDUNDANCY_ESC_PRESSURE_INTERVAL_US = 100_000
+
+REDUNDANCY_ESC_PRESSURE2_INTERVAL_US = 100_000
+
+REDUNDANCY_ESC_TELEM_INTERVAL_US = 100_000
+
+REDUNDANCY_ESC_HOVER_SPEED_MPS = 1.5
+
+REDUNDANCY_ESC_VIB_MOT_MAX_HZ = 200.0
+
+REDUNDANCY_ESC_MAX_QUAT_EULER_ERR_DEG = 1.0
+
+REDUNDANCY_ESC_MAX_BASELINE_IMU_DIS_G = 0.15
+
+REDUNDANCY_ESC_MAX_BASELINE_BARO_DIS_HPA = 0.5
+
+REDUNDANCY_ESC_MAX_BASELINE_RPM_IMBALANCE_PCT = 10.0
+
+REDUNDANCY_ESC_MAX_IMU_DISAGREEMENT_G = 0.25
+
+REDUNDANCY_ESC_ACC2_BIAS_Z_MPS2 = 4.0
+
+REDUNDANCY_ESC_MAX_BARO_DISCREPANCY_HPA = 1.5
+
+REDUNDANCY_ESC_BAR2_GLITCH_M = 25.0
+
+REDUNDANCY_ESC_ENGINE_FAIL_MOTOR = 0
+
+REDUNDANCY_ESC_ENGINE_MUL = 0.50
+
+REDUNDANCY_ESC_MAX_RPM_IMBALANCE_PCT = 12.0
+
+REDUNDANCY_ESC_MAX_RPM = 15000
+
+REDUNDANCY_ESC_MAX_TEMP_C = 80
+
+REDUNDANCY_ESC_DISARM_LIMIT_S = 45.0
 
 def resolve_profile(
     profile_name: str | None = None,

@@ -92,6 +92,7 @@ from .scenarios import (
     run_param_audit_replay_phase,
     run_pilot_takeover_actuator_phase,
     run_polygon_phase,
+    run_redundancy_esc_phase,
     run_sensor_health_stick_override_phase,
     run_signed_rtl_phase,
     run_wind_authority_attitude_phase,
@@ -144,7 +145,7 @@ def parse_args(
         help=(
             "export follow-me-safety-audit/1 JSON (only with --scenario "
             "param_audit_replay, pilot_takeover_actuator, sensor_health_stick_override, "
-            "or wind_authority_attitude_gate; "
+            "wind_authority_attitude_gate, or redundancy_esc_gate; "
             "multi-supervisor and non-audit scenarios do not emit a single canonical "
             "supervisor audit; must be a non-symlink regular file distinct from "
             "--capture-out and --report)"
@@ -159,10 +160,10 @@ def parse_args(
     if args.audit_out is not None and args.scenario not in AUDIT_EXPORT_SCENARIOS:
         parser.error(
             "--audit-out is only supported with --scenario param_audit_replay, "
-            "pilot_takeover_actuator, sensor_health_stick_override, or "
-            "wind_authority_attitude_gate (other scenarios do "
+            "pilot_takeover_actuator, sensor_health_stick_override, "
+            "wind_authority_attitude_gate, or redundancy_esc_gate (other scenarios do "
             "not emit a single canonical supervisor audit; --capture-out is supported on "
-            "all 20 scenarios)"
+            "all 21 scenarios)"
         )
     if args.capture_strip_global and args.capture_out is None:
         parser.error("--capture-strip-global requires --capture-out")
@@ -363,8 +364,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
     if audit_out_arg is not None and args.scenario not in AUDIT_EXPORT_SCENARIOS:
         raise HarnessFailure(
             "--audit-out is only supported with --scenario param_audit_replay, "
-            "pilot_takeover_actuator, sensor_health_stick_override, or "
-            "wind_authority_attitude_gate"
+            "pilot_takeover_actuator, sensor_health_stick_override, "
+            "wind_authority_attitude_gate, or redundancy_esc_gate"
         )
     if capture_strip_global and capture_out_arg is None:
         raise HarnessFailure("--capture-strip-global requires --capture-out")
@@ -554,6 +555,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             "pilot_takeover_actuator",
             "sensor_health_stick_override",
             "wind_authority_attitude_gate",
+            "redundancy_esc_gate",
         ):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
@@ -631,6 +633,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.sensor_health_stick_override_params(report)
         elif args.scenario == "wind_authority_attitude_gate":
             runner.wind_authority_attitude_gate_params(report)
+        elif args.scenario == "redundancy_esc_gate":
+            runner.redundancy_esc_gate_params(report)
 
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
@@ -819,6 +823,23 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
         if args.scenario == "wind_authority_attitude_gate":
             assert recorder is not None
             run_wind_authority_attitude_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                recorder,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+                capture_out=capture_out_path,
+                capture_strip_global=capture_strip_global,
+                audit_out=audit_out_path,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
+        if args.scenario == "redundancy_esc_gate":
+            assert recorder is not None
+            run_redundancy_esc_phase(
                 runner,
                 report,
                 adapter_a,
