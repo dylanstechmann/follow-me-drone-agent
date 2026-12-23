@@ -160,16 +160,24 @@ const server = createServer(async (req, res) => {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
-    // 2. Switch to prebuilt Black-Box Inspect (23 message types + all 7 Wave 18-19 telemetry_bounds)
+    // 2. Switch to prebuilt Black-Box Inspect (23 message types + all 7 Wave 18-19 telemetry_bounds cards)
     await page.locator("#btn-ex-inspect").click();
-    await page.waitForFunction(() =>
-      document.querySelector("#audit-view")?.textContent?.includes("follow-me-mavlink-inspect/1") &&
-      document.querySelector("#audit-view")?.textContent?.includes("SERVO_OUTPUT_RAW") &&
-      document.querySelector("#audit-view")?.textContent?.includes("POSITION_TARGET_LOCAL_NED") &&
-      document.querySelector("#audit-view")?.textContent?.includes("RC max stick deflection") &&
-      document.querySelector("#audit-view")?.textContent?.includes("Max attitude tracking err") &&
-      document.querySelector("#audit-view")?.textContent?.includes("FENCE_ENABLE"),
-    );
+    await page.waitForFunction(() => {
+      const txt = document.querySelector("#audit-view")?.textContent || "";
+      return (
+        txt.includes("follow-me-mavlink-inspect/1") &&
+        txt.includes("SERVO_OUTPUT_RAW") &&
+        txt.includes("POSITION_TARGET_LOCAL_NED") &&
+        txt.includes("IMU max accel") &&
+        txt.includes("Baro pressure") &&
+        txt.includes("RC max stick deflection") &&
+        txt.includes("AHRS max error_rp") &&
+        txt.includes("Attitude target thrust") &&
+        txt.includes("Max attitude tracking err") &&
+        txt.includes("SYS_STATUS unhealthy") &&
+        txt.includes("FENCE_ENABLE")
+      );
+    });
     assert.equal(await page.locator("#btn-ex-inspect").getAttribute("aria-pressed"), "true");
 
     // 3. Switch to prebuilt Counterfactual Diff

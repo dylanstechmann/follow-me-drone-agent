@@ -264,7 +264,7 @@ _ESCALATION_REASONS: Final[frozenset[str]] = frozenset(
         "ekf_unhealthy_land_requested",
     }
 )
-_GATE_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_GATE_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 _GATE_SUITE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"schema", "cases", "description"})
 _GATE_CASE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
     {"id", "capture", "description", "schedule", "envelope_file", "signing_key_file", "gates", "expect"}
@@ -673,9 +673,9 @@ def _open_existing_dir_fd(norm: Path, *, label: str) -> tuple[int, os.stat_resul
                 f"cannot open {label}: {exc.strerror or type(exc).__name__}"
             ) from exc
         walk_parts: tuple[str, ...] = ()
-    elif parts[0] == os.sep:
+    elif norm.is_absolute() and parts[0].startswith(os.sep):
         try:
-            cur_fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+            cur_fd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY)
         except OSError as exc:
             raise BlackboxError(
                 f"cannot open {label}: {exc.strerror or type(exc).__name__}"
@@ -690,47 +690,49 @@ def _open_existing_dir_fd(norm: Path, *, label: str) -> tuple[int, os.stat_resul
             ) from exc
         walk_parts = parts
 
-    for part in walk_parts:
-        if part in ("", "."):
-            continue
-        try:
-            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-        except OSError as exc:
-            os.close(cur_fd)
-            if exc.errno == errno.ELOOP:
-                raise BlackboxError(f"refusing symlink in {label} directory") from exc
-            if exc.errno == errno.ENOTDIR:
-                raise BlackboxError(f"{label} must be a directory") from exc
-            raise BlackboxError(
-                f"cannot open {label}: {exc.strerror or type(exc).__name__}"
-            ) from exc
-        os.close(cur_fd)
-        cur_fd = next_fd
-
     try:
-        dir_st = os.fstat(cur_fd)
-        if not stat.S_ISDIR(dir_st.st_mode):
-            raise BlackboxError(f"{label} must be a directory")
-        lstat_st = os.lstat(norm)
-        if (
-            stat.S_ISLNK(lstat_st.st_mode)
-            or not stat.S_ISDIR(lstat_st.st_mode)
-            or not os.path.samestat(dir_st, lstat_st)
-        ):
-            raise BlackboxError(f"{label} changed or is not a real directory")
-    except BlackboxError:
+        for part in walk_parts:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise BlackboxError(f"refusing symlink in {label} directory") from exc
+                if exc.errno == errno.ENOTDIR:
+                    raise BlackboxError(f"{label} must be a directory") from exc
+                raise BlackboxError(
+                    f"cannot open {label}: {exc.strerror or type(exc).__name__}"
+                ) from exc
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+
+        try:
+            dir_st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise BlackboxError(f"{label} must be a directory")
+            lstat_st = os.lstat(norm)
+            if (
+                stat.S_ISLNK(lstat_st.st_mode)
+                or not stat.S_ISDIR(lstat_st.st_mode)
+                or not os.path.samestat(dir_st, lstat_st)
+            ):
+                raise BlackboxError(f"{label} changed or is not a real directory")
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+    except BaseException:
         os.close(cur_fd)
         raise
-    except OSError as exc:
-        os.close(cur_fd)
-        raise BlackboxError(
-            f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
-        ) from exc
     return cur_fd, dir_st
 
 
 def _validate_existing_dir_path(raw_dir: Path | str, *, label: str) -> Path:
     """Validate an existing directory path via dual raw and normalized ancestor `os.lstat` checks."""
+    if not isinstance(raw_dir, (str, Path)):
+        raise BlackboxError(f"{label} path must be a str or Path")
     raw = str(raw_dir)
     if not raw or "\x00" in raw or _has_surrogates(raw):
         raise BlackboxError(f"{label} path must be a non-empty valid UTF-8 NUL-free path")
@@ -844,6 +846,10 @@ def _scan_strict_json_entries(
             raise BlackboxError(f"refusing subdirectory in {label}")
         if not stat.S_ISREG(st.st_mode):
             raise BlackboxError(f"refusing non-regular entry in {label}")
+        if name.startswith("."):
+            raise BlackboxError(
+                f"refusing hidden file {_escape_path_segment(name)!r} in {label}"
+            )
         if not name.endswith(".json"):
             raise BlackboxError(
                 f"refusing non-.json file {_escape_path_segment(name)!r} in {label}"
@@ -852,15 +858,19 @@ def _scan_strict_json_entries(
         if (
             not case_id
             or case_id in (".", "..")
-            or not _GATE_CASE_ID_RE.match(case_id)
+            or case_id.startswith(".")
+            or not _GATE_CASE_ID_RE.fullmatch(case_id)
         ):
             raise BlackboxError(
                 f"invalid case id stem {_escape_path_segment(case_id)!r} in {label} "
                 "(must match ^[A-Za-z0-9._-]{1,64}$ excluding '.' and '..')"
             )
-        if case_id in seen_ids:
-            raise BlackboxError(f"duplicate case id {case_id!r} in {label}")
-        seen_ids.add(case_id)
+        folded_id = case_id.casefold()
+        if folded_id in seen_ids:
+            raise BlackboxError(
+                f"duplicate or case-colliding case id {case_id!r} in {label}"
+            )
+        seen_ids.add(folded_id)
         discovered.append((case_id, name))
     return discovered
 
@@ -3404,135 +3414,85 @@ def _build_gate_report(
     return report
 
 
-def _discover_sweep_captures(
-    capture_dir: Path | str, *, max_frames: int
-) -> tuple[Path, os.stat_result | None, list[tuple[str, str, CaptureEnvelope]]]:
-    """Fail-closed POSIX `dir_fd` discovery and bounded read of 1..MAX_GATE_CASES captures."""
-    _check_int(max_frames, "--max-frames", minimum=1, maximum=1_000_000)
-    norm_dir = _validate_existing_dir_path(capture_dir, label="capture directory")
-    loaded: list[tuple[str, str, CaptureEnvelope]] = []
+def _open_and_scan_sweep_dir(
+    raw_dir: Path | str, *, label: str
+) -> tuple[Path, int | None, os.stat_result, list[tuple[str, str]]]:
+    """Validate, open (with `O_DIRECTORY | O_NOFOLLOW` when supported), and strictly scan a sweep directory.
 
+    Caller owns the returned `dir_fd` (when not `None`) and MUST close it in a `finally:` block.
+    """
+    norm_dir = _validate_existing_dir_path(raw_dir, label=label)
     if _SUPPORTS_DIR_FD:
-        dir_fd, dir_st = _open_existing_dir_fd(norm_dir, label="capture directory")
+        dir_fd, dir_st = _open_existing_dir_fd(norm_dir, label=label)
         try:
-            entries = _scan_strict_json_entries(
-                norm_dir, dir_fd=dir_fd, label="capture directory"
-            )
-            for case_id, name in entries:
-                text = _read_bounded_text_in_dir_fd(
-                    dir_fd, name, max_bytes=MAX_CAPTURE_BYTES, label=f"capture {case_id!r}"
-                )
-                try:
-                    env = loads_capture_envelope(text, max_frames=max_frames)
-                except ValueError as exc:
-                    raise BlackboxError(f"capture {case_id!r}: {exc}") from exc
-                loaded.append((case_id, name, env))
-        finally:
+            entries = _scan_strict_json_entries(norm_dir, dir_fd=dir_fd, label=label)
+        except BaseException:
             os.close(dir_fd)
-        return norm_dir, dir_st, loaded
+            raise
+        return norm_dir, dir_fd, dir_st, entries
 
     try:
         dir_st_fb = os.lstat(norm_dir)
     except OSError as exc:
         raise BlackboxError(
-            f"cannot inspect capture directory: {exc.strerror or type(exc).__name__}"
+            f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
         ) from exc
-    entries = _scan_strict_json_entries(norm_dir, dir_fd=None, label="capture directory")
-    for case_id, name in entries:
+    entries = _scan_strict_json_entries(norm_dir, dir_fd=None, label=label)
+    return norm_dir, None, dir_st_fb, entries
+
+
+def _read_and_parse_sweep_capture(
+    norm_dir: Path,
+    dir_fd: int | None,
+    *,
+    case_id: str,
+    name: str,
+    max_frames: int,
+) -> CaptureEnvelope:
+    """Read and parse a single capture file via open `dir_fd` (or bounded fallback path)."""
+    if dir_fd is not None:
+        text = _read_bounded_text_in_dir_fd(
+            dir_fd, name, max_bytes=MAX_CAPTURE_BYTES, label=f"capture {case_id!r}"
+        )
+    else:
         text = _read_bounded_text(
             norm_dir / name, max_bytes=MAX_CAPTURE_BYTES, label=f"capture {case_id!r}"
         )
-        try:
-            env = loads_capture_envelope(text, max_frames=max_frames)
-        except ValueError as exc:
-            raise BlackboxError(f"capture {case_id!r}: {exc}") from exc
-        loaded.append((case_id, name, env))
-    return norm_dir, dir_st_fb, loaded
-
-
-def _load_sweep_baselines(
-    baseline_dir: Path | str,
-    *,
-    case_ids: Sequence[str],
-    capture_dir_norm: Path,
-    capture_dir_st: os.stat_result | None,
-) -> tuple[Path, os.stat_result | None, list[str], dict[str, dict[str, Any]]]:
-    """Fail-closed POSIX `dir_fd` load of `<case_id>.json` baseline safety audits."""
-    norm_base = _validate_existing_dir_path(baseline_dir, label="baseline directory")
-    if os.path.abspath(os.path.normpath(str(norm_base))) == os.path.abspath(
-        os.path.normpath(str(capture_dir_norm))
-    ):
-        raise BlackboxError("--baseline-dir must be a different directory from capture directory")
-
-    baselines: dict[str, dict[str, Any]] = {}
-    if _SUPPORTS_DIR_FD:
-        base_fd, base_st = _open_existing_dir_fd(norm_base, label="baseline directory")
-        try:
-            if capture_dir_st is not None and os.path.samestat(capture_dir_st, base_st):
-                raise BlackboxError(
-                    "--baseline-dir must be a different directory from capture directory"
-                )
-            base_entries = _scan_strict_json_entries(
-                norm_base, dir_fd=base_fd, label="baseline directory"
-            )
-            base_by_id = dict(base_entries)
-            for cid in case_ids:
-                if cid not in base_by_id:
-                    raise BlackboxError(
-                        f"baseline directory missing baseline audit for case {cid!r}"
-                    )
-            for cid in case_ids:
-                bname = base_by_id[cid]
-                text = _read_bounded_text_in_dir_fd(
-                    base_fd, bname, max_bytes=MAX_AUDIT_BYTES, label=f"baseline {cid!r}"
-                )
-                parsed = _loads_strict_json(text, label=f"baseline {cid!r}")
-                if not isinstance(parsed, dict):
-                    raise BlackboxError(f"baseline {cid!r} root must be a JSON object")
-                validated = _validate_audit_dict(parsed, label=f"baseline {cid!r}")
-                assert_no_forbidden_geo_keys(validated)
-                assert_no_forbidden_privacy_keys(validated)
-                baselines[cid] = validated
-        finally:
-            os.close(base_fd)
-        return norm_base, base_st, [name for _cid, name in base_entries], baselines
-
     try:
-        base_st_fb = os.lstat(norm_base)
-    except OSError as exc:
-        raise BlackboxError(
-            f"cannot inspect baseline directory: {exc.strerror or type(exc).__name__}"
-        ) from exc
-    if capture_dir_st is not None and os.path.samestat(capture_dir_st, base_st_fb):
-        raise BlackboxError(
-            "--baseline-dir must be a different directory from capture directory"
+        return loads_capture_envelope(text, max_frames=max_frames)
+    except ValueError as exc:
+        raise BlackboxError(f"capture {case_id!r}: {exc}") from exc
+
+
+def _read_and_validate_sweep_baseline(
+    norm_dir: Path,
+    dir_fd: int | None,
+    *,
+    case_id: str,
+    name: str,
+) -> dict[str, Any]:
+    """Read and validate a single baseline safety audit via open `dir_fd` (or bounded fallback path)."""
+    if dir_fd is not None:
+        text = _read_bounded_text_in_dir_fd(
+            dir_fd, name, max_bytes=MAX_AUDIT_BYTES, label=f"baseline {case_id!r}"
         )
-    base_entries = _scan_strict_json_entries(
-        norm_base, dir_fd=None, label="baseline directory"
-    )
-    base_by_id = dict(base_entries)
-    for cid in case_ids:
-        if cid not in base_by_id:
-            raise BlackboxError(f"baseline directory missing baseline audit for case {cid!r}")
-    for cid in case_ids:
-        bname = base_by_id[cid]
+    else:
         text = _read_bounded_text(
-            norm_base / bname, max_bytes=MAX_AUDIT_BYTES, label=f"baseline {cid!r}"
+            norm_dir / name, max_bytes=MAX_AUDIT_BYTES, label=f"baseline {case_id!r}"
         )
-        parsed = _loads_strict_json(text, label=f"baseline {cid!r}")
-        if not isinstance(parsed, dict):
-            raise BlackboxError(f"baseline {cid!r} root must be a JSON object")
-        validated = _validate_audit_dict(parsed, label=f"baseline {cid!r}")
-        assert_no_forbidden_geo_keys(validated)
-        assert_no_forbidden_privacy_keys(validated)
-        baselines[cid] = validated
-    return norm_base, base_st_fb, [name for _cid, name in base_entries], baselines
+    parsed = _loads_strict_json(text, label=f"baseline {case_id!r}")
+    if not isinstance(parsed, dict):
+        raise BlackboxError(f"baseline {case_id!r} root must be a JSON object")
+    validated = _validate_audit_dict(parsed, label=f"baseline {case_id!r}")
+    assert_no_forbidden_geo_keys(validated)
+    assert_no_forbidden_privacy_keys(validated)
+    return validated
 
 
 def _normalize_reason_filter(raw: Sequence[str] | None, field: str) -> list[str]:
     if raw is None:
         return []
-    if isinstance(raw, (str, bytes, bytearray)):
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         raise BlackboxError(f"{field} must be a sequence of non-empty strings")
     out: list[str] = []
     for idx, item in enumerate(raw):
@@ -3692,84 +3652,57 @@ def sweep_capture_dir(
         home_north_m=home_north_m,
     )
     resolved_key_hex = _resolve_signing_key_hex(signing_key_hex, signing_key_file)
-    # Fail closed upfront on malformed signing keys before scanning or evaluating.
-    _build_signing(resolved_key_hex, signing_accept_unsigned=signing_accept_unsigned)
-
-    cap_dir_norm, cap_dir_st, loaded_captures = _discover_sweep_captures(
-        capture_dir, max_frames=max_frames
+    # Fail closed upfront on malformed probe, signing, supervisor, or adapter parameters
+    # before opening or reading any capture/baseline file body.
+    _check_finite_float(
+        DEFAULT_SAMPLE_HZ if sample_hz is None else sample_hz,
+        "--sample-hz",
+        minimum=MIN_SAMPLE_HZ,
+        maximum=MAX_SAMPLE_HZ,
     )
-    if output_norm is not None:
-        _check_output_not_in_dir(
-            output_norm,
-            cap_dir_norm,
-            cap_dir_st,
-            output_label="gate report",
-            dir_label="capture directory",
-        )
-        for cid, fname, _env in loaded_captures:
-            check_distinct_output_paths(
-                output_norm,
-                cap_dir_norm / fname,
-                label_a="gate report",
-                label_b=f"capture {cid!r}",
-            )
+    _check_finite_float(
+        0.0 if probe_yaw is None else probe_yaw, "--probe-yaw", minimum=-1.0, maximum=1.0
+    )
+    _check_finite_float(
+        0.5 if probe_forward is None else probe_forward,
+        "--probe-forward",
+        minimum=-1.0,
+        maximum=1.0,
+    )
+    _check_finite_float(
+        0.0 if probe_climb is None else probe_climb, "--probe-climb", minimum=-1.0, maximum=1.0
+    )
+    if not isinstance(probe_request_return_home, bool):
+        raise BlackboxError("--probe-request-return-home must be a bool")
 
-    baselines_by_id: dict[str, dict[str, Any]] = {}
-    if baseline_dir is not None:
-        base_dir_norm, base_dir_st, base_names, baselines_by_id = _load_sweep_baselines(
-            baseline_dir,
-            case_ids=[cid for cid, _fname, _env in loaded_captures],
-            capture_dir_norm=cap_dir_norm,
-            capture_dir_st=cap_dir_st,
-        )
-        if output_norm is not None:
-            _check_output_not_in_dir(
-                output_norm,
-                base_dir_norm,
-                base_dir_st,
-                output_label="gate report",
-                dir_label="baseline directory",
-            )
-            for bname in base_names:
-                check_distinct_output_paths(
-                    output_norm,
-                    base_dir_norm / bname,
-                    label_a="gate report",
-                    label_b=f"baseline {bname[:-5]!r}",
-                )
-
-    case_results: list[dict[str, Any]] = []
-    for case_id, _fname, capture_env in loaded_captures:
-        baseline_obj = baselines_by_id.get(case_id)
-        include_decisions = baseline_obj is not None and "decisions" in baseline_obj
-
-        audit, wire_diag = _evaluate_capture_core(
-            None,
-            schedule_path=None,
-            sample_hz=sample_hz,
-            probe_yaw=probe_yaw,
-            probe_forward=probe_forward,
-            probe_climb=probe_climb,
-            probe_request_return_home=probe_request_return_home,
-            envelope=resolved_envelope,
-            envelope_file=None,
+    probe_signing = _build_signing(
+        resolved_key_hex, signing_accept_unsigned=signing_accept_unsigned
+    )
+    try:
+        SafetySupervisor(
+            resolved_envelope,
             lookahead_m=lookahead_m,
-            hover_speed_mps=hover_speed_mps,
-            climb_speed_mps=climb_speed_mps,
-            yaw_rate_dps=yaw_rate_dps,
-            stale_after_s=stale_after_s,
-            system_id=system_id,
-            component_id=component_id,
-            target_system=target_system,
-            target_component=target_component,
-            accept_system_id=accept_system_id,
-            accept_component_id=accept_component_id,
-            kill_channel=kill_channel,
-            kill_threshold_us=kill_threshold_us,
+            escalate_return_home=escalate_return_home,
+            escalate_action=escalate_action,
             suppress_non_guided=suppress_non_guided,
             guided_custom_mode=guided_custom_mode,
             require_gps_3d_fix=require_gps_3d_fix,
             escalate_on_gps_loss=escalate_on_gps_loss,
+            min_battery_voltage_v=min_battery_voltage_v,
+            suppress_on_fence_breach=suppress_on_fence_breach,
+            min_obstacle_distance_m=min_obstacle_distance_m,
+            min_ground_clearance_m=min_ground_clearance_m,
+            max_tilt_deg=max_tilt_deg,
+            escalation_retry_interval_s=escalation_retry_interval_s,
+            escalation_max_attempts=escalation_max_attempts,
+            rtl_custom_mode=rtl_custom_mode,
+            land_custom_mode=land_custom_mode,
+            require_ekf_healthy=require_ekf_healthy,
+            max_ekf_variance=max_ekf_variance,
+            escalate_on_ekf_unhealthy=escalate_on_ekf_unhealthy,
+            require_battery_ok=require_battery_ok,
+            min_battery_remaining_pct=min_battery_remaining_pct,
+            max_vibration_mps2=max_vibration_mps2,
             min_gps_satellites=min_gps_satellites,
             max_gps_hdop=max_gps_hdop,
             max_gps_h_acc_m=max_gps_h_acc_m,
@@ -3787,49 +3720,191 @@ def sweep_capture_dir(
             max_attitude_target_thrust=max_attitude_target_thrust,
             max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
             max_imu_accel_g=max_imu_accel_g,
-            min_battery_voltage_v=min_battery_voltage_v,
-            require_battery_ok=require_battery_ok,
-            min_battery_remaining_pct=min_battery_remaining_pct,
-            require_ekf_healthy=require_ekf_healthy,
-            max_ekf_variance=max_ekf_variance,
-            escalate_on_ekf_unhealthy=escalate_on_ekf_unhealthy,
-            max_vibration_mps2=max_vibration_mps2,
-            max_tilt_deg=max_tilt_deg,
-            min_obstacle_distance_m=min_obstacle_distance_m,
-            min_ground_clearance_m=min_ground_clearance_m,
-            suppress_on_fence_breach=suppress_on_fence_breach,
-            escalate_return_home=escalate_return_home,
-            escalate_action=escalate_action,
-            escalation_retry_interval_s=escalation_retry_interval_s,
-            escalation_max_attempts=escalation_max_attempts,
-            rtl_custom_mode=rtl_custom_mode,
-            land_custom_mode=land_custom_mode,
+            record_decisions=True,
             max_decision_log=max_decision_log,
-            signing_key_hex=resolved_key_hex,
-            signing_key_file=None,
-            signing_accept_unsigned=signing_accept_unsigned,
-            include_decisions=include_decisions,
-            max_frames=max_frames,
-            output_path=None,
-            drain_remaining_wire=True,
-            _preloaded_frames=capture_env.frames,
         )
+    except ValueError as exc:
+        raise BlackboxError(str(exc)) from exc
+    _make_adapter(
+        ReplayTransport(()),
+        system_id=system_id,
+        component_id=component_id,
+        target_system=target_system,
+        target_component=target_component,
+        accept_system_id=accept_system_id,
+        accept_component_id=accept_component_id,
+        hover_speed_mps=hover_speed_mps,
+        climb_speed_mps=climb_speed_mps,
+        yaw_rate_dps=yaw_rate_dps,
+        stale_after_s=stale_after_s,
+        kill_channel=kill_channel,
+        kill_threshold_us=kill_threshold_us,
+        signing=probe_signing,
+    )
 
-        expect = {
-            "max_framing_errors": max_framing_checked,
-            "max_signature_errors": max_sig_checked,
-            "max_unknown_msgids": max_unk_checked,
-            "require_reasons": req_reasons,
-            "forbid_reasons": forb_reasons,
-            "min_passed_decisions": min_passed_checked,
-            "max_clamped_decisions": max_clamped_checked,
-            "min_clamped_decisions": min_clamped_checked,
-            "exact_escalated_decisions": None,
-            "max_escalated_decisions": max_esc_checked,
-            "baseline_obj": baseline_obj,
-            "float_tol": tol_checked,
-        }
-        case_results.append(_evaluate_gate_case(case_id, audit, wire_diag, expect))
+    cap_fd: int | None = None
+    base_fd: int | None = None
+    try:
+        cap_dir_norm, cap_fd, cap_dir_st, cap_entries = _open_and_scan_sweep_dir(
+            capture_dir, label="capture directory"
+        )
+        if output_norm is not None:
+            _check_output_not_in_dir(
+                output_norm,
+                cap_dir_norm,
+                cap_dir_st,
+                output_label="gate report",
+                dir_label="capture directory",
+            )
+            for cid, fname in cap_entries:
+                check_distinct_output_paths(
+                    output_norm,
+                    cap_dir_norm / fname,
+                    label_a="gate report",
+                    label_b=f"capture {cid!r}",
+                )
+
+        base_dir_norm: Path | None = None
+        base_by_id: dict[str, str] = {}
+        if baseline_dir is not None:
+            base_dir_norm, base_fd, base_dir_st, base_entries = _open_and_scan_sweep_dir(
+                baseline_dir, label="baseline directory"
+            )
+            if (
+                os.path.abspath(os.path.normpath(str(base_dir_norm)))
+                == os.path.abspath(os.path.normpath(str(cap_dir_norm)))
+                or os.path.samestat(cap_dir_st, base_dir_st)
+            ):
+                raise BlackboxError(
+                    "--baseline-dir must be a different directory from capture directory"
+                )
+            base_by_id = dict(base_entries)
+            for cid, _fname in cap_entries:
+                if cid not in base_by_id:
+                    raise BlackboxError(
+                        f"baseline directory missing baseline audit for case {cid!r}"
+                    )
+            if output_norm is not None:
+                _check_output_not_in_dir(
+                    output_norm,
+                    base_dir_norm,
+                    base_dir_st,
+                    output_label="gate report",
+                    dir_label="baseline directory",
+                )
+                for b_cid, bname in base_entries:
+                    check_distinct_output_paths(
+                        output_norm,
+                        base_dir_norm / bname,
+                        label_a="gate report",
+                        label_b=f"baseline {b_cid!r}",
+                    )
+
+        case_results: list[dict[str, Any]] = []
+        for case_id, fname in cap_entries:
+            capture_env = _read_and_parse_sweep_capture(
+                cap_dir_norm, cap_fd, case_id=case_id, name=fname, max_frames=max_frames
+            )
+            baseline_obj: dict[str, Any] | None = None
+            if base_dir_norm is not None:
+                baseline_obj = _read_and_validate_sweep_baseline(
+                    base_dir_norm, base_fd, case_id=case_id, name=base_by_id[case_id]
+                )
+            include_decisions = baseline_obj is not None and "decisions" in baseline_obj
+
+            audit, wire_diag = _evaluate_capture_core(
+                None,
+                schedule_path=None,
+                sample_hz=sample_hz,
+                probe_yaw=probe_yaw,
+                probe_forward=probe_forward,
+                probe_climb=probe_climb,
+                probe_request_return_home=probe_request_return_home,
+                envelope=resolved_envelope,
+                envelope_file=None,
+                lookahead_m=lookahead_m,
+                hover_speed_mps=hover_speed_mps,
+                climb_speed_mps=climb_speed_mps,
+                yaw_rate_dps=yaw_rate_dps,
+                stale_after_s=stale_after_s,
+                system_id=system_id,
+                component_id=component_id,
+                target_system=target_system,
+                target_component=target_component,
+                accept_system_id=accept_system_id,
+                accept_component_id=accept_component_id,
+                kill_channel=kill_channel,
+                kill_threshold_us=kill_threshold_us,
+                suppress_non_guided=suppress_non_guided,
+                guided_custom_mode=guided_custom_mode,
+                require_gps_3d_fix=require_gps_3d_fix,
+                escalate_on_gps_loss=escalate_on_gps_loss,
+                min_gps_satellites=min_gps_satellites,
+                max_gps_hdop=max_gps_hdop,
+                max_gps_h_acc_m=max_gps_h_acc_m,
+                min_board_voltage_v=min_board_voltage_v,
+                max_servo_saturation_us=max_servo_saturation_us,
+                max_saturated_motors=max_saturated_motors,
+                servo_motor_channels=servo_motor_channels,
+                require_firmware_capabilities=require_firmware_capabilities,
+                max_system_time_rollback_ms=max_system_time_rollback_ms,
+                require_sensor_health_mask=require_sensor_health_mask,
+                pilot_stick_deadband_us=pilot_stick_deadband_us,
+                pilot_stick_channels=pilot_stick_channels,
+                pilot_stick_trim_us=pilot_stick_trim_us,
+                max_ahrs_error_rp=max_ahrs_error_rp,
+                max_attitude_target_thrust=max_attitude_target_thrust,
+                max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
+                max_imu_accel_g=max_imu_accel_g,
+                min_battery_voltage_v=min_battery_voltage_v,
+                require_battery_ok=require_battery_ok,
+                min_battery_remaining_pct=min_battery_remaining_pct,
+                require_ekf_healthy=require_ekf_healthy,
+                max_ekf_variance=max_ekf_variance,
+                escalate_on_ekf_unhealthy=escalate_on_ekf_unhealthy,
+                max_vibration_mps2=max_vibration_mps2,
+                max_tilt_deg=max_tilt_deg,
+                min_obstacle_distance_m=min_obstacle_distance_m,
+                min_ground_clearance_m=min_ground_clearance_m,
+                suppress_on_fence_breach=suppress_on_fence_breach,
+                escalate_return_home=escalate_return_home,
+                escalate_action=escalate_action,
+                escalation_retry_interval_s=escalation_retry_interval_s,
+                escalation_max_attempts=escalation_max_attempts,
+                rtl_custom_mode=rtl_custom_mode,
+                land_custom_mode=land_custom_mode,
+                max_decision_log=max_decision_log,
+                signing_key_hex=resolved_key_hex,
+                signing_key_file=None,
+                signing_accept_unsigned=signing_accept_unsigned,
+                include_decisions=include_decisions,
+                max_frames=max_frames,
+                output_path=None,
+                drain_remaining_wire=True,
+                _preloaded_frames=capture_env.frames,
+            )
+
+            expect = {
+                "max_framing_errors": max_framing_checked,
+                "max_signature_errors": max_sig_checked,
+                "max_unknown_msgids": max_unk_checked,
+                "require_reasons": req_reasons,
+                "forbid_reasons": forb_reasons,
+                "min_passed_decisions": min_passed_checked,
+                "max_clamped_decisions": max_clamped_checked,
+                "min_clamped_decisions": min_clamped_checked,
+                "exact_escalated_decisions": None,
+                "max_escalated_decisions": max_esc_checked,
+                "baseline_obj": baseline_obj,
+                "float_tol": tol_checked,
+            }
+            case_results.append(_evaluate_gate_case(case_id, audit, wire_diag, expect))
+            del capture_env, baseline_obj, audit
+    finally:
+        if base_fd is not None:
+            os.close(base_fd)
+        if cap_fd is not None:
+            os.close(cap_fd)
 
     return _build_gate_report(case_results, output_path=output_norm)
 
@@ -3887,7 +3962,7 @@ def run_gate_suite(
         if (
             not isinstance(case_id, str)
             or case_id in (".", "..")
-            or not _GATE_CASE_ID_RE.match(case_id)
+            or not _GATE_CASE_ID_RE.fullmatch(case_id)
         ):
             raise BlackboxError(
                 f"gate suite cases[{idx}].id must match ^[A-Za-z0-9._-]{{1,64}}$ (excluding '.' and '..')"

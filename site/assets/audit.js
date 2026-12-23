@@ -38,7 +38,7 @@ const EXAMPLES = {
   gate: {
     file: "data/audit-example-gate.json",
     btnId: "btn-ex-gate",
-    label: "Synthetic Policy Gate (3 cases: baseline parity + Wave 18–19 sensor, stick, thrust, tracking & IMU gates)",
+    label: "Synthetic Policy Gate (3 cases: baseline parity + sensor, stick, thrust, tracking & IMU gates)",
   },
 };
 

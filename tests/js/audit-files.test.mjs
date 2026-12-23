@@ -973,6 +973,7 @@ test("Wave 20: multi-case sweep gate payload validates strictly and audit.js wir
   assert.ok(auditJsSrc.includes("data/audit-example-gate.json"), "audit.js must reference audit-example-gate.json");
   assert.ok(auditJsSrc.includes("btn-ex-gate"), "audit.js must wire btn-ex-gate");
   assert.ok(auditJsSrc.includes("23 message types"), "audit.js must describe 23 message types in inspect example");
+  assert.ok(!auditJsSrc.includes("Wave 18"), "audit.js public UI labels must not leak internal wave jargon");
   const gateFn = auditJsSrc.slice(auditJsSrc.indexOf("function renderGateView("), auditJsSrc.indexOf("function main("));
   assert.ok(gateFn.includes('h("code", { class: "audit-wrap-code" }, c.id)'), "renderGateView must wrap c.id");
   assert.ok(gateFn.includes('h("td", { class: "audit-wrap-code" }, c.failures.length'), "renderGateView must wrap c.failures");
