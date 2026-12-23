@@ -91,11 +91,12 @@ def test_shim_reexports_all_130_test_sitl_bridge_symbols_and_acyclic_package() -
     missing = sorted(name for name in accessed if not hasattr(shim, name))
     assert missing == [], f"Shim missing symbols required by tests/test_sitl_bridge.py: {missing}"
 
-    assert len(shim.SCENARIOS) == 19
+    assert len(shim.SCENARIOS) == 20
     assert shim.AUDIT_EXPORT_SCENARIOS == (
         "param_audit_replay",
         "pilot_takeover_actuator",
         "sensor_health_stick_override",
+        "wind_authority_attitude_gate",
     )
     assert shim.EXPORT_CAPABLE_SCENARIOS == shim.AUDIT_EXPORT_SCENARIOS
     assert hasattr(shim, "write_capture_and_audit_exports")
@@ -170,13 +171,13 @@ def test_shim_reexports_all_130_test_sitl_bridge_symbols_and_acyclic_package() -
             _dfs(m, [m])
 
 
-def test_universal_capture_out_cli_across_all_18_scenarios_and_audit_gating(tmp_path: Path) -> None:
+def test_universal_capture_out_cli_across_all_scenarios_and_audit_gating(tmp_path: Path) -> None:
     shim = _load_shim_offline()
     cap_out = tmp_path / "capture.json"
     audit_out = tmp_path / "audit.json"
     report_out = tmp_path / "report.json"
 
-    # Every one of the 18 scenarios accepts --capture-out and --capture-out + --capture-strip-global
+    # Every scenario accepts --capture-out and --capture-out + --capture-strip-global
     for sc in shim.SCENARIOS:
         parsed_raw = shim.parse_args(["--scenario", sc, "--capture-out", str(cap_out)])
         assert parsed_raw.scenario == sc
@@ -197,7 +198,7 @@ def test_universal_capture_out_cli_across_all_18_scenarios_and_audit_gating(tmp_
             shim.parse_args(["--scenario", sc, "--capture-strip-global"])
         assert exc_info.value.code == 2
 
-    # --audit-out accepted ONLY on AUDIT_EXPORT_SCENARIOS and rejected with clear message on all other 16
+    # --audit-out accepted ONLY on AUDIT_EXPORT_SCENARIOS and rejected with clear message on all other scenarios
     for sc in shim.AUDIT_EXPORT_SCENARIOS:
         parsed = shim.parse_args(
             ["--scenario", sc, "--capture-out", str(cap_out), "--audit-out", str(audit_out)]
@@ -205,15 +206,14 @@ def test_universal_capture_out_cli_across_all_18_scenarios_and_audit_gating(tmp_
         assert parsed.audit_out == str(audit_out)
 
     non_audit = [sc for sc in shim.SCENARIOS if sc not in shim.AUDIT_EXPORT_SCENARIOS]
-    assert len(non_audit) == 16
+    assert len(non_audit) == len(shim.SCENARIOS) - len(shim.AUDIT_EXPORT_SCENARIOS)
     for sc in non_audit:
         err = io.StringIO()
         with redirect_stderr(err), pytest.raises(SystemExit) as exc_info:
             shim.parse_args(["--scenario", sc, "--audit-out", str(audit_out)])
         assert exc_info.value.code == 2
-        assert "param_audit_replay" in err.getvalue()
-        assert "pilot_takeover_actuator" in err.getvalue()
-        assert "sensor_health_stick_override" in err.getvalue()
+        for audit_sc in shim.AUDIT_EXPORT_SCENARIOS:
+            assert audit_sc in err.getvalue()
 
 
 def test_universal_capture_cli_rejects_report_collisions_and_unsafe_paths(tmp_path: Path) -> None:
@@ -467,9 +467,117 @@ def test_wave17_r1_minors_and_wave18_sensor_health_offline_contracts(
     assert "recorder or transport" not in default_src
     assert "transport if recorder is None else recorder" in default_src
 
-    # Minor 6: cli.py has post-phase finally capture export guard
-    cli_src = (PKG_ROOT / "cli.py").read_text(encoding="utf-8")
-    assert "require_nonempty=True" in cli_src
+    # Wave 18 R1 Minor #5: Behavioral tests for pure export_universal_capture() helper
+    import threading
+
+    class _FakeRecorder:
+        def __init__(self, frames: tuple[bridge.CapturedFrame, ...], dropped: int = 0) -> None:
+            self._frames = frames
+            self.frames_dropped = dropped
+
+        def frames(self) -> tuple[bridge.CapturedFrame, ...]:
+            return self._frames
+
+    lock = threading.RLock()
+    sample_frames = (
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=0, custom_mode=4, base_mode=0x89)),
+    )
+    called: list[str] = []
+
+    def _spy_exporter(**kwargs: object) -> None:
+        called.append(str(kwargs["scenario"]))
+        shim.write_capture_and_audit_exports(**kwargs)  # type: ignore[arg-type]
+
+    # 1. Already-exported skips silently without invoking exporter
+    rep_skip = shim.Report()
+    assert (
+        shim.export_universal_capture(
+            report=rep_skip,
+            scenario="default",
+            capture_out_path=tmp_path / "skip.json",
+            capture_strip_global=False,
+            recorder=_FakeRecorder(sample_frames),
+            lock=lock,
+            already_exported=True,
+            exporter=_spy_exporter,
+        )
+        is True
+    )
+    assert called == []
+    assert not (tmp_path / "skip.json").exists()
+
+    # 2. Empty recorder with require_nonempty=True skips cleanly
+    rep_empty = shim.Report()
+    assert (
+        shim.export_universal_capture(
+            report=rep_empty,
+            scenario="default",
+            capture_out_path=tmp_path / "empty.json",
+            capture_strip_global=True,
+            recorder=_FakeRecorder(()),
+            lock=lock,
+            require_nonempty=True,
+            exporter=_spy_exporter,
+        )
+        is False
+    )
+    assert called == []
+    assert "capture_out" not in rep_empty.paths
+    assert not (tmp_path / "empty.json").exists()
+
+    # 3. Nonempty post-mortem export writes capture and sets report.paths['capture_out']
+    rep_pm = shim.Report()
+    rep_pm.profile = "copter-4.6.3"
+    pm_path = tmp_path / "postmortem.json"
+    assert (
+        shim.export_universal_capture(
+            report=rep_pm,
+            scenario="default",
+            capture_out_path=pm_path,
+            capture_strip_global=True,
+            recorder=_FakeRecorder(sample_frames, dropped=0),
+            lock=lock,
+            require_nonempty=True,
+            exporter=_spy_exporter,
+        )
+        is True
+    )
+    assert called == ["default"]
+    assert pm_path.exists()
+    assert rep_pm.paths["capture_out"] == str(pm_path.resolve())
+    assert rep_pm.metrics["capture_frame_count"] == 1
+
+    # 4. Exception containment records note without masking primary exception
+    def _boom_exporter(**_kwargs: object) -> None:
+        raise OSError("simulated disk full")
+
+    rep_err = shim.Report()
+    assert (
+        shim.export_universal_capture(
+            report=rep_err,
+            scenario="default",
+            capture_out_path=tmp_path / "err.json",
+            capture_strip_global=False,
+            recorder=_FakeRecorder(sample_frames),
+            lock=lock,
+            require_nonempty=True,
+            contain_errors=True,
+            exporter=_boom_exporter,
+        )
+        is False
+    )
+    assert any("post-mortem capture export failed: OSError: simulated disk full" in n for n in rep_err.notes)
+    with pytest.raises(OSError, match="simulated disk full"):
+        shim.export_universal_capture(
+            report=shim.Report(),
+            scenario="default",
+            capture_out_path=tmp_path / "err2.json",
+            capture_strip_global=False,
+            recorder=_FakeRecorder(sample_frames),
+            lock=lock,
+            contain_errors=False,
+            exporter=_boom_exporter,
+        )
 
     # Scenario #19 RcSender roll/pitch/yaw PWM attributes default to 1500
     rc = shim.RcSender(0)
@@ -591,3 +699,127 @@ def test_wave17_r1_minors_and_wave18_sensor_health_offline_contracts(
     assert shim.sensor_health_stick_override_decisions_match(sample_audit, dict(sample_audit), 2) is True
     missing_reason = {**sample_audit, "reason_counts": {"pilot_stick_override": 2}}
     assert shim.sensor_health_stick_override_decisions_match(missing_reason, dict(missing_reason), 2) is False
+
+
+def test_wave19_wind_authority_attitude_gate_offline_contracts() -> None:
+    """TDD coverage for Scenario #20 (`wind_authority_attitude_gate`) offline contracts."""
+    shim = _load_shim_offline()
+
+    # Cross-version rule: Scenario #20 must NEVER use 4.6.3-only SIM_WIND_TC
+    wa_src = (PKG_ROOT / "scenarios" / "wind_authority.py").read_text(encoding="utf-8")
+    assert "SIM_WIND_TC" not in wa_src
+    assert "SIM_WIND_T" in wa_src
+
+    # Params & mismatch check (SR1_EXTRA2/SR1_EXTRA3 absent)
+    lines = shim.param_lines("wind_authority_attitude_gate")
+    assert not any(line.startswith("SR1_EXTRA2") for line in lines)
+    assert not any(line.startswith("SR1_EXTRA3") for line in lines)
+    exp = shim.wind_authority_attitude_gate_expected()
+    assert exp["ARMING_CHECK"] == 1.0
+    assert exp["FENCE_ENABLE"] == 1.0
+    assert shim.wind_authority_attitude_gate_param_mismatches(exp) == []
+    bad_vals = dict(exp)
+    bad_vals["FENCE_ENABLE"] = 0.0
+    assert len(shim.wind_authority_attitude_gate_param_mismatches(bad_vals)) == 1
+
+    def _passing_obs():
+        return shim.WindAuthorityAttitudeObservation(
+            modes_available=True,
+            guided_custom_mode=4,
+            rtl_custom_mode=6,
+            interval_acks_accepted=True,
+            streams_live_ground=True,
+            ground_landed_state_seen=True,
+            checked_arm_accepted=True,
+            in_air_landed_state_seen=True,
+            position_target_received=True,
+            baseline_guided_follow_pass=True,
+            echo_vel_matched=True,
+            echo_vel_error_mps=0.05,
+            downdraft_params_set=True,
+            downdraft_peak_thrust=0.82,
+            downdraft_thrust_clamped=True,
+            downdraft_recovered_passed=True,
+            gust_params_set=True,
+            gust_peak_tracking_error_deg=14.5,
+            gust_tracking_error_clamped=True,
+            imu_noise_params_set=True,
+            imu_peak_accel_g=2.1,
+            imu_accel_clamped=True,
+            sim_wind_and_imu_restored=True,
+            post_recovery_follow_passed=True,
+            altitude_before_rtl_m=5.0,
+            rtl_ack_accepted=True,
+            rtl_mode_gcs=True,
+            rtl_mode_adapter=True,
+            rtl_mode_stays_rtl=True,
+            min_altitude_m=0.05,
+            final_altitude_m=0.05,
+            ext_state_landing_seen=True,
+            ext_state_on_ground_final=True,
+            sim_hit_ground_seen=True,
+            disarm_statustext_gcs=True,
+            disarm_statustext_adapter=True,
+            gcs_disarmed=True,
+            adapter_disarmed=True,
+            disarm_s=12.0,
+            no_fence_breach=True,
+            captured_frame_count=600,
+            captured_frames_dropped=0,
+            capture_envelope_roundtrip_ok=True,
+            privacy_strip_policy_ok=True,
+            replay_telemetry_parity_ok=True,
+            audit_decisions_match=True,
+            replay_framing_errors=0,
+            replay_disarmed_final=True,
+            audit_output_geo_free=True,
+            adapter_framing_errors_delta=0,
+            adapter_unknown_msgid_count=10,
+            adapter_decode_counter_consistent=True,
+        )
+
+    rep_ok = shim.Report()
+    assert shim.evaluate_wind_authority_attitude_observation(rep_ok, _passing_obs()) is True
+    assert rep_ok.failures == []
+
+    for field_name, bad_val in (
+        ("echo_vel_matched", False),
+        ("downdraft_thrust_clamped", False),
+        ("downdraft_recovered_passed", False),
+        ("gust_tracking_error_clamped", False),
+        ("imu_accel_clamped", False),
+        ("sim_wind_and_imu_restored", False),
+        ("post_recovery_follow_passed", False),
+        ("audit_decisions_match", False),
+        ("audit_output_geo_free", False),
+        ("privacy_strip_policy_ok", False),
+        ("no_fence_breach", False),
+    ):
+        obs_bad = _passing_obs()
+        setattr(obs_bad, field_name, bad_val)
+        rep_bad = shim.Report()
+        assert shim.evaluate_wind_authority_attitude_observation(rep_bad, obs_bad) is False, field_name
+
+    # wind_authority_attitude_decisions_match requires exact parity AND all 3 new clamp reasons
+    sample_audit = {
+        "total_decisions": 3,
+        "clamped_decisions": 3,
+        "passed_decisions": 0,
+        "kill_latched_decisions": 0,
+        "reason_counts": {
+            "attitude_target_thrust_high": 1,
+            "attitude_tracking_error_high": 1,
+            "imu_accel_high": 1,
+        },
+        "decisions": [
+            {"seq": 1, "clamped": True, "kill_latched": False, "reasons": ["attitude_target_thrust_high"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+            {"seq": 2, "clamped": True, "kill_latched": False, "reasons": ["attitude_tracking_error_high"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+            {"seq": 3, "clamped": True, "kill_latched": False, "reasons": ["imu_accel_high"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+        ],
+    }
+    assert shim.wind_authority_attitude_decisions_match(sample_audit, dict(sample_audit), 3) is True
+    for drop_reason in ("attitude_target_thrust_high", "attitude_tracking_error_high", "imu_accel_high"):
+        bad_reasons = dict(sample_audit["reason_counts"])
+        del bad_reasons[drop_reason]
+        bad_audit = {**sample_audit, "reason_counts": bad_reasons}
+        assert shim.wind_authority_attitude_decisions_match(bad_audit, dict(bad_audit), 3) is False

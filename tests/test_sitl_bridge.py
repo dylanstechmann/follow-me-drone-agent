@@ -5107,7 +5107,8 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     assert "param_audit_replay" in harness.SCENARIOS
     assert "pilot_takeover_actuator" in harness.SCENARIOS
     assert "sensor_health_stick_override" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 19
+    assert "wind_authority_attitude_gate" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 20
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines

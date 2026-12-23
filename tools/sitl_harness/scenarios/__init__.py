@@ -33,6 +33,7 @@ from .security_resilience import (
     run_signed_rtl_phase,
 )
 from .sensor_health import run_sensor_health_stick_override_phase
+from .wind_authority import run_wind_authority_attitude_phase
 
 __all__ = [
     "run_altitude_phase",
@@ -54,4 +55,5 @@ __all__ = [
     "run_polygon_phase",
     "run_sensor_health_stick_override_phase",
     "run_signed_rtl_phase",
+    "run_wind_authority_attitude_phase",
 ]
