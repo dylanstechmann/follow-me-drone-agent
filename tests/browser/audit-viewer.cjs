@@ -205,11 +205,32 @@ const server = createServer(async (req, res) => {
     });
     assert.equal(await page.locator("#btn-ex-gate").getAttribute("aria-pressed"), "true");
 
+    // Verify desktop (1280x900) Policy Gate Case IDs stay single-line (no mid-word wrap)
+    const gateCaseLineCounts = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("#audit-view code.audit-case-id")).map((el) => ({
+        text: el.textContent,
+        rects: el.getClientRects().length,
+        height: el.getBoundingClientRect().height,
+      })),
+    );
+    assert.ok(gateCaseLineCounts.length >= 2, "expected >= 2 Policy Gate Case ID cells");
+    for (const item of gateCaseLineCounts) {
+      assert.equal(
+        item.rects,
+        1,
+        `Policy Gate Case ID "${item.text}" wrapped across ${item.rects} lines on desktop`,
+      );
+      assert.ok(
+        item.height <= 32,
+        `Policy Gate Case ID "${item.text}" height ${item.height}px exceeds single-line ceiling`,
+      );
+    }
+
     if (shotDir) {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-      await page.screenshot({ path: join(shotDir, "fmd-w20-audit-light.png"), fullPage: true });
+      await page.screenshot({ path: join(shotDir, "fmd-w21-audit-light.png"), fullPage: true });
       await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-      await page.screenshot({ path: join(shotDir, "fmd-w20-audit-dark.png"), fullPage: true });
+      await page.screenshot({ path: join(shotDir, "fmd-w21-audit-dark.png"), fullPage: true });
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
@@ -456,20 +477,27 @@ const server = createServer(async (req, res) => {
       }
     }
 
-    // Also verify mobile (390x844) light & dark overflow on audit.html Inspect, Diff, and Policy Gate views!
+    // Also verify tablet (600x900) & mobile (390x844) light & dark overflow on audit.html Inspect, Diff, and Policy Gate views!
     await page.goto(`${base}/audit.html`, { waitUntil: "networkidle" });
-    await page.setViewportSize({ width: 390, height: 844 });
-    for (const [btnSel, schemaText] of [
-      ["#btn-ex-inspect", "follow-me-mavlink-inspect/1"],
-      ["#btn-ex-diff", "follow-me-safety-audit-diff/1"],
-      ["#btn-ex-gate", "follow-me-blackbox-gate/1"],
+    let extraLayoutChecks = 0;
+    for (const vp of [
+      { width: 600, height: 900 },
+      { width: 390, height: 844 },
     ]) {
-      await page.locator(btnSel).click();
-      await page.waitForFunction((s) => document.querySelector("#audit-view")?.textContent?.includes(s), schemaText);
-      for (const theme of THEMES) {
-        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
-        const ov = await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth));
-        assert.equal(ov, 0, `Mobile overflow (${ov}px) on audit.html ${schemaText} (${theme})`);
+      await page.setViewportSize(vp);
+      for (const [btnSel, schemaText] of [
+        ["#btn-ex-inspect", "follow-me-mavlink-inspect/1"],
+        ["#btn-ex-diff", "follow-me-safety-audit-diff/1"],
+        ["#btn-ex-gate", "follow-me-blackbox-gate/1"],
+      ]) {
+        await page.locator(btnSel).click();
+        await page.waitForFunction((s) => document.querySelector("#audit-view")?.textContent?.includes(s), schemaText);
+        for (const theme of THEMES) {
+          await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+          const ov = await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth));
+          assert.equal(ov, 0, `${vp.width}x${vp.height} overflow (${ov}px) on audit.html ${schemaText} (${theme})`);
+          extraLayoutChecks += 1;
+        }
       }
     }
 
@@ -482,7 +510,8 @@ const server = createServer(async (req, res) => {
         {
           browser: browser.version(),
           pagesChecked: ALL_PAGES.length,
-          layoutChecksPassed: overflowChecks.length + 6,
+          layoutChecksPassed: overflowChecks.length + extraLayoutChecks,
+          desktopCaseIdsSingleLine: gateCaseLineCounts.length,
           maxOverflowPx: 0,
           auditRequests: auditRequests.length,
           totalRequests: allRequests.length,

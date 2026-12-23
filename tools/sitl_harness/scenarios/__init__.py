@@ -26,6 +26,7 @@ from .navigation import (
     run_dynamic_rtl_phase,
     run_gnss_land_phase,
 )
+from .redundancy_esc import run_redundancy_esc_phase
 from .security_resilience import (
     run_gps_land_escalation_phase,
     run_impaired_escalation_phase,
@@ -53,6 +54,7 @@ __all__ = [
     "run_param_audit_replay_phase",
     "run_pilot_takeover_actuator_phase",
     "run_polygon_phase",
+    "run_redundancy_esc_phase",
     "run_sensor_health_stick_override_phase",
     "run_signed_rtl_phase",
     "run_wind_authority_attitude_phase",

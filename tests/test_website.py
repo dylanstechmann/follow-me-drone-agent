@@ -239,8 +239,9 @@ def test_pages_carry_the_honest_framing(site):
     )
     assert matrix_match is not None
     matrix_rows = re.findall(r"<tr>", matrix_match.group(1))
-    assert len(matrix_rows) == 21
+    assert len(matrix_rows) == 22
     assert "wind_authority_attitude_gate" in matrix_match.group(1)
+    assert "redundancy_esc_gate" in matrix_match.group(1)
     assert "Open gaps" in index_text
     assert "human flight review" in index_text
 

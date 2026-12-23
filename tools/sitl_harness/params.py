@@ -544,6 +544,14 @@ SENSOR_HEALTH_STICK_OVERRIDE_PARAM_LINES = PARAM_AUDIT_REPLAY_PARAM_LINES
 WIND_AUTHORITY_ATTITUDE_GATE_PARAM_LINES = PARAM_AUDIT_REPLAY_PARAM_LINES
 
 
+# Scenario #21 (`redundancy_esc_gate`): safety-checked baseline leaving
+# SR1_EXTRA2/SR1_EXTRA3 absent (0); explicitly requests ATTITUDE_QUATERNION (31),
+# ATTITUDE (30), SCALED_IMU (26), SCALED_IMU2 (116), SCALED_PRESSURE (29),
+# SCALED_PRESSURE2 (137), ESC_TELEMETRY_1_TO_4 (11030), and EXTENDED_SYS_STATE (245)
+# via MAV_CMD_SET_MESSAGE_INTERVAL on serial1.
+REDUNDANCY_ESC_GATE_PARAM_LINES = PARAM_AUDIT_REPLAY_PARAM_LINES
+
+
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
         "FENCE_ENABLE": 1.0,
@@ -863,6 +871,10 @@ def wind_authority_attitude_gate_expected() -> dict[str, float]:
     return param_audit_replay_expected()
 
 
+def redundancy_esc_gate_expected() -> dict[str, float]:
+    return param_audit_replay_expected()
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
@@ -896,6 +908,8 @@ def param_lines(scenario: str) -> tuple[str, ...]:
         return SENSOR_HEALTH_STICK_OVERRIDE_PARAM_LINES
     if scenario == "wind_authority_attitude_gate":
         return WIND_AUTHORITY_ATTITUDE_GATE_PARAM_LINES
+    if scenario == "redundancy_esc_gate":
+        return REDUNDANCY_ESC_GATE_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -983,3 +997,9 @@ def wind_authority_attitude_gate_param_mismatches(
     values: dict[str, float | None],
 ) -> list[str]:
     return param_mismatches(values, wind_authority_attitude_gate_expected())
+
+
+def redundancy_esc_gate_param_mismatches(
+    values: dict[str, float | None],
+) -> list[str]:
+    return param_mismatches(values, redundancy_esc_gate_expected())

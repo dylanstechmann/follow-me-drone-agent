@@ -1019,6 +1019,21 @@ function renderInspectView(root, classified) {
   if (Object.hasOwn(tb, "max_attitude_tracking_error_deg")) {
     boundEntries.push(["Max attitude tracking err", fmtNum(tb.max_attitude_tracking_error_deg, 1, "°")]);
   }
+  if (tb.max_imu_disagreement_g !== null && tb.max_imu_disagreement_g !== undefined) {
+    boundEntries.push(["Max IMU1/2 disagreement", fmtNum(tb.max_imu_disagreement_g, 3, " g")]);
+  }
+  if (tb.max_baro_discrepancy_hpa !== null && tb.max_baro_discrepancy_hpa !== undefined) {
+    boundEntries.push(["Max Baro1/2 discrepancy", fmtNum(tb.max_baro_discrepancy_hpa, 2, " hPa")]);
+  }
+  if (tb.max_esc_rpm !== null && tb.max_esc_rpm !== undefined) {
+    boundEntries.push(["Max ESC RPM", `${Math.round(tb.max_esc_rpm)} RPM`]);
+  }
+  if (tb.max_esc_rpm_imbalance_pct !== null && tb.max_esc_rpm_imbalance_pct !== undefined) {
+    boundEntries.push(["Max ESC RPM imbalance", fmtNum(tb.max_esc_rpm_imbalance_pct, 1, "%")]);
+  }
+  if (tb.max_esc_temp_c !== null && tb.max_esc_temp_c !== undefined) {
+    boundEntries.push(["Max ESC temp", `${fmtNum(tb.max_esc_temp_c, 0, " °C")}`]);
+  }
   if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
     boundEntries.push([
       "RC max stick deflection",
@@ -1309,7 +1324,7 @@ function renderGateView(root, classified) {
       h(
         "tr",
         {},
-        h("td", {}, h("code", { class: "audit-wrap-code" }, c.id)),
+        h("td", {}, h("code", { class: "audit-case-id" }, c.id)),
         h("td", {}, c.passed ? makeChip("PASS", "var(--good)") : makeChip("FAIL", "var(--critical)")),
         h("td", { class: "num" }, `${c.total_decisions} (${c.passed_decisions}/${c.clamped_decisions}/${c.escalated_decisions})`),
         h("td", { class: "num" }, `${c.framing_errors} / ${c.signature_errors} / ${c.unknown_msgid_count}`),

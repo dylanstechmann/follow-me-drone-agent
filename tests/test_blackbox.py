@@ -2124,8 +2124,8 @@ def test_subprocess_cli_end_to_end_exit_codes_and_help(tmp_path: Path) -> None:
     assert "Traceback" not in r_usage.stderr
 
 
-def test_inspect_all_35_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
-    """Verify wire_summary recognizes all 35 known MAVLink 2 bridge message IDs."""
+def test_inspect_all_39_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
+    """Verify wire_summary recognizes all 39 known MAVLink 2 bridge message IDs."""
     seq = 0
 
     def nxt() -> int:
@@ -2148,8 +2148,11 @@ def test_inspect_all_35_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.03, "in", bridge.encode_param_value(seq=nxt(), param_id="ARMING_CHECK", param_value=1.0)),
         bridge.CapturedFrame(0.04, "in", bridge.encode_gps_raw_int(seq=nxt(), fix_type=3, lat=1, lon=2, satellites_visible=12)),
         bridge.CapturedFrame(0.042, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=42, zacc=-1000)),
+        bridge.CapturedFrame(0.043, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=43, zacc=-1100)),
         bridge.CapturedFrame(0.045, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=45, press_abs=1013.25)),
+        bridge.CapturedFrame(0.046, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=46, press_abs=1012.75)),
         bridge.CapturedFrame(0.05, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=50)),
+        bridge.CapturedFrame(0.055, "in", bridge.encode_attitude_quaternion(seq=nxt(), time_boot_ms=55, q1=1.0, q2=0.0, q3=0.0, q4=0.0)),
         bridge.CapturedFrame(0.06, "in", bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=60, x=0.0, y=0.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0)),
         bridge.CapturedFrame(0.07, "in", bridge.encode_global_position_int(seq=nxt(), lat=1, lon=2)),
         bridge.CapturedFrame(0.075, "in", bridge.encode_servo_output_raw(seq=nxt(), time_usec=75000, port=0, servos=(1500, 1620, 1510, 1490))),
@@ -2184,10 +2187,23 @@ def test_inspect_all_35_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.22, "in", bridge.encode_statustext(seq=nxt(), severity=6, text="hello")),
         bridge.CapturedFrame(0.23, "out", bridge.encode_setup_signing(seq=3, secret_key=b"\x11" * 32, initial_timestamp=100)),
         bridge.CapturedFrame(0.24, "out", bridge.encode_obstacle_distance(seq=4, distances=(500,) * 72)),
+        bridge.CapturedFrame(
+            0.25,
+            "in",
+            bridge.encode_esc_telemetry_1_to_4(
+                seq=nxt(),
+                temperature=(32, 33, 34, 35),
+                voltage=(1680, 1680, 1680, 1680),
+                current=(80, 80, 80, 80),
+                totalcurrent=(1, 1, 1, 1),
+                rpm=(5200, 5000, 5100, 5150),
+                count=(1, 1, 1, 1),
+            ),
+        ),
     ]
-    cap_path = _write_capture(tmp_path / "all35.json", frames)
+    cap_path = _write_capture(tmp_path / "all39.json", frames)
     res_match = blackbox.inspect_capture(cap_path, guided_custom_mode=4)
-    assert len(res_match["wire_summary"]["known_msgids"]) == 35
+    assert len(res_match["wire_summary"]["known_msgids"]) == 39
     assert set(res_match["wire_summary"]["known_msgids"].keys()) == set(bridge.MESSAGE_NAMES.values())
     assert res_match["adapter_diagnostics"]["autopilot_state"]["guided_ready"] is True
     assert res_match["autopilot_version"] == {
@@ -5200,3 +5216,235 @@ def test_wave20_r1_sweep_regex_hidden_case_collision_types_wire_thresholds_and_s
         "read:03_c",
         "eval:2",
     ]
+
+
+def test_wave20_r2_minors_memoryview_filter_and_isolated_fd_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close Wave 20 R2 minors: reject memoryview reason filters and isolate os.close in sweep_capture_dir."""
+    # 1. memoryview rejected directly and via sweep_capture_dir
+    with pytest.raises(blackbox.BlackboxError, match="sequence of non-empty strings"):
+        blackbox._normalize_reason_filter(memoryview(b"abc"), "--require-reason")  # type: ignore[arg-type]
+
+    cap_dir = tmp_path / "caps"
+    cap_dir.mkdir()
+    base_dir = tmp_path / "bases"
+    base_dir.mkdir()
+    frames = _make_sweep_capture_frames()
+    _write_capture(cap_dir / "c1.json", frames)
+    base_audit = blackbox.evaluate_capture(cap_dir / "c1.json", sample_hz=2.0)
+    (base_dir / "c1.json").write_text(json.dumps(base_audit), encoding="utf-8")
+
+    with pytest.raises(blackbox.BlackboxError, match="sequence of non-empty strings"):
+        blackbox.sweep_capture_dir(cap_dir, require_reasons=memoryview(b"abc"))  # type: ignore[arg-type]
+    with pytest.raises(blackbox.BlackboxError, match="sequence of non-empty strings"):
+        blackbox.sweep_capture_dir(cap_dir, forbid_reasons=memoryview(b"abc"))  # type: ignore[arg-type]
+
+    # 2. Fault-inject os.close(base_fd) raising OSError: cap_fd must still close,
+    #    and any unwinding BlackboxError must NOT be masked.
+    if blackbox._SUPPORTS_DIR_FD:
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        orig_open = os.open
+        orig_close = os.close
+
+        def _spy_open(*args, **kwargs):  # type: ignore[no-untyped-def]
+            fd = orig_open(*args, **kwargs)
+            if len(args) >= 2 and (args[1] & getattr(os, "O_DIRECTORY", 0)):
+                opened_fds.append(fd)
+            return fd
+
+        def _faulty_close(fd: int) -> None:
+            closed_fds.append(fd)
+            orig_close(fd)
+            if len(opened_fds) >= 2 and fd == opened_fds[1]:
+                raise OSError("injected close(base_fd) failure")
+
+        # 2a. Normal sweep succeeds even when os.close(base_fd) raises OSError, and cap_fd is still closed
+        monkeypatch.setattr(os, "open", _spy_open)
+        monkeypatch.setattr(os, "close", _faulty_close)
+        rep = blackbox.sweep_capture_dir(cap_dir, baseline_dir=base_dir, sample_hz=2.0)
+        assert rep["passed"] is True
+        assert len(opened_fds) == 2
+        assert opened_fds[0] in closed_fds and opened_fds[1] in closed_fds
+
+        # 2b. Unwinding BlackboxError is preserved (not masked by OSError from close(base_fd))
+        opened_fds.clear()
+        closed_fds.clear()
+        (base_dir / "c1.json").write_text("{corrupt", encoding="utf-8")
+        with pytest.raises(blackbox.BlackboxError, match="invalid JSON"):
+            blackbox.sweep_capture_dir(cap_dir, baseline_dir=base_dir, sample_hz=2.0)
+        assert len(opened_fds) == 2
+        assert opened_fds[0] in closed_fds and opened_fds[1] in closed_fds
+
+
+def test_wave21_strip_inspect_evaluate_gate_sweep_39msg_and_redundancy_esc_gates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TDD coverage for Wave 21 39-msg strip allowlist, 5 inspect bounds, and evaluate/gate/sweep CLI flags."""
+    seq = 0
+
+    def nxt() -> int:
+        nonlocal seq
+        val = seq
+        seq = (seq + 1) % 256
+        return val
+
+    frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_heartbeat(seq=nxt(), custom_mode=4, base_mode=0x81)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=50, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_altitude(seq=nxt(), time_usec=50_000, altitude_relative=5.0, compid=190)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=60)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_rc_channels(seq=nxt(), time_boot_ms=65, channels=[1500, 1500, 1500, 1500, 1500, 1000, 1000, 1000])),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_quaternion(seq=nxt(), time_boot_ms=70, q1=1.0, q2=0.0, q3=0.0, q4=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=80, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=90, zacc=-1010)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=100, press_abs=1013.25)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=110, press_abs=1013.15)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_esc_telemetry_1_to_4(seq=nxt(), temperature=(32, 33, 32, 34), rpm=(5200, 5150, 5220, 5180))),
+        # Forbidden geo/privacy/secret frames that MUST be stripped
+        bridge.CapturedFrame(0.13, "in", bridge.encode_gps_raw_int(seq=nxt(), fix_type=3, lat=-353632610, lon=1491652300)),
+        bridge.CapturedFrame(0.14, "in", bridge.encode_system_time(seq=nxt(), time_unix_usec=1700000000000000, time_boot_ms=140)),
+        bridge.CapturedFrame(0.15, "out", bridge.encode_setup_signing(seq=0, secret_key=b"\x22" * 32, initial_timestamp=100)),
+        # t = 1.0: inject IMU2 disagreement (0.4 g), Baro2 glitch (2.5 hPa), ESC RPM/imbalance/temp spike
+        bridge.CapturedFrame(0.95, "in", bridge.encode_heartbeat(seq=nxt(), custom_mode=4, base_mode=0x81)),
+        bridge.CapturedFrame(0.96, "in", bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=960, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0)),
+        bridge.CapturedFrame(0.96, "in", bridge.encode_altitude(seq=nxt(), time_usec=960_000, altitude_relative=5.0, compid=190)),
+        bridge.CapturedFrame(0.96, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=965)),
+        bridge.CapturedFrame(0.96, "in", bridge.encode_rc_channels(seq=nxt(), time_boot_ms=966, channels=[1500, 1500, 1500, 1500, 1500, 1000, 1000, 1000])),
+        bridge.CapturedFrame(0.97, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=970, zacc=-1000)),
+        bridge.CapturedFrame(0.98, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=980, zacc=-1400)),
+        bridge.CapturedFrame(0.99, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=990, press_abs=1013.25)),
+        bridge.CapturedFrame(1.00, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=1000, press_abs=1010.75)),
+        bridge.CapturedFrame(1.01, "in", bridge.encode_esc_telemetry_1_to_4(seq=nxt(), temperature=(85, 34, 33, 32), rpm=(9500, 6000, 6200, 6100))),
+        # t = 4.0 (> 2.0s stale): only IMU1 & Baro1 refresh with huge values while IMU2/Baro2 are stale ->
+        # inspect_capture must NOT record stale disagreement!
+        bridge.CapturedFrame(4.00, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=4000, zacc=-9000)),
+        bridge.CapturedFrame(4.01, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=4010, press_abs=900.0)),
+    ]
+    raw_cap = _write_capture(tmp_path / "raw39.json", frames)
+    stripped_cap = tmp_path / "stripped39.json"
+    strip_rep = blackbox.strip_capture(raw_cap, stripped_cap)
+    assert strip_rep["stripped_global_position_frames"] == 1
+
+    # 1. Inspect stripped capture: all 4 new msgids kept, forbidden dropped, 5 bounds populated & freshness-gated
+    insp = blackbox.inspect_capture(stripped_cap)
+    known = insp["wire_summary"]["known_msgids"]
+    for name in ("ATTITUDE_QUATERNION", "SCALED_IMU2", "SCALED_PRESSURE2", "ESC_TELEMETRY_1_TO_4"):
+        assert name in known
+    for forbidden_name in ("GPS_RAW_INT", "SYSTEM_TIME", "SETUP_SIGNING"):
+        assert forbidden_name not in known
+    tb = insp["telemetry_bounds"]
+    # Max IMU disagreement is 0.4 g (NOT 7.6 g from stale t=4.00!)
+    assert tb["max_imu_disagreement_g"] == pytest.approx(0.4, abs=1e-4)
+    # Max Baro discrepancy is 2.5 hPa (NOT 110.75 hPa from stale t=4.01!)
+    assert tb["max_baro_discrepancy_hpa"] == pytest.approx(2.5, abs=1e-4)
+    assert tb["max_esc_rpm"] == 9500
+    assert tb["max_esc_rpm_imbalance_pct"] == pytest.approx((9500 - 6000) / 9500 * 100.0, abs=1e-4)
+    assert tb["max_esc_temp_c"] == 85
+
+    # Human text formatter includes all 5 new metrics
+    text_out = blackbox._format_inspect_text(insp)
+    for token in ("imu_dis=", "baro_dis=", "esc_rpm=9500", "esc_imb=", "esc_temp=85C"):
+        assert token in text_out
+
+    # 2. evaluate CLI wires all 5 new flags
+    rc_eval = blackbox.main(
+        [
+            "evaluate",
+            str(stripped_cap),
+            "--sample-hz",
+            "2.0",
+            "--max-imu-disagreement-g",
+            "0.25",
+            "--max-baro-discrepancy-hpa",
+            "1.5",
+            "--max-esc-rpm",
+            "9000",
+            "--max-esc-rpm-imbalance-pct",
+            "15.0",
+            "--max-esc-temp-c",
+            "80",
+            "--json",
+        ]
+    )
+    assert rc_eval == 0
+    eval_audit = json.loads(capsys.readouterr().out)
+    for rsn in (
+        "imu_disagreement_high",
+        "baro_discrepancy_high",
+        "esc_rpm_high",
+        "esc_rpm_imbalance_high",
+        "esc_temp_high",
+    ):
+        assert eval_audit["reason_counts"].get(rsn, 0) >= 1, rsn
+
+    # 3. gate suite JSON wires all 5 new keys in `gates`
+    suite_path = tmp_path / "suite39.json"
+    suite_path.write_text(
+        json.dumps(
+            {
+                "schema": blackbox.GATE_SUITE_SCHEMA,
+                "cases": [
+                    {
+                        "id": "redundancy_esc_case",
+                        "capture": stripped_cap.name,
+                        "gates": {
+                            "sample_hz": 2.0,
+                            "max_imu_disagreement_g": 0.25,
+                            "max_baro_discrepancy_hpa": 1.5,
+                            "max_esc_rpm": 9000,
+                            "max_esc_rpm_imbalance_pct": 15.0,
+                            "max_esc_temp_c": 80,
+                        },
+                        "expect": {
+                            "require_reasons": [
+                                "imu_disagreement_high",
+                                "baro_discrepancy_high",
+                                "esc_rpm_high",
+                                "esc_rpm_imbalance_high",
+                                "esc_temp_high",
+                            ],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    gate_rep = blackbox.run_gate_suite(suite_path)
+    assert gate_rep["passed"] is True
+
+    # 4. sweep CLI wires all 5 new flags
+    sweep_dir = tmp_path / "sweep39"
+    sweep_dir.mkdir()
+    (sweep_dir / "cap01.json").write_text(stripped_cap.read_text(encoding="utf-8"), encoding="utf-8")
+    rc_sw = blackbox.main(
+        [
+            "sweep",
+            str(sweep_dir),
+            "--sample-hz",
+            "2.0",
+            "--max-imu-disagreement-g",
+            "0.25",
+            "--max-baro-discrepancy-hpa",
+            "1.5",
+            "--max-esc-rpm",
+            "9000",
+            "--max-esc-rpm-imbalance-pct",
+            "15.0",
+            "--max-esc-temp-c",
+            "80",
+            "--require-reason",
+            "imu_disagreement_high",
+            "--require-reason",
+            "baro_discrepancy_high",
+            "--require-reason",
+            "esc_rpm_imbalance_high",
+            "--fail-on-fail",
+            "--json",
+        ]
+    )
+    assert rc_sw == 0
+    sw_rep = json.loads(capsys.readouterr().out)
+    assert sw_rep["passed"] is True

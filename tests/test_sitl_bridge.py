@@ -109,6 +109,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         26: 170,
         29: 115,
         30: 39,
+        31: 246,
         32: 185,
         33: 104,
         36: 222,
@@ -121,8 +122,10 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         83: 22,
         84: 143,
         85: 140,
+        116: 76,
         125: 203,
         132: 85,
+        137: 195,
         141: 47,
         147: 154,
         148: 178,
@@ -135,6 +138,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         253: 83,
         256: 71,
         330: 23,
+        11030: 144,
     }
     assert bridge.MESSAGE_NAMES == {
         0: "HEARTBEAT",
@@ -146,6 +150,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         26: "SCALED_IMU",
         29: "SCALED_PRESSURE",
         30: "ATTITUDE",
+        31: "ATTITUDE_QUATERNION",
         32: "LOCAL_POSITION_NED",
         33: "GLOBAL_POSITION_INT",
         36: "SERVO_OUTPUT_RAW",
@@ -158,8 +163,10 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         83: "ATTITUDE_TARGET",
         84: "SET_POSITION_TARGET_LOCAL_NED",
         85: "POSITION_TARGET_LOCAL_NED",
+        116: "SCALED_IMU2",
         125: "POWER_STATUS",
         132: "DISTANCE_SENSOR",
+        137: "SCALED_PRESSURE2",
         141: "ALTITUDE",
         147: "BATTERY_STATUS",
         148: "AUTOPILOT_VERSION",
@@ -172,6 +179,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         253: "STATUSTEXT",
         256: "SETUP_SIGNING",
         330: "OBSTACLE_DISTANCE",
+        11030: "ESC_TELEMETRY_1_TO_4",
     }
     assert bridge.MESSAGE_LENGTHS == {
         0: 9,
@@ -183,6 +191,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         26: 24,
         29: 16,
         30: 28,
+        31: 48,
         32: 28,
         33: 28,
         36: 37,
@@ -195,8 +204,10 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         83: 37,
         84: 53,
         85: 51,
+        116: 24,
         125: 6,
         132: 39,
+        137: 16,
         141: 32,
         147: 54,
         148: 78,
@@ -209,6 +220,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         253: 54,
         256: 42,
         330: 167,
+        11030: 44,
     }
     for body, extra in (
         (b"", 50),
@@ -5108,7 +5120,8 @@ def test_wave4_harness_params_and_text_classifiers() -> None:
     assert "pilot_takeover_actuator" in harness.SCENARIOS
     assert "sensor_health_stick_override" in harness.SCENARIOS
     assert "wind_authority_attitude_gate" in harness.SCENARIOS
-    assert len(harness.SCENARIOS) == 20
+    assert "redundancy_esc_gate" in harness.SCENARIOS
+    assert len(harness.SCENARIOS) == 21
 
     gnss_lines = harness.param_lines("gnss_land")
     assert "FS_EKF_ACTION 1" in gnss_lines
@@ -6768,10 +6781,10 @@ def test_wire_seq_gap_separates_unknown_msgids_from_rf_loss() -> None:
         [
             bridge.encode_heartbeat(seq=0, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=1, sysid=1, compid=1),
-            _unknown_v2_frame(116, seq=2, sysid=1, compid=1),
+            _unknown_v2_frame(129, seq=2, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=3, sysid=1, compid=1),
             _unknown_v2_frame(111, seq=4, sysid=1, compid=1),
-            _unknown_v2_frame(116, seq=5, sysid=1, compid=1),
+            _unknown_v2_frame(129, seq=5, sysid=1, compid=1),
             bridge.encode_heartbeat(seq=6, sysid=1, compid=1),
             # Filtered component unknown frame must NOT affect wire-seq tracking.
             _unknown_v2_frame(111, seq=99, sysid=1, compid=2),
@@ -10980,7 +10993,7 @@ def test_wave18_adapter_34msg_and_rc_channels_getters_freshness_and_filters() ->
 
 
 def test_wave19_encode_decode_35msg_and_pymavlink_parity() -> None:
-    assert len(bridge.MESSAGE_NAMES) == 35
+    assert len(bridge.MESSAGE_NAMES) >= 35
     assert bridge.MSG_POSITION_TARGET_LOCAL_NED == 85
     assert bridge.MAV_FRAME_LOCAL_NED == 1
 
@@ -11056,7 +11069,7 @@ def test_wave19_encode_decode_35msg_and_pymavlink_parity() -> None:
                 pass
 
         mav = m2_apm.MAVLink(_Sink(), srcSystem=1, srcComponent=1)
-        assert len(bridge._MESSAGES) == 35
+        assert len(bridge._MESSAGES) >= 35
         for msgid, mdef in bridge._MESSAGES.items():
             cls = m2_apm.mavlink_map[msgid]
             assert cls.msgname == mdef.name
@@ -11290,3 +11303,337 @@ def test_wave19_attitude_tracking_error_deg_and_adapter_method() -> None:
     ])
     adapter.poll()
     assert adapter.attitude_tracking_error_deg() is None
+
+
+def test_wave21_encode_decode_39msg_and_pymavlink_parity() -> None:
+    assert len(bridge.MESSAGE_NAMES) == 39
+    assert bridge.MSG_ATTITUDE_QUATERNION == 31
+    assert bridge.MSG_SCALED_IMU2 == 116
+    assert bridge.MSG_SCALED_PRESSURE2 == 137
+    assert bridge.MSG_ESC_TELEMETRY_1_TO_4 == 11030
+
+    # Golden wire vectors verified byte-for-byte against pymavlink==2.4.50 ardupilotmega v20 dialect
+    raw_aq = bridge.encode_attitude_quaternion(
+        seq=11,
+        time_boot_ms=12345,
+        q1=0.70710677,
+        q2=0.0,
+        q3=0.70710677,
+        q4=0.0,
+        rollspeed=0.01,
+        pitchspeed=-0.02,
+        yawspeed=0.03,
+        repr_offset_q=(1.0, 0.0, 0.0, 0.0),
+    )
+    assert (
+        raw_aq.hex()
+        == "fd2400000b01011f000039300000f304353f00000000f304353f000000000ad7233c0ad7a3bc8fc2f53c0000803f764e"
+    )
+    f_aq = bridge.decode_frame(raw_aq)
+    assert f_aq.msgid == bridge.MSG_ATTITUDE_QUATERNION
+    assert f_aq.fields["time_boot_ms"] == 12345
+    assert f_aq.fields["q1"] == pytest.approx(0.70710677, rel=1e-6)
+    assert f_aq.fields["q3"] == pytest.approx(0.70710677, rel=1e-6)
+    assert f_aq.fields["repr_offset_q"] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+    raw_imu2 = bridge.encode_scaled_imu2(
+        seq=12,
+        time_boot_ms=23456,
+        xacc=10,
+        yacc=-20,
+        zacc=-1000,
+        xgyro=5,
+        ygyro=-6,
+        zgyro=7,
+        xmag=100,
+        ymag=-200,
+        zmag=300,
+        temperature=2650,
+    )
+    assert (
+        raw_imu2.hex()
+        == "fd1800000c0101740000a05b00000a00ecff18fc0500faff0700640038ff2c015a0a3838"
+    )
+    f_imu2 = bridge.decode_frame(raw_imu2)
+    assert f_imu2.msgid == bridge.MSG_SCALED_IMU2
+    assert f_imu2.fields["zacc"] == -1000 and f_imu2.fields["temperature"] == 2650
+
+    raw_sp2 = bridge.encode_scaled_pressure2(
+        seq=13,
+        time_boot_ms=34567,
+        press_abs=1013.25,
+        press_diff=0.5,
+        temperature=2500,
+        temperature_press_diff=2450,
+    )
+    assert raw_sp2.hex() == "fd1000000d01018900000787000000507d440000003fc40992098d87"
+    f_sp2 = bridge.decode_frame(raw_sp2)
+    assert f_sp2.msgid == bridge.MSG_SCALED_PRESSURE2
+    assert f_sp2.fields["press_abs"] == pytest.approx(1013.25)
+    assert f_sp2.fields["temperature_press_diff"] == 2450
+
+    raw_esc = bridge.encode_esc_telemetry_1_to_4(
+        seq=14,
+        temperature=(32, 33, 34, 35),
+        voltage=(1680, 1675, 1670, 1665),
+        current=(80, 85, 90, 95),
+        totalcurrent=(10, 11, 12, 13),
+        rpm=(5200, 5210, 5190, 5205),
+        count=(100, 101, 102, 103),
+    )
+    assert (
+        raw_esc.hex()
+        == "fd2c00000e0101162b0090068b0686068106500055005a005f000a000b000c000d0050145a1446145514640065006600670020212223292b"
+    )
+    f_esc = bridge.decode_frame(raw_esc)
+    assert f_esc.msgid == bridge.MSG_ESC_TELEMETRY_1_TO_4
+    assert f_esc.fields["temperature"] == (32, 33, 34, 35)
+    assert f_esc.fields["voltage"] == (1680, 1675, 1670, 1665)
+    assert f_esc.fields["current"] == (80, 85, 90, 95)
+    assert f_esc.fields["totalcurrent"] == (10, 11, 12, 13)
+    assert f_esc.fields["rpm"] == (5200, 5210, 5190, 5205)
+    assert f_esc.fields["count"] == (100, 101, 102, 103)
+
+    # Zero-trimmed base payload decoding (MAVLink 2 zero extension)
+    raw_aq_base = bridge.encode_attitude_quaternion(seq=15, q1=1.0, q2=0.0, q3=0.0, q4=0.0)
+    assert bridge.decode_frame(raw_aq_base).fields["repr_offset_q"] == (0.0, 0.0, 0.0, 0.0)
+
+    # Oversized payload rejections
+    for msgid, over_len, crc_ex in (
+        (bridge.MSG_ATTITUDE_QUATERNION, 49, 246),
+        (bridge.MSG_SCALED_IMU2, 25, 76),
+        (bridge.MSG_SCALED_PRESSURE2, 17, 195),
+        (bridge.MSG_ESC_TELEMETRY_1_TO_4, 45, 144),
+    ):
+        with pytest.raises(bridge.FrameError, match="exceeds expected"):
+            bridge.decode_frame(frame_with(msgid, b"\x00" * over_len, crc_extra=crc_ex))
+
+    # Encoder fail-closed validation edge cases
+    for bad_aq in (
+        {"q1": 0.0, "q2": 0.0, "q3": 0.0, "q4": 0.0},
+        {"q1": 1e-7, "q2": 0.0, "q3": 0.0, "q4": 0.0},
+        {"q1": float("nan")},
+        {"q2": float("inf")},
+        {"q1": True},
+        {"q1": 10**400},
+        {"repr_offset_q": (1.0, 0.0, 0.0)},
+        {"repr_offset_q": "1000"},
+        {"repr_offset_q": memoryview(b"1234")},
+        {"repr_offset_q": (float("nan"), 0.0, 0.0, 0.0)},
+    ):
+        with pytest.raises(bridge.FrameError):
+            bridge.encode_attitude_quaternion(seq=1, **bad_aq)  # type: ignore[arg-type]
+
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_scaled_imu2(seq=1, xacc=40000)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_scaled_pressure2(seq=1, press_abs=float("nan"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_scaled_pressure2(seq=1, press_diff=True)  # type: ignore[arg-type]
+    for bad_esc in (
+        {"temperature": (256, 0, 0, 0)},
+        {"temperature": (-1, 0, 0, 0)},
+        {"temperature": (30, 30, 30)},
+        {"temperature": b"\x20\x20\x20\x20"},
+        {"temperature": memoryview(b"\x20\x20\x20\x20")},
+        {"rpm": (70000, 0, 0, 0)},
+        {"rpm": (True, 0, 0, 0)},
+        {"voltage": (1000, 1000, 1000, 1000, 1000)},
+    ):
+        with pytest.raises(bridge.FrameError):
+            bridge.encode_esc_telemetry_1_to_4(seq=1, **bad_esc)  # type: ignore[arg-type]
+
+    # Dynamic byte-exact pymavlink parity across ALL 39 messages when pymavlink is installed
+    try:
+        from pymavlink.dialects.v20 import ardupilotmega as m2_apm
+    except ImportError:
+        m2_apm = None
+    if m2_apm is not None:
+        class _Sink:
+            def write(self, _b: bytes) -> None:
+                pass
+
+        mav = m2_apm.MAVLink(_Sink(), srcSystem=1, srcComponent=1)
+        assert len(bridge._MESSAGES) == 39
+        for msgid, mdef in bridge._MESSAGES.items():
+            cls = m2_apm.mavlink_map[msgid]
+            assert cls.msgname == mdef.name
+            assert cls.crc_extra == mdef.crc_extra
+            assert tuple(cls.ordered_fieldnames) == mdef.field_names
+
+        mav.seq = 11
+        assert raw_aq == mav.attitude_quaternion_encode(
+            12345, 0.70710677, 0.0, 0.70710677, 0.0, 0.01, -0.02, 0.03, [1.0, 0.0, 0.0, 0.0]
+        ).pack(mav)
+        mav.seq = 12
+        assert raw_imu2 == mav.scaled_imu2_encode(
+            23456, 10, -20, -1000, 5, -6, 7, 100, -200, 300, 2650
+        ).pack(mav)
+        mav.seq = 13
+        assert raw_sp2 == mav.scaled_pressure2_encode(
+            34567, 1013.25, 0.5, 2500, 2450
+        ).pack(mav)
+        mav.seq = 14
+        assert raw_esc == mav.esc_telemetry_1_to_4_encode(
+            [32, 33, 34, 35],
+            [1680, 1675, 1670, 1665],
+            [80, 85, 90, 95],
+            [10, 11, 12, 13],
+            [5200, 5210, 5190, 5205],
+            [100, 101, 102, 103],
+        ).pack(mav)
+
+
+def test_wave21_adapter_redundancy_esc_getters_freshness_and_helpers() -> None:
+    clock = [40.0]
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(transport, clock=lambda: clock[0], stale_after_s=2.0)
+
+    assert adapter.attitude_quaternion() is None
+    assert not adapter.attitude_quaternion_fresh()
+    assert adapter.scaled_imu2() is None
+    assert not adapter.scaled_imu2_fresh()
+    assert adapter.imu_disagreement_g() is None
+    assert adapter.scaled_pressure2() is None
+    assert not adapter.scaled_pressure2_fresh()
+    assert adapter.baro_discrepancy_hpa() is None
+    assert adapter.esc_telemetry_1_to_4() is None
+    assert not adapter.esc_telemetry_1_to_4_fresh()
+
+    # Non-autopilot sources ignored fail-closed across all 4 messages
+    transport.inbox.extend([
+        bridge.encode_attitude_quaternion(seq=0, sysid=2, compid=1),
+        bridge.encode_scaled_imu2(seq=1, zacc=-1000, sysid=1, compid=190),
+        bridge.encode_scaled_pressure2(seq=2, press_abs=1013.0, sysid=2, compid=1),
+        bridge.encode_esc_telemetry_1_to_4(seq=3, rpm=(5000, 5000, 5000, 5000), sysid=1, compid=190),
+    ])
+    adapter.poll()
+    assert adapter.attitude_quaternion() is None
+    assert adapter.scaled_imu2() is None
+    assert adapter.scaled_pressure2() is None
+    assert adapter.esc_telemetry_1_to_4() is None
+
+    # Valid autopilot frames populate all 4 snapshots + dual-sensor disagreement helpers
+    transport.inbox.extend([
+        bridge.encode_attitude_quaternion(
+            seq=4, time_boot_ms=1000, q1=1.0, q2=0.0, q3=0.0, q4=0.0, rollspeed=0.05
+        ),
+        bridge.encode_scaled_imu(seq=5, time_boot_ms=1000, xacc=0, yacc=0, zacc=-1000),
+        bridge.encode_scaled_imu2(seq=6, time_boot_ms=1000, xacc=300, yacc=400, zacc=-1000),
+        bridge.encode_scaled_pressure(seq=7, time_boot_ms=1000, press_abs=1013.25),
+        bridge.encode_scaled_pressure2(seq=8, time_boot_ms=1000, press_abs=1010.75),
+        bridge.encode_esc_telemetry_1_to_4(
+            seq=9,
+            temperature=(32, 35, 31, 33),
+            voltage=(1680, 1670, 1660, 1650),
+            current=(120, 125, 118, 122),
+            totalcurrent=(50, 51, 52, 53),
+            rpm=(5000, 4000, 5000, 5000),
+            count=(10, 11, 12, 13),
+        ),
+    ])
+    adapter.poll()
+
+    aq = adapter.attitude_quaternion()
+    assert isinstance(aq, bridge.AttitudeQuaternion)
+    assert aq.q == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert aq.rollspeed == pytest.approx(0.05)
+    assert adapter.attitude_quaternion_fresh()
+
+    imu2 = adapter.scaled_imu2()
+    assert isinstance(imu2, bridge.ScaledImu) and imu2.xacc == 300 and imu2.yacc == 400
+    assert adapter.scaled_imu2_fresh()
+    assert adapter.imu_disagreement_g() == pytest.approx(0.5, abs=1e-6)
+
+    sp2 = adapter.scaled_pressure2()
+    assert isinstance(sp2, bridge.ScaledPressure) and sp2.press_abs == pytest.approx(1010.75)
+    assert adapter.scaled_pressure2_fresh()
+    assert adapter.baro_discrepancy_hpa() == pytest.approx(2.5, abs=1e-5)
+
+    esc = adapter.esc_telemetry_1_to_4()
+    assert isinstance(esc, bridge.EscTelemetry1To4)
+    assert esc.voltage_v == pytest.approx((16.8, 16.7, 16.6, 16.5))
+    assert esc.current_a == pytest.approx((1.2, 1.25, 1.18, 1.22))
+    assert esc.max_rpm == 5000
+    assert esc.max_temp_c == 35
+    assert esc.rpm_imbalance_pct() == pytest.approx(20.0, abs=1e-6)
+    assert adapter.esc_telemetry_1_to_4_fresh()
+
+    # Fail-closed wire drop on zero-norm / NaN ATTITUDE_QUATERNION and NaN SCALED_PRESSURE2
+    clock[0] = 40.5
+    zero_aq = frame_with(
+        bridge.MSG_ATTITUDE_QUATERNION,
+        struct.pack("<Ifffffff4f", 1500, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        crc_extra=246,
+        seq=10,
+    )
+    nan_aq = frame_with(
+        bridge.MSG_ATTITUDE_QUATERNION,
+        struct.pack("<Ifffffff4f", 1600, float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        crc_extra=246,
+        seq=11,
+    )
+    nan_sp2 = frame_with(
+        bridge.MSG_SCALED_PRESSURE2,
+        struct.pack("<Iffhh", 1700, float("nan"), 0.0, 2500, 2500),
+        crc_extra=195,
+        seq=12,
+    )
+    transport.inbox.extend([zero_aq, nan_aq, nan_sp2])
+    adapter.poll()
+    assert adapter.attitude_quaternion() is aq
+    assert adapter.scaled_pressure2() is sp2
+
+    # Dual-freshness requirement: refresh only IMU1 / BARO1 while IMU2 / BARO2 expire -> None!
+    clock[0] = 41.5
+    transport.inbox.extend([
+        bridge.encode_scaled_imu(seq=13, time_boot_ms=2500, xacc=0, yacc=0, zacc=-1000),
+        bridge.encode_scaled_pressure(seq=14, time_boot_ms=2500, press_abs=1013.25),
+    ])
+    adapter.poll()
+    clock[0] = 42.2  # IMU1/BARO1 age=0.7s (fresh), IMU2/BARO2 age=2.2s (stale > 2.0s)
+    assert adapter.scaled_imu_fresh() and not adapter.scaled_imu2_fresh()
+    assert adapter.imu_disagreement_g() is None
+    assert adapter.imu_disagreement_g(max_age_s=5.0) == pytest.approx(0.5, abs=1e-6)
+    assert adapter.scaled_pressure_fresh() and not adapter.scaled_pressure2_fresh()
+    assert adapter.baro_discrepancy_hpa() is None
+    assert adapter.baro_discrepancy_hpa(max_age_s=5.0) == pytest.approx(2.5, abs=1e-5)
+    assert not adapter.attitude_quaternion_fresh()
+    assert not adapter.esc_telemetry_1_to_4_fresh()
+
+    # Pure helper edge cases: dead-motor-in-flight vs all-idle-on-ground, invalid inputs -> None
+    def _esc(rpm_vals: object) -> bridge.EscTelemetry1To4:
+        return bridge.EscTelemetry1To4(
+            temperature_c=(30, 30, 30, 30),
+            voltage_v=(16.8, 16.8, 16.8, 16.8),
+            current_a=(1.0, 1.0, 1.0, 1.0),
+            totalcurrent_mah=(10, 10, 10, 10),
+            rpm=rpm_vals,  # type: ignore[arg-type]
+            count=(1, 1, 1, 1),
+            updated_s=1.0,
+        )
+
+    assert _esc((0, 0, 0, 0)).rpm_imbalance_pct() == 0.0
+    assert _esc((50, 80, 90, 99)).rpm_imbalance_pct(min_active_rpm=100) == 0.0
+    assert _esc((5000, 5000, 5000, 5000)).rpm_imbalance_pct() == 0.0
+    assert _esc((6000, 4800, 5400, 5400)).rpm_imbalance_pct() == pytest.approx(20.0)
+    # Dead motor in flight (1 or 3 stalled while others spin) MUST report 100.0% imbalance!
+    assert _esc((5000, 0, 5000, 5000)).rpm_imbalance_pct() == pytest.approx(100.0)
+    assert _esc((5000, 0, 0, 0)).rpm_imbalance_pct() == pytest.approx(100.0)
+    assert _esc((5000, 50, 5000, 5000)).rpm_imbalance_pct() == pytest.approx(99.0)
+    # Fail-closed None on invalid min_active_rpm or malformed rpm channels
+    assert _esc((5000, 5000, 5000, 5000)).rpm_imbalance_pct(min_active_rpm=0) is None
+    assert _esc((5000, 5000, 5000, 5000)).rpm_imbalance_pct(min_active_rpm=-10) is None
+    assert _esc((5000, 5000, 5000, 5000)).rpm_imbalance_pct(min_active_rpm=True) is None  # type: ignore[arg-type]
+    assert _esc((5000, -1, 5000, 5000)).rpm_imbalance_pct() is None
+    assert _esc((5000, True, 5000, 5000)).rpm_imbalance_pct() is None
+    assert _esc((5000, 5000, 5000)).rpm_imbalance_pct() is None
+
+    assert bridge.imu_disagreement_g(None, imu2) is None
+    assert bridge.imu_disagreement_g(imu2, None) is None
+    assert bridge.baro_discrepancy_hpa(None, sp2) is None
+    assert bridge.baro_discrepancy_hpa(sp2, None) is None
+    bad_baro = bridge.ScaledPressure(0, float("nan"), 0.0, 0, 0, 1.0)
+    assert bridge.baro_discrepancy_hpa(sp2, bad_baro) is None
+    bad_imu = bridge.ScaledImu(0, True, 0, -1000, 0, 0, 0, 0, 0, 0, 0, 1.0)  # type: ignore[arg-type]
+    assert bridge.imu_disagreement_g(imu2, bad_imu) is None
