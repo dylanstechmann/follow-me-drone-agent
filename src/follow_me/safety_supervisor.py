@@ -866,6 +866,11 @@ class SafetySupervisor:
         servo_motor_channels: int = 4,
         require_firmware_capabilities: int | None = None,
         max_system_time_rollback_ms: int | None = None,
+        require_sensor_health_mask: int | None = None,
+        pilot_stick_deadband_us: int | None = None,
+        pilot_stick_channels: Sequence[int] = (1, 2, 4),
+        pilot_stick_trim_us: int = 1500,
+        max_ahrs_error_rp: float | None = None,
         record_decisions: bool = False,
         max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
     ) -> None:
@@ -1011,6 +1016,47 @@ class SafetySupervisor:
             or max_system_time_rollback_ms < 0
         ):
             raise ValueError("max_system_time_rollback_ms must be a non-negative integer")
+        if require_sensor_health_mask is not None and (
+            isinstance(require_sensor_health_mask, bool)
+            or not isinstance(require_sensor_health_mask, int)
+            or not 1 <= require_sensor_health_mask <= 0xFFFFFFFF
+        ):
+            raise ValueError(
+                "require_sensor_health_mask must be an integer in 1..0xFFFFFFFF"
+            )
+        if pilot_stick_deadband_us is not None and (
+            isinstance(pilot_stick_deadband_us, bool)
+            or not isinstance(pilot_stick_deadband_us, int)
+            or pilot_stick_deadband_us < 0
+        ):
+            raise ValueError("pilot_stick_deadband_us must be a non-negative integer")
+        if (
+            isinstance(pilot_stick_trim_us, bool)
+            or not isinstance(pilot_stick_trim_us, int)
+            or not 800 <= pilot_stick_trim_us <= 2200
+        ):
+            raise ValueError("pilot_stick_trim_us must be an integer in 800..2200")
+        if (
+            not isinstance(pilot_stick_channels, Sequence)
+            or isinstance(pilot_stick_channels, (str, bytes, bytearray, memoryview))
+            or len(pilot_stick_channels) == 0
+        ):
+            raise ValueError(
+                "pilot_stick_channels must be a non-empty sequence of distinct integers in 1..18"
+            )
+        checked_stick_channels: list[int] = []
+        seen_stick_channels: set[int] = set()
+        for ch in pilot_stick_channels:
+            if isinstance(ch, bool) or not isinstance(ch, int) or not 1 <= ch <= 18:
+                raise ValueError(
+                    "pilot_stick_channels must be a non-empty sequence of distinct integers in 1..18"
+                )
+            if ch in seen_stick_channels:
+                raise ValueError("pilot_stick_channels must not contain duplicates")
+            seen_stick_channels.add(ch)
+            checked_stick_channels.append(ch)
+        if max_ahrs_error_rp is not None:
+            max_ahrs_error_rp = _check_finite_positive(max_ahrs_error_rp, "max_ahrs_error_rp")
         if not isinstance(record_decisions, bool):
             raise ValueError("record_decisions must be a bool")
         if (
@@ -1049,6 +1095,11 @@ class SafetySupervisor:
         self.servo_motor_channels = servo_motor_channels
         self.require_firmware_capabilities = require_firmware_capabilities
         self.max_system_time_rollback_ms = max_system_time_rollback_ms
+        self.require_sensor_health_mask = require_sensor_health_mask
+        self.pilot_stick_deadband_us = pilot_stick_deadband_us
+        self.pilot_stick_channels = tuple(checked_stick_channels)
+        self.pilot_stick_trim_us = pilot_stick_trim_us
+        self.max_ahrs_error_rp = max_ahrs_error_rp
         self.record_decisions = record_decisions
         self.max_decision_log = max_decision_log
         self._decision_log: deque[SafetyDecisionRecord] = deque(maxlen=max_decision_log)
@@ -1286,6 +1337,12 @@ class SafetySupervisor:
         system_time_rollback_ms: int | None = None,
         system_time_rollback_count: int = 0,
         system_time_stale: bool = False,
+        sensor_health_mask: int | None = None,
+        sys_status_stale: bool = False,
+        rc_channels_us: Mapping[int, int | None] | Sequence[int | None] | None = None,
+        rc_channels_stale: bool = False,
+        ahrs_error_rp: float | None = None,
+        ahrs_stale: bool = False,
         timestamp_s: float | None = None,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
@@ -1363,6 +1420,37 @@ class SafetySupervisor:
             raise ValueError("firmware_capabilities must be a non-negative integer or None")
         if not isinstance(system_time_stale, bool):
             raise ValueError("system_time_stale must be a bool")
+        if not isinstance(sys_status_stale, bool):
+            raise ValueError("sys_status_stale must be a bool")
+        if sensor_health_mask is not None and (
+            isinstance(sensor_health_mask, bool)
+            or not isinstance(sensor_health_mask, int)
+            or sensor_health_mask < 0
+        ):
+            raise ValueError("sensor_health_mask must be a non-negative integer or None")
+        if not isinstance(rc_channels_stale, bool):
+            raise ValueError("rc_channels_stale must be a bool")
+        if rc_channels_us is not None:
+            if isinstance(rc_channels_us, Mapping):
+                for ch_k, ch_v in rc_channels_us.items():
+                    if isinstance(ch_k, bool) or not isinstance(ch_k, int) or not 1 <= ch_k <= 18:
+                        raise ValueError("rc_channels_us keys must be integers in 1..18")
+                    if ch_v is not None and (isinstance(ch_v, bool) or not isinstance(ch_v, int)):
+                        raise ValueError(f"rc_channels_us[{ch_k}] must be an integer or None")
+            elif isinstance(rc_channels_us, Sequence) and not isinstance(
+                rc_channels_us, (str, bytes, bytearray, memoryview)
+            ):
+                for idx, ch_v in enumerate(rc_channels_us):
+                    if ch_v is not None and (isinstance(ch_v, bool) or not isinstance(ch_v, int)):
+                        raise ValueError(f"rc_channels_us[{idx}] must be an integer or None")
+            else:
+                raise ValueError("rc_channels_us must be a mapping, sequence, or None")
+        if not isinstance(ahrs_stale, bool):
+            raise ValueError("ahrs_stale must be a bool")
+        if ahrs_error_rp is not None and (
+            isinstance(ahrs_error_rp, bool) or not isinstance(ahrs_error_rp, (int, float))
+        ):
+            raise ValueError("ahrs_error_rp must be a number or None")
         if system_time_rollback_ms is not None and (
             isinstance(system_time_rollback_ms, bool)
             or not isinstance(system_time_rollback_ms, int)
@@ -1499,6 +1587,10 @@ class SafetySupervisor:
         )
         if any(not _is_finite_number(v) for v in numeric_values) or any(
             v is not None and not _is_finite_number(v) for v in optional_limits
+        ) or (
+            self.max_ahrs_error_rp is None
+            and ahrs_error_rp is not None
+            and not _is_finite_number(ahrs_error_rp)
         ):
             return self._record_decision(
                 SafeCommand(
@@ -1632,6 +1724,41 @@ class SafetySupervisor:
                 self.max_system_time_rollback_ms == 0 and system_time_rollback_count > 0
             ):
                 health_reasons.append("system_time_rollback")
+        if self.require_sensor_health_mask is not None:
+            if sys_status_stale or sensor_health_mask is None:
+                health_reasons.append("sys_status_stale")
+            elif (
+                sensor_health_mask & self.require_sensor_health_mask
+            ) != self.require_sensor_health_mask:
+                health_reasons.append("sensor_unhealthy")
+        if self.pilot_stick_deadband_us is not None:
+            if rc_channels_stale or rc_channels_us is None:
+                health_reasons.append("rc_channels_stale")
+            else:
+                stick_stale = False
+                stick_override = False
+                for ch in self.pilot_stick_channels:
+                    if isinstance(rc_channels_us, Mapping):
+                        pwm = rc_channels_us.get(ch)
+                    else:
+                        pwm = rc_channels_us[ch - 1] if ch <= len(rc_channels_us) else None
+                    if pwm is None or pwm <= 0 or pwm >= 0xFFFF:
+                        stick_stale = True
+                        break
+                    if abs(pwm - self.pilot_stick_trim_us) > self.pilot_stick_deadband_us:
+                        stick_override = True
+                if stick_stale:
+                    health_reasons.append("rc_channels_stale")
+                elif stick_override:
+                    health_reasons.append("pilot_stick_override")
+        if self.max_ahrs_error_rp is not None:
+            if ahrs_stale or ahrs_error_rp is None:
+                health_reasons.append("ahrs_stale")
+            elif (
+                not math.isfinite(ahrs_error_rp)
+                or abs(float(ahrs_error_rp)) > self.max_ahrs_error_rp + _EDGE_TOL
+            ):
+                health_reasons.append("ahrs_error_rp_high")
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
@@ -2390,6 +2517,121 @@ class SafetySupervisor:
                     else:
                         system_time_stale = True
 
+        sensor_health_mask: int | None = None
+        sys_status_stale = False
+        if self.require_sensor_health_mask is not None:
+            ss_getter = getattr(adapter, "sys_status", None)
+            ss = ss_getter() if callable(ss_getter) else None
+            if ss is None:
+                sys_status_stale = True
+            else:
+                ss_fresh_getter = getattr(adapter, "sys_status_fresh", None)
+                if callable(ss_fresh_getter):
+                    ss_fresh = _call_with_optional_now(ss_fresh_getter, current) is True
+                else:
+                    ss_fresh = True
+                if not ss_fresh:
+                    sys_status_stale = True
+                else:
+                    sh_fn = getattr(ss, "sensor_healthy", None)
+                    if callable(sh_fn):
+                        all_bits_healthy = True
+                        bit = 1
+                        while bit <= self.require_sensor_health_mask:
+                            if self.require_sensor_health_mask & bit:
+                                if sh_fn(bit) is not True:
+                                    all_bits_healthy = False
+                                    break
+                            bit <<= 1
+                        sensor_health_mask = self.require_sensor_health_mask if all_bits_healthy else 0
+                    else:
+                        pres = getattr(ss, "onboard_control_sensors_present", None)
+                        enab = getattr(ss, "onboard_control_sensors_enabled", None)
+                        hlth = getattr(ss, "onboard_control_sensors_health", None)
+                        if all(
+                            not isinstance(v, bool) and isinstance(v, int) and 0 <= v <= 0xFFFFFFFF
+                            for v in (pres, enab, hlth)
+                        ):
+                            sensor_health_mask = pres & enab & hlth
+                        else:
+                            sys_status_stale = True
+
+        rc_channels_us: dict[int, int | None] | None = None
+        rc_channels_stale = False
+        if self.pilot_stick_deadband_us is not None:
+            rc_getter = getattr(adapter, "rc_channels", None)
+            rc_val = rc_getter() if callable(rc_getter) else None
+            if rc_val is None:
+                rc_channels_stale = True
+            else:
+                rc_fresh_getter = getattr(adapter, "rc_channels_fresh", None)
+                if callable(rc_fresh_getter):
+                    rc_fresh = _call_health_fresh(rc_fresh_getter, current)
+                else:
+                    rc_fresh = True
+                if rc_fresh is not True:
+                    rc_channels_stale = True
+                else:
+                    pwm_fn = getattr(rc_val, "channel_pwm", None)
+                    pwms: dict[int, int | None] = {}
+                    if callable(pwm_fn):
+                        for ch in self.pilot_stick_channels:
+                            try:
+                                raw_pwm = pwm_fn(ch)
+                            except (ValueError, TypeError):
+                                rc_channels_stale = True
+                                break
+                            if raw_pwm is not None and (
+                                isinstance(raw_pwm, bool) or not isinstance(raw_pwm, int)
+                            ):
+                                rc_channels_stale = True
+                                break
+                            pwms[ch] = raw_pwm
+                    else:
+                        raw_chs = getattr(rc_val, "channels", None)
+                        raw_cnt = getattr(rc_val, "chancount", 18)
+                        if (
+                            isinstance(raw_chs, Sequence)
+                            and not isinstance(raw_chs, (str, bytes, bytearray, memoryview))
+                            and not isinstance(raw_cnt, bool)
+                            and isinstance(raw_cnt, int)
+                        ):
+                            for ch in self.pilot_stick_channels:
+                                if ch > raw_cnt or ch > len(raw_chs):
+                                    pwms[ch] = None
+                                else:
+                                    v = raw_chs[ch - 1]
+                                    if isinstance(v, bool) or not isinstance(v, int):
+                                        rc_channels_stale = True
+                                        break
+                                    pwms[ch] = None if v in (0, 0xFFFF) else v
+                        else:
+                            rc_channels_stale = True
+                    if not rc_channels_stale:
+                        rc_channels_us = pwms
+
+        ahrs_error_rp: float | None = None
+        ahrs_stale = False
+        if self.max_ahrs_error_rp is not None:
+            ahrs_getter = getattr(adapter, "ahrs", None)
+            ahrs_val = ahrs_getter() if callable(ahrs_getter) else None
+            if ahrs_val is None:
+                ahrs_stale = True
+            else:
+                ahrs_fresh_getter = getattr(adapter, "ahrs_fresh", None)
+                if callable(ahrs_fresh_getter):
+                    ahrs_fresh = _call_health_fresh(ahrs_fresh_getter, current)
+                else:
+                    ahrs_fresh = True
+                if ahrs_fresh is not True:
+                    ahrs_stale = True
+                else:
+                    raw_err = getattr(ahrs_val, "error_rp", None)
+                    if isinstance(raw_err, bool) or not isinstance(raw_err, (int, float)):
+                        ahrs_stale = True
+                    else:
+                        ahrs_error_rp = float(raw_err)
+
         kill_getter = adapter.manual_kill_active
         manual_kill = (
             kill_getter(now=current)
@@ -2440,6 +2682,12 @@ class SafetySupervisor:
             system_time_rollback_ms=system_time_rollback_ms,
             system_time_rollback_count=system_time_rollback_count,
             system_time_stale=system_time_stale,
+            sensor_health_mask=sensor_health_mask,
+            sys_status_stale=sys_status_stale,
+            rc_channels_us=rc_channels_us,
+            rc_channels_stale=rc_channels_stale,
+            ahrs_error_rp=ahrs_error_rp,
+            ahrs_stale=ahrs_stale,
             timestamp_s=current,
         )
         if self._land_requested and not safe.kill_latched:

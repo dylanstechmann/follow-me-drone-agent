@@ -3530,3 +3530,160 @@ def test_wave15_r1_validate_safety_audit_require_decisions_checks() -> None:
     with pytest.raises(ValueError) as exc_info:
         validate_safety_audit(base_audit, label="my_audit", require_decisions=True)
     assert str(exc_info.value) == "my_audit must include 'decisions'"
+
+
+def test_wave18_sensor_health_stick_override_and_ahrs_gates() -> None:
+    """TDD coverage for Wave 18's 3 opt-in SafetySupervisor gates."""
+    from follow_me.safety_supervisor import validate_safety_audit
+
+    # 1. Constructor validation (strict non-bool, ranges, distinct channels)
+    for bad_mask in (0, -1, 0x1_0000_0000, True, False, 1.5, "0x1"):
+        with pytest.raises(ValueError, match="require_sensor_health_mask"):
+            SafetySupervisor(require_sensor_health_mask=bad_mask)  # type: ignore[arg-type]
+    for bad_db in (-1, True, False, 10.5, "100"):
+        with pytest.raises(ValueError, match="pilot_stick_deadband_us"):
+            SafetySupervisor(pilot_stick_deadband_us=bad_db)  # type: ignore[arg-type]
+    for bad_trim in (799, 2201, True, False, 1500.0, "1500"):
+        with pytest.raises(ValueError, match="pilot_stick_trim_us"):
+            SafetySupervisor(pilot_stick_trim_us=bad_trim)  # type: ignore[arg-type]
+    for bad_chs in ((), [], (0,), (19,), (1, 1), (1, True), (False,), "124", 1):
+        with pytest.raises(ValueError, match="pilot_stick_channels"):
+            SafetySupervisor(pilot_stick_channels=bad_chs)  # type: ignore[arg-type]
+    for bad_ahrs in (0.0, -0.1, float("nan"), float("inf"), True, False, "0.5"):
+        with pytest.raises(ValueError, match="max_ahrs_error_rp"):
+            SafetySupervisor(max_ahrs_error_rp=bad_ahrs)  # type: ignore[arg-type]
+
+    # 2. Direct filter() semantics
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.2, 0.6, 0.1)
+
+    sup_sh = SafetySupervisor(require_sensor_health_mask=0x0020002F)
+    assert sup_sh.filter(cmd, pose, 5.0, False).reasons == ("sys_status_stale",)
+    assert sup_sh.filter(cmd, pose, 5.0, False, sensor_health_mask=0x0020002F, sys_status_stale=True).reasons == ("sys_status_stale",)
+    assert sup_sh.filter(cmd, pose, 5.0, False, sensor_health_mask=0x00200027).reasons == ("sensor_unhealthy",)
+    r_sh_ok = sup_sh.filter(cmd, pose, 5.0, False, sensor_health_mask=0x0020002F)
+    assert r_sh_ok.clamped is False and r_sh_ok.command == cmd
+
+    sup_rc = SafetySupervisor(
+        pilot_stick_deadband_us=100,
+        pilot_stick_channels=(1, 2, 4),
+        pilot_stick_trim_us=1500,
+    )
+    assert sup_rc.filter(cmd, pose, 5.0, False).reasons == ("rc_channels_stale",)
+    assert sup_rc.filter(cmd, pose, 5.0, False, rc_channels_us={1: 1500, 2: 1500, 4: 0}).reasons == ("rc_channels_stale",)
+    assert sup_rc.filter(cmd, pose, 5.0, False, rc_channels_us={1: 1500, 2: 65535, 4: 1500}).reasons == ("rc_channels_stale",)
+    assert sup_rc.filter(cmd, pose, 5.0, False, rc_channels_us={1: 1500, 2: None, 4: 1500}).reasons == ("rc_channels_stale",)
+    # Exact boundary abs(1600 - 1500) == 100 passes; 1601 triggers pilot_stick_override
+    assert sup_rc.filter(cmd, pose, 5.0, False, rc_channels_us={1: 1600, 2: 1400, 4: 1500}).clamped is False
+    r_rc_ov = sup_rc.filter(cmd, pose, 5.0, False, rc_channels_us={1: 1601, 2: 1500, 4: 1500})
+    assert r_rc_ov.clamped is True and r_rc_ov.command == Command(0.0, 0.0, 0.0)
+    assert r_rc_ov.reasons == ("pilot_stick_override",)
+    assert r_rc_ov.kill_latched is False
+
+    sup_ahrs = SafetySupervisor(max_ahrs_error_rp=0.5)
+    assert sup_ahrs.filter(cmd, pose, 5.0, False).reasons == ("ahrs_stale",)
+    assert sup_ahrs.filter(cmd, pose, 5.0, False, ahrs_error_rp=0.1, ahrs_stale=True).reasons == ("ahrs_stale",)
+    assert sup_ahrs.filter(cmd, pose, 5.0, False, ahrs_error_rp=float("nan")).reasons == ("ahrs_error_rp_high",)
+    assert sup_ahrs.filter(cmd, pose, 5.0, False, ahrs_error_rp=float("inf")).reasons == ("ahrs_error_rp_high",)
+    assert sup_ahrs.filter(cmd, pose, 5.0, False, ahrs_error_rp=-0.51).reasons == ("ahrs_error_rp_high",)
+    assert sup_ahrs.filter(cmd, pose, 5.0, False, ahrs_error_rp=0.5).clamped is False
+
+    # 3. Full step_adapter() integration with real MavlinkAdapter
+    bridge, clk, transport, adapter, next_seq, push_fresh, _ = _make_bridge_harness(100.0)
+    mask = bridge.CORE_SENSOR_HEALTH_MASK
+    sup_live = SafetySupervisor(
+        require_sensor_health_mask=mask,
+        pilot_stick_deadband_us=100,
+        pilot_stick_channels=(1, 2, 4),
+        pilot_stick_trim_us=1500,
+        max_ahrs_error_rp=0.5,
+        record_decisions=True,
+    )
+    push_fresh(custom_mode=4)
+    r0 = sup_live.step_adapter(adapter, cmd)
+    assert r0.clamped is True
+    assert set(r0.reasons) == {"sys_status_stale", "rc_channels_stale", "ahrs_stale"}
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.extend([
+        bridge.encode_sys_status(
+            seq=next_seq(),
+            onboard_control_sensors_present=mask,
+            onboard_control_sensors_enabled=mask,
+            onboard_control_sensors_health=mask,
+        ),
+        bridge.encode_rc_channels(seq=next_seq(), time_boot_ms=1000, channels=[1500] * 16, chancount=16),
+        bridge.encode_ahrs(seq=next_seq(), error_rp=0.05),
+    ])
+    r_ok = sup_live.step_adapter(adapter, cmd)
+    assert r_ok.clamped is False and r_ok.command == cmd
+
+    # Pilot roll stick deflection -> pilot_stick_override, then restore -> pass
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_rc_channels(seq=next_seq(), time_boot_ms=1100, channels=[1750] + [1500] * 15, chancount=16)
+    )
+    r_stick = sup_live.step_adapter(adapter, cmd)
+    assert r_stick.clamped is True and r_stick.command == Command(0.0, 0.0, 0.0)
+    assert r_stick.reasons == ("pilot_stick_override",)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_rc_channels(seq=next_seq(), time_boot_ms=1200, channels=[1500] * 16, chancount=16)
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Baro health bit clears -> sensor_unhealthy, then recovers -> pass
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    degraded = mask & ~bridge.MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE
+    transport.inbox.append(
+        bridge.encode_sys_status(
+            seq=next_seq(),
+            onboard_control_sensors_present=mask,
+            onboard_control_sensors_enabled=mask,
+            onboard_control_sensors_health=degraded,
+        )
+    )
+    r_baro = sup_live.step_adapter(adapter, cmd)
+    assert r_baro.clamped is True and r_baro.reasons == ("sensor_unhealthy",)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_sys_status(
+            seq=next_seq(),
+            onboard_control_sensors_present=mask,
+            onboard_control_sensors_enabled=mask,
+            onboard_control_sensors_health=mask,
+        )
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # AHRS error_rp spike -> ahrs_error_rp_high, then recovers -> pass
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(bridge.encode_ahrs(seq=next_seq(), error_rp=0.75))
+    r_ahrs = sup_live.step_adapter(adapter, cmd)
+    assert r_ahrs.clamped is True and r_ahrs.reasons == ("ahrs_error_rp_high",)
+
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(bridge.encode_ahrs(seq=next_seq(), error_rp=0.05))
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Audit summary preserves follow-me-safety-audit/1 schema strictly
+    audit = sup_live.audit_summary(include_decisions=True)
+    validate_safety_audit(audit, require_decisions=True)
+    assert audit["reason_counts"]["pilot_stick_override"] == 1
+    assert audit["reason_counts"]["sensor_unhealthy"] == 1
+    assert audit["reason_counts"]["ahrs_error_rp_high"] == 1
+
+    # Legacy duck-typed adapter stays inert when disabled, fails closed when enabled
+    legacy = FakeAutopilot(pose, altitude_m=5.0)
+    assert SafetySupervisor().step_adapter(legacy, cmd).clamped is False
+    r_leg = sup_live.step_adapter(legacy, cmd)
+    assert set(r_leg.reasons) == {"sys_status_stale", "rc_channels_stale", "ahrs_stale"}

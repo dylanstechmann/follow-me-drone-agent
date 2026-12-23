@@ -845,6 +845,13 @@ function validateInspect(obj) {
     }
     return val;
   };
+  const optFiniteNonNeg = (val, name) => {
+    if (val === null || val === undefined) return null;
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+      throw new Error(`inspect.telemetry_bounds.${name} must be a finite non-negative number or null.`);
+    }
+    return val;
+  };
   const optNonNegInt = (val, name) => {
     if (val === null || val === undefined) return null;
     if (!isNonNegInt(val)) {
@@ -885,6 +892,26 @@ function validateInspect(obj) {
     system_time_max_rollback_ms: optNonNegInt(tb.system_time_max_rollback_ms, "system_time_max_rollback_ms"),
     system_time_rollback_count: reqNonNegInt(tb.system_time_rollback_count, "system_time_rollback_count"),
   };
+  // Wave 18 optional 34-message telemetry_bounds keys (validated strictly when present;
+  // omitted on Wave 15-17 18-key inspect JSONs for backward compatibility).
+  if (Object.hasOwn(tb, "imu_max_accel_g")) {
+    bounds.imu_max_accel_g = optFiniteNonNeg(tb.imu_max_accel_g, "imu_max_accel_g");
+  }
+  if (Object.hasOwn(tb, "baro_pressure_hpa")) {
+    bounds.baro_pressure_hpa = validateBoundsPair(tb.baro_pressure_hpa, "telemetry_bounds.baro_pressure_hpa");
+  }
+  if (Object.hasOwn(tb, "ahrs_max_error_rp")) {
+    bounds.ahrs_max_error_rp = optFiniteNonNeg(tb.ahrs_max_error_rp, "ahrs_max_error_rp");
+  }
+  if (Object.hasOwn(tb, "attitude_target_max_thrust")) {
+    bounds.attitude_target_max_thrust = optFinite(tb.attitude_target_max_thrust, "attitude_target_max_thrust");
+  }
+  if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
+    bounds.rc_max_stick_deflection_us = optNonNegInt(tb.rc_max_stick_deflection_us, "rc_max_stick_deflection_us");
+  }
+  if (Object.hasOwn(tb, "sys_status_unhealthy_samples")) {
+    bounds.sys_status_unhealthy_samples = reqNonNegInt(tb.sys_status_unhealthy_samples, "sys_status_unhealthy_samples");
+  }
 
   const cleanMeta = Object.create(null);
   for (const key of Object.keys(obj.capture_metadata)) {

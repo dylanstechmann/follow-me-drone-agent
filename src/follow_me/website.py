@@ -266,7 +266,7 @@ def audit_examples_data() -> dict[str, dict]:
     """Build three deterministic synthetic black-box audit example JSONs at site-build time.
 
     Exercises the real pure-stdlib `sitl_bridge` + `safety_supervisor` + `blackbox` pipeline
-    over a synthetic 29-message-capable capture (nominal GUIDED hover -> pilot LOITER takeover
+    over a synthetic 34-message-capable capture (nominal GUIDED hover -> pilot LOITER takeover
     -> moderate motor/rail dip -> motor saturation spike -> recovery), emitting strictly local
     EN / health data with `synthetic: True`, `flight_ready: False`, and zero geo/privacy keys.
     """
@@ -318,7 +318,7 @@ def audit_examples_data() -> dict[str, dict]:
                 param_index=idx,
             ),
         )
-    add(0.0, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Synthetic 29-msg hover started (GUIDED)"))
+    add(0.0, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Synthetic 34-msg hover started (GUIDED)"))
 
     ekf_healthy_flags = (
         sitl_bridge.EKF_ATTITUDE
@@ -475,7 +475,7 @@ def audit_examples_data() -> dict[str, dict]:
         synthetic=True,
         metadata={
             "scenario": "synthetic_audit_example",
-            "note": "Deterministic synthetic 29-message pre-flight example; nothing has flown.",
+            "note": "Deterministic synthetic 34-message pre-flight example; nothing has flown.",
         },
     )
     with tempfile.TemporaryDirectory(prefix="follow-me-audit-ex-") as tmpdir:

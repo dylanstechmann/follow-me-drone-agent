@@ -833,3 +833,68 @@ test("Wave 17 A3 (R2 minors): validateDiff bounds/own-keys, validateGate baselin
   assert.equal(Number.isFinite((extremeSpan / 2) * 2), true);
   assert.equal(Number.isFinite((extremeSpan * 2) / 2), false);
 });
+
+test("Wave 18 optional 6 telemetry_bounds keys preserve Wave 15-17 18-key inspect compatibility and validate strictly", () => {
+  // 1. Wave 15-17 18-key inspect JSON stays 100% valid with none of the 6 optional keys present
+  const legacy = makeInspect();
+  const resLegacy = classifyAuditPayload(legacy);
+  assert.equal(resLegacy.kind, "inspect");
+  assert.equal(Object.hasOwn(resLegacy.data.telemetry_bounds, "imu_max_accel_g"), false);
+  assert.equal(Object.hasOwn(resLegacy.data.telemetry_bounds, "sys_status_unhealthy_samples"), false);
+
+  // 2. Wave 18 24-key inspect JSON validates cleanly with populated values
+  const w18 = makeInspect();
+  w18.telemetry_bounds = {
+    ...w18.telemetry_bounds,
+    imu_max_accel_g: 1.45,
+    baro_pressure_hpa: { min: 980.5, max: 1013.25 },
+    ahrs_max_error_rp: 0.04,
+    attitude_target_max_thrust: 0.62,
+    rc_max_stick_deflection_us: 250,
+    sys_status_unhealthy_samples: 2,
+  };
+  const resW18 = classifyAuditPayload(w18);
+  assert.equal(resW18.kind, "inspect");
+  assert.equal(resW18.data.telemetry_bounds.imu_max_accel_g, 1.45);
+  assert.deepEqual(resW18.data.telemetry_bounds.baro_pressure_hpa, { min: 980.5, max: 1013.25 });
+  assert.equal(resW18.data.telemetry_bounds.ahrs_max_error_rp, 0.04);
+  assert.equal(resW18.data.telemetry_bounds.attitude_target_max_thrust, 0.62);
+  assert.equal(resW18.data.telemetry_bounds.rc_max_stick_deflection_us, 250);
+  assert.equal(resW18.data.telemetry_bounds.sys_status_unhealthy_samples, 2);
+
+  // 3. Wave 18 24-key inspect JSON with nullable fields = null and sys_status_unhealthy_samples = 0
+  const w18Null = makeInspect();
+  w18Null.telemetry_bounds = {
+    ...w18Null.telemetry_bounds,
+    imu_max_accel_g: null,
+    baro_pressure_hpa: null,
+    ahrs_max_error_rp: null,
+    attitude_target_max_thrust: null,
+    rc_max_stick_deflection_us: null,
+    sys_status_unhealthy_samples: 0,
+  };
+  const resNull = classifyAuditPayload(w18Null);
+  assert.equal(resNull.data.telemetry_bounds.imu_max_accel_g, null);
+  assert.equal(resNull.data.telemetry_bounds.sys_status_unhealthy_samples, 0);
+
+  // 4. Malformed values on any of the 6 optional keys are rejected fail-closed
+  const badVariants = [
+    { imu_max_accel_g: -0.1 },
+    { imu_max_accel_g: "1.0" },
+    { baro_pressure_hpa: { min: 1020.0, max: 1000.0 } },
+    { baro_pressure_hpa: 1013.0 },
+    { ahrs_max_error_rp: -0.01 },
+    { ahrs_max_error_rp: "0.1" },
+    { attitude_target_max_thrust: "0.5" },
+    { rc_max_stick_deflection_us: -1 },
+    { rc_max_stick_deflection_us: 12.5 },
+    { sys_status_unhealthy_samples: null },
+    { sys_status_unhealthy_samples: -1 },
+    { sys_status_unhealthy_samples: true },
+  ];
+  for (const patch of badVariants) {
+    const bad = makeInspect();
+    bad.telemetry_bounds = { ...bad.telemetry_bounds, ...patch };
+    assert.throws(() => classifyAuditPayload(bad), `expected rejection for ${JSON.stringify(patch)}`);
+  }
+});

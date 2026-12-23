@@ -59,8 +59,10 @@ from follow_me.sitl_bridge import (
     MAV_MODE_FLAG_GUIDED_ENABLED,
     MESSAGE_LENGTHS,
     MESSAGE_NAMES,
+    MSG_AHRS,
     MSG_ALTITUDE,
     MSG_ATTITUDE,
+    MSG_ATTITUDE_TARGET,
     MSG_BATTERY_STATUS,
     MSG_COMMAND_ACK,
     MSG_COMMAND_LONG,
@@ -73,12 +75,15 @@ from follow_me.sitl_bridge import (
     MSG_HEARTBEAT,
     MSG_HOME_POSITION,
     MSG_LOCAL_POSITION_NED,
+    MSG_MISSION_CURRENT,
     MSG_NAV_CONTROLLER_OUTPUT,
     MSG_OBSTACLE_DISTANCE,
     MSG_PARAM_REQUEST_READ,
     MSG_PARAM_VALUE,
     MSG_POWER_STATUS,
     MSG_RC_CHANNELS,
+    MSG_SCALED_IMU,
+    MSG_SCALED_PRESSURE,
     MSG_SERVO_OUTPUT_RAW,
     MSG_SETUP_SIGNING,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
@@ -164,19 +169,24 @@ _STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
         MSG_SYS_STATUS,
         MSG_PARAM_REQUEST_READ,
         MSG_PARAM_VALUE,
+        MSG_SCALED_IMU,
+        MSG_SCALED_PRESSURE,
         MSG_ATTITUDE,
         MSG_LOCAL_POSITION_NED,
         MSG_SERVO_OUTPUT_RAW,
+        MSG_MISSION_CURRENT,
         MSG_NAV_CONTROLLER_OUTPUT,
         MSG_RC_CHANNELS,
         MSG_VFR_HUD,
         MSG_COMMAND_ACK,
+        MSG_ATTITUDE_TARGET,
         MSG_SET_POSITION_TARGET_LOCAL_NED,
         MSG_POWER_STATUS,
         MSG_DISTANCE_SENSOR,
         MSG_ALTITUDE,
         MSG_BATTERY_STATUS,
         MSG_FENCE_STATUS,
+        MSG_AHRS,
         MSG_EKF_STATUS_REPORT,
         MSG_VIBRATION,
         MSG_EXTENDED_SYS_STATE,
@@ -301,6 +311,9 @@ _GATE_INT_KEYS: Final[frozenset[str]] = frozenset(
         "servo_motor_channels",
         "require_firmware_capabilities",
         "max_system_time_rollback_ms",
+        "require_sensor_health_mask",
+        "pilot_stick_deadband_us",
+        "pilot_stick_trim_us",
         "min_battery_remaining_pct",
         "escalation_max_attempts",
         "rtl_custom_mode",
@@ -331,14 +344,20 @@ _GATE_FLOAT_KEYS: Final[frozenset[str]] = frozenset(
         "max_ekf_variance",
         "max_vibration_mps2",
         "max_tilt_deg",
+        "max_ahrs_error_rp",
         "min_obstacle_distance_m",
         "min_ground_clearance_m",
         "escalation_retry_interval_s",
     }
 )
 _GATE_STR_KEYS: Final[frozenset[str]] = frozenset({"escalate_action"})
+_GATE_INT_LIST_KEYS: Final[frozenset[str]] = frozenset({"pilot_stick_channels"})
 _GATE_ALLOWED_KWARGS: Final[frozenset[str]] = (
-    _GATE_BOOL_KEYS | _GATE_INT_KEYS | _GATE_FLOAT_KEYS | _GATE_STR_KEYS
+    _GATE_BOOL_KEYS
+    | _GATE_INT_KEYS
+    | _GATE_FLOAT_KEYS
+    | _GATE_STR_KEYS
+    | _GATE_INT_LIST_KEYS
 )
 
 
@@ -1384,6 +1403,13 @@ def inspect_capture(
     nav_max_xtrack_error_m: float | None = None
     system_time_max_rollback_ms: int | None = None
     system_time_rollback_count = 0
+    imu_max_accel_g: float | None = None
+    baro_min: float | None = None
+    baro_max: float | None = None
+    ahrs_max_error_rp: float | None = None
+    att_target_max_thrust: float | None = None
+    rc_max_stick_deflection_us: int | None = None
+    sys_status_unhealthy_samples = 0
     statustexts: list[dict[str, Any]] = []
     statustexts_truncated = False
 
@@ -1426,6 +1452,16 @@ def inspect_capture(
             prev_snapshot = adapter.nav_controller_output()
         elif peek_msgid == MSG_SYSTEM_TIME:
             prev_snapshot = adapter.system_time()
+        elif peek_msgid == MSG_SCALED_IMU:
+            prev_snapshot = adapter.scaled_imu()
+        elif peek_msgid == MSG_SCALED_PRESSURE:
+            prev_snapshot = adapter.scaled_pressure()
+        elif peek_msgid == MSG_AHRS:
+            prev_snapshot = adapter.ahrs()
+        elif peek_msgid == MSG_ATTITUDE_TARGET:
+            prev_snapshot = adapter.attitude_target()
+        elif peek_msgid == MSG_RC_CHANNELS:
+            prev_snapshot = adapter.rc_channels()
         elif peek_msgid == MSG_STATUSTEXT:
             prev_snapshot = adapter.last_reassembled_status_text()
 
@@ -1458,6 +1494,11 @@ def inspect_capture(
                     batt_pct_min, batt_pct_max = _update_int_bounds(
                         batt_pct_min, batt_pct_max, ss.battery_remaining_pct
                     )
+                active_mask = (
+                    ss.onboard_control_sensors_present & ss.onboard_control_sensors_enabled
+                )
+                if (active_mask & ~ss.onboard_control_sensors_health) != 0:
+                    sys_status_unhealthy_samples += 1
         elif peek_msgid == MSG_BATTERY_STATUS:
             prev_bs = prev_snapshot
             for bid, bs in adapter.battery_statuses().items():
@@ -1532,6 +1573,34 @@ def inspect_capture(
             if st is not None and st is not prev_snapshot:
                 system_time_max_rollback_ms = st.max_rollback_ms
                 system_time_rollback_count = st.rollback_count
+        elif peek_msgid == MSG_SCALED_IMU:
+            imu = adapter.scaled_imu()
+            if imu is not None and imu is not prev_snapshot and math.isfinite(imu.accel_norm_g):
+                imu_max_accel_g = _update_max(imu_max_accel_g, imu.accel_norm_g)
+        elif peek_msgid == MSG_SCALED_PRESSURE:
+            sp = adapter.scaled_pressure()
+            if sp is not None and sp is not prev_snapshot and math.isfinite(sp.press_abs):
+                baro_min, baro_max = _update_bounds(baro_min, baro_max, sp.press_abs)
+        elif peek_msgid == MSG_AHRS:
+            ahrs = adapter.ahrs()
+            if ahrs is not None and ahrs is not prev_snapshot and math.isfinite(ahrs.error_rp):
+                ahrs_max_error_rp = _update_max(ahrs_max_error_rp, abs(ahrs.error_rp))
+        elif peek_msgid == MSG_ATTITUDE_TARGET:
+            att_t = adapter.attitude_target()
+            if att_t is not None and att_t is not prev_snapshot and math.isfinite(att_t.thrust):
+                att_target_max_thrust = _update_max(att_target_max_thrust, att_t.thrust)
+        elif peek_msgid == MSG_RC_CHANNELS:
+            rc_ch = adapter.rc_channels()
+            if rc_ch is not None and rc_ch is not prev_snapshot:
+                for ch in (1, 2, 4):
+                    pwm = rc_ch.channel_pwm(ch)
+                    if pwm is not None:
+                        defl = abs(pwm - 1500)
+                        rc_max_stick_deflection_us = (
+                            defl
+                            if rc_max_stick_deflection_us is None
+                            else max(rc_max_stick_deflection_us, defl)
+                        )
         elif peek_msgid == MSG_STATUSTEXT:
             reass = adapter.last_reassembled_status_text()
             if reass is not None and reass is not prev_snapshot:
@@ -1637,6 +1706,12 @@ def inspect_capture(
             "nav_max_xtrack_error_m": nav_max_xtrack_error_m,
             "system_time_max_rollback_ms": system_time_max_rollback_ms,
             "system_time_rollback_count": system_time_rollback_count,
+            "imu_max_accel_g": imu_max_accel_g,
+            "baro_pressure_hpa": _bounds_dict(baro_min, baro_max),
+            "ahrs_max_error_rp": ahrs_max_error_rp,
+            "attitude_target_max_thrust": att_target_max_thrust,
+            "rc_max_stick_deflection_us": rc_max_stick_deflection_us,
+            "sys_status_unhealthy_samples": sys_status_unhealthy_samples,
         },
         "privacy": {
             "contains_global_position_frames": bool(envelope.contains_global_position_frames),
@@ -2011,6 +2086,11 @@ def _evaluate_capture_core(
     servo_motor_channels: int = 4,
     require_firmware_capabilities: int | None = None,
     max_system_time_rollback_ms: int | None = None,
+    require_sensor_health_mask: int | None = None,
+    pilot_stick_deadband_us: int | None = None,
+    pilot_stick_channels: Sequence[int] = (1, 2, 4),
+    pilot_stick_trim_us: int = 1500,
+    max_ahrs_error_rp: float | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -2141,6 +2221,11 @@ def _evaluate_capture_core(
             servo_motor_channels=servo_motor_channels,
             require_firmware_capabilities=require_firmware_capabilities,
             max_system_time_rollback_ms=max_system_time_rollback_ms,
+            require_sensor_health_mask=require_sensor_health_mask,
+            pilot_stick_deadband_us=pilot_stick_deadband_us,
+            pilot_stick_channels=pilot_stick_channels,
+            pilot_stick_trim_us=pilot_stick_trim_us,
+            max_ahrs_error_rp=max_ahrs_error_rp,
             record_decisions=True,
             max_decision_log=max_decision_log,
         )
@@ -2265,6 +2350,11 @@ def evaluate_capture(
     servo_motor_channels: int = 4,
     require_firmware_capabilities: int | None = None,
     max_system_time_rollback_ms: int | None = None,
+    require_sensor_health_mask: int | None = None,
+    pilot_stick_deadband_us: int | None = None,
+    pilot_stick_channels: Sequence[int] = (1, 2, 4),
+    pilot_stick_trim_us: int = 1500,
+    max_ahrs_error_rp: float | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -2337,6 +2427,11 @@ def evaluate_capture(
         servo_motor_channels=servo_motor_channels,
         require_firmware_capabilities=require_firmware_capabilities,
         max_system_time_rollback_ms=max_system_time_rollback_ms,
+        require_sensor_health_mask=require_sensor_health_mask,
+        pilot_stick_deadband_us=pilot_stick_deadband_us,
+        pilot_stick_channels=pilot_stick_channels,
+        pilot_stick_trim_us=pilot_stick_trim_us,
+        max_ahrs_error_rp=max_ahrs_error_rp,
         min_battery_voltage_v=min_battery_voltage_v,
         require_battery_ok=require_battery_ok,
         min_battery_remaining_pct=min_battery_remaining_pct,
@@ -2695,6 +2790,20 @@ def _parse_gate_kwargs(raw_gates: object, *, case_id: str) -> dict[str, Any]:
             if not isinstance(val, str) or not val:
                 raise BlackboxError(f"{field} must be a non-empty string")
             parsed[key] = val
+        elif key in _GATE_INT_LIST_KEYS:
+            if not isinstance(val, list) or not val:
+                raise BlackboxError(
+                    f"{field} must be a non-empty list of distinct integers in 1..18"
+                )
+            channels: list[int] = []
+            seen: set[int] = set()
+            for idx, item in enumerate(val):
+                ch = _check_int(item, f"{field}[{idx}]", minimum=1, maximum=18)
+                if ch in seen:
+                    raise BlackboxError(f"{field} must not contain duplicate channel {ch}")
+                seen.add(ch)
+                channels.append(ch)
+            parsed[key] = tuple(channels)
     return parsed
 
 
@@ -3158,6 +3267,19 @@ def _format_inspect_text(report: Mapping[str, Any]) -> str:
         bound_parts.append(
             f"clock_rollback={tb['system_time_max_rollback_ms']}ms(n={tb['system_time_rollback_count']})"
         )
+    if tb.get("imu_max_accel_g") is not None:
+        bound_parts.append(f"imu_max_g={tb['imu_max_accel_g']:.2f}g")
+    baro_str = _format_bounds_pair(tb.get("baro_pressure_hpa"))
+    if baro_str is not None:
+        bound_parts.append(f"baro={baro_str}hPa")
+    if tb.get("ahrs_max_error_rp") is not None:
+        bound_parts.append(f"ahrs_err_rp={tb['ahrs_max_error_rp']:.3f}")
+    if tb.get("attitude_target_max_thrust") is not None:
+        bound_parts.append(f"att_thrust={tb['attitude_target_max_thrust']:.2f}")
+    if tb.get("rc_max_stick_deflection_us") is not None:
+        bound_parts.append(f"rc_max_defl={tb['rc_max_stick_deflection_us']}us")
+    if tb.get("sys_status_unhealthy_samples"):
+        bound_parts.append(f"sys_unhealthy={tb['sys_status_unhealthy_samples']}")
     bounds_str = " ".join(bound_parts) if bound_parts else "none"
     av = report.get("autopilot_version")
     av_str = (
@@ -3331,6 +3453,50 @@ def _format_gate_text(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _parse_int_mask(text: str) -> int:
+    raw = text.strip()
+    if not raw:
+        raise argparse.ArgumentTypeError("bitmask must be a non-empty integer (decimal or 0x hex)")
+    try:
+        return int(raw, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid integer bitmask {text!r} (expected decimal or 0x hex)"
+        ) from exc
+
+
+def _parse_pilot_stick_channels_arg(raw: str) -> tuple[int, ...]:
+    if not raw or not raw.strip():
+        raise BlackboxError(
+            "--pilot-stick-channels must be a comma-separated list of distinct integers in 1..18"
+        )
+    out: list[int] = []
+    seen: set[int] = set()
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            raise BlackboxError(
+                "--pilot-stick-channels must not contain empty entries"
+            )
+        try:
+            ch = int(part, 10)
+        except ValueError as exc:
+            raise BlackboxError(
+                f"invalid channel {part!r} in --pilot-stick-channels (expected integer in 1..18)"
+            ) from exc
+        if not 1 <= ch <= 18:
+            raise BlackboxError(
+                f"channel {ch} in --pilot-stick-channels out of range 1..18"
+            )
+        if ch in seen:
+            raise BlackboxError(
+                f"duplicate channel {ch} in --pilot-stick-channels"
+            )
+        seen.add(ch)
+        out.append(ch)
+    return tuple(out)
+
+
 def _collect_numeric_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
     """Derive all `int`/`float` option flags dynamically from `build_parser()`."""
     flags: set[str] = set()
@@ -3340,7 +3506,7 @@ def _collect_numeric_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
         for action in current._actions:
             if isinstance(action, argparse._SubParsersAction):
                 stack.extend(action.choices.values())
-            elif action.type in (int, float):
+            elif action.type in (int, float, _parse_int_mask):
                 for opt in action.option_strings:
                     if opt.startswith("-"):
                         flags.add(opt)
@@ -3734,6 +3900,35 @@ def build_parser() -> _BlackboxParser:
         help="Fail closed when SYSTEM_TIME.time_boot_ms rolls back past this tolerance in ms (>= 0)",
     )
     p_eval.add_argument(
+        "--require-sensor-health-mask",
+        type=_parse_int_mask,
+        default=None,
+        help="Fail closed unless all bits in this SYS_STATUS sensor bitmask (decimal or 0x hex, 1..0xFFFFFFFF) are present, enabled, and healthy",
+    )
+    p_eval.add_argument(
+        "--pilot-stick-deadband-us",
+        type=int,
+        default=None,
+        help="Clamp to zero with pilot_stick_override when any watched RC channel deviates from trim by more than this deadband in us (>= 0)",
+    )
+    p_eval.add_argument(
+        "--pilot-stick-channels",
+        default=None,
+        help="Comma-separated 1-based RC channels watched for pilot stick override (default: 1,2,4; distinct ints in 1..18)",
+    )
+    p_eval.add_argument(
+        "--pilot-stick-trim-us",
+        type=int,
+        default=1500,
+        help="Center trim PWM in microseconds for pilot stick override deadband (800..2200)",
+    )
+    p_eval.add_argument(
+        "--max-ahrs-error-rp",
+        type=float,
+        default=None,
+        help="Fail closed when AHRS |error_rp| exceeds this limit (> 0)",
+    )
+    p_eval.add_argument(
         "--min-battery-voltage-v",
         type=float,
         default=None,
@@ -3986,6 +4181,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.subcommand == "evaluate":
+            stick_channels = (
+                (1, 2, 4)
+                if ns.pilot_stick_channels is None
+                else _parse_pilot_stick_channels_arg(ns.pilot_stick_channels)
+            )
             audit = evaluate_capture(
                 ns.capture,
                 schedule_path=ns.schedule,
@@ -4026,6 +4226,11 @@ def main(argv: list[str] | None = None) -> int:
                 servo_motor_channels=ns.servo_motor_channels,
                 require_firmware_capabilities=ns.require_firmware_capabilities,
                 max_system_time_rollback_ms=ns.max_system_time_rollback_ms,
+                require_sensor_health_mask=ns.require_sensor_health_mask,
+                pilot_stick_deadband_us=ns.pilot_stick_deadband_us,
+                pilot_stick_channels=stick_channels,
+                pilot_stick_trim_us=ns.pilot_stick_trim_us,
+                max_ahrs_error_rp=ns.max_ahrs_error_rp,
                 min_battery_voltage_v=ns.min_battery_voltage_v,
                 require_battery_ok=ns.require_battery_ok,
                 min_battery_remaining_pct=ns.min_battery_remaining_pct,
