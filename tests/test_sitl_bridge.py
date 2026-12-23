@@ -106,15 +106,19 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         20: 214,
         22: 220,
         24: 24,
+        26: 170,
+        29: 115,
         30: 39,
         32: 185,
         33: 104,
         36: 222,
+        42: 28,
         62: 183,
         65: 118,
         74: 20,
         76: 152,
         77: 143,
+        83: 22,
         84: 143,
         125: 203,
         132: 85,
@@ -122,6 +126,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         147: 154,
         148: 178,
         162: 189,
+        163: 127,
         193: 71,
         241: 90,
         242: 104,
@@ -137,15 +142,19 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         20: "PARAM_REQUEST_READ",
         22: "PARAM_VALUE",
         24: "GPS_RAW_INT",
+        26: "SCALED_IMU",
+        29: "SCALED_PRESSURE",
         30: "ATTITUDE",
         32: "LOCAL_POSITION_NED",
         33: "GLOBAL_POSITION_INT",
         36: "SERVO_OUTPUT_RAW",
+        42: "MISSION_CURRENT",
         62: "NAV_CONTROLLER_OUTPUT",
         65: "RC_CHANNELS",
         74: "VFR_HUD",
         76: "COMMAND_LONG",
         77: "COMMAND_ACK",
+        83: "ATTITUDE_TARGET",
         84: "SET_POSITION_TARGET_LOCAL_NED",
         125: "POWER_STATUS",
         132: "DISTANCE_SENSOR",
@@ -153,6 +162,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         147: "BATTERY_STATUS",
         148: "AUTOPILOT_VERSION",
         162: "FENCE_STATUS",
+        163: "AHRS",
         193: "EKF_STATUS_REPORT",
         241: "VIBRATION",
         242: "HOME_POSITION",
@@ -168,15 +178,19 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         20: 20,
         22: 25,
         24: 52,
+        26: 24,
+        29: 16,
         30: 28,
         32: 28,
         33: 28,
         36: 37,
+        42: 6,
         62: 26,
         65: 42,
         74: 20,
         76: 33,
         77: 10,
+        83: 37,
         84: 53,
         125: 6,
         132: 39,
@@ -184,6 +198,7 @@ def test_reference_crc_extra_table_and_independent_crc_agree():
         147: 54,
         148: 78,
         162: 9,
+        163: 28,
         193: 26,
         241: 32,
         242: 60,
@@ -10619,3 +10634,341 @@ def test_wave15_r2_depth_boundary_and_eager_iter_wire_packets() -> None:
     assert pkt.seq == 7
     assert pkt.malformed is False
     assert isinstance(pkt.payload, bytes)
+
+
+def test_wave18_encode_decode_34msg_and_pymavlink_parity() -> None:
+    assert len(bridge.MESSAGE_NAMES) == 34
+    assert bridge.MSG_SCALED_IMU == 26
+    assert bridge.MSG_SCALED_PRESSURE == 29
+    assert bridge.MSG_MISSION_CURRENT == 42
+    assert bridge.MSG_ATTITUDE_TARGET == 83
+    assert bridge.MSG_AHRS == 163
+
+    # SYS_STATUS sensor health bit constants
+    assert bridge.MAV_SYS_STATUS_SENSOR_3D_GYRO == 0x00000001
+    assert bridge.MAV_SYS_STATUS_SENSOR_3D_ACCEL == 0x00000002
+    assert bridge.MAV_SYS_STATUS_SENSOR_3D_MAG == 0x00000004
+    assert bridge.MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE == 0x00000008
+    assert bridge.MAV_SYS_STATUS_SENSOR_GPS == 0x00000020
+    assert bridge.MAV_SYS_STATUS_SENSOR_RC_RECEIVER == 0x00010000
+    assert bridge.MAV_SYS_STATUS_SENSOR_AHRS == 0x00200000
+    assert bridge.MAV_SYS_STATUS_SENSOR_PROXIMITY == 0x04000000
+    assert bridge.CORE_SENSOR_HEALTH_MASK == 0x0020002F
+
+    # Golden wire vectors verified byte-for-byte against pymavlink==2.4.50 ardupilotmega v20 dialect
+    raw_imu = bridge.encode_scaled_imu(
+        seq=1,
+        time_boot_ms=12345,
+        xacc=10,
+        yacc=-20,
+        zacc=-1000,
+        xgyro=5,
+        ygyro=-6,
+        zgyro=7,
+        xmag=200,
+        ymag=-150,
+        zmag=400,
+        temperature=2550,
+    )
+    assert raw_imu.hex() == "fd1800000101011a0000393000000a00ecff18fc0500faff0700c8006aff9001f6091525"
+    f_imu = bridge.decode_frame(raw_imu)
+    assert f_imu.msgid == bridge.MSG_SCALED_IMU
+    assert f_imu.fields["time_boot_ms"] == 12345
+    assert f_imu.fields["xacc"] == 10
+    assert f_imu.fields["yacc"] == -20
+    assert f_imu.fields["zacc"] == -1000
+    assert f_imu.fields["temperature"] == 2550
+
+    raw_press = bridge.encode_scaled_pressure(
+        seq=2,
+        time_boot_ms=23456,
+        press_abs=1013.25,
+        press_diff=0.5,
+        temperature=2450,
+        temperature_press_diff=2400,
+    )
+    assert raw_press.hex() == "fd1000000201011d0000a05b000000507d440000003f9209600994f6"
+    f_press = bridge.decode_frame(raw_press)
+    assert f_press.msgid == bridge.MSG_SCALED_PRESSURE
+    assert f_press.fields["time_boot_ms"] == 23456
+    assert f_press.fields["press_abs"] == pytest.approx(1013.25)
+    assert f_press.fields["press_diff"] == pytest.approx(0.5)
+    assert f_press.fields["temperature"] == 2450
+    assert f_press.fields["temperature_press_diff"] == 2400
+
+    # MISSION_CURRENT: both base 2B (zero-trimmed to 1B) and full 6B v2 extension
+    raw_mc_base = bridge.encode_mission_current(seq=3, mission_seq=2)
+    assert raw_mc_base.hex() == "fd0100000301012a000002f071"
+    f_mc_base = bridge.decode_frame(raw_mc_base)
+    assert f_mc_base.msgid == bridge.MSG_MISSION_CURRENT
+    assert f_mc_base.fields == {"seq": 2, "total": 0, "mission_state": 0, "mission_mode": 0}
+
+    raw_mc_full = bridge.encode_mission_current(
+        seq=4, mission_seq=2, total=5, mission_state=3, mission_mode=1
+    )
+    assert raw_mc_full.hex() == "fd0600000401012a0000020005000301190a"
+    f_mc_full = bridge.decode_frame(raw_mc_full)
+    assert f_mc_full.fields == {"seq": 2, "total": 5, "mission_state": 3, "mission_mode": 1}
+
+    raw_att = bridge.encode_attitude_target(
+        seq=5,
+        time_boot_ms=34567,
+        type_mask=0x07,
+        q=(1.0, 0.0, 0.0, 0.0),
+        body_roll_rate=0.1,
+        body_pitch_rate=-0.2,
+        body_yaw_rate=0.3,
+        thrust=0.55,
+    )
+    assert (
+        raw_att.hex()
+        == "fd250000050101530000078700000000803f000000000000000000000000cdcccc3dcdcc4cbe9a99993ecdcc0c3f07d6a9"
+    )
+    f_att = bridge.decode_frame(raw_att)
+    assert f_att.msgid == bridge.MSG_ATTITUDE_TARGET
+    assert f_att.fields["time_boot_ms"] == 34567
+    assert f_att.fields["type_mask"] == 0x07
+    assert isinstance(f_att.fields["q"], tuple) and len(f_att.fields["q"]) == 4
+    assert f_att.fields["q"] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert f_att.fields["body_roll_rate"] == pytest.approx(0.1)
+    assert f_att.fields["body_pitch_rate"] == pytest.approx(-0.2)
+    assert f_att.fields["body_yaw_rate"] == pytest.approx(0.3)
+    assert f_att.fields["thrust"] == pytest.approx(0.55)
+
+    raw_ahrs = bridge.encode_ahrs(
+        seq=6,
+        omega_ix=0.01,
+        omega_iy=-0.02,
+        omega_iz=0.03,
+        accel_weight=0.5,
+        renorm_val=1.0,
+        error_rp=0.04,
+        error_yaw=0.08,
+    )
+    assert (
+        raw_ahrs.hex()
+        == "fd1c0000060101a300000ad7233c0ad7a3bc8fc2f53c0000003f0000803f0ad7233d0ad7a33dca71"
+    )
+    f_ahrs = bridge.decode_frame(raw_ahrs)
+    assert f_ahrs.msgid == bridge.MSG_AHRS
+    assert f_ahrs.fields["omegaIx"] == pytest.approx(0.01)
+    assert f_ahrs.fields["omegaIy"] == pytest.approx(-0.02)
+    assert f_ahrs.fields["omegaIz"] == pytest.approx(0.03)
+    assert f_ahrs.fields["accel_weight"] == pytest.approx(0.5)
+    assert f_ahrs.fields["renorm_val"] == pytest.approx(1.0)
+    assert f_ahrs.fields["error_rp"] == pytest.approx(0.04)
+    assert f_ahrs.fields["error_yaw"] == pytest.approx(0.08)
+
+    # Oversized payload rejections for all 5 new messages
+    for msgid, expected_len, crc_extra in (
+        (bridge.MSG_SCALED_IMU, 24, 170),
+        (bridge.MSG_SCALED_PRESSURE, 16, 115),
+        (bridge.MSG_MISSION_CURRENT, 6, 28),
+        (bridge.MSG_ATTITUDE_TARGET, 37, 22),
+        (bridge.MSG_AHRS, 28, 127),
+    ):
+        with pytest.raises(bridge.FrameError, match="exceeds expected"):
+            bridge.decode_frame(frame_with(msgid, b"\x00" * (expected_len + 1), crc_extra=crc_extra))
+
+    # Validation edge cases on encoders
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_scaled_imu(seq=1, xacc=40000)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_scaled_imu(seq=1, xacc=True)  # type: ignore[arg-type]
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_scaled_pressure(seq=1, press_abs=float("nan"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_mission_current(seq=1, mission_seq=70000)
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_attitude_target(seq=1, q=(1.0, 0.0, 0.0))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_attitude_target(seq=1, thrust=float("inf"))
+    with pytest.raises(bridge.FrameError):
+        bridge.encode_ahrs(seq=1, error_rp=float("nan"))
+
+    # Dynamic byte-exact pymavlink parity across all 34 messages when pymavlink is installed
+    try:
+        from pymavlink.dialects.v20 import ardupilotmega as m2_apm
+    except ImportError:
+        m2_apm = None
+    if m2_apm is not None:
+        class _Sink:
+            def write(self, _b: bytes) -> None:
+                pass
+
+        mav = m2_apm.MAVLink(_Sink(), srcSystem=1, srcComponent=1)
+        for msgid, mdef in bridge._MESSAGES.items():
+            cls = m2_apm.mavlink_map[msgid]
+            assert cls.msgname == mdef.name
+            assert cls.crc_extra == mdef.crc_extra
+            assert tuple(cls.ordered_fieldnames) == mdef.field_names
+
+        mav.seq = 1
+        assert raw_imu == mav.scaled_imu_encode(12345, 10, -20, -1000, 5, -6, 7, 200, -150, 400, 2550).pack(mav)
+        mav.seq = 2
+        assert raw_press == mav.scaled_pressure_encode(23456, 1013.25, 0.5, 2450, 2400).pack(mav)
+        mav.seq = 3
+        assert raw_mc_base == mav.mission_current_encode(2).pack(mav)
+        mav.seq = 4
+        assert raw_mc_full == mav.mission_current_encode(2, 5, 3, 1).pack(mav)
+        mav.seq = 5
+        assert raw_att == mav.attitude_target_encode(34567, 0x07, [1.0, 0.0, 0.0, 0.0], 0.1, -0.2, 0.3, 0.55).pack(mav)
+        mav.seq = 6
+        assert raw_ahrs == mav.ahrs_encode(0.01, -0.02, 0.03, 0.5, 1.0, 0.04, 0.08).pack(mav)
+
+
+def test_wave18_adapter_34msg_and_rc_channels_getters_freshness_and_filters() -> None:
+    clock = [10.0]
+    transport = FakeTransport()
+    adapter = bridge.MavlinkAdapter(
+        transport,
+        clock=lambda: clock[0],
+        stale_after_s=2.0,
+        kill_channel=8,
+        kill_threshold_us=1500,
+    )
+
+    # Initial state: all 6 getters are None and not fresh
+    assert adapter.scaled_imu() is None and not adapter.scaled_imu_fresh()
+    assert adapter.scaled_pressure() is None and not adapter.scaled_pressure_fresh()
+    assert adapter.mission_current() is None and not adapter.mission_current_fresh()
+    assert adapter.attitude_target() is None and not adapter.attitude_target_fresh()
+    assert adapter.ahrs() is None and not adapter.ahrs_fresh()
+    assert adapter.rc_channels() is None and not adapter.rc_channels_fresh()
+
+    # Non-autopilot frames (sysid=2 or compid=190) are ignored for all 6 new states
+    transport.inbox.extend([
+        bridge.encode_scaled_imu(seq=0, xacc=100, sysid=2, compid=1),
+        bridge.encode_scaled_pressure(seq=1, press_abs=999.0, sysid=1, compid=190),
+        bridge.encode_mission_current(seq=2, mission_seq=7, sysid=2, compid=1),
+        bridge.encode_attitude_target(seq=3, thrust=0.9, sysid=1, compid=190),
+        bridge.encode_ahrs(seq=4, error_rp=0.2, sysid=2, compid=1),
+        bridge.encode_rc_channels(seq=5, time_boot_ms=100, channels=[1500] * 16, chancount=16, sysid=2, compid=1),
+    ])
+    adapter.poll()
+    assert adapter.scaled_imu() is None
+    assert adapter.scaled_pressure() is None
+    assert adapter.mission_current() is None
+    assert adapter.attitude_target() is None
+    assert adapter.ahrs() is None
+    assert adapter.rc_channels() is None
+    assert not adapter.manual_kill_latched()
+
+    # Accepted autopilot frames populate all 6 snapshots accurately
+    rc_vals = [1500, 1510, 1490, 1520, 1500, 1500, 1500, 1000, 0, 65535] + [1500] * 6
+    transport.inbox.extend([
+        bridge.encode_scaled_imu(
+            seq=10, time_boot_ms=1000, xacc=300, yacc=400, zacc=-1200,
+            xgyro=1, ygyro=-2, zgyro=3, xmag=100, ymag=200, zmag=-300, temperature=2500,
+        ),
+        bridge.encode_scaled_pressure(
+            seq=11, time_boot_ms=1000, press_abs=945.25, press_diff=-0.125,
+            temperature=2400, temperature_press_diff=2350,
+        ),
+        bridge.encode_mission_current(seq=12, mission_seq=1, total=4, mission_state=2, mission_mode=0),
+        bridge.encode_attitude_target(
+            seq=13, time_boot_ms=1000, type_mask=0x07, q=(1.0, 0.0, 0.0, 0.0),
+            body_roll_rate=0.05, body_pitch_rate=-0.05, body_yaw_rate=0.1, thrust=0.48,
+        ),
+        bridge.encode_ahrs(
+            seq=14, omega_ix=0.001, omega_iy=-0.002, omega_iz=0.003,
+            accel_weight=0.25, renorm_val=1.0, error_rp=0.015, error_yaw=0.025,
+        ),
+        bridge.encode_rc_channels(seq=15, time_boot_ms=1000, channels=rc_vals, chancount=16, rssi=200),
+    ])
+    adapter.poll()
+
+    imu = adapter.scaled_imu()
+    assert isinstance(imu, bridge.ScaledImu)
+    assert imu.accel_norm_g == pytest.approx(math.sqrt(300**2 + 400**2 + (-1200)**2) / 1000.0)
+    assert imu.updated_s == 10.0
+    assert adapter.scaled_imu_fresh()
+
+    sp = adapter.scaled_pressure()
+    assert isinstance(sp, bridge.ScaledPressure)
+    assert sp.press_abs == pytest.approx(945.25)
+    assert sp.press_diff == pytest.approx(-0.125)
+    assert sp.temperature == 2400
+    assert adapter.scaled_pressure_fresh()
+
+    mc = adapter.mission_current()
+    assert isinstance(mc, bridge.MissionCurrent)
+    assert mc.seq == 1 and mc.total == 4 and mc.mission_state == 2 and mc.mission_mode == 0
+    assert adapter.mission_current_fresh()
+
+    att = adapter.attitude_target()
+    assert isinstance(att, bridge.AttitudeTarget)
+    assert att.thrust == pytest.approx(0.48)
+    assert att.q == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert adapter.attitude_target_fresh()
+
+    ahrs = adapter.ahrs()
+    assert isinstance(ahrs, bridge.AhrsStatus)
+    assert ahrs.error_rp == pytest.approx(0.015)
+    assert ahrs.error_yaw == pytest.approx(0.025)
+    assert adapter.ahrs_fresh()
+
+    rc = adapter.rc_channels()
+    assert isinstance(rc, bridge.RcChannels)
+    assert len(rc.channels) == 18
+    assert rc.chancount == 16 and rc.rssi == 200
+    assert rc.channel_pwm(1) == 1500
+    assert rc.channel_pwm(2) == 1510
+    assert rc.channel_pwm(4) == 1520
+    assert rc.channel_pwm(8) == 1000
+    assert rc.channel_pwm(9) is None   # sentinel 0
+    assert rc.channel_pwm(10) is None  # sentinel 65535
+    assert rc.channel_pwm(17) is None  # > chancount (16) and 0
+    assert adapter.rc_channels_fresh()
+    assert not adapter.manual_kill_latched()
+
+    for bad_ch in (0, 19, -1, True, False, "1"):
+        with pytest.raises(bridge.FrameError):
+            rc.channel_pwm(bad_ch)  # type: ignore[arg-type]
+
+    # Non-finite wire payloads are dropped fail-closed without clobbering prior valid snapshots
+    nan_press = frame_with(
+        bridge.MSG_SCALED_PRESSURE,
+        struct.pack("<Iffhh", 2000, float("nan"), 0.0, 2400, 2400),
+        crc_extra=115,
+        seq=16,
+    )
+    nan_att = frame_with(
+        bridge.MSG_ATTITUDE_TARGET,
+        struct.pack("<I4fffffB", 2000, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float("inf"), 0),
+        crc_extra=22,
+        seq=17,
+    )
+    nan_ahrs = frame_with(
+        bridge.MSG_AHRS,
+        struct.pack("<7f", 0.0, 0.0, 0.0, 0.0, 0.0, float("nan"), 0.0),
+        crc_extra=127,
+        seq=18,
+    )
+    clock[0] = 11.0
+    transport.inbox.extend([nan_press, nan_att, nan_ahrs])
+    adapter.poll()
+    assert adapter.scaled_pressure() is sp
+    assert adapter.attitude_target() is att
+    assert adapter.ahrs() is ahrs
+
+    # Freshness expires cleanly after stale_after_s (2.0 s)
+    clock[0] = 12.1
+    assert not adapter.scaled_imu_fresh()
+    assert not adapter.scaled_pressure_fresh()
+    assert not adapter.mission_current_fresh()
+    assert not adapter.attitude_target_fresh()
+    assert not adapter.ahrs_fresh()
+    assert not adapter.rc_channels_fresh()
+    assert adapter.rc_channels_fresh(max_age_s=5.0)
+
+    # Existing kill-channel latch on MSG_RC_CHANNELS stays 100% intact (even with non-autopilot source)
+    kill_rc = [1500] * 7 + [1900] + [1500] * 8
+    transport.inbox.append(
+        bridge.encode_rc_channels(seq=19, time_boot_ms=3000, channels=kill_rc, chancount=16, sysid=2, compid=1)
+    )
+    adapter.poll()
+    assert adapter.manual_kill_latched()
+    assert adapter.kill_reason() == "rc"
+    # Autopilot _rc_channels snapshot was not overwritten by sysid=2
+    assert adapter.rc_channels() is rc

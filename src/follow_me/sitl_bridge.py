@@ -4,10 +4,10 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against two pinned ArduPilot Copter SITL builds through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for twenty-nine
-messages (twenty-eight `common`-dialect messages plus the bridge's `ardupilotmega`-dialect
-message, `EKF_STATUS_REPORT` 193, added because ArduCopter 4.5.7 and 4.6.3 emit ID 193 and
-do not emit PX4-only `ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for thirty-four
+messages (thirty-two `common`-dialect messages plus two `ardupilotmega`-dialect messages,
+`AHRS` 163 and `EKF_STATUS_REPORT` 193, added because ArduCopter 4.5.7 and 4.6.3 emit IDs
+163 and 193 and do not emit PX4-only `ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
 a loopback-only UDP transport, deterministic test/SITL transport wrappers
 (`AltitudeRefreshTransport`, `LinkImpairmentTransport`, `RecordingTransport`,
 `ReplayTransport`) with black-box JSON wire capture/replay, and a `MavlinkAdapter`
@@ -66,15 +66,19 @@ MSG_SYSTEM_TIME: Final[int] = 2
 MSG_PARAM_REQUEST_READ: Final[int] = 20
 MSG_PARAM_VALUE: Final[int] = 22
 MSG_GPS_RAW_INT: Final[int] = 24
+MSG_SCALED_IMU: Final[int] = 26
+MSG_SCALED_PRESSURE: Final[int] = 29
 MSG_ATTITUDE: Final[int] = 30
 MSG_LOCAL_POSITION_NED: Final[int] = 32
 MSG_GLOBAL_POSITION_INT: Final[int] = 33
 MSG_SERVO_OUTPUT_RAW: Final[int] = 36
+MSG_MISSION_CURRENT: Final[int] = 42
 MSG_NAV_CONTROLLER_OUTPUT: Final[int] = 62
 MSG_RC_CHANNELS: Final[int] = 65
 MSG_VFR_HUD: Final[int] = 74
 MSG_COMMAND_LONG: Final[int] = 76
 MSG_COMMAND_ACK: Final[int] = 77
+MSG_ATTITUDE_TARGET: Final[int] = 83
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
 MSG_POWER_STATUS: Final[int] = 125
 MSG_DISTANCE_SENSOR: Final[int] = 132
@@ -82,6 +86,7 @@ MSG_ALTITUDE: Final[int] = 141
 MSG_BATTERY_STATUS: Final[int] = 147
 MSG_AUTOPILOT_VERSION: Final[int] = 148
 MSG_FENCE_STATUS: Final[int] = 162
+MSG_AHRS: Final[int] = 163
 MSG_EKF_STATUS_REPORT: Final[int] = 193
 MSG_VIBRATION: Final[int] = 241
 MSG_HOME_POSITION: Final[int] = 242
@@ -180,7 +185,22 @@ MAV_SENSOR_ROTATION_NONE: Final[int] = 0
 MAV_SENSOR_ROTATION_PITCH_270: Final[int] = 25
 OBSTACLE_DISTANCE_BINS: Final[int] = 72
 OBSTACLE_DISTANCE_UNKNOWN_CM: Final[int] = 0xFFFF
-MAV_SYS_STATUS_SENSOR_PROXIMITY: Final[int] = 0x4000000
+MAV_SYS_STATUS_SENSOR_3D_GYRO: Final[int] = 0x00000001
+MAV_SYS_STATUS_SENSOR_3D_ACCEL: Final[int] = 0x00000002
+MAV_SYS_STATUS_SENSOR_3D_MAG: Final[int] = 0x00000004
+MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE: Final[int] = 0x00000008
+MAV_SYS_STATUS_SENSOR_GPS: Final[int] = 0x00000020
+MAV_SYS_STATUS_SENSOR_RC_RECEIVER: Final[int] = 0x00010000
+MAV_SYS_STATUS_SENSOR_AHRS: Final[int] = 0x00200000
+MAV_SYS_STATUS_SENSOR_PROXIMITY: Final[int] = 0x04000000
+CORE_SENSOR_HEALTH_MASK: Final[int] = (
+    MAV_SYS_STATUS_SENSOR_3D_GYRO
+    | MAV_SYS_STATUS_SENSOR_3D_ACCEL
+    | MAV_SYS_STATUS_SENSOR_3D_MAG
+    | MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE
+    | MAV_SYS_STATUS_SENSOR_GPS
+    | MAV_SYS_STATUS_SENSOR_AHRS
+)
 GPS_FIX_TYPE_NO_GPS: Final[int] = 0
 GPS_FIX_TYPE_NO_FIX: Final[int] = 1
 GPS_FIX_TYPE_2D: Final[int] = 2
@@ -393,6 +413,40 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         52,
         24,
     ),
+    MSG_SCALED_IMU: _MessageDef(
+        MSG_SCALED_IMU,
+        "SCALED_IMU",
+        "<Ihhhhhhhhhh",
+        (
+            "time_boot_ms",
+            "xacc",
+            "yacc",
+            "zacc",
+            "xgyro",
+            "ygyro",
+            "zgyro",
+            "xmag",
+            "ymag",
+            "zmag",
+            "temperature",
+        ),
+        24,
+        170,
+    ),
+    MSG_SCALED_PRESSURE: _MessageDef(
+        MSG_SCALED_PRESSURE,
+        "SCALED_PRESSURE",
+        "<Iffhh",
+        (
+            "time_boot_ms",
+            "press_abs",
+            "press_diff",
+            "temperature",
+            "temperature_press_diff",
+        ),
+        16,
+        115,
+    ),
     MSG_ATTITUDE: _MessageDef(
         MSG_ATTITUDE,
         "ATTITUDE",
@@ -445,6 +499,16 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         37,
         222,
+    ),
+    # MAVLink 2 common dialect layout (6B, including total/mission_state/mission_mode
+    # extensions; 2B base payloads decode cleanly via MAVLink 2 zero-extension).
+    MSG_MISSION_CURRENT: _MessageDef(
+        MSG_MISSION_CURRENT,
+        "MISSION_CURRENT",
+        "<HHBB",
+        ("seq", "total", "mission_state", "mission_mode"),
+        6,
+        28,
     ),
     MSG_NAV_CONTROLLER_OUTPUT: _MessageDef(
         MSG_NAV_CONTROLLER_OUTPUT,
@@ -513,6 +577,23 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         10,
         143,
+    ),
+    MSG_ATTITUDE_TARGET: _MessageDef(
+        MSG_ATTITUDE_TARGET,
+        "ATTITUDE_TARGET",
+        "<I4fffffB",
+        (
+            "time_boot_ms",
+            "q",
+            "body_roll_rate",
+            "body_pitch_rate",
+            "body_yaw_rate",
+            "thrust",
+            "type_mask",
+        ),
+        37,
+        22,
+        array_fields=(("q", 4),),
     ),
     MSG_SET_POSITION_TARGET_LOCAL_NED: _MessageDef(
         MSG_SET_POSITION_TARGET_LOCAL_NED,
@@ -657,6 +738,23 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         9,
         189,
+    ),
+    # Second ardupilotmega-dialect message in the bridge (28B, zero lat/lon).
+    MSG_AHRS: _MessageDef(
+        MSG_AHRS,
+        "AHRS",
+        "<7f",
+        (
+            "omegaIx",
+            "omegaIy",
+            "omegaIz",
+            "accel_weight",
+            "renorm_val",
+            "error_rp",
+            "error_yaw",
+        ),
+        28,
+        127,
     ),
     # First ardupilotmega-dialect message in the bridge (26B, including the float32
     # airspeed_variance extension; 22B base payloads decode cleanly via MAVLink 2
@@ -1807,6 +1905,101 @@ class SystemTime:
     @property
     def updated_s(self) -> float:
         return self.received_s
+
+
+@dataclass(frozen=True)
+class ScaledImu:
+    """Read-only SCALED_IMU (ID 26) snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    xacc: int
+    yacc: int
+    zacc: int
+    xgyro: int
+    ygyro: int
+    zgyro: int
+    xmag: int
+    ymag: int
+    zmag: int
+    temperature: int
+    updated_s: float
+
+    @property
+    def accel_norm_g(self) -> float:
+        """Euclidean specific-force norm in g (xacc/yacc/zacc are in mG)."""
+        return math.sqrt(self.xacc**2 + self.yacc**2 + self.zacc**2) / 1000.0
+
+
+@dataclass(frozen=True)
+class ScaledPressure:
+    """Read-only SCALED_PRESSURE (ID 29) snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    press_abs: float
+    press_diff: float
+    temperature: int
+    temperature_press_diff: int
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class MissionCurrent:
+    """Read-only MISSION_CURRENT (ID 42) snapshot decoded from accepted autopilot frames."""
+
+    seq: int
+    total: int
+    mission_state: int
+    mission_mode: int
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class AttitudeTarget:
+    """Read-only ATTITUDE_TARGET (ID 83) snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    q: tuple[float, float, float, float]
+    body_roll_rate: float
+    body_pitch_rate: float
+    body_yaw_rate: float
+    thrust: float
+    type_mask: int
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class AhrsStatus:
+    """Read-only AHRS (ID 163, ardupilotmega) snapshot decoded from accepted autopilot frames."""
+
+    omega_ix: float
+    omega_iy: float
+    omega_iz: float
+    accel_weight: float
+    renorm_val: float
+    error_rp: float
+    error_yaw: float
+    updated_s: float
+
+
+@dataclass(frozen=True)
+class RcChannels:
+    """Read-only RC_CHANNELS (ID 65) snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    channels: tuple[int, ...]
+    chancount: int
+    rssi: int
+    updated_s: float
+
+    def channel_pwm(self, ch: int) -> int | None:
+        """Return 1-indexed RC channel PWM in microseconds, or None for sentinel 0 / 65535."""
+        _check_int(ch, "ch", 1, 18)
+        if ch > self.chancount or ch > len(self.channels):
+            return None
+        raw = self.channels[ch - 1]
+        if raw == 0 or raw == RC_INVALID_RAW:
+            return None
+        return raw
 
 
 @dataclass(frozen=True)
@@ -3598,6 +3791,12 @@ class MavlinkAdapter:
         self._system_time_high_water_boot_ms: int | None = None
         self._system_time_max_rollback_ms: int = 0
         self._system_time_rollback_count: int = 0
+        self._scaled_imu: ScaledImu | None = None
+        self._scaled_pressure: ScaledPressure | None = None
+        self._mission_current: MissionCurrent | None = None
+        self._attitude_target: AttitudeTarget | None = None
+        self._ahrs: AhrsStatus | None = None
+        self._rc_channels: RcChannels | None = None
         self._gps_raw: GpsRaw | None = None
         self._global_position: GlobalPosition | None = None
         self._extended_sys_state: ExtendedSysState | None = None
@@ -4095,9 +4294,20 @@ class MavlinkAdapter:
                     updated_s=now,
                 )
         elif frame.msgid == MSG_RC_CHANNELS:
+            chancount = int(frame.fields["chancount"])
+            if self._is_autopilot_source(frame):
+                channels = tuple(int(frame.fields[f"chan{i}_raw"]) for i in range(1, 19))
+                rc_snap = RcChannels(
+                    time_boot_ms=int(frame.fields["time_boot_ms"]),
+                    channels=channels,
+                    chancount=chancount,
+                    rssi=int(frame.fields["rssi"]),
+                    updated_s=now,
+                )
+                with self._lock:
+                    self._rc_channels = rc_snap
             if self.kill_channel is None:
                 return
-            chancount = int(frame.fields["chancount"])
             if chancount < self.kill_channel:
                 return
             raw = int(frame.fields[f"chan{self.kill_channel}_raw"])
@@ -4422,6 +4632,115 @@ class MavlinkAdapter:
                     rollback_count=self._system_time_rollback_count,
                     received_s=now,
                 )
+        elif frame.msgid == MSG_SCALED_IMU:
+            if not self._is_autopilot_source(frame):
+                return
+            imu_snap = ScaledImu(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                xacc=int(frame.fields["xacc"]),
+                yacc=int(frame.fields["yacc"]),
+                zacc=int(frame.fields["zacc"]),
+                xgyro=int(frame.fields["xgyro"]),
+                ygyro=int(frame.fields["ygyro"]),
+                zgyro=int(frame.fields["zgyro"]),
+                xmag=int(frame.fields["xmag"]),
+                ymag=int(frame.fields["ymag"]),
+                zmag=int(frame.fields["zmag"]),
+                temperature=int(frame.fields["temperature"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._scaled_imu = imu_snap
+        elif frame.msgid == MSG_SCALED_PRESSURE:
+            if not self._is_autopilot_source(frame):
+                return
+            press_abs = frame.fields["press_abs"]
+            press_diff = frame.fields["press_diff"]
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in (press_abs, press_diff)
+            ):
+                return
+            sp_snap = ScaledPressure(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                press_abs=float(press_abs),
+                press_diff=float(press_diff),
+                temperature=int(frame.fields["temperature"]),
+                temperature_press_diff=int(frame.fields["temperature_press_diff"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._scaled_pressure = sp_snap
+        elif frame.msgid == MSG_MISSION_CURRENT:
+            if not self._is_autopilot_source(frame):
+                return
+            mc_snap = MissionCurrent(
+                seq=int(frame.fields["seq"]),
+                total=int(frame.fields["total"]),
+                mission_state=int(frame.fields["mission_state"]),
+                mission_mode=int(frame.fields["mission_mode"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._mission_current = mc_snap
+        elif frame.msgid == MSG_ATTITUDE_TARGET:
+            if not self._is_autopilot_source(frame):
+                return
+            q_raw = frame.fields["q"]
+            if not isinstance(q_raw, tuple) or len(q_raw) != 4:
+                return
+            rates_and_thrust = (
+                frame.fields["body_roll_rate"],
+                frame.fields["body_pitch_rate"],
+                frame.fields["body_yaw_rate"],
+                frame.fields["thrust"],
+            )
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in (*q_raw, *rates_and_thrust)
+            ):
+                return
+            att_snap = AttitudeTarget(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                q=(float(q_raw[0]), float(q_raw[1]), float(q_raw[2]), float(q_raw[3])),
+                body_roll_rate=float(rates_and_thrust[0]),
+                body_pitch_rate=float(rates_and_thrust[1]),
+                body_yaw_rate=float(rates_and_thrust[2]),
+                thrust=float(rates_and_thrust[3]),
+                type_mask=int(frame.fields["type_mask"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._attitude_target = att_snap
+        elif frame.msgid == MSG_AHRS:
+            if not self._is_autopilot_source(frame):
+                return
+            ahrs_vals = (
+                frame.fields["omegaIx"],
+                frame.fields["omegaIy"],
+                frame.fields["omegaIz"],
+                frame.fields["accel_weight"],
+                frame.fields["renorm_val"],
+                frame.fields["error_rp"],
+                frame.fields["error_yaw"],
+            )
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in ahrs_vals
+            ):
+                return
+            ahrs_snap = AhrsStatus(
+                omega_ix=float(ahrs_vals[0]),
+                omega_iy=float(ahrs_vals[1]),
+                omega_iz=float(ahrs_vals[2]),
+                accel_weight=float(ahrs_vals[3]),
+                renorm_val=float(ahrs_vals[4]),
+                error_rp=float(ahrs_vals[5]),
+                error_yaw=float(ahrs_vals[6]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._ahrs = ahrs_snap
         elif frame.msgid == MSG_STATUSTEXT:
             if not self._is_autopilot_source(frame):
                 return
@@ -4869,6 +5188,138 @@ class MavlinkAdapter:
         with self._lock:
             st = self._system_time
         return st is not None and current - st.received_s <= limit
+
+    def scaled_imu(self) -> ScaledImu | None:
+        """Read-only SCALED_IMU snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._scaled_imu
+
+    def scaled_imu_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a SCALED_IMU snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            imu = self._scaled_imu
+        return imu is not None and current - imu.updated_s <= limit
+
+    def scaled_pressure(self) -> ScaledPressure | None:
+        """Read-only SCALED_PRESSURE snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._scaled_pressure
+
+    def scaled_pressure_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a SCALED_PRESSURE snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            sp = self._scaled_pressure
+        return sp is not None and current - sp.updated_s <= limit
+
+    def mission_current(self) -> MissionCurrent | None:
+        """Read-only MISSION_CURRENT snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._mission_current
+
+    def mission_current_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a MISSION_CURRENT snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            mc = self._mission_current
+        return mc is not None and current - mc.updated_s <= limit
+
+    def attitude_target(self) -> AttitudeTarget | None:
+        """Read-only ATTITUDE_TARGET snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._attitude_target
+
+    def attitude_target_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when an ATTITUDE_TARGET snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            att = self._attitude_target
+        return att is not None and current - att.updated_s <= limit
+
+    def ahrs(self) -> AhrsStatus | None:
+        """Read-only AHRS snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._ahrs
+
+    def ahrs_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when an AHRS snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            ahrs = self._ahrs
+        return ahrs is not None and current - ahrs.updated_s <= limit
+
+    def rc_channels(self) -> RcChannels | None:
+        """Read-only RC_CHANNELS snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._rc_channels
+
+    def rc_channels_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when an RC_CHANNELS snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            rc = self._rc_channels
+        return rc is not None and current - rc.updated_s <= limit
 
     def last_status_text(self) -> StatusText | None:
         """Read-only latest STATUSTEXT snapshot from the accepted autopilot, or None."""
@@ -6443,6 +6894,185 @@ def encode_autopilot_version(
             raw_fields[2],
             raw_fields[3],
         ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_scaled_imu(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    xacc: int = 0,
+    yacc: int = 0,
+    zacc: int = 0,
+    xgyro: int = 0,
+    ygyro: int = 0,
+    zgyro: int = 0,
+    xmag: int = 0,
+    ymag: int = 0,
+    zmag: int = 0,
+    temperature: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode SCALED_IMU (ID 26, 24-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    for name, val in (
+        ("xacc", xacc),
+        ("yacc", yacc),
+        ("zacc", zacc),
+        ("xgyro", xgyro),
+        ("ygyro", ygyro),
+        ("zgyro", zgyro),
+        ("xmag", xmag),
+        ("ymag", ymag),
+        ("zmag", zmag),
+        ("temperature", temperature),
+    ):
+        _check_int(val, name, -0x8000, 0x7FFF)
+    return encode_message(
+        MSG_SCALED_IMU,
+        (
+            time_boot_ms,
+            xacc,
+            yacc,
+            zacc,
+            xgyro,
+            ygyro,
+            zgyro,
+            xmag,
+            ymag,
+            zmag,
+            temperature,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_scaled_pressure(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    press_abs: float = 0.0,
+    press_diff: float = 0.0,
+    temperature: int = 0,
+    temperature_press_diff: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode SCALED_PRESSURE (ID 29, 16-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    p_abs = _check_finite_float32(press_abs, "press_abs")
+    p_diff = _check_finite_float32(press_diff, "press_diff")
+    _check_int(temperature, "temperature", -0x8000, 0x7FFF)
+    _check_int(temperature_press_diff, "temperature_press_diff", -0x8000, 0x7FFF)
+    return encode_message(
+        MSG_SCALED_PRESSURE,
+        (time_boot_ms, p_abs, p_diff, temperature, temperature_press_diff),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_mission_current(
+    *,
+    seq: int,
+    mission_seq: int = 0,
+    total: int = 0,
+    mission_state: int = 0,
+    mission_mode: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode MISSION_CURRENT (ID 42, 6-byte full / 2-byte base MAVLink 2 common layout)."""
+    _check_int(mission_seq, "mission_seq", 0, 0xFFFF)
+    _check_int(total, "total", 0, 0xFFFF)
+    _check_int(mission_state, "mission_state", 0, 255)
+    _check_int(mission_mode, "mission_mode", 0, 255)
+    return encode_message(
+        MSG_MISSION_CURRENT,
+        (mission_seq, total, mission_state, mission_mode),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_attitude_target(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    type_mask: int = 0,
+    q: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
+    body_roll_rate: float = 0.0,
+    body_pitch_rate: float = 0.0,
+    body_yaw_rate: float = 0.0,
+    thrust: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode ATTITUDE_TARGET (ID 83, 37-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    _check_int(type_mask, "type_mask", 0, 255)
+    if not isinstance(q, Sequence) or isinstance(q, (str, bytes, bytearray, memoryview)):
+        raise FrameError("q must be a sequence of 4 finite numbers")
+    if len(q) != 4:
+        raise FrameError(f"q must have length 4, got {len(q)}")
+    checked_q = tuple(_check_finite_float32(val, f"q[{idx}]") for idx, val in enumerate(q))
+    roll_r = _check_finite_float32(body_roll_rate, "body_roll_rate")
+    pitch_r = _check_finite_float32(body_pitch_rate, "body_pitch_rate")
+    yaw_r = _check_finite_float32(body_yaw_rate, "body_yaw_rate")
+    thrust_f = _check_finite_float32(thrust, "thrust")
+    return encode_message(
+        MSG_ATTITUDE_TARGET,
+        (time_boot_ms, checked_q, roll_r, pitch_r, yaw_r, thrust_f, type_mask),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_ahrs(
+    *,
+    seq: int,
+    omega_ix: float = 0.0,
+    omega_iy: float = 0.0,
+    omega_iz: float = 0.0,
+    accel_weight: float = 0.0,
+    renorm_val: float = 0.0,
+    error_rp: float = 0.0,
+    error_yaw: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode AHRS (ID 163, 28-byte MAVLink 2 ardupilotmega dialect layout; zero lat/lon)."""
+    vals = (
+        _check_finite_float32(omega_ix, "omega_ix"),
+        _check_finite_float32(omega_iy, "omega_iy"),
+        _check_finite_float32(omega_iz, "omega_iz"),
+        _check_finite_float32(accel_weight, "accel_weight"),
+        _check_finite_float32(renorm_val, "renorm_val"),
+        _check_finite_float32(error_rp, "error_rp"),
+        _check_finite_float32(error_yaw, "error_yaw"),
+    )
+    return encode_message(
+        MSG_AHRS,
+        vals,
         seq=seq,
         sysid=sysid,
         compid=compid,
