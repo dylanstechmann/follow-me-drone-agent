@@ -4345,3 +4345,858 @@ def test_wave19_r1_inspect_attitude_tracking_error_requires_fresh_pair(tmp_path:
     assert gap_insp["telemetry_bounds"]["max_attitude_tracking_error_deg"] == pytest.approx(
         0.0, abs=1e-3
     )
+
+
+# ---- Wave 20: fail-closed `blackbox sweep DIR` campaign CLI ----
+
+
+def _make_sweep_capture_frames(
+    *,
+    rc_ch1_step1: int = 1500,
+    zacc_step1: int = -1000,
+    health_step1: int | None = None,
+    signing: bridge.MavlinkSigning | None = None,
+) -> list[bridge.CapturedFrame]:
+    mask = bridge.CORE_SENSOR_HEALTH_MASK
+    seq = 0
+
+    def nxt() -> int:
+        nonlocal seq
+        val = seq & 0xFF
+        seq += 1
+        return val
+
+    frames: list[bridge.CapturedFrame] = []
+    for step_idx, t_s in enumerate((0.0, 0.5, 1.0)):
+        boot_ms = int((t_s + 1.0) * 1000)
+        ch1 = rc_ch1_step1 if step_idx == 1 else 1500
+        zacc = zacc_step1 if step_idx == 1 else -1000
+        health = (health_step1 if health_step1 is not None else mask) if step_idx == 1 else mask
+        frames.append(
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_heartbeat(seq=nxt(), custom_mode=4, base_mode=0x89, signing=signing),
+            )
+        )
+        frames.append(
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_local_position_ned(
+                    seq=nxt(),
+                    time_boot_ms=boot_ms,
+                    x=0.0,
+                    y=0.0,
+                    z=-5.0,
+                    vx=0.0,
+                    vy=0.0,
+                    vz=0.0,
+                    signing=signing,
+                ),
+            )
+        )
+        frames.append(
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_altitude(
+                    seq=nxt(),
+                    time_usec=boot_ms * 1000,
+                    altitude_relative=5.0,
+                    compid=190,
+                    signing=signing,
+                ),
+            )
+        )
+        frames.append(
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_sys_status(
+                    seq=nxt(),
+                    onboard_control_sensors_present=mask,
+                    onboard_control_sensors_enabled=mask,
+                    onboard_control_sensors_health=health,
+                    voltage_battery=15800,
+                    battery_remaining=88,
+                    signing=signing,
+                ),
+            )
+        )
+        frames.append(
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_rc_channels(
+                    seq=nxt(),
+                    time_boot_ms=boot_ms,
+                    channels=[ch1, 1500, 1500, 1500, 1500, 1100],
+                    chancount=6,
+                    signing=signing,
+                ),
+            )
+        )
+        frames.append(
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_scaled_imu(
+                    seq=nxt(),
+                    time_boot_ms=boot_ms,
+                    xacc=0,
+                    yacc=0,
+                    zacc=zacc,
+                    signing=signing,
+                ),
+            )
+        )
+    return frames
+
+
+def test_wave20_sweep_happy_path_schema_node_parity_and_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`blackbox sweep DIR` emits standard follow-me-blackbox-gate/1 validated by JS validateGate()."""
+    cap_dir = tmp_path / "captures"
+    cap_dir.mkdir()
+    _write_capture(cap_dir / "03_imu_spike.json", _make_sweep_capture_frames(zacc_step1=-1900))
+    _write_capture(cap_dir / "01_nominal.json", _make_sweep_capture_frames())
+    _write_capture(cap_dir / "02_stick_override.json", _make_sweep_capture_frames(rc_ch1_step1=1750))
+
+    out_report = tmp_path / "reports" / "sweep_gate.json"
+    rc = blackbox.main(
+        [
+            "sweep",
+            str(cap_dir),
+            "--sample-hz",
+            "2.0",
+            "--probe-forward",
+            "0.5",
+            "--pilot-stick-deadband-us",
+            "100",
+            "--max-imu-accel-g",
+            "1.5",
+            "--forbid-reason",
+            "telemetry_stale",
+            "--min-passed-decisions",
+            "2",
+            "--require-no-escalation",
+            "--output",
+            str(out_report),
+            "--json",
+            "--fail-on-fail",
+        ]
+    )
+    assert rc == 0
+    stdout_text = capsys.readouterr().out
+    report = json.loads(stdout_text)
+    file_report = json.loads(out_report.read_text(encoding="utf-8"))
+    assert report == file_report
+
+    # Exact 8-key root & exact 12-key per-case schema matching follow-me-blackbox-gate/1
+    assert set(report.keys()) == {
+        "schema",
+        "synthetic",
+        "flight_ready",
+        "passed",
+        "total_cases",
+        "passed_cases",
+        "failed_cases",
+        "cases",
+    }
+    assert report["schema"] == blackbox.GATE_SCHEMA
+    assert report["synthetic"] is True
+    assert report["flight_ready"] is False
+    assert report["passed"] is True
+    assert report["total_cases"] == 3
+    assert report["passed_cases"] == 3
+    assert report["failed_cases"] == 0
+    # Lexicographical order by filename stem
+    assert [c["id"] for c in report["cases"]] == [
+        "01_nominal",
+        "02_stick_override",
+        "03_imu_spike",
+    ]
+    expected_case_keys = {
+        "id",
+        "passed",
+        "failures",
+        "framing_errors",
+        "signature_errors",
+        "unknown_msgid_count",
+        "total_decisions",
+        "passed_decisions",
+        "clamped_decisions",
+        "escalated_decisions",
+        "reason_counts",
+        "baseline_identical",
+    }
+    for case in report["cases"]:
+        assert set(case.keys()) == expected_case_keys
+        assert case["passed"] is True
+        assert case["failures"] == []
+        assert case["baseline_identical"] is None
+    assert report["cases"][0]["clamped_decisions"] == 0
+    assert report["cases"][1]["reason_counts"] == {"pilot_stick_override": 1}
+    assert report["cases"][2]["reason_counts"] == {"imu_accel_high": 1}
+
+    # Zero host-path leaks anywhere in JSON output
+    for forbidden_str in (str(tmp_path), "/workspace", "/tmp", "/home/"):
+        assert forbidden_str not in stdout_text
+
+    # Human text mode formats via _format_gate_text cleanly
+    rc_txt = blackbox.main(["sweep", str(cap_dir), "--sample-hz", "2.0"])
+    assert rc_txt == 0
+    txt_out = capsys.readouterr().out
+    assert "schema=follow-me-blackbox-gate/1" in txt_out
+    assert "[PASS] 01_nominal" in txt_out
+    assert str(tmp_path) not in txt_out
+
+    # Fail-on-fail contract: report-only exits 0, --fail-on-fail exits 1, both write --output
+    fail_out = tmp_path / "fail_report.json"
+    fail_args = [
+        "sweep",
+        str(cap_dir),
+        "--sample-hz",
+        "2.0",
+        "--pilot-stick-deadband-us",
+        "100",
+        "--max-imu-accel-g",
+        "1.5",
+        "--forbid-reason",
+        "imu_accel_high",
+        "--output",
+        str(fail_out),
+        "--json",
+    ]
+    assert blackbox.main(fail_args) == 0
+    rep_report_only = json.loads(capsys.readouterr().out)
+    assert rep_report_only["passed"] is False
+    assert rep_report_only["passed_cases"] == 2
+    assert rep_report_only["failed_cases"] == 1
+    assert rep_report_only["cases"][2]["passed"] is False
+    assert any("imu_accel_high" in f for f in rep_report_only["cases"][2]["failures"])
+    assert str(tmp_path) not in json.dumps(rep_report_only)
+
+    fail_out2 = tmp_path / "fail_report2.json"
+    assert blackbox.main([*fail_args[:-3], "--output", str(fail_out2), "--json", "--fail-on-fail"]) == 1
+    rep_fail_mode = json.loads(capsys.readouterr().out)
+    assert rep_fail_mode == rep_report_only
+    assert json.loads(fail_out2.read_text(encoding="utf-8")) == rep_report_only
+
+    # Validate emitted JSON directly against site/assets/audit-files.js validateGate()!
+    repo_root = Path(__file__).resolve().parents[1]
+    audit_files_js = repo_root / "site" / "assets" / "audit-files.js"
+    node_script = (
+        f"import {{ parseStrictAuditText, classifyAuditPayload }} from {json.dumps(audit_files_js.as_uri())};\n"
+        "import { readFileSync } from 'node:fs';\n"
+        "for (const p of process.argv.slice(1)) {\n"
+        "  const parsed = parseStrictAuditText(readFileSync(p, 'utf8'));\n"
+        "  const classified = classifyAuditPayload(parsed);\n"
+        "  if (classified.kind !== 'gate') throw new Error('expected gate kind');\n"
+        "}\n"
+        "console.log('JS_GATE_VALID');\n"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script, str(out_report), str(fail_out2)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    assert "JS_GATE_VALID" in proc.stdout
+
+
+def test_wave20_sweep_baseline_dir_expectations_and_policy_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`sweep` supports --baseline-dir parity, --float-tol, escalations, signing, and --envelope-file."""
+    cap_dir = tmp_path / "caps"
+    base_dir = tmp_path / "baselines"
+    cap_dir.mkdir()
+    base_dir.mkdir()
+
+    key_hex = "ab" * 32
+    key_file = tmp_path / "signing.key"
+    key_file.write_text(key_hex + "\n", encoding="utf-8")
+    signing = bridge.MavlinkSigning(bytes.fromhex(key_hex), link_id=1, initial_timestamp=1)
+
+    c1 = _write_capture(cap_dir / "alpha.json", _make_sweep_capture_frames(signing=signing))
+    c2 = _write_capture(
+        cap_dir / "beta.json",
+        _make_sweep_capture_frames(
+            health_step1=bridge.CORE_SENSOR_HEALTH_MASK
+            & ~bridge.MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE,
+            signing=signing,
+        ),
+    )
+
+    env_file = tmp_path / "env.json"
+    env_file.write_text(
+        json.dumps(
+            {
+                "schema": "follow-me-safety-envelope/1",
+                "max_radius_m": 40.0,
+                "min_altitude_m": 1.0,
+                "max_altitude_m": 25.0,
+                "home_east_m": 0.0,
+                "home_north_m": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Generate matching baseline audits via evaluate_capture
+    for cid, cpath in (("alpha", c1), ("beta", c2)):
+        audit = blackbox.evaluate_capture(
+            cpath,
+            sample_hz=2.0,
+            probe_forward=0.5,
+            envelope_file=env_file,
+            require_sensor_health_mask=bridge.CORE_SENSOR_HEALTH_MASK,
+            signing_key_file=key_file,
+            include_decisions=True,
+        )
+        (base_dir / f"{cid}.json").write_text(json.dumps(audit), encoding="utf-8")
+
+    # Matching baseline dir passes with baseline_identical=True on every case
+    rc_ok = blackbox.main(
+        [
+            "sweep",
+            str(cap_dir),
+            "--sample-hz",
+            "2.0",
+            "--probe-forward",
+            "0.5",
+            "--envelope-file",
+            str(env_file),
+            "--require-sensor-health-mask",
+            f"0x{bridge.CORE_SENSOR_HEALTH_MASK:08X}",
+            "--signing-key-file",
+            str(key_file),
+            "--baseline-dir",
+            str(base_dir),
+            "--float-tol",
+            "1e-6",
+            "--max-clamped",
+            "1",
+            "--max-unknown-msgids",
+            "0",
+            "--json",
+            "--fail-on-fail",
+        ]
+    )
+    assert rc_ok == 0
+    rep_ok = json.loads(capsys.readouterr().out)
+    assert rep_ok["passed"] is True
+    assert all(c["baseline_identical"] is True for c in rep_ok["cases"])
+
+    # Changing policy so beta no longer matches baseline fails cleanly with exit 1 under --fail-on-fail
+    rc_div = blackbox.main(
+        [
+            "sweep",
+            str(cap_dir),
+            "--sample-hz",
+            "2.0",
+            "--probe-forward",
+            "0.5",
+            "--envelope-file",
+            str(env_file),
+            "--signing-key-file",
+            str(key_file),
+            "--baseline-dir",
+            str(base_dir),
+            "--json",
+            "--fail-on-fail",
+        ]
+    )
+    assert rc_div == 1
+    rep_div = json.loads(capsys.readouterr().out)
+    assert rep_div["cases"][0]["baseline_identical"] is True
+    assert rep_div["cases"][1]["baseline_identical"] is False
+    assert rep_div["cases"][1]["passed"] is False
+
+    # Escalation assertions: --probe-request-return-home + --escalate-return-home triggers escalations
+    rc_esc_fail = blackbox.main(
+        [
+            "sweep",
+            str(cap_dir),
+            "--sample-hz",
+            "2.0",
+            "--probe-request-return-home",
+            "--escalate-return-home",
+            "--signing-key-file",
+            str(key_file),
+            "--require-no-escalation",
+            "--json",
+            "--fail-on-fail",
+        ]
+    )
+    assert rc_esc_fail == 1
+    rep_esc = json.loads(capsys.readouterr().out)
+    assert rep_esc["failed_cases"] == 2
+    assert all(c["escalated_decisions"] >= 1 for c in rep_esc["cases"])
+
+    rc_esc_ok = blackbox.main(
+        [
+            "sweep",
+            str(cap_dir),
+            "--sample-hz",
+            "2.0",
+            "--probe-request-return-home",
+            "--escalate-return-home",
+            "--signing-key-file",
+            str(key_file),
+            "--max-escalations",
+            "3",
+            "--require-reason",
+            "mission_rtl_requested",
+            "--min-clamped",
+            "1",
+            "--json",
+            "--fail-on-fail",
+        ]
+    )
+    assert rc_esc_ok == 0
+    _ = capsys.readouterr()
+
+    # Mutually exclusive flags & invalid CLI bounds exit 2
+    for bad_argv in (
+        ["sweep", str(cap_dir), "--require-no-escalation", "--max-escalations", "0"],
+        ["sweep", str(cap_dir), "--envelope-file", str(env_file), "--max-radius-m", "50"],
+        ["sweep", str(cap_dir), "--max-clamped", "-1"],
+        ["sweep", str(cap_dir), "--min-clamped", "-1"],
+        ["sweep", str(cap_dir), "--max-escalations", "-1"],
+        ["sweep", str(cap_dir), "--max-framing-errors", "-1"],
+        ["sweep", str(cap_dir), "--max-signature-errors", "-1"],
+        ["sweep", str(cap_dir), "--max-unknown-msgids", "-1"],
+        ["sweep", str(cap_dir), "--min-passed-decisions", "-1"],
+        ["sweep", str(cap_dir), "--float-tol", "-0.01"],
+        ["sweep", str(cap_dir), "--float-tol", "nan"],
+        ["sweep", str(cap_dir), "--require-reason", ""],
+        ["sweep", str(cap_dir), "--forbid-reason", ""],
+    ):
+        assert blackbox.main(bad_argv) == 2, f"expected exit 2 for {bad_argv}"
+        _ = capsys.readouterr()
+
+    # Missing baseline for one case fails closed (exit 2)
+    (base_dir / "beta.json").unlink()
+    assert blackbox.main(["sweep", str(cap_dir), "--baseline-dir", str(base_dir)]) == 2
+    _ = capsys.readouterr()
+
+    # --baseline-dir equal to capture_dir fails closed (exit 2)
+    assert blackbox.main(["sweep", str(cap_dir), "--baseline-dir", str(cap_dir)]) == 2
+    _ = capsys.readouterr()
+
+
+def test_wave20_sweep_fail_closed_directory_and_overlap_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reject symlinks, FIFOs, subdirs, stray files, invalid stems, > 32 cap, surrogates, and output overlaps."""
+    good_frames = _make_sweep_capture_frames()
+
+    # 1. Empty / nonexistent / regular-file / NUL / surrogate capture_dir
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    reg_file = _write_capture(tmp_path / "single.json", good_frames)
+    for bad_dir in ("", "bad\x00dir", "bad\udcffdir", str(tmp_path / "missing"), str(reg_file), str(empty_dir)):
+        with pytest.raises(blackbox.BlackboxError):
+            blackbox.sweep_capture_dir(bad_dir)
+
+    # 2. Symlink capture_dir & symlink ancestor (including via '..')
+    real_dir = tmp_path / "real_caps"
+    real_dir.mkdir()
+    _write_capture(real_dir / "ok.json", good_frames)
+    sym_dir = tmp_path / "sym_caps"
+    sym_dir.symlink_to(real_dir)
+    nested_real = tmp_path / "parent_real" / "caps"
+    nested_real.mkdir(parents=True)
+    _write_capture(nested_real / "ok.json", good_frames)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(tmp_path / "parent_real")
+
+    for bad_sym in (sym_dir, sym_parent / "caps", f"{sym_parent}/../real_caps"):
+        assert blackbox.main(["sweep", str(bad_sym)]) == 2
+        _ = capsys.readouterr()
+
+    # 3. Symlink entry, subdirectory, FIFO, stray non-.json, uppercase .JSON, invalid stems
+    outside_cap = _write_capture(tmp_path / "outside.json", good_frames)
+
+    def _fresh_dir(name: str) -> Path:
+        d = tmp_path / name
+        d.mkdir()
+        _write_capture(d / "good.json", good_frames)
+        return d
+
+    d_sym_entry = _fresh_dir("d_sym_entry")
+    (d_sym_entry / "linked.json").symlink_to(outside_cap)
+
+    d_subdir = _fresh_dir("d_subdir")
+    (d_subdir / "sub").mkdir()
+
+    d_stray = _fresh_dir("d_stray")
+    (d_stray / "readme.txt").write_text("stray", encoding="utf-8")
+
+    d_upper = _fresh_dir("d_upper")
+    _write_capture(d_upper / "UPPER.JSON", good_frames)
+
+    d_bad_stem_space = _fresh_dir("d_bad_space")
+    _write_capture(d_bad_stem_space / "bad name.json", good_frames)
+
+    d_bad_stem_dot = _fresh_dir("d_bad_dot")
+    _write_capture(d_bad_stem_dot / "..json", good_frames)
+
+    d_bad_stem_empty = _fresh_dir("d_bad_empty")
+    _write_capture(d_bad_stem_empty / ".json", good_frames)
+
+    d_bad_stem_long = _fresh_dir("d_bad_long")
+    _write_capture(d_bad_stem_long / ("a" * 65 + ".json"), good_frames)
+
+    d_fifo = _fresh_dir("d_fifo")
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(d_fifo / "pipe.json")
+
+    for hostile_dir in (
+        d_sym_entry,
+        d_subdir,
+        d_stray,
+        d_upper,
+        d_bad_stem_space,
+        d_bad_stem_dot,
+        d_bad_stem_empty,
+        d_bad_stem_long,
+        *([d_fifo] if hasattr(os, "mkfifo") else []),
+    ):
+        out_probe = tmp_path / f"should_not_exist_{hostile_dir.name}.json"
+        rc = blackbox.main(["sweep", str(hostile_dir), "--output", str(out_probe)])
+        assert rc == 2, f"expected exit 2 for {hostile_dir.name}"
+        assert not out_probe.exists()
+        _ = capsys.readouterr()
+
+    # 4. > MAX_GATE_CASES (33 captures) fails closed
+    d_many = tmp_path / "d_33"
+    d_many.mkdir()
+    for i in range(blackbox.MAX_GATE_CASES + 1):
+        _write_capture(d_many / f"c{i:02d}.json", good_frames)
+    assert blackbox.main(["sweep", str(d_many)]) == 2
+    _ = capsys.readouterr()
+
+    # 5. Unsafe --baseline-dir entries (symlink entry, stray file, subdir, forbidden privacy key)
+    b_sym = tmp_path / "b_sym"
+    b_sym.mkdir()
+    (b_sym / "ok.json").symlink_to(outside_cap)
+    b_stray = tmp_path / "b_stray"
+    b_stray.mkdir()
+    base_audit = blackbox.evaluate_capture(real_dir / "ok.json", sample_hz=2.0)
+    (b_stray / "ok.json").write_text(json.dumps(base_audit), encoding="utf-8")
+    (b_stray / "notes.txt").write_text("stray", encoding="utf-8")
+    b_priv = tmp_path / "b_priv"
+    b_priv.mkdir()
+    (b_priv / "ok.json").write_text(
+        json.dumps({**base_audit, "reason_counts": {"uid": 1}}), encoding="utf-8"
+    )
+    for bad_base in (sym_dir, b_sym, b_stray, b_priv):
+        assert blackbox.main(["sweep", str(real_dir), "--baseline-dir", str(bad_base)]) == 2
+        _ = capsys.readouterr()
+
+    # 6. Non-UTF-8 surrogateescape filename inside capture_dir rejected cleanly (no UnicodeEncodeError!)
+    d_surr = _fresh_dir("d_surr")
+    try:
+        raw_path = os.path.join(os.fsencode(str(d_surr)), b"bad\xff.json")
+        with open(raw_path, "wb") as fh:
+            fh.write(b"{}")
+        created_surr = True
+    except OSError:
+        created_surr = False
+    if created_surr:
+        rc_surr = blackbox.main(["sweep", str(d_surr)])
+        err_surr = capsys.readouterr().err
+        assert rc_surr == 2
+        assert "Traceback" not in err_surr
+
+    # 7. Upfront --output overlap protection: inside capture_dir, nested subdir inside capture_dir,
+    #    inside baseline_dir, hardlink to capture/baseline, colliding with envelope/signing key, symlink
+    valid_base = tmp_path / "valid_base"
+    valid_base.mkdir()
+    (valid_base / "ok.json").write_text(json.dumps(base_audit), encoding="utf-8")
+
+    cap_hardlink = tmp_path / "ok_hardlink.json"
+    os.link(real_dir / "ok.json", cap_hardlink)
+    base_hardlink = tmp_path / "base_hardlink.json"
+    os.link(valid_base / "ok.json", base_hardlink)
+    env_file = tmp_path / "sweep_env.json"
+    env_file.write_text(json.dumps({"schema": "follow-me-safety-envelope/1"}), encoding="utf-8")
+    key_file = tmp_path / "sweep_key.txt"
+    key_file.write_text(("cd" * 32) + "\n", encoding="utf-8")
+    sym_out = tmp_path / "sym_out.json"
+    sym_out.symlink_to(tmp_path / "sym_out_target.json")
+
+    nested_cap_out = real_dir / "new_nested" / "report.json"
+    nested_base_out = valid_base / "new_nested" / "report.json"
+    for bad_out in (
+        real_dir / "report.json",
+        real_dir / "ok.json",
+        nested_cap_out,
+        valid_base / "report.json",
+        valid_base / "ok.json",
+        nested_base_out,
+        cap_hardlink,
+        base_hardlink,
+        env_file,
+        key_file,
+        sym_out,
+    ):
+        rc = blackbox.main(
+            [
+                "sweep",
+                str(real_dir),
+                "--baseline-dir",
+                str(valid_base),
+                "--envelope-file",
+                str(env_file),
+                "--signing-key-file",
+                str(key_file),
+                "--signing-accept-unsigned",
+                "--output",
+                str(bad_out),
+            ]
+        )
+        assert rc == 2, f"sweep allowed --output overlap with {bad_out}"
+        _ = capsys.readouterr()
+    assert not (real_dir / "new_nested").exists()
+    assert not (valid_base / "new_nested").exists()
+    assert json.loads((real_dir / "ok.json").read_text(encoding="utf-8"))["schema"] == "follow-me-mavlink-capture/1"
+
+    # 8. Non-POSIX fallback (_SUPPORTS_DIR_FD = False) passes valid dir and still rejects symlink/stray
+    monkeypatch.setattr(blackbox, "_SUPPORTS_DIR_FD", False)
+    fb_rep = blackbox.sweep_capture_dir(real_dir, sample_hz=2.0, baseline_dir=valid_base)
+    assert fb_rep["passed"] is True
+    assert fb_rep["cases"][0]["baseline_identical"] is True
+    with pytest.raises(blackbox.BlackboxError):
+        blackbox.sweep_capture_dir(d_sym_entry)
+    with pytest.raises(blackbox.BlackboxError):
+        blackbox.sweep_capture_dir(d_stray)
+
+    # 9. Oversized capture rejected inside sweep_capture_dir
+    monkeypatch.setattr(blackbox, "_SUPPORTS_DIR_FD", True)
+    monkeypatch.setattr(blackbox, "MAX_CAPTURE_BYTES", 32)
+    with pytest.raises(blackbox.BlackboxError, match="exceeds maximum size"):
+        blackbox.sweep_capture_dir(real_dir)
+
+
+def test_wave20_sweep_policy_flag_parity_numeric_flags_and_dot_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`sweep` shares 100% of evaluation policy flags with `evaluate` and supports relative '.' dir."""
+    parser = blackbox.build_parser()
+    sub_choices = next(
+        a.choices
+        for a in parser._actions
+        if hasattr(a, "choices") and isinstance(a.choices, dict) and "sweep" in a.choices
+    )
+    eval_opts = {
+        opt for act in sub_choices["evaluate"]._actions for opt in act.option_strings
+    }
+    sweep_opts = {
+        opt for act in sub_choices["sweep"]._actions for opt in act.option_strings
+    }
+    assert (eval_opts - {"--schedule", "--include-decisions"}) <= sweep_opts
+
+    numeric_flags = blackbox._collect_numeric_flags(parser)
+    for flag in (
+        "--max-framing-errors",
+        "--max-signature-errors",
+        "--max-unknown-msgids",
+        "--min-passed-decisions",
+        "--max-clamped",
+        "--min-clamped",
+        "--max-escalations",
+        "--float-tol",
+        "--max-attitude-target-thrust",
+        "--max-attitude-tracking-error-deg",
+        "--max-imu-accel-g",
+        "--require-sensor-health-mask",
+    ):
+        assert flag in numeric_flags, flag
+
+    # Relative '.' directory sweep works when --output is outside '.' and rejects --output inside '.'
+    dot_dir = tmp_path / "dot_caps"
+    dot_dir.mkdir()
+    _write_capture(dot_dir / "one.json", _make_sweep_capture_frames())
+    outside_out = tmp_path / "dot_report.json"
+    monkeypatch.chdir(dot_dir)
+    assert blackbox.main(["sweep", ".", "--output", "inside.json"]) == 2
+    _ = capsys.readouterr()
+    assert blackbox.main(["sweep", ".", "--output", str(outside_out), "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["passed"] is True
+    assert [c["id"] for c in rep["cases"]] == ["one"]
+
+
+def test_wave20_r1_sweep_regex_hidden_case_collision_types_wire_thresholds_and_streaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 1 hardening: \\A..\\Z fullmatch, hidden/case-colliding stems, API types, wire thresholds, and 1-by-1 streaming."""
+    good_frames = _make_sweep_capture_frames()
+
+    # 1. Trailing-newline regex bypass ("ok\n.json" & 64*'a'+"\n.json") rejected in BOTH sweep & gate suite
+    for bad_id in ("ok\n", ("a" * 64) + "\n"):
+        d_nl = tmp_path / f"nl_{len(bad_id)}"
+        d_nl.mkdir()
+        _write_capture(d_nl / f"{bad_id}.json", good_frames)
+        with pytest.raises(blackbox.BlackboxError, match="invalid case id stem"):
+            blackbox.sweep_capture_dir(d_nl)
+
+        suite_dir = tmp_path / f"suite_nl_{len(bad_id)}"
+        suite_dir.mkdir()
+        _write_capture(suite_dir / "cap.json", good_frames)
+        suite_path = suite_dir / "suite.json"
+        suite_path.write_text(
+            json.dumps(
+                {
+                    "schema": blackbox.GATE_SUITE_SCHEMA,
+                    "cases": [{"id": bad_id, "capture": "cap.json"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(blackbox.BlackboxError, match=r"cases\[0\]\.id"):
+            blackbox.run_gate_suite(suite_path)
+
+    # 2. Hidden dotfiles, case-colliding stems, and non-str/Path dir arguments rejected fail-closed
+    for bad_name in (".hidden.json", "...json", "._01.json"):
+        d_hid = tmp_path / f"hid_{bad_name.replace('.', '_')}"
+        d_hid.mkdir()
+        _write_capture(d_hid / bad_name, good_frames)
+        with pytest.raises(blackbox.BlackboxError, match="hidden|invalid"):
+            blackbox.sweep_capture_dir(d_hid)
+
+    d_case = tmp_path / "case_collide"
+    d_case.mkdir()
+    _write_capture(d_case / "Alpha.json", good_frames)
+    _write_capture(d_case / "alpha.json", good_frames)
+    if len(list(d_case.iterdir())) == 2:
+        with pytest.raises(blackbox.BlackboxError, match="case-colliding|duplicate"):
+            blackbox.sweep_capture_dir(d_case)
+
+    valid_dir = tmp_path / "valid_r1"
+    valid_dir.mkdir()
+    _write_capture(valid_dir / "ok.json", good_frames)
+    for bad_dir_arg in (None, 123, ["a"]):
+        with pytest.raises(blackbox.BlackboxError, match="str or Path"):
+            blackbox.sweep_capture_dir(bad_dir_arg)  # type: ignore[arg-type]
+    for bad_base_arg in (123, ["a"]):
+        with pytest.raises(blackbox.BlackboxError, match="str or Path"):
+            blackbox.sweep_capture_dir(valid_dir, baseline_dir=bad_base_arg)  # type: ignore[arg-type]
+
+    # POSIX leading '//' absolute directory path opens cleanly without leaking FDs
+    dbl_slash = "//" + str(valid_dir).lstrip("/")
+    rep_dbl = blackbox.sweep_capture_dir(dbl_slash, sample_hz=2.0)
+    assert rep_dbl["passed"] is True
+
+    # 3. Python-API bool and non-sequence type rejections on sweep_capture_dir()
+    bad_kwargs_list: list[dict[str, object]] = [
+        {"max_framing_errors": True},
+        {"max_signature_errors": False},
+        {"max_unknown_msgids": True},
+        {"min_passed_decisions": True},
+        {"max_clamped": False},
+        {"min_clamped": True},
+        {"max_escalations": True},
+        {"float_tol": True},
+        {"require_no_escalation": 1},
+        {"require_reasons": 123},
+        {"forbid_reasons": {"a"}},
+        {"require_reasons": {"a": 1}},
+    ]
+    for bad_kwargs in bad_kwargs_list:
+        with pytest.raises(blackbox.BlackboxError):
+            blackbox.sweep_capture_dir(valid_dir, **bad_kwargs)  # type: ignore[arg-type]
+
+    # 4. Framing-error and signature-error threshold failures (exit 1 with --fail-on-fail)
+    d_frame_err = tmp_path / "frame_err_dir"
+    d_frame_err.mkdir()
+    bad_wire = good_frames + [bridge.CapturedFrame(1.2, "in", b"\xfd\x01\x00")]
+    _write_capture(d_frame_err / "bad_crc.json", bad_wire)
+    rc_fe = blackbox.main(
+        ["sweep", str(d_frame_err), "--max-framing-errors", "0", "--fail-on-fail", "--json"]
+    )
+    assert rc_fe == 1
+    rep_fe = json.loads(capsys.readouterr().out)
+    assert rep_fe["passed"] is False
+    assert rep_fe["cases"][0]["framing_errors"] >= 1
+    assert any("framing_errors" in f for f in rep_fe["cases"][0]["failures"])
+
+    d_sig_err = tmp_path / "sig_err_dir"
+    d_sig_err.mkdir()
+    _write_capture(d_sig_err / "unsigned_cap.json", good_frames)
+    key_hex = "11" * 32
+    rc_se = blackbox.main(
+        [
+            "sweep",
+            str(d_sig_err),
+            "--signing-key-hex",
+            key_hex,
+            "--max-signature-errors",
+            "0",
+            "--fail-on-fail",
+            "--json",
+        ]
+    )
+    assert rc_se == 1
+    rep_se = json.loads(capsys.readouterr().out)
+    assert rep_se["passed"] is False
+    assert rep_se["cases"][0]["signature_errors"] >= 1
+    assert any("signature_errors" in f for f in rep_se["cases"][0]["failures"])
+
+    # 5. Upfront validation fails BEFORE reading corrupt capture bodies
+    d_corrupt = tmp_path / "corrupt_upfront"
+    d_corrupt.mkdir()
+    (d_corrupt / "broken.json").write_text("not valid json{", encoding="utf-8")
+    d_base_missing = tmp_path / "base_missing"
+    d_base_missing.mkdir()
+    (d_base_missing / "other.json").write_text("not valid json{", encoding="utf-8")
+
+    # 5a. Output overlap caught upfront before reading broken.json
+    with pytest.raises(blackbox.BlackboxError, match="must not be inside|must be distinct"):
+        blackbox.sweep_capture_dir(d_corrupt, output_path=d_corrupt / "out.json")
+    # 5b. Missing baseline coverage caught upfront before reading broken.json or other.json
+    with pytest.raises(blackbox.BlackboxError, match="missing baseline audit"):
+        blackbox.sweep_capture_dir(d_corrupt, baseline_dir=d_base_missing)
+    # 5c. Invalid policy parameters caught upfront before reading broken.json
+    with pytest.raises(blackbox.BlackboxError, match="--sample-hz"):
+        blackbox.sweep_capture_dir(d_corrupt, sample_hz=0.0)
+    with pytest.raises(blackbox.BlackboxError, match="max_tilt_deg"):
+        blackbox.sweep_capture_dir(d_corrupt, max_tilt_deg=-1.0)
+
+    # 6. True sequential 1-by-1 streaming (interleaved read -> eval per capture, never preloaded)
+    d_stream = tmp_path / "stream_order"
+    d_stream.mkdir()
+    for cid in ("01_a", "02_b", "03_c"):
+        _write_capture(d_stream / f"{cid}.json", good_frames)
+
+    events: list[str] = []
+    orig_read = blackbox._read_and_parse_sweep_capture
+    orig_eval = blackbox._evaluate_capture_core
+
+    def _spy_read(norm_dir, dir_fd, *, case_id, name, max_frames):  # type: ignore[no-untyped-def]
+        events.append(f"read:{case_id}")
+        return orig_read(norm_dir, dir_fd, case_id=case_id, name=name, max_frames=max_frames)
+
+    def _spy_eval(*args, **kwargs):  # type: ignore[no-untyped-def]
+        events.append(f"eval:{len([e for e in events if e.startswith('eval:')])}")
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(blackbox, "_read_and_parse_sweep_capture", _spy_read)
+    monkeypatch.setattr(blackbox, "_evaluate_capture_core", _spy_eval)
+    rep_stream = blackbox.sweep_capture_dir(d_stream, sample_hz=2.0)
+    assert rep_stream["passed"] is True
+    assert events == [
+        "read:01_a",
+        "eval:0",
+        "read:02_b",
+        "eval:1",
+        "read:03_c",
+        "eval:2",
+    ]

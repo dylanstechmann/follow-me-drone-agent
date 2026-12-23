@@ -50,7 +50,8 @@ def test_site_builds_every_page_and_its_data(site):
     for name in (*PAGES, "assets/style.css", "assets/common.js", "data/costs.json",
                  "data/replay-example.json", "data/replay.example.json", "data/sim-example.json",
                  "data/audit-example-inspect.json", "data/audit-example-baseline.json",
-                 "data/audit-example-diff.json", "assets/audit.js", "assets/audit-files.js",
+                 "data/audit-example-diff.json", "data/audit-example-gate.json",
+                 "assets/audit.js", "assets/audit-files.js",
                  "data/build.json", "assets/replay-worker.js", "assets/scenario-worker.js",
                  "assets/scenario.js", "assets/scene3d.js", "assets/scenario-utils.js",
                  "assets/scenario.css", "data/scenario-catalog.json", "py/manifest.json", ".nojekyll",
@@ -570,22 +571,37 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     inspect_data = json.loads((site / "data" / "audit-example-inspect.json").read_text(encoding="utf-8"))
     baseline_data = json.loads((site / "data" / "audit-example-baseline.json").read_text(encoding="utf-8"))
     diff_data = json.loads((site / "data" / "audit-example-diff.json").read_text(encoding="utf-8"))
+    gate_data = json.loads((site / "data" / "audit-example-gate.json").read_text(encoding="utf-8"))
     assert inspect_data == first["inspect"]
     assert baseline_data == first["baseline"]
     assert diff_data == first["diff"]
+    assert gate_data == first["gate"]
 
     assert inspect_data["schema"] == "follow-me-mavlink-inspect/1"
     assert inspect_data["synthetic"] is True and inspect_data["flight_ready"] is False
     assert inspect_data["privacy"]["audit_output_geo_free"] is True
     assert inspect_data["autopilot_version"] is not None
     assert inspect_data["parameters"] and inspect_data["statustexts"]
-    for msg_name in (
+    expected_msgids = (
         "HEARTBEAT", "LOCAL_POSITION_NED", "ALTITUDE", "ATTITUDE", "SYS_STATUS",
         "BATTERY_STATUS", "EKF_STATUS_REPORT", "VIBRATION", "VFR_HUD", "POWER_STATUS",
         "SERVO_OUTPUT_RAW", "NAV_CONTROLLER_OUTPUT", "AUTOPILOT_VERSION", "SYSTEM_TIME",
-        "PARAM_VALUE", "STATUSTEXT",
-    ):
+        "PARAM_VALUE", "STATUSTEXT", "SCALED_IMU", "SCALED_PRESSURE", "MISSION_CURRENT",
+        "RC_CHANNELS", "ATTITUDE_TARGET", "POSITION_TARGET_LOCAL_NED", "AHRS",
+    )
+    assert len(expected_msgids) == 23
+    for msg_name in expected_msgids:
         assert msg_name in inspect_data["wire_summary"]["known_msgids"], msg_name
+    assert len(inspect_data["wire_summary"]["known_msgids"]) == 23
+
+    tb = inspect_data["telemetry_bounds"]
+    assert tb["imu_max_accel_g"] is not None and tb["imu_max_accel_g"] > 1.5
+    assert tb["baro_pressure_hpa"] is not None and tb["baro_pressure_hpa"]["min"] < tb["baro_pressure_hpa"]["max"]
+    assert tb["ahrs_max_error_rp"] is not None and tb["ahrs_max_error_rp"] > 0.0
+    assert tb["attitude_target_max_thrust"] is not None and tb["attitude_target_max_thrust"] > 0.7
+    assert tb["max_attitude_tracking_error_deg"] is not None and tb["max_attitude_tracking_error_deg"] > 10.0
+    assert tb["rc_max_stick_deflection_us"] is not None and tb["rc_max_stick_deflection_us"] >= 200
+    assert tb["sys_status_unhealthy_samples"] >= 1
 
     assert baseline_data["schema"] == "follow-me-safety-audit/1"
     assert baseline_data["synthetic"] is True and baseline_data["flight_ready"] is False
@@ -600,8 +616,34 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     assert diff_data["identical"] is False
     assert diff_data["decision_comparison"]["divergent_steps"] >= 1
 
+    assert gate_data["schema"] == "follow-me-blackbox-gate/1"
+    assert gate_data["synthetic"] is True and gate_data["flight_ready"] is False
+    assert gate_data["passed"] is True
+    assert gate_data["total_cases"] >= 3
+    assert gate_data["passed_cases"] == gate_data["total_cases"]
+    assert gate_data["failed_cases"] == 0
+    assert gate_data["cases"][0]["baseline_identical"] is True
+    all_gate_reasons = {
+        reason
+        for case in gate_data["cases"]
+        for reason in case["reason_counts"]
+    }
+    for req_reason in (
+        "pilot_stick_override",
+        "sensor_unhealthy",
+        "attitude_target_thrust_high",
+        "attitude_tracking_error_high",
+        "imu_accel_high",
+    ):
+        assert req_reason in all_gate_reasons, req_reason
+
     # Zero host path leaks in any generated audit example JSON
-    for name in ("audit-example-inspect.json", "audit-example-baseline.json", "audit-example-diff.json"):
+    for name in (
+        "audit-example-inspect.json",
+        "audit-example-baseline.json",
+        "audit-example-diff.json",
+        "audit-example-gate.json",
+    ):
         raw = (site / "data" / name).read_text(encoding="utf-8")
         assert "/workspace" not in raw and "/tmp" not in raw and "/home/" not in raw
 
@@ -612,6 +654,9 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     assert 'id="btn-ex-baseline"' in audit_html
     assert 'id="btn-ex-inspect"' in audit_html
     assert 'id="btn-ex-diff"' in audit_html
+    assert 'id="btn-ex-gate"' in audit_html
+    assert "data/audit-example-gate.json" in audit_html
+    assert "follow_me.blackbox sweep" in audit_html
 
     for js_name in ("audit.js", "audit-files.js"):
         src = (site / "assets" / js_name).read_text(encoding="utf-8")
@@ -630,3 +675,5 @@ def test_audit_examples_data_works_under_symlinked_tmpdir(tmp_path, monkeypatch)
     assert examples["baseline"]["schema"] == "follow-me-safety-audit/1"
     assert examples["inspect"]["schema"] == "follow-me-mavlink-inspect/1"
     assert examples["diff"]["schema"] == "follow-me-safety-audit-diff/1"
+    assert examples["gate"]["schema"] == "follow-me-blackbox-gate/1"
+    assert examples["gate"]["passed"] is True

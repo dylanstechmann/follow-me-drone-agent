@@ -44,6 +44,7 @@
           <button class="btn" type="button" id="btn-ex-baseline" aria-pressed="true">Safety Audit</button>
           <button class="btn" type="button" id="btn-ex-inspect" aria-pressed="false">Black-Box Inspect</button>
           <button class="btn" type="button" id="btn-ex-diff" aria-pressed="false">Counterfactual Diff</button>
+          <button class="btn" type="button" id="btn-ex-gate" aria-pressed="false">Policy Gate</button>
         </div>
         <div class="audit-file-actions">
           <span class="btn file-btn">Open 1–2 audit JSON files…<input id="audit-file-input" type="file" accept=".json,application/json" multiple aria-label="Open one or two JSON audit files"></span>
@@ -63,8 +64,9 @@
         <pre>PYTHONPATH=src python3 -m follow_me.blackbox inspect CAP.json --json &gt; inspect.json
 PYTHONPATH=src python3 -m follow_me.blackbox evaluate CAP.json --envelope-file ENV.json --include-decisions --output audit.json
 PYTHONPATH=src python3 -m follow_me.blackbox diff audit_a.json audit_b.json --fail-on-diff --json &gt; diff.json
-PYTHONPATH=src python3 -m follow_me.blackbox gate SUITE.json --output gate.json --json</pre>
-        <p class="small muted">Download the three deterministic synthetic examples built from the repo: <a href="data/audit-example-baseline.json" download>Safety Audit JSON</a>, <a href="data/audit-example-inspect.json" download>Black-Box Inspect JSON</a>, or <a href="data/audit-example-diff.json" download>Counterfactual Diff JSON</a>.</p>
+PYTHONPATH=src python3 -m follow_me.blackbox gate SUITE.json --output gate.json --json
+PYTHONPATH=src python3 -m follow_me.blackbox sweep CAP_DIR/ --fail-on-fail --output gate.json --json</pre>
+        <p class="small muted">Download the four deterministic synthetic examples built from the repo: <a href="data/audit-example-baseline.json" download>Safety Audit JSON</a>, <a href="data/audit-example-inspect.json" download>Black-Box Inspect JSON</a>, <a href="data/audit-example-diff.json" download>Counterfactual Diff JSON</a>, or <a href="data/audit-example-gate.json" download>Policy Gate JSON</a>.</p>
       </div>
       <div class="card">
         <h2>Privacy &amp; validation rules</h2>

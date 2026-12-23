@@ -1,5 +1,6 @@
 """Offline pure-stdlib MAVLink 2 black-box capture inspector, privacy stripper,
-counterfactual `SafetySupervisor` evaluator, safety-audit differ, and CI policy-suite gate runner.
+counterfactual `SafetySupervisor` evaluator, safety-audit differ, declarative policy-suite
+gate runner, and directory-campaign sweep runner.
 
 SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 Composes only unmodified public APIs from `follow_me.sitl_bridge`,
@@ -7,7 +8,7 @@ Composes only unmodified public APIs from `follow_me.sitl_bridge`,
 live network sockets, real hardware, or flight controllers, and never emits global
 latitude/longitude keys (`lat`, `lon`, `latitude`, `longitude`, `lat_deg`, `lon_deg`)
 or hardware/wall-clock privacy keys (`uid`, `uid2`, `time_unix_usec`)
-in any `inspect`, `evaluate`, `diff`, or `gate` JSON output.
+in any `inspect`, `evaluate`, `diff`, `gate`, or `sweep` JSON output.
 
 Usage:
   PYTHONPATH=src python3 -m follow_me.blackbox inspect <capture.json> [--json]
@@ -15,6 +16,7 @@ Usage:
   PYTHONPATH=src python3 -m follow_me.blackbox evaluate <capture.json> [--schedule <file.json> | --sample-hz HZ] [--envelope-file <env.json>] [gates...] [--output <audit.json>] [--json]
   PYTHONPATH=src python3 -m follow_me.blackbox diff <audit_a.json> <audit_b.json> [--fail-on-diff] [--json]
   PYTHONPATH=src python3 -m follow_me.blackbox gate <suite.json> [--output <report.json>] [--json] [--max-frames N]
+  PYTHONPATH=src python3 -m follow_me.blackbox sweep <capture_dir> [--baseline-dir <dir>] [--envelope-file <env.json>] [gates...] [expectations...] [--output <report.json>] [--json] [--fail-on-fail]
 """
 
 from __future__ import annotations
@@ -262,7 +264,7 @@ _ESCALATION_REASONS: Final[frozenset[str]] = frozenset(
         "ekf_unhealthy_land_requested",
     }
 )
-_GATE_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_GATE_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 _GATE_SUITE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"schema", "cases", "description"})
 _GATE_CASE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
     {"id", "capture", "description", "schedule", "envelope_file", "signing_key_file", "gates", "expect"}
@@ -486,10 +488,14 @@ def _loads_strict_json(text: str, *, label: str) -> object:
         raise BlackboxError(f"invalid {label} JSON: {exc}") from exc
 
 
+def _has_surrogates(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
 def _check_no_symlink_components(path: Path, *, label: str, allow_dot: bool = False) -> None:
     raw = str(path)
-    if not raw or "\x00" in raw:
-        raise BlackboxError(f"{label} path must be a non-empty NUL-free path")
+    if not raw or "\x00" in raw or _has_surrogates(raw):
+        raise BlackboxError(f"{label} path must be a non-empty valid UTF-8 NUL-free path")
     parts = path.parts
     if not parts:
         if allow_dot:
@@ -506,21 +512,7 @@ def _check_no_symlink_components(path: Path, *, label: str, allow_dot: bool = Fa
             raise BlackboxError(f"refusing symlink in {label} path")
 
 
-def _read_bounded_text(path: Path | str, *, max_bytes: int, label: str) -> str:
-    p = Path(path)
-    _check_no_symlink_components(p, label=label)
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    try:
-        fd = os.open(p, flags)
-    except OSError as exc:
-        raise BlackboxError(
-            f"cannot open {label}: {exc.strerror or type(exc).__name__}"
-        ) from exc
+def _read_bounded_fd(fd: int, *, max_bytes: int, label: str) -> str:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -551,11 +543,49 @@ def _read_bounded_text(path: Path | str, *, max_bytes: int, label: str) -> str:
         raise BlackboxError(f"{label} is not valid UTF-8") from exc
 
 
+def _read_bounded_text(path: Path | str, *, max_bytes: int, label: str) -> str:
+    p = Path(path)
+    _check_no_symlink_components(p, label=label)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(p, flags)
+    except OSError as exc:
+        raise BlackboxError(
+            f"cannot open {label}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+    return _read_bounded_fd(fd, max_bytes=max_bytes, label=label)
+
+
+def _read_bounded_text_in_dir_fd(
+    dir_fd: int, name: str, *, max_bytes: int, label: str
+) -> str:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BlackboxError(f"refusing symlink for {label}") from exc
+        raise BlackboxError(
+            f"cannot open {label}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+    return _read_bounded_fd(fd, max_bytes=max_bytes, label=label)
+
+
 def validate_output_destination(path: Path | str, *, label: str) -> Path:
     """Validate that `path` is a safe non-symlink regular-file destination without mutating disk."""
     raw = str(path)
-    if not raw or "\x00" in raw:
-        raise BlackboxError(f"{label} path must be a non-empty NUL-free path")
+    if not raw or "\x00" in raw or _has_surrogates(raw):
+        raise BlackboxError(f"{label} path must be a non-empty valid UTF-8 NUL-free path")
     raw_leaf = raw.rsplit("/", 1)[-1]
     if os.sep != "/":
         raw_leaf = raw_leaf.rsplit(os.sep, 1)[-1]
@@ -627,6 +657,252 @@ def _bounded_temp_prefix(filename: str, *, max_utf8_bytes: int = 128) -> str:
         stem = filename
     safe = stem or "tmp"
     return f".{safe}."
+
+
+def _open_existing_dir_fd(norm: Path, *, label: str) -> tuple[int, os.stat_result]:
+    """Read-only sibling of `_open_or_create_dir_fd`: open existing `norm` with `O_DIRECTORY | O_NOFOLLOW`."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = norm.parts
+    if not parts or parts == (".",):
+        try:
+            cur_fd = os.open(".", dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise BlackboxError(f"refusing symlink in {label} directory") from exc
+            raise BlackboxError(
+                f"cannot open {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        walk_parts: tuple[str, ...] = ()
+    elif norm.is_absolute() and parts[0].startswith(os.sep):
+        try:
+            cur_fd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot open {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        walk_parts = parts[1:]
+    else:
+        try:
+            cur_fd = os.open(".", dir_flags)
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot open {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        walk_parts = parts
+
+    try:
+        for part in walk_parts:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise BlackboxError(f"refusing symlink in {label} directory") from exc
+                if exc.errno == errno.ENOTDIR:
+                    raise BlackboxError(f"{label} must be a directory") from exc
+                raise BlackboxError(
+                    f"cannot open {label}: {exc.strerror or type(exc).__name__}"
+                ) from exc
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+
+        try:
+            dir_st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise BlackboxError(f"{label} must be a directory")
+            lstat_st = os.lstat(norm)
+            if (
+                stat.S_ISLNK(lstat_st.st_mode)
+                or not stat.S_ISDIR(lstat_st.st_mode)
+                or not os.path.samestat(dir_st, lstat_st)
+            ):
+                raise BlackboxError(f"{label} changed or is not a real directory")
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return cur_fd, dir_st
+
+
+def _validate_existing_dir_path(raw_dir: Path | str, *, label: str) -> Path:
+    """Validate an existing directory path via dual raw and normalized ancestor `os.lstat` checks."""
+    if not isinstance(raw_dir, (str, Path)):
+        raise BlackboxError(f"{label} path must be a str or Path")
+    raw = str(raw_dir)
+    if not raw or "\x00" in raw or _has_surrogates(raw):
+        raise BlackboxError(f"{label} path must be a non-empty valid UTF-8 NUL-free path")
+
+    p = Path(raw)
+    if not p.parts:
+        try:
+            dot_st = os.lstat(".")
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        if stat.S_ISLNK(dot_st.st_mode):
+            raise BlackboxError(f"refusing symlink in {label} path")
+        if not stat.S_ISDIR(dot_st.st_mode):
+            raise BlackboxError(f"{label} must be a directory")
+    else:
+        prefix: Path | None = None
+        for part in p.parts:
+            if part == "..":
+                if prefix is not None and not os.path.isdir(prefix):
+                    raise BlackboxError(
+                        f"{label} path contains '..' after a non-directory component"
+                    )
+                prefix = Path(part) if prefix is None else prefix / part
+            else:
+                prefix = Path(part) if prefix is None else prefix / part
+            try:
+                st = os.lstat(prefix)
+            except OSError as exc:
+                raise BlackboxError(
+                    f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise BlackboxError(f"refusing symlink in {label} path")
+
+    norm = Path(os.path.normpath(raw))
+    if not norm.parts:
+        try:
+            leaf_st = os.lstat(".")
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        if stat.S_ISLNK(leaf_st.st_mode):
+            raise BlackboxError(f"refusing symlink in {label} path")
+        if not stat.S_ISDIR(leaf_st.st_mode):
+            raise BlackboxError(f"{label} must be a directory")
+        return Path(".")
+
+    norm_prefix: Path | None = None
+    leaf_st: os.stat_result | None = None
+    for part in norm.parts:
+        norm_prefix = Path(part) if norm_prefix is None else norm_prefix / part
+        try:
+            leaf_st = os.lstat(norm_prefix)
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        if stat.S_ISLNK(leaf_st.st_mode):
+            raise BlackboxError(f"refusing symlink in {label} path")
+    assert leaf_st is not None
+    if not stat.S_ISDIR(leaf_st.st_mode):
+        raise BlackboxError(f"{label} must be a directory")
+    return norm
+
+
+def _scan_strict_json_entries(
+    norm_dir: Path, *, dir_fd: int | None, label: str
+) -> list[tuple[str, str]]:
+    """Fail-closed scan requiring 1..MAX_GATE_CASES regular lowercase `.json` files with valid stems."""
+    raw_names: list[str] = []
+    try:
+        target: int | Path = dir_fd if dir_fd is not None else norm_dir
+        with os.scandir(target) as it:
+            for entry in it:
+                raw_names.append(entry.name)
+                if len(raw_names) > MAX_GATE_CASES:
+                    raise BlackboxError(
+                        f"{label} exceeds maximum of {MAX_GATE_CASES} entries"
+                    )
+    except BlackboxError:
+        raise
+    except OSError as exc:
+        raise BlackboxError(
+            f"cannot scan {label}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+
+    if not raw_names:
+        raise BlackboxError(f"{label} contains no .json files")
+
+    raw_names.sort()
+    discovered: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    for name in raw_names:
+        if not name or "\x00" in name or _has_surrogates(name):
+            raise BlackboxError(f"{label} contains an invalid non-UTF-8 filename")
+        try:
+            if dir_fd is not None:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            else:
+                st = os.lstat(norm_dir / name)
+        except OSError as exc:
+            raise BlackboxError(
+                f"cannot inspect entry in {label}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise BlackboxError(f"refusing symlink entry in {label}")
+        if stat.S_ISDIR(st.st_mode):
+            raise BlackboxError(f"refusing subdirectory in {label}")
+        if not stat.S_ISREG(st.st_mode):
+            raise BlackboxError(f"refusing non-regular entry in {label}")
+        if name.startswith("."):
+            raise BlackboxError(
+                f"refusing hidden file {_escape_path_segment(name)!r} in {label}"
+            )
+        if not name.endswith(".json"):
+            raise BlackboxError(
+                f"refusing non-.json file {_escape_path_segment(name)!r} in {label}"
+            )
+        case_id = name[:-5]
+        if (
+            not case_id
+            or case_id in (".", "..")
+            or case_id.startswith(".")
+            or not _GATE_CASE_ID_RE.fullmatch(case_id)
+        ):
+            raise BlackboxError(
+                f"invalid case id stem {_escape_path_segment(case_id)!r} in {label} "
+                "(must match ^[A-Za-z0-9._-]{1,64}$ excluding '.' and '..')"
+            )
+        folded_id = case_id.casefold()
+        if folded_id in seen_ids:
+            raise BlackboxError(
+                f"duplicate or case-colliding case id {case_id!r} in {label}"
+            )
+        seen_ids.add(folded_id)
+        discovered.append((case_id, name))
+    return discovered
+
+
+def _check_output_not_in_dir(
+    output_norm: Path,
+    dir_norm: Path,
+    dir_st: os.stat_result | None,
+    *,
+    output_label: str,
+    dir_label: str,
+) -> None:
+    """Reject `--output` equal to or anywhere inside `dir_norm` via both lexical and inode checks."""
+    out_abs = os.path.abspath(os.path.normpath(str(output_norm)))
+    dir_abs = os.path.abspath(os.path.normpath(str(dir_norm)))
+    dir_prefix = dir_abs if dir_abs.endswith(os.sep) else dir_abs + os.sep
+    if out_abs == dir_abs or out_abs.startswith(dir_prefix):
+        raise BlackboxError(f"{output_label} must not be inside {dir_label}")
+    if dir_st is not None:
+        anc = Path(out_abs).parent
+        visited: set[Path] = set()
+        while anc not in visited:
+            visited.add(anc)
+            try:
+                anc_st = os.lstat(anc)
+            except OSError:
+                anc_st = None
+            if anc_st is not None and os.path.samestat(anc_st, dir_st):
+                raise BlackboxError(f"{output_label} must not be inside {dir_label}")
+            if anc.parent == anc:
+                break
+            anc = anc.parent
 
 
 def _open_or_create_dir_fd(parent: Path, *, label: str) -> int:
@@ -2062,8 +2338,55 @@ def load_envelope_file(path: Path | str) -> SafetyEnvelope:
         raise BlackboxError(str(exc)) from exc
 
 
+def _resolve_safety_envelope(
+    *,
+    envelope: SafetyEnvelope | None,
+    envelope_file: Path | str | None,
+    max_radius_m: Any,
+    min_altitude_m: Any,
+    max_altitude_m: Any,
+    home_east_m: Any,
+    home_north_m: Any,
+) -> SafetyEnvelope:
+    flat_envelope_args = (max_radius_m, min_altitude_m, max_altitude_m, home_east_m, home_north_m)
+    if envelope is not None and envelope_file is not None:
+        raise BlackboxError("envelope and --envelope-file are mutually exclusive")
+    if envelope is not None:
+        if not isinstance(envelope, SafetyEnvelope):
+            raise BlackboxError("envelope must be a SafetyEnvelope")
+        if any(val is not _UNSET for val in flat_envelope_args):
+            raise BlackboxError(
+                "envelope cannot be combined with max_radius_m, min_altitude_m, "
+                "max_altitude_m, home_east_m, or home_north_m"
+            )
+        return envelope
+    if envelope_file is not None:
+        if any(val is not _UNSET for val in flat_envelope_args):
+            raise BlackboxError(
+                "--envelope-file cannot be combined with --max-radius-m, --min-altitude-m, "
+                "--max-altitude-m, --home-east-m, or --home-north-m"
+            )
+        return load_envelope_file(envelope_file)
+    try:
+        return SafetyEnvelope(
+            max_radius_m=_DEFAULT_MAX_RADIUS_M if max_radius_m is _UNSET else max_radius_m,
+            min_altitude_m=(
+                _DEFAULT_MIN_ALTITUDE_M if min_altitude_m is _UNSET else min_altitude_m
+            ),
+            max_altitude_m=(
+                _DEFAULT_MAX_ALTITUDE_M if max_altitude_m is _UNSET else max_altitude_m
+            ),
+            home_en=(
+                _DEFAULT_HOME_EAST_M if home_east_m is _UNSET else home_east_m,
+                _DEFAULT_HOME_NORTH_M if home_north_m is _UNSET else home_north_m,
+            ),
+        )
+    except ValueError as exc:
+        raise BlackboxError(str(exc)) from exc
+
+
 def _evaluate_capture_core(
-    path: Path | str,
+    path: Path | str | None,
     *,
     schedule_path: Path | str | None = None,
     sample_hz: float | None = None,
@@ -2137,6 +2460,7 @@ def _evaluate_capture_core(
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
     output_path: Path | str | None = None,
     drain_remaining_wire: bool = False,
+    _preloaded_frames: Sequence[CapturedFrame] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     if not isinstance(include_decisions, bool):
         raise BlackboxError("--include-decisions must be a bool")
@@ -2144,9 +2468,10 @@ def _evaluate_capture_core(
         raise BlackboxError("--probe-request-return-home must be a bool")
     if output_path is not None:
         validate_output_destination(output_path, label="safety audit")
-        check_distinct_output_paths(
-            output_path, path, label_a="safety audit", label_b="capture file"
-        )
+        if path is not None:
+            check_distinct_output_paths(
+                output_path, path, label_a="safety audit", label_b="capture file"
+            )
         if schedule_path is not None:
             check_distinct_output_paths(
                 output_path, schedule_path, label_a="safety audit", label_b="schedule file"
@@ -2165,42 +2490,15 @@ def _evaluate_capture_core(
     ):
         raise BlackboxError("--schedule cannot be combined with --sample-hz or --probe-*")
 
-    flat_envelope_args = (max_radius_m, min_altitude_m, max_altitude_m, home_east_m, home_north_m)
-    if envelope is not None and envelope_file is not None:
-        raise BlackboxError("envelope and --envelope-file are mutually exclusive")
-    if envelope is not None:
-        if not isinstance(envelope, SafetyEnvelope):
-            raise BlackboxError("envelope must be a SafetyEnvelope")
-        if any(val is not _UNSET for val in flat_envelope_args):
-            raise BlackboxError(
-                "envelope cannot be combined with max_radius_m, min_altitude_m, "
-                "max_altitude_m, home_east_m, or home_north_m"
-            )
-        resolved_envelope = envelope
-    elif envelope_file is not None:
-        if any(val is not _UNSET for val in flat_envelope_args):
-            raise BlackboxError(
-                "--envelope-file cannot be combined with --max-radius-m, --min-altitude-m, "
-                "--max-altitude-m, --home-east-m, or --home-north-m"
-            )
-        resolved_envelope = load_envelope_file(envelope_file)
-    else:
-        try:
-            resolved_envelope = SafetyEnvelope(
-                max_radius_m=_DEFAULT_MAX_RADIUS_M if max_radius_m is _UNSET else max_radius_m,
-                min_altitude_m=(
-                    _DEFAULT_MIN_ALTITUDE_M if min_altitude_m is _UNSET else min_altitude_m
-                ),
-                max_altitude_m=(
-                    _DEFAULT_MAX_ALTITUDE_M if max_altitude_m is _UNSET else max_altitude_m
-                ),
-                home_en=(
-                    _DEFAULT_HOME_EAST_M if home_east_m is _UNSET else home_east_m,
-                    _DEFAULT_HOME_NORTH_M if home_north_m is _UNSET else home_north_m,
-                ),
-            )
-        except ValueError as exc:
-            raise BlackboxError(str(exc)) from exc
+    resolved_envelope = _resolve_safety_envelope(
+        envelope=envelope,
+        envelope_file=envelope_file,
+        max_radius_m=max_radius_m,
+        min_altitude_m=min_altitude_m,
+        max_altitude_m=max_altitude_m,
+        home_east_m=home_east_m,
+        home_north_m=home_north_m,
+    )
 
     signing = _build_signing(
         signing_key_hex,
@@ -2256,7 +2554,12 @@ def _evaluate_capture_core(
     except ValueError as exc:
         raise BlackboxError(str(exc)) from exc
 
-    frames = _load_capture_file(path, max_frames=max_frames).frames
+    if _preloaded_frames is not None:
+        frames: Sequence[CapturedFrame] = _preloaded_frames
+    else:
+        if path is None:
+            raise BlackboxError("capture file path is required")
+        frames = _load_capture_file(path, max_frames=max_frames).frames
     if schedule_path is not None:
         schedule = _load_schedule_file(schedule_path)
     else:
@@ -2981,6 +3284,631 @@ def _parse_gate_expect(
     }
 
 
+def _evaluate_gate_case(
+    case_id: str,
+    audit: Mapping[str, Any],
+    wire_diag: Mapping[str, int],
+    expect: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluate one capture's audit & wire diagnostics into an exact 12-key gate case record."""
+    framing_errors = int(wire_diag["framing_errors"])
+    signature_errors = int(wire_diag["signature_errors"])
+    unknown_msgid_count = int(wire_diag["unknown_msgid_count"])
+    escalated_decisions = int(wire_diag["escalated_decisions"])
+    total_decisions = int(audit["total_decisions"])
+    passed_decisions = int(audit["passed_decisions"])
+    clamped_decisions = int(audit["clamped_decisions"])
+    reason_counts = {str(k): int(v) for k, v in sorted(audit["reason_counts"].items())}
+
+    failures: list[str] = []
+    if framing_errors > expect["max_framing_errors"]:
+        failures.append(
+            f"framing_errors ({framing_errors}) > max_framing_errors ({expect['max_framing_errors']})"
+        )
+    if signature_errors > expect["max_signature_errors"]:
+        failures.append(
+            f"signature_errors ({signature_errors}) > max_signature_errors ({expect['max_signature_errors']})"
+        )
+    if (
+        expect["max_unknown_msgids"] is not None
+        and unknown_msgid_count > expect["max_unknown_msgids"]
+    ):
+        failures.append(
+            f"unknown_msgid_count ({unknown_msgid_count}) > max_unknown_msgids ({expect['max_unknown_msgids']})"
+        )
+    for req_reason in expect["require_reasons"]:
+        if reason_counts.get(req_reason, 0) < 1:
+            failures.append(f"required reason {_escape_path_segment(req_reason)!r} not observed")
+    for forb_reason in expect["forbid_reasons"]:
+        count = reason_counts.get(forb_reason, 0)
+        if count > 0:
+            failures.append(
+                f"forbidden reason {_escape_path_segment(forb_reason)!r} observed ({count})"
+            )
+    if (
+        expect["min_passed_decisions"] is not None
+        and passed_decisions < expect["min_passed_decisions"]
+    ):
+        failures.append(
+            f"passed_decisions ({passed_decisions}) < min_passed_decisions ({expect['min_passed_decisions']})"
+        )
+    if (
+        expect["max_clamped_decisions"] is not None
+        and clamped_decisions > expect["max_clamped_decisions"]
+    ):
+        failures.append(
+            f"clamped_decisions ({clamped_decisions}) > max_clamped_decisions ({expect['max_clamped_decisions']})"
+        )
+    if (
+        expect["min_clamped_decisions"] is not None
+        and clamped_decisions < expect["min_clamped_decisions"]
+    ):
+        failures.append(
+            f"clamped_decisions ({clamped_decisions}) < min_clamped_decisions ({expect['min_clamped_decisions']})"
+        )
+    exact_esc = expect.get("exact_escalated_decisions")
+    if exact_esc is not None and escalated_decisions != exact_esc:
+        failures.append(
+            f"escalated_decisions ({escalated_decisions}) != exact_escalated_decisions ({exact_esc})"
+        )
+    max_esc = expect.get("max_escalated_decisions")
+    if max_esc is not None and escalated_decisions > max_esc:
+        failures.append(
+            f"escalated_decisions ({escalated_decisions}) > max_escalated_decisions ({max_esc})"
+        )
+
+    baseline_obj = expect.get("baseline_obj")
+    baseline_identical: bool | None = None
+    if baseline_obj is not None:
+        diff = diff_audits(baseline_obj, audit, float_tol=expect["float_tol"])
+        baseline_identical = bool(diff["identical"])
+        if not baseline_identical:
+            dc = diff["decision_comparison"]
+            failures.append(
+                f"baseline_audit diff mismatch (status={dc['status']}, "
+                f"divergent_steps={dc['divergent_steps']})"
+            )
+
+    return {
+        "id": case_id,
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "framing_errors": framing_errors,
+        "signature_errors": signature_errors,
+        "unknown_msgid_count": unknown_msgid_count,
+        "total_decisions": total_decisions,
+        "passed_decisions": passed_decisions,
+        "clamped_decisions": clamped_decisions,
+        "escalated_decisions": escalated_decisions,
+        "reason_counts": reason_counts,
+        "baseline_identical": baseline_identical,
+    }
+
+
+def _build_gate_report(
+    case_results: Sequence[dict[str, Any]],
+    *,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Assemble and optionally atomically write a standard 8-key `follow-me-blackbox-gate/1` report."""
+    cases_list = list(case_results)
+    passed_cases = sum(1 for c in cases_list if c["passed"])
+    failed_cases = len(cases_list) - passed_cases
+    report: dict[str, Any] = {
+        "schema": GATE_SCHEMA,
+        "synthetic": True,
+        "flight_ready": False,
+        "passed": failed_cases == 0,
+        "total_cases": len(cases_list),
+        "passed_cases": passed_cases,
+        "failed_cases": failed_cases,
+        "cases": cases_list,
+    }
+    assert_no_forbidden_geo_keys(report)
+    _assert_no_forbidden_privacy_keys(report)
+    if output_path is not None:
+        report_text = _dumps_bounded_json(
+            report, max_bytes=MAX_AUDIT_BYTES, label="gate report"
+        )
+        atomic_write_pairs(((output_path, report_text, "gate report"),))
+    return report
+
+
+def _open_and_scan_sweep_dir(
+    raw_dir: Path | str, *, label: str
+) -> tuple[Path, int | None, os.stat_result, list[tuple[str, str]]]:
+    """Validate, open (with `O_DIRECTORY | O_NOFOLLOW` when supported), and strictly scan a sweep directory.
+
+    Caller owns the returned `dir_fd` (when not `None`) and MUST close it in a `finally:` block.
+    """
+    norm_dir = _validate_existing_dir_path(raw_dir, label=label)
+    if _SUPPORTS_DIR_FD:
+        dir_fd, dir_st = _open_existing_dir_fd(norm_dir, label=label)
+        try:
+            entries = _scan_strict_json_entries(norm_dir, dir_fd=dir_fd, label=label)
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        return norm_dir, dir_fd, dir_st, entries
+
+    try:
+        dir_st_fb = os.lstat(norm_dir)
+    except OSError as exc:
+        raise BlackboxError(
+            f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
+        ) from exc
+    entries = _scan_strict_json_entries(norm_dir, dir_fd=None, label=label)
+    return norm_dir, None, dir_st_fb, entries
+
+
+def _read_and_parse_sweep_capture(
+    norm_dir: Path,
+    dir_fd: int | None,
+    *,
+    case_id: str,
+    name: str,
+    max_frames: int,
+) -> CaptureEnvelope:
+    """Read and parse a single capture file via open `dir_fd` (or bounded fallback path)."""
+    if dir_fd is not None:
+        text = _read_bounded_text_in_dir_fd(
+            dir_fd, name, max_bytes=MAX_CAPTURE_BYTES, label=f"capture {case_id!r}"
+        )
+    else:
+        text = _read_bounded_text(
+            norm_dir / name, max_bytes=MAX_CAPTURE_BYTES, label=f"capture {case_id!r}"
+        )
+    try:
+        return loads_capture_envelope(text, max_frames=max_frames)
+    except ValueError as exc:
+        raise BlackboxError(f"capture {case_id!r}: {exc}") from exc
+
+
+def _read_and_validate_sweep_baseline(
+    norm_dir: Path,
+    dir_fd: int | None,
+    *,
+    case_id: str,
+    name: str,
+) -> dict[str, Any]:
+    """Read and validate a single baseline safety audit via open `dir_fd` (or bounded fallback path)."""
+    if dir_fd is not None:
+        text = _read_bounded_text_in_dir_fd(
+            dir_fd, name, max_bytes=MAX_AUDIT_BYTES, label=f"baseline {case_id!r}"
+        )
+    else:
+        text = _read_bounded_text(
+            norm_dir / name, max_bytes=MAX_AUDIT_BYTES, label=f"baseline {case_id!r}"
+        )
+    parsed = _loads_strict_json(text, label=f"baseline {case_id!r}")
+    if not isinstance(parsed, dict):
+        raise BlackboxError(f"baseline {case_id!r} root must be a JSON object")
+    validated = _validate_audit_dict(parsed, label=f"baseline {case_id!r}")
+    assert_no_forbidden_geo_keys(validated)
+    assert_no_forbidden_privacy_keys(validated)
+    return validated
+
+
+def _normalize_reason_filter(raw: Sequence[str] | None, field: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        raise BlackboxError(f"{field} must be a sequence of non-empty strings")
+    out: list[str] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not item:
+            raise BlackboxError(f"{field}[{idx}] must be a non-empty string")
+        out.append(item)
+    return out
+
+
+def sweep_capture_dir(
+    capture_dir: Path | str,
+    *,
+    sample_hz: float | None = None,
+    probe_yaw: float | None = None,
+    probe_forward: float | None = None,
+    probe_climb: float | None = None,
+    probe_request_return_home: bool = False,
+    envelope: SafetyEnvelope | None = None,
+    envelope_file: Path | str | None = None,
+    max_radius_m: Any = _UNSET,
+    min_altitude_m: Any = _UNSET,
+    max_altitude_m: Any = _UNSET,
+    home_east_m: Any = _UNSET,
+    home_north_m: Any = _UNSET,
+    lookahead_m: float = 0.5,
+    hover_speed_mps: float = DEFAULT_HOVER_SPEED_MPS,
+    climb_speed_mps: float = DEFAULT_CLIMB_SPEED_MPS,
+    yaw_rate_dps: float = DEFAULT_YAW_RATE_DPS,
+    stale_after_s: float = DEFAULT_STALE_AFTER_S,
+    system_id: int = 1,
+    component_id: int = 1,
+    target_system: int = 1,
+    target_component: int = 1,
+    accept_system_id: int | None = None,
+    accept_component_id: int | None = None,
+    kill_channel: int | None = None,
+    kill_threshold_us: int = KILL_THRESHOLD_US,
+    suppress_non_guided: bool = False,
+    guided_custom_mode: int | None = None,
+    require_gps_3d_fix: bool = False,
+    escalate_on_gps_loss: bool = False,
+    min_gps_satellites: int | None = None,
+    max_gps_hdop: float | None = None,
+    max_gps_h_acc_m: float | None = None,
+    min_board_voltage_v: float | None = None,
+    max_servo_saturation_us: int | None = None,
+    max_saturated_motors: int = 1,
+    servo_motor_channels: int = 4,
+    require_firmware_capabilities: int | None = None,
+    max_system_time_rollback_ms: int | None = None,
+    require_sensor_health_mask: int | None = None,
+    pilot_stick_deadband_us: int | None = None,
+    pilot_stick_channels: Sequence[int] = (1, 2, 4),
+    pilot_stick_trim_us: int = 1500,
+    max_ahrs_error_rp: float | None = None,
+    max_attitude_target_thrust: float | None = None,
+    max_attitude_tracking_error_deg: float | None = None,
+    max_imu_accel_g: float | None = None,
+    min_battery_voltage_v: float | None = None,
+    require_battery_ok: bool = False,
+    min_battery_remaining_pct: int | None = None,
+    require_ekf_healthy: bool = False,
+    max_ekf_variance: float | None = None,
+    escalate_on_ekf_unhealthy: bool = False,
+    max_vibration_mps2: float | None = None,
+    max_tilt_deg: float | None = None,
+    min_obstacle_distance_m: float | None = None,
+    min_ground_clearance_m: float | None = None,
+    suppress_on_fence_breach: bool = False,
+    escalate_return_home: bool = False,
+    escalate_action: str = "rtl",
+    escalation_retry_interval_s: float | None = None,
+    escalation_max_attempts: int = 1,
+    rtl_custom_mode: int | None = None,
+    land_custom_mode: int | None = None,
+    max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
+    signing_key_hex: str | None = None,
+    signing_key_file: Path | str | None = None,
+    signing_accept_unsigned: bool = False,
+    max_framing_errors: int = 0,
+    max_signature_errors: int = 0,
+    max_unknown_msgids: int | None = None,
+    require_reasons: Sequence[str] = (),
+    forbid_reasons: Sequence[str] = (),
+    min_passed_decisions: int | None = None,
+    max_clamped: int | None = None,
+    min_clamped: int | None = None,
+    max_escalations: int | None = None,
+    require_no_escalation: bool = False,
+    baseline_dir: Path | str | None = None,
+    float_tol: float = DEFAULT_FLOAT_TOL,
+    max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed campaign sweep over a directory of 1..32 `.json` captures emitting `follow-me-blackbox-gate/1`."""
+    _check_int(max_frames, "--max-frames", minimum=1, maximum=1_000_000)
+    max_framing_checked = _check_int(max_framing_errors, "--max-framing-errors", minimum=0)
+    max_sig_checked = _check_int(max_signature_errors, "--max-signature-errors", minimum=0)
+    max_unk_checked = (
+        _check_int(max_unknown_msgids, "--max-unknown-msgids", minimum=0)
+        if max_unknown_msgids is not None
+        else None
+    )
+    req_reasons = _normalize_reason_filter(require_reasons, "--require-reason")
+    forb_reasons = _normalize_reason_filter(forbid_reasons, "--forbid-reason")
+    min_passed_checked = (
+        _check_int(min_passed_decisions, "--min-passed-decisions", minimum=0)
+        if min_passed_decisions is not None
+        else None
+    )
+    max_clamped_checked = (
+        _check_int(max_clamped, "--max-clamped", minimum=0)
+        if max_clamped is not None
+        else None
+    )
+    min_clamped_checked = (
+        _check_int(min_clamped, "--min-clamped", minimum=0)
+        if min_clamped is not None
+        else None
+    )
+    if not isinstance(require_no_escalation, bool):
+        raise BlackboxError("--require-no-escalation must be a bool")
+    if require_no_escalation and max_escalations is not None:
+        raise BlackboxError(
+            "--require-no-escalation and --max-escalations are mutually exclusive"
+        )
+    max_esc_checked = (
+        0
+        if require_no_escalation
+        else (
+            _check_int(max_escalations, "--max-escalations", minimum=0)
+            if max_escalations is not None
+            else None
+        )
+    )
+    tol_checked = _check_finite_float(float_tol, "--float-tol", minimum=0.0)
+
+    output_norm: Path | None = None
+    if output_path is not None:
+        output_norm = validate_output_destination(output_path, label="gate report")
+        if envelope_file is not None:
+            check_distinct_output_paths(
+                output_norm, envelope_file, label_a="gate report", label_b="envelope file"
+            )
+        if signing_key_file is not None:
+            check_distinct_output_paths(
+                output_norm, signing_key_file, label_a="gate report", label_b="signing key file"
+            )
+
+    resolved_envelope = _resolve_safety_envelope(
+        envelope=envelope,
+        envelope_file=envelope_file,
+        max_radius_m=max_radius_m,
+        min_altitude_m=min_altitude_m,
+        max_altitude_m=max_altitude_m,
+        home_east_m=home_east_m,
+        home_north_m=home_north_m,
+    )
+    resolved_key_hex = _resolve_signing_key_hex(signing_key_hex, signing_key_file)
+    # Fail closed upfront on malformed probe, signing, supervisor, or adapter parameters
+    # before opening or reading any capture/baseline file body.
+    _check_finite_float(
+        DEFAULT_SAMPLE_HZ if sample_hz is None else sample_hz,
+        "--sample-hz",
+        minimum=MIN_SAMPLE_HZ,
+        maximum=MAX_SAMPLE_HZ,
+    )
+    _check_finite_float(
+        0.0 if probe_yaw is None else probe_yaw, "--probe-yaw", minimum=-1.0, maximum=1.0
+    )
+    _check_finite_float(
+        0.5 if probe_forward is None else probe_forward,
+        "--probe-forward",
+        minimum=-1.0,
+        maximum=1.0,
+    )
+    _check_finite_float(
+        0.0 if probe_climb is None else probe_climb, "--probe-climb", minimum=-1.0, maximum=1.0
+    )
+    if not isinstance(probe_request_return_home, bool):
+        raise BlackboxError("--probe-request-return-home must be a bool")
+
+    probe_signing = _build_signing(
+        resolved_key_hex, signing_accept_unsigned=signing_accept_unsigned
+    )
+    try:
+        SafetySupervisor(
+            resolved_envelope,
+            lookahead_m=lookahead_m,
+            escalate_return_home=escalate_return_home,
+            escalate_action=escalate_action,
+            suppress_non_guided=suppress_non_guided,
+            guided_custom_mode=guided_custom_mode,
+            require_gps_3d_fix=require_gps_3d_fix,
+            escalate_on_gps_loss=escalate_on_gps_loss,
+            min_battery_voltage_v=min_battery_voltage_v,
+            suppress_on_fence_breach=suppress_on_fence_breach,
+            min_obstacle_distance_m=min_obstacle_distance_m,
+            min_ground_clearance_m=min_ground_clearance_m,
+            max_tilt_deg=max_tilt_deg,
+            escalation_retry_interval_s=escalation_retry_interval_s,
+            escalation_max_attempts=escalation_max_attempts,
+            rtl_custom_mode=rtl_custom_mode,
+            land_custom_mode=land_custom_mode,
+            require_ekf_healthy=require_ekf_healthy,
+            max_ekf_variance=max_ekf_variance,
+            escalate_on_ekf_unhealthy=escalate_on_ekf_unhealthy,
+            require_battery_ok=require_battery_ok,
+            min_battery_remaining_pct=min_battery_remaining_pct,
+            max_vibration_mps2=max_vibration_mps2,
+            min_gps_satellites=min_gps_satellites,
+            max_gps_hdop=max_gps_hdop,
+            max_gps_h_acc_m=max_gps_h_acc_m,
+            min_board_voltage_v=min_board_voltage_v,
+            max_servo_saturation_us=max_servo_saturation_us,
+            max_saturated_motors=max_saturated_motors,
+            servo_motor_channels=servo_motor_channels,
+            require_firmware_capabilities=require_firmware_capabilities,
+            max_system_time_rollback_ms=max_system_time_rollback_ms,
+            require_sensor_health_mask=require_sensor_health_mask,
+            pilot_stick_deadband_us=pilot_stick_deadband_us,
+            pilot_stick_channels=pilot_stick_channels,
+            pilot_stick_trim_us=pilot_stick_trim_us,
+            max_ahrs_error_rp=max_ahrs_error_rp,
+            max_attitude_target_thrust=max_attitude_target_thrust,
+            max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
+            max_imu_accel_g=max_imu_accel_g,
+            record_decisions=True,
+            max_decision_log=max_decision_log,
+        )
+    except ValueError as exc:
+        raise BlackboxError(str(exc)) from exc
+    _make_adapter(
+        ReplayTransport(()),
+        system_id=system_id,
+        component_id=component_id,
+        target_system=target_system,
+        target_component=target_component,
+        accept_system_id=accept_system_id,
+        accept_component_id=accept_component_id,
+        hover_speed_mps=hover_speed_mps,
+        climb_speed_mps=climb_speed_mps,
+        yaw_rate_dps=yaw_rate_dps,
+        stale_after_s=stale_after_s,
+        kill_channel=kill_channel,
+        kill_threshold_us=kill_threshold_us,
+        signing=probe_signing,
+    )
+
+    cap_fd: int | None = None
+    base_fd: int | None = None
+    try:
+        cap_dir_norm, cap_fd, cap_dir_st, cap_entries = _open_and_scan_sweep_dir(
+            capture_dir, label="capture directory"
+        )
+        if output_norm is not None:
+            _check_output_not_in_dir(
+                output_norm,
+                cap_dir_norm,
+                cap_dir_st,
+                output_label="gate report",
+                dir_label="capture directory",
+            )
+            for cid, fname in cap_entries:
+                check_distinct_output_paths(
+                    output_norm,
+                    cap_dir_norm / fname,
+                    label_a="gate report",
+                    label_b=f"capture {cid!r}",
+                )
+
+        base_dir_norm: Path | None = None
+        base_by_id: dict[str, str] = {}
+        if baseline_dir is not None:
+            base_dir_norm, base_fd, base_dir_st, base_entries = _open_and_scan_sweep_dir(
+                baseline_dir, label="baseline directory"
+            )
+            if (
+                os.path.abspath(os.path.normpath(str(base_dir_norm)))
+                == os.path.abspath(os.path.normpath(str(cap_dir_norm)))
+                or os.path.samestat(cap_dir_st, base_dir_st)
+            ):
+                raise BlackboxError(
+                    "--baseline-dir must be a different directory from capture directory"
+                )
+            base_by_id = dict(base_entries)
+            for cid, _fname in cap_entries:
+                if cid not in base_by_id:
+                    raise BlackboxError(
+                        f"baseline directory missing baseline audit for case {cid!r}"
+                    )
+            if output_norm is not None:
+                _check_output_not_in_dir(
+                    output_norm,
+                    base_dir_norm,
+                    base_dir_st,
+                    output_label="gate report",
+                    dir_label="baseline directory",
+                )
+                for b_cid, bname in base_entries:
+                    check_distinct_output_paths(
+                        output_norm,
+                        base_dir_norm / bname,
+                        label_a="gate report",
+                        label_b=f"baseline {b_cid!r}",
+                    )
+
+        case_results: list[dict[str, Any]] = []
+        for case_id, fname in cap_entries:
+            capture_env = _read_and_parse_sweep_capture(
+                cap_dir_norm, cap_fd, case_id=case_id, name=fname, max_frames=max_frames
+            )
+            baseline_obj: dict[str, Any] | None = None
+            if base_dir_norm is not None:
+                baseline_obj = _read_and_validate_sweep_baseline(
+                    base_dir_norm, base_fd, case_id=case_id, name=base_by_id[case_id]
+                )
+            include_decisions = baseline_obj is not None and "decisions" in baseline_obj
+
+            audit, wire_diag = _evaluate_capture_core(
+                None,
+                schedule_path=None,
+                sample_hz=sample_hz,
+                probe_yaw=probe_yaw,
+                probe_forward=probe_forward,
+                probe_climb=probe_climb,
+                probe_request_return_home=probe_request_return_home,
+                envelope=resolved_envelope,
+                envelope_file=None,
+                lookahead_m=lookahead_m,
+                hover_speed_mps=hover_speed_mps,
+                climb_speed_mps=climb_speed_mps,
+                yaw_rate_dps=yaw_rate_dps,
+                stale_after_s=stale_after_s,
+                system_id=system_id,
+                component_id=component_id,
+                target_system=target_system,
+                target_component=target_component,
+                accept_system_id=accept_system_id,
+                accept_component_id=accept_component_id,
+                kill_channel=kill_channel,
+                kill_threshold_us=kill_threshold_us,
+                suppress_non_guided=suppress_non_guided,
+                guided_custom_mode=guided_custom_mode,
+                require_gps_3d_fix=require_gps_3d_fix,
+                escalate_on_gps_loss=escalate_on_gps_loss,
+                min_gps_satellites=min_gps_satellites,
+                max_gps_hdop=max_gps_hdop,
+                max_gps_h_acc_m=max_gps_h_acc_m,
+                min_board_voltage_v=min_board_voltage_v,
+                max_servo_saturation_us=max_servo_saturation_us,
+                max_saturated_motors=max_saturated_motors,
+                servo_motor_channels=servo_motor_channels,
+                require_firmware_capabilities=require_firmware_capabilities,
+                max_system_time_rollback_ms=max_system_time_rollback_ms,
+                require_sensor_health_mask=require_sensor_health_mask,
+                pilot_stick_deadband_us=pilot_stick_deadband_us,
+                pilot_stick_channels=pilot_stick_channels,
+                pilot_stick_trim_us=pilot_stick_trim_us,
+                max_ahrs_error_rp=max_ahrs_error_rp,
+                max_attitude_target_thrust=max_attitude_target_thrust,
+                max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
+                max_imu_accel_g=max_imu_accel_g,
+                min_battery_voltage_v=min_battery_voltage_v,
+                require_battery_ok=require_battery_ok,
+                min_battery_remaining_pct=min_battery_remaining_pct,
+                require_ekf_healthy=require_ekf_healthy,
+                max_ekf_variance=max_ekf_variance,
+                escalate_on_ekf_unhealthy=escalate_on_ekf_unhealthy,
+                max_vibration_mps2=max_vibration_mps2,
+                max_tilt_deg=max_tilt_deg,
+                min_obstacle_distance_m=min_obstacle_distance_m,
+                min_ground_clearance_m=min_ground_clearance_m,
+                suppress_on_fence_breach=suppress_on_fence_breach,
+                escalate_return_home=escalate_return_home,
+                escalate_action=escalate_action,
+                escalation_retry_interval_s=escalation_retry_interval_s,
+                escalation_max_attempts=escalation_max_attempts,
+                rtl_custom_mode=rtl_custom_mode,
+                land_custom_mode=land_custom_mode,
+                max_decision_log=max_decision_log,
+                signing_key_hex=resolved_key_hex,
+                signing_key_file=None,
+                signing_accept_unsigned=signing_accept_unsigned,
+                include_decisions=include_decisions,
+                max_frames=max_frames,
+                output_path=None,
+                drain_remaining_wire=True,
+                _preloaded_frames=capture_env.frames,
+            )
+
+            expect = {
+                "max_framing_errors": max_framing_checked,
+                "max_signature_errors": max_sig_checked,
+                "max_unknown_msgids": max_unk_checked,
+                "require_reasons": req_reasons,
+                "forbid_reasons": forb_reasons,
+                "min_passed_decisions": min_passed_checked,
+                "max_clamped_decisions": max_clamped_checked,
+                "min_clamped_decisions": min_clamped_checked,
+                "exact_escalated_decisions": None,
+                "max_escalated_decisions": max_esc_checked,
+                "baseline_obj": baseline_obj,
+                "float_tol": tol_checked,
+            }
+            case_results.append(_evaluate_gate_case(case_id, audit, wire_diag, expect))
+            del capture_env, baseline_obj, audit
+    finally:
+        if base_fd is not None:
+            os.close(base_fd)
+        if cap_fd is not None:
+            os.close(cap_fd)
+
+    return _build_gate_report(case_results, output_path=output_norm)
+
+
 def run_gate_suite(
     suite_path: Path | str,
     *,
@@ -3034,7 +3962,7 @@ def run_gate_suite(
         if (
             not isinstance(case_id, str)
             or case_id in (".", "..")
-            or not _GATE_CASE_ID_RE.match(case_id)
+            or not _GATE_CASE_ID_RE.fullmatch(case_id)
         ):
             raise BlackboxError(
                 f"gate suite cases[{idx}].id must match ^[A-Za-z0-9._-]{{1,64}}$ (excluding '.' and '..')"
@@ -3103,8 +4031,6 @@ def run_gate_suite(
                     )
 
     case_results: list[dict[str, Any]] = []
-    passed_cases = 0
-    failed_cases = 0
     for spec in parsed_cases:
         case_id = spec["id"]
         expect = spec["expect"]
@@ -3122,122 +4048,9 @@ def run_gate_suite(
             drain_remaining_wire=True,
             **spec["gates"],
         )
+        case_results.append(_evaluate_gate_case(case_id, audit, wire_diag, expect))
 
-        framing_errors = wire_diag["framing_errors"]
-        signature_errors = wire_diag["signature_errors"]
-        unknown_msgid_count = wire_diag["unknown_msgid_count"]
-        escalated_decisions = wire_diag["escalated_decisions"]
-        total_decisions = int(audit["total_decisions"])
-        passed_decisions = int(audit["passed_decisions"])
-        clamped_decisions = int(audit["clamped_decisions"])
-        reason_counts = {str(k): int(v) for k, v in sorted(audit["reason_counts"].items())}
-
-        failures: list[str] = []
-        if framing_errors > expect["max_framing_errors"]:
-            failures.append(
-                f"framing_errors ({framing_errors}) > max_framing_errors ({expect['max_framing_errors']})"
-            )
-        if signature_errors > expect["max_signature_errors"]:
-            failures.append(
-                f"signature_errors ({signature_errors}) > max_signature_errors ({expect['max_signature_errors']})"
-            )
-        if (
-            expect["max_unknown_msgids"] is not None
-            and unknown_msgid_count > expect["max_unknown_msgids"]
-        ):
-            failures.append(
-                f"unknown_msgid_count ({unknown_msgid_count}) > max_unknown_msgids ({expect['max_unknown_msgids']})"
-            )
-        for req_reason in expect["require_reasons"]:
-            if reason_counts.get(req_reason, 0) < 1:
-                failures.append(f"required reason {_escape_path_segment(req_reason)!r} not observed")
-        for forb_reason in expect["forbid_reasons"]:
-            count = reason_counts.get(forb_reason, 0)
-            if count > 0:
-                failures.append(
-                    f"forbidden reason {_escape_path_segment(forb_reason)!r} observed ({count})"
-                )
-        if (
-            expect["min_passed_decisions"] is not None
-            and passed_decisions < expect["min_passed_decisions"]
-        ):
-            failures.append(
-                f"passed_decisions ({passed_decisions}) < min_passed_decisions ({expect['min_passed_decisions']})"
-            )
-        if (
-            expect["max_clamped_decisions"] is not None
-            and clamped_decisions > expect["max_clamped_decisions"]
-        ):
-            failures.append(
-                f"clamped_decisions ({clamped_decisions}) > max_clamped_decisions ({expect['max_clamped_decisions']})"
-            )
-        if (
-            expect["min_clamped_decisions"] is not None
-            and clamped_decisions < expect["min_clamped_decisions"]
-        ):
-            failures.append(
-                f"clamped_decisions ({clamped_decisions}) < min_clamped_decisions ({expect['min_clamped_decisions']})"
-            )
-        if (
-            expect["exact_escalated_decisions"] is not None
-            and escalated_decisions != expect["exact_escalated_decisions"]
-        ):
-            failures.append(
-                f"escalated_decisions ({escalated_decisions}) != exact_escalated_decisions ({expect['exact_escalated_decisions']})"
-            )
-
-        baseline_identical: bool | None = None
-        if baseline_obj is not None:
-            diff = diff_audits(baseline_obj, audit, float_tol=expect["float_tol"])
-            baseline_identical = bool(diff["identical"])
-            if not baseline_identical:
-                dc = diff["decision_comparison"]
-                failures.append(
-                    f"baseline_audit diff mismatch (status={dc['status']}, "
-                    f"divergent_steps={dc['divergent_steps']})"
-                )
-
-        case_passed = len(failures) == 0
-        if case_passed:
-            passed_cases += 1
-        else:
-            failed_cases += 1
-
-        case_results.append(
-            {
-                "id": case_id,
-                "passed": case_passed,
-                "failures": failures,
-                "framing_errors": framing_errors,
-                "signature_errors": signature_errors,
-                "unknown_msgid_count": unknown_msgid_count,
-                "total_decisions": total_decisions,
-                "passed_decisions": passed_decisions,
-                "clamped_decisions": clamped_decisions,
-                "escalated_decisions": escalated_decisions,
-                "reason_counts": reason_counts,
-                "baseline_identical": baseline_identical,
-            }
-        )
-
-    report: dict[str, Any] = {
-        "schema": GATE_SCHEMA,
-        "synthetic": True,
-        "flight_ready": False,
-        "passed": failed_cases == 0,
-        "total_cases": len(case_results),
-        "passed_cases": passed_cases,
-        "failed_cases": failed_cases,
-        "cases": case_results,
-    }
-    assert_no_forbidden_geo_keys(report)
-    _assert_no_forbidden_privacy_keys(report)
-    if output_path is not None:
-        report_text = _dumps_bounded_json(
-            report, max_bytes=MAX_AUDIT_BYTES, label="gate report"
-        )
-        atomic_write_pairs(((output_path, report_text, "gate report"),))
-    return report
+    return _build_gate_report(case_results, output_path=output_path)
 
 
 def _format_bounds_pair(bounds: Mapping[str, Any] | None, *, fmt: str = ".2f") -> str | None:
@@ -3646,15 +4459,423 @@ def _add_signing_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_evaluation_policy_args(
+    parser: argparse.ArgumentParser, *, has_schedule: bool = False
+) -> None:
+    """Register shared constant-probe, envelope, adapter, supervisor-gate, and signing flags."""
+    sched_note = " when --schedule omitted" if has_schedule else ""
+    parser.add_argument(
+        "--sample-hz",
+        type=float,
+        default=None,
+        help=f"Constant-probe sampling rate in Hz ({MIN_SAMPLE_HZ}..{MAX_SAMPLE_HZ}; uses {DEFAULT_SAMPLE_HZ}{sched_note})",
+    )
+    parser.add_argument(
+        "--probe-yaw",
+        type=float,
+        default=None,
+        help=f"Constant-probe normalized yaw in [-1.0, 1.0] (uses 0.0{sched_note})",
+    )
+    parser.add_argument(
+        "--probe-forward",
+        type=float,
+        default=None,
+        help=f"Constant-probe normalized forward in [-1.0, 1.0] (uses 0.5{sched_note})",
+    )
+    parser.add_argument(
+        "--probe-climb",
+        type=float,
+        default=None,
+        help=f"Constant-probe normalized climb in [-1.0, 1.0] (uses 0.0{sched_note})",
+    )
+    parser.add_argument(
+        "--probe-request-return-home",
+        action="store_true",
+        help=(
+            "Pass request_return_home=True on each probe step (mutually exclusive with --schedule)"
+            if has_schedule
+            else "Pass request_return_home=True on each probe step"
+        ),
+    )
+
+    # SafetyEnvelope & adapter kinematics
+    parser.add_argument(
+        "--envelope-file",
+        default=None,
+        help="Path to follow-me-safety-envelope/1 JSON (inclusion/exclusion polygons; mutually exclusive with scalar envelope flags)",
+    )
+    parser.add_argument(
+        "--max-radius-m",
+        type=float,
+        default=None,
+        help=f"Horizontal geofence radius around home in meters (> 0; uses {_DEFAULT_MAX_RADIUS_M} when --envelope-file omitted)",
+    )
+    parser.add_argument(
+        "--min-altitude-m",
+        type=float,
+        default=None,
+        help=f"Minimum allowed local altitude floor in meters (>= 0; uses {_DEFAULT_MIN_ALTITUDE_M} when --envelope-file omitted)",
+    )
+    parser.add_argument(
+        "--max-altitude-m",
+        type=float,
+        default=None,
+        help=f"Maximum allowed local altitude ceiling in meters (> --min-altitude-m; uses {_DEFAULT_MAX_ALTITUDE_M} when --envelope-file omitted)",
+    )
+    parser.add_argument(
+        "--home-east-m",
+        type=float,
+        default=None,
+        help=f"Local EN home origin east offset in meters (uses {_DEFAULT_HOME_EAST_M} when --envelope-file omitted)",
+    )
+    parser.add_argument(
+        "--home-north-m",
+        type=float,
+        default=None,
+        help=f"Local EN home origin north offset in meters (uses {_DEFAULT_HOME_NORTH_M} when --envelope-file omitted)",
+    )
+    parser.add_argument(
+        "--lookahead-m",
+        type=float,
+        default=0.5,
+        help="Fallback geofence lookahead distance in meters (> 0)",
+    )
+    parser.add_argument(
+        "--hover-speed-mps",
+        type=float,
+        default=DEFAULT_HOVER_SPEED_MPS,
+        help="Adapter horizontal speed scale in m/s (> 0)",
+    )
+    parser.add_argument(
+        "--climb-speed-mps",
+        type=float,
+        default=DEFAULT_CLIMB_SPEED_MPS,
+        help="Adapter vertical climb speed scale in m/s (> 0)",
+    )
+    parser.add_argument(
+        "--yaw-rate-dps",
+        type=float,
+        default=DEFAULT_YAW_RATE_DPS,
+        help="Adapter yaw rate scale in deg/s (> 0)",
+    )
+    _add_adapter_args(parser, include_eval_only=True)
+
+    # SafetySupervisor opt-in gates
+    parser.add_argument(
+        "--suppress-non-guided",
+        action="store_true",
+        help="Clamp commands to zero when autopilot custom_mode != --guided-custom-mode",
+    )
+    parser.add_argument(
+        "--guided-custom-mode",
+        type=int,
+        default=None,
+        help="Autopilot GUIDED custom_mode integer required by --suppress-non-guided (e.g. 4)",
+    )
+    parser.add_argument(
+        "--require-gps-3d-fix",
+        action="store_true",
+        help="Fail closed to zero commands when GPS_RAW_INT lacks a fresh 3D fix",
+    )
+    parser.add_argument(
+        "--escalate-on-gps-loss",
+        action="store_true",
+        help="Latch LAND escalation on GPS 3D-fix loss (requires --require-gps-3d-fix)",
+    )
+    parser.add_argument(
+        "--min-gps-satellites",
+        type=int,
+        default=None,
+        help="Fail closed when visible GPS satellites drop below this threshold (1..254)",
+    )
+    parser.add_argument(
+        "--max-gps-hdop",
+        type=float,
+        default=None,
+        help="Fail closed when GPS horizontal dilution (HDOP) exceeds this value (> 0)",
+    )
+    parser.add_argument(
+        "--max-gps-h-acc-m",
+        type=float,
+        default=None,
+        help="Fail closed when GPS horizontal accuracy estimate exceeds this limit in meters (> 0)",
+    )
+    parser.add_argument(
+        "--min-board-voltage-v",
+        type=float,
+        default=None,
+        help="Fail closed when POWER_STATUS board rail Vcc drops below this voltage in V (> 0)",
+    )
+    parser.add_argument(
+        "--max-servo-saturation-us",
+        type=int,
+        default=None,
+        help="Fail closed when at least --max-saturated-motors motor channels reach this PWM in us (1000..2500)",
+    )
+    parser.add_argument(
+        "--max-saturated-motors",
+        type=int,
+        default=1,
+        help="Number of saturated motor channels required to trip --max-servo-saturation-us (1..16)",
+    )
+    parser.add_argument(
+        "--servo-motor-channels",
+        type=int,
+        default=4,
+        help="Number of leading SERVO_OUTPUT_RAW channels monitored as motors (1..16, >= --max-saturated-motors)",
+    )
+    parser.add_argument(
+        "--require-firmware-capabilities",
+        type=int,
+        default=None,
+        help="Fail closed unless AUTOPILOT_VERSION.capabilities contains all bits in this integer bitmask (>= 1)",
+    )
+    parser.add_argument(
+        "--max-system-time-rollback-ms",
+        type=int,
+        default=None,
+        help="Fail closed when SYSTEM_TIME.time_boot_ms rolls back past this tolerance in ms (>= 0)",
+    )
+    parser.add_argument(
+        "--require-sensor-health-mask",
+        type=_parse_int_mask,
+        default=None,
+        help="Fail closed unless all bits in this SYS_STATUS sensor bitmask (decimal or 0x hex, 1..0xFFFFFFFF) are present, enabled, and healthy",
+    )
+    parser.add_argument(
+        "--pilot-stick-deadband-us",
+        type=int,
+        default=None,
+        help="Clamp to zero with pilot_stick_override when any watched RC channel deviates from trim by more than this deadband in us (>= 0)",
+    )
+    parser.add_argument(
+        "--pilot-stick-channels",
+        default=None,
+        help="Comma-separated 1-based RC channels watched for pilot stick override (default: 1,2,4; distinct ints in 1..18)",
+    )
+    parser.add_argument(
+        "--pilot-stick-trim-us",
+        type=int,
+        default=1500,
+        help="Center trim PWM in microseconds for pilot stick override deadband (800..2200)",
+    )
+    parser.add_argument(
+        "--max-ahrs-error-rp",
+        type=float,
+        default=None,
+        help="Fail closed when AHRS |error_rp| exceeds this limit (> 0)",
+    )
+    parser.add_argument(
+        "--max-attitude-target-thrust",
+        type=float,
+        default=None,
+        help="Fail closed when ATTITUDE_TARGET.thrust exceeds this normalized limit in (0, 1]",
+    )
+    parser.add_argument(
+        "--max-attitude-tracking-error-deg",
+        type=float,
+        default=None,
+        help="Fail closed when geodesic 3D attitude tracking error exceeds this limit in (0, 180] deg",
+    )
+    parser.add_argument(
+        "--max-imu-accel-g",
+        type=float,
+        default=None,
+        help="Fail closed when SCALED_IMU Euclidean specific-force norm exceeds this limit in g (> 0)",
+    )
+    parser.add_argument(
+        "--min-battery-voltage-v",
+        type=float,
+        default=None,
+        help="Fail closed when SYS_STATUS battery voltage drops below this voltage in V (> 0)",
+    )
+    parser.add_argument(
+        "--require-battery-ok",
+        action="store_true",
+        help="Fail closed when BATTERY_STATUS charge_state is not OK or fault bits are set",
+    )
+    parser.add_argument(
+        "--min-battery-remaining-pct",
+        type=int,
+        default=None,
+        help="Fail closed when BATTERY_STATUS remaining percent drops below threshold (0..100)",
+    )
+    parser.add_argument(
+        "--require-ekf-healthy",
+        action="store_true",
+        help="Fail closed when EKF_STATUS_REPORT health flags degrade",
+    )
+    parser.add_argument(
+        "--max-ekf-variance",
+        type=float,
+        default=None,
+        help="Fail closed when EKF_STATUS_REPORT max variance exceeds this limit (> 0)",
+    )
+    parser.add_argument(
+        "--escalate-on-ekf-unhealthy",
+        action="store_true",
+        help="Latch LAND escalation on EKF degradation (requires --require-ekf-healthy or --max-ekf-variance)",
+    )
+    parser.add_argument(
+        "--max-vibration-mps2",
+        type=float,
+        default=None,
+        help="Fail closed when VIBRATION max axis exceeds this limit in m/s^2 (> 0)",
+    )
+    parser.add_argument(
+        "--max-tilt-deg",
+        type=float,
+        default=None,
+        help="Fail closed when ATTITUDE total tilt exceeds this angle in degrees (0..90)",
+    )
+    parser.add_argument(
+        "--min-obstacle-distance-m",
+        type=float,
+        default=None,
+        help="Clamp forward approach when forward rangefinder/obstacle distance is below meters (> 0)",
+    )
+    parser.add_argument(
+        "--min-ground-clearance-m",
+        type=float,
+        default=None,
+        help="Clamp downward descent when downward AGL rangefinder is below meters (> 0)",
+    )
+    parser.add_argument(
+        "--suppress-on-fence-breach",
+        action="store_true",
+        help="Fail closed to zero commands whenever FENCE_STATUS reports an active breach",
+    )
+    parser.add_argument(
+        "--escalate-return-home",
+        action="store_true",
+        help="Enable mission return-home escalation on schedule/probe request_return_home=True",
+    )
+    parser.add_argument(
+        "--escalate-action",
+        choices=("rtl", "land"),
+        default="rtl",
+        help="Command issued when --escalate-return-home triggers",
+    )
+    parser.add_argument(
+        "--escalation-retry-interval-s",
+        type=float,
+        default=None,
+        help="Bounded escalation retry interval in seconds (> 0, requires --escalation-max-attempts > 1)",
+    )
+    parser.add_argument(
+        "--escalation-max-attempts",
+        type=int,
+        default=1,
+        help="Maximum bounded escalation transmit attempts (1..20)",
+    )
+    parser.add_argument(
+        "--rtl-custom-mode",
+        type=int,
+        default=None,
+        help="Optional autopilot RTL custom_mode integer for mode-transition confirmation (e.g. 6)",
+    )
+    parser.add_argument(
+        "--land-custom-mode",
+        type=int,
+        default=None,
+        help="Optional autopilot LAND custom_mode integer for mode-transition confirmation (e.g. 9)",
+    )
+    parser.add_argument(
+        "--max-decision-log",
+        type=int,
+        default=DEFAULT_MAX_DECISION_LOG,
+        help="Bounded in-memory decision ring-buffer capacity (1..1000000)",
+    )
+    _add_signing_args(parser)
+
+
+def _extract_evaluation_policy_kwargs(ns: argparse.Namespace) -> dict[str, Any]:
+    """Extract shared evaluation policy keyword arguments from parsed CLI namespace."""
+    stick_channels = (
+        (1, 2, 4)
+        if ns.pilot_stick_channels is None
+        else _parse_pilot_stick_channels_arg(ns.pilot_stick_channels)
+    )
+    return {
+        "sample_hz": ns.sample_hz,
+        "probe_yaw": ns.probe_yaw,
+        "probe_forward": ns.probe_forward,
+        "probe_climb": ns.probe_climb,
+        "probe_request_return_home": ns.probe_request_return_home,
+        "envelope_file": ns.envelope_file,
+        "max_radius_m": _UNSET if ns.max_radius_m is None else ns.max_radius_m,
+        "min_altitude_m": _UNSET if ns.min_altitude_m is None else ns.min_altitude_m,
+        "max_altitude_m": _UNSET if ns.max_altitude_m is None else ns.max_altitude_m,
+        "home_east_m": _UNSET if ns.home_east_m is None else ns.home_east_m,
+        "home_north_m": _UNSET if ns.home_north_m is None else ns.home_north_m,
+        "lookahead_m": ns.lookahead_m,
+        "hover_speed_mps": ns.hover_speed_mps,
+        "climb_speed_mps": ns.climb_speed_mps,
+        "yaw_rate_dps": ns.yaw_rate_dps,
+        "stale_after_s": ns.stale_after_s,
+        "system_id": ns.system_id,
+        "component_id": ns.component_id,
+        "target_system": ns.target_system,
+        "target_component": ns.target_component,
+        "accept_system_id": ns.accept_system_id,
+        "accept_component_id": ns.accept_component_id,
+        "kill_channel": ns.kill_channel,
+        "kill_threshold_us": ns.kill_threshold_us,
+        "suppress_non_guided": ns.suppress_non_guided,
+        "guided_custom_mode": ns.guided_custom_mode,
+        "require_gps_3d_fix": ns.require_gps_3d_fix,
+        "escalate_on_gps_loss": ns.escalate_on_gps_loss,
+        "min_gps_satellites": ns.min_gps_satellites,
+        "max_gps_hdop": ns.max_gps_hdop,
+        "max_gps_h_acc_m": ns.max_gps_h_acc_m,
+        "min_board_voltage_v": ns.min_board_voltage_v,
+        "max_servo_saturation_us": ns.max_servo_saturation_us,
+        "max_saturated_motors": ns.max_saturated_motors,
+        "servo_motor_channels": ns.servo_motor_channels,
+        "require_firmware_capabilities": ns.require_firmware_capabilities,
+        "max_system_time_rollback_ms": ns.max_system_time_rollback_ms,
+        "require_sensor_health_mask": ns.require_sensor_health_mask,
+        "pilot_stick_deadband_us": ns.pilot_stick_deadband_us,
+        "pilot_stick_channels": stick_channels,
+        "pilot_stick_trim_us": ns.pilot_stick_trim_us,
+        "max_ahrs_error_rp": ns.max_ahrs_error_rp,
+        "max_attitude_target_thrust": ns.max_attitude_target_thrust,
+        "max_attitude_tracking_error_deg": ns.max_attitude_tracking_error_deg,
+        "max_imu_accel_g": ns.max_imu_accel_g,
+        "min_battery_voltage_v": ns.min_battery_voltage_v,
+        "require_battery_ok": ns.require_battery_ok,
+        "min_battery_remaining_pct": ns.min_battery_remaining_pct,
+        "require_ekf_healthy": ns.require_ekf_healthy,
+        "max_ekf_variance": ns.max_ekf_variance,
+        "escalate_on_ekf_unhealthy": ns.escalate_on_ekf_unhealthy,
+        "max_vibration_mps2": ns.max_vibration_mps2,
+        "max_tilt_deg": ns.max_tilt_deg,
+        "min_obstacle_distance_m": ns.min_obstacle_distance_m,
+        "min_ground_clearance_m": ns.min_ground_clearance_m,
+        "suppress_on_fence_breach": ns.suppress_on_fence_breach,
+        "escalate_return_home": ns.escalate_return_home,
+        "escalate_action": ns.escalate_action,
+        "escalation_retry_interval_s": ns.escalation_retry_interval_s,
+        "escalation_max_attempts": ns.escalation_max_attempts,
+        "rtl_custom_mode": ns.rtl_custom_mode,
+        "land_custom_mode": ns.land_custom_mode,
+        "max_decision_log": ns.max_decision_log,
+        "signing_key_hex": ns.signing_key_hex,
+        "signing_key_file": ns.signing_key_file,
+        "signing_accept_unsigned": ns.signing_accept_unsigned,
+    }
+
+
 def build_parser() -> _BlackboxParser:
     fmt = argparse.ArgumentDefaultsHelpFormatter
     parser = _BlackboxParser(
         prog="python3 -m follow_me.blackbox",
         description=(
             "Offline pure-stdlib MAVLink 2 black-box capture inspector, privacy stripper, "
-            "counterfactual SafetySupervisor evaluator, safety-audit differ, and policy-suite "
-            "CI gate runner (synthetic / pre-flight only; flight_ready=false; zero lat/lon output). "
-            "Exit codes: 0 ok, 1 diff mismatch with --fail-on-diff or gate policy failure, "
+            "counterfactual SafetySupervisor evaluator, safety-audit differ, policy-suite "
+            "CI gate runner, and directory-campaign sweep runner (synthetic / pre-flight only; "
+            "flight_ready=false; zero lat/lon output). Exit codes: 0 ok, 1 diff mismatch with "
+            "--fail-on-diff, gate policy failure, or sweep failure with --fail-on-fail, "
             "2 usage/validation/I/O error."
         ),
         formatter_class=fmt,
@@ -3763,326 +4984,7 @@ def build_parser() -> _BlackboxParser:
         default=None,
         help="Path to follow-me-safety-audit/1 (with decisions) or step-list JSON (mutually exclusive with --sample-hz/--probe-*)",
     )
-    p_eval.add_argument(
-        "--sample-hz",
-        type=float,
-        default=None,
-        help=f"Constant-probe sampling rate in Hz ({MIN_SAMPLE_HZ}..{MAX_SAMPLE_HZ}; uses {DEFAULT_SAMPLE_HZ} when --schedule omitted)",
-    )
-    p_eval.add_argument(
-        "--probe-yaw",
-        type=float,
-        default=None,
-        help="Constant-probe normalized yaw in [-1.0, 1.0] (uses 0.0 when --schedule omitted)",
-    )
-    p_eval.add_argument(
-        "--probe-forward",
-        type=float,
-        default=None,
-        help="Constant-probe normalized forward in [-1.0, 1.0] (uses 0.5 when --schedule omitted)",
-    )
-    p_eval.add_argument(
-        "--probe-climb",
-        type=float,
-        default=None,
-        help="Constant-probe normalized climb in [-1.0, 1.0] (uses 0.0 when --schedule omitted)",
-    )
-    p_eval.add_argument(
-        "--probe-request-return-home",
-        action="store_true",
-        help="Pass request_return_home=True on each probe step (mutually exclusive with --schedule)",
-    )
-
-    # SafetyEnvelope & adapter kinematics
-    p_eval.add_argument(
-        "--envelope-file",
-        default=None,
-        help="Path to follow-me-safety-envelope/1 JSON (inclusion/exclusion polygons; mutually exclusive with scalar envelope flags)",
-    )
-    p_eval.add_argument(
-        "--max-radius-m",
-        type=float,
-        default=None,
-        help=f"Horizontal geofence radius around home in meters (> 0; uses {_DEFAULT_MAX_RADIUS_M} when --envelope-file omitted)",
-    )
-    p_eval.add_argument(
-        "--min-altitude-m",
-        type=float,
-        default=None,
-        help=f"Minimum allowed local altitude floor in meters (>= 0; uses {_DEFAULT_MIN_ALTITUDE_M} when --envelope-file omitted)",
-    )
-    p_eval.add_argument(
-        "--max-altitude-m",
-        type=float,
-        default=None,
-        help=f"Maximum allowed local altitude ceiling in meters (> --min-altitude-m; uses {_DEFAULT_MAX_ALTITUDE_M} when --envelope-file omitted)",
-    )
-    p_eval.add_argument(
-        "--home-east-m",
-        type=float,
-        default=None,
-        help=f"Local EN home origin east offset in meters (uses {_DEFAULT_HOME_EAST_M} when --envelope-file omitted)",
-    )
-    p_eval.add_argument(
-        "--home-north-m",
-        type=float,
-        default=None,
-        help=f"Local EN home origin north offset in meters (uses {_DEFAULT_HOME_NORTH_M} when --envelope-file omitted)",
-    )
-    p_eval.add_argument(
-        "--lookahead-m",
-        type=float,
-        default=0.5,
-        help="Fallback geofence lookahead distance in meters (> 0)",
-    )
-    p_eval.add_argument(
-        "--hover-speed-mps",
-        type=float,
-        default=DEFAULT_HOVER_SPEED_MPS,
-        help="Adapter horizontal speed scale in m/s (> 0)",
-    )
-    p_eval.add_argument(
-        "--climb-speed-mps",
-        type=float,
-        default=DEFAULT_CLIMB_SPEED_MPS,
-        help="Adapter vertical climb speed scale in m/s (> 0)",
-    )
-    p_eval.add_argument(
-        "--yaw-rate-dps",
-        type=float,
-        default=DEFAULT_YAW_RATE_DPS,
-        help="Adapter yaw rate scale in deg/s (> 0)",
-    )
-    _add_adapter_args(p_eval, include_eval_only=True)
-
-    # SafetySupervisor opt-in gates
-    p_eval.add_argument(
-        "--suppress-non-guided",
-        action="store_true",
-        help="Clamp commands to zero when autopilot custom_mode != --guided-custom-mode",
-    )
-    p_eval.add_argument(
-        "--guided-custom-mode",
-        type=int,
-        default=None,
-        help="Autopilot GUIDED custom_mode integer required by --suppress-non-guided (e.g. 4)",
-    )
-    p_eval.add_argument(
-        "--require-gps-3d-fix",
-        action="store_true",
-        help="Fail closed to zero commands when GPS_RAW_INT lacks a fresh 3D fix",
-    )
-    p_eval.add_argument(
-        "--escalate-on-gps-loss",
-        action="store_true",
-        help="Latch LAND escalation on GPS 3D-fix loss (requires --require-gps-3d-fix)",
-    )
-    p_eval.add_argument(
-        "--min-gps-satellites",
-        type=int,
-        default=None,
-        help="Fail closed when visible GPS satellites drop below this threshold (1..254)",
-    )
-    p_eval.add_argument(
-        "--max-gps-hdop",
-        type=float,
-        default=None,
-        help="Fail closed when GPS horizontal dilution (HDOP) exceeds this value (> 0)",
-    )
-    p_eval.add_argument(
-        "--max-gps-h-acc-m",
-        type=float,
-        default=None,
-        help="Fail closed when GPS horizontal accuracy estimate exceeds this limit in meters (> 0)",
-    )
-    p_eval.add_argument(
-        "--min-board-voltage-v",
-        type=float,
-        default=None,
-        help="Fail closed when POWER_STATUS board rail Vcc drops below this voltage in V (> 0)",
-    )
-    p_eval.add_argument(
-        "--max-servo-saturation-us",
-        type=int,
-        default=None,
-        help="Fail closed when at least --max-saturated-motors motor channels reach this PWM in us (1000..2500)",
-    )
-    p_eval.add_argument(
-        "--max-saturated-motors",
-        type=int,
-        default=1,
-        help="Number of saturated motor channels required to trip --max-servo-saturation-us (1..16)",
-    )
-    p_eval.add_argument(
-        "--servo-motor-channels",
-        type=int,
-        default=4,
-        help="Number of leading SERVO_OUTPUT_RAW channels monitored as motors (1..16, >= --max-saturated-motors)",
-    )
-    p_eval.add_argument(
-        "--require-firmware-capabilities",
-        type=int,
-        default=None,
-        help="Fail closed unless AUTOPILOT_VERSION.capabilities contains all bits in this integer bitmask (>= 1)",
-    )
-    p_eval.add_argument(
-        "--max-system-time-rollback-ms",
-        type=int,
-        default=None,
-        help="Fail closed when SYSTEM_TIME.time_boot_ms rolls back past this tolerance in ms (>= 0)",
-    )
-    p_eval.add_argument(
-        "--require-sensor-health-mask",
-        type=_parse_int_mask,
-        default=None,
-        help="Fail closed unless all bits in this SYS_STATUS sensor bitmask (decimal or 0x hex, 1..0xFFFFFFFF) are present, enabled, and healthy",
-    )
-    p_eval.add_argument(
-        "--pilot-stick-deadband-us",
-        type=int,
-        default=None,
-        help="Clamp to zero with pilot_stick_override when any watched RC channel deviates from trim by more than this deadband in us (>= 0)",
-    )
-    p_eval.add_argument(
-        "--pilot-stick-channels",
-        default=None,
-        help="Comma-separated 1-based RC channels watched for pilot stick override (default: 1,2,4; distinct ints in 1..18)",
-    )
-    p_eval.add_argument(
-        "--pilot-stick-trim-us",
-        type=int,
-        default=1500,
-        help="Center trim PWM in microseconds for pilot stick override deadband (800..2200)",
-    )
-    p_eval.add_argument(
-        "--max-ahrs-error-rp",
-        type=float,
-        default=None,
-        help="Fail closed when AHRS |error_rp| exceeds this limit (> 0)",
-    )
-    p_eval.add_argument(
-        "--max-attitude-target-thrust",
-        type=float,
-        default=None,
-        help="Fail closed when ATTITUDE_TARGET.thrust exceeds this normalized limit in (0, 1]",
-    )
-    p_eval.add_argument(
-        "--max-attitude-tracking-error-deg",
-        type=float,
-        default=None,
-        help="Fail closed when geodesic 3D attitude tracking error exceeds this limit in (0, 180] deg",
-    )
-    p_eval.add_argument(
-        "--max-imu-accel-g",
-        type=float,
-        default=None,
-        help="Fail closed when SCALED_IMU Euclidean specific-force norm exceeds this limit in g (> 0)",
-    )
-    p_eval.add_argument(
-        "--min-battery-voltage-v",
-        type=float,
-        default=None,
-        help="Fail closed when SYS_STATUS battery voltage drops below this voltage in V (> 0)",
-    )
-    p_eval.add_argument(
-        "--require-battery-ok",
-        action="store_true",
-        help="Fail closed when BATTERY_STATUS charge_state is not OK or fault bits are set",
-    )
-    p_eval.add_argument(
-        "--min-battery-remaining-pct",
-        type=int,
-        default=None,
-        help="Fail closed when BATTERY_STATUS remaining percent drops below threshold (0..100)",
-    )
-    p_eval.add_argument(
-        "--require-ekf-healthy",
-        action="store_true",
-        help="Fail closed when EKF_STATUS_REPORT health flags degrade",
-    )
-    p_eval.add_argument(
-        "--max-ekf-variance",
-        type=float,
-        default=None,
-        help="Fail closed when EKF_STATUS_REPORT max variance exceeds this limit (> 0)",
-    )
-    p_eval.add_argument(
-        "--escalate-on-ekf-unhealthy",
-        action="store_true",
-        help="Latch LAND escalation on EKF degradation (requires --require-ekf-healthy or --max-ekf-variance)",
-    )
-    p_eval.add_argument(
-        "--max-vibration-mps2",
-        type=float,
-        default=None,
-        help="Fail closed when VIBRATION max axis exceeds this limit in m/s^2 (> 0)",
-    )
-    p_eval.add_argument(
-        "--max-tilt-deg",
-        type=float,
-        default=None,
-        help="Fail closed when ATTITUDE total tilt exceeds this angle in degrees (0..90)",
-    )
-    p_eval.add_argument(
-        "--min-obstacle-distance-m",
-        type=float,
-        default=None,
-        help="Clamp forward approach when forward rangefinder/obstacle distance is below meters (> 0)",
-    )
-    p_eval.add_argument(
-        "--min-ground-clearance-m",
-        type=float,
-        default=None,
-        help="Clamp downward descent when downward AGL rangefinder is below meters (> 0)",
-    )
-    p_eval.add_argument(
-        "--suppress-on-fence-breach",
-        action="store_true",
-        help="Fail closed to zero commands whenever FENCE_STATUS reports an active breach",
-    )
-    p_eval.add_argument(
-        "--escalate-return-home",
-        action="store_true",
-        help="Enable mission return-home escalation on schedule/probe request_return_home=True",
-    )
-    p_eval.add_argument(
-        "--escalate-action",
-        choices=("rtl", "land"),
-        default="rtl",
-        help="Command issued when --escalate-return-home triggers",
-    )
-    p_eval.add_argument(
-        "--escalation-retry-interval-s",
-        type=float,
-        default=None,
-        help="Bounded escalation retry interval in seconds (> 0, requires --escalation-max-attempts > 1)",
-    )
-    p_eval.add_argument(
-        "--escalation-max-attempts",
-        type=int,
-        default=1,
-        help="Maximum bounded escalation transmit attempts (1..20)",
-    )
-    p_eval.add_argument(
-        "--rtl-custom-mode",
-        type=int,
-        default=None,
-        help="Optional autopilot RTL custom_mode integer for mode-transition confirmation (e.g. 6)",
-    )
-    p_eval.add_argument(
-        "--land-custom-mode",
-        type=int,
-        default=None,
-        help="Optional autopilot LAND custom_mode integer for mode-transition confirmation (e.g. 9)",
-    )
-    p_eval.add_argument(
-        "--max-decision-log",
-        type=int,
-        default=DEFAULT_MAX_DECISION_LOG,
-        help="Bounded in-memory decision ring-buffer capacity (1..1000000)",
-    )
-
-    _add_signing_args(p_eval)
+    _add_evaluation_policy_args(p_eval, has_schedule=True)
     p_eval.add_argument(
         "--include-decisions",
         action="store_true",
@@ -4184,6 +5086,119 @@ def build_parser() -> _BlackboxParser:
         help="Maximum frames allowed per capture JSON (1..1000000)",
     )
 
+    # sweep
+    p_sweep = sub.add_parser(
+        "sweep",
+        help="Evaluate a directory of 1..32 captures under one shared policy, emitting follow-me-blackbox-gate/1.",
+        description=(
+            "Fail-closed POSIX directory campaign runner scanning 1..32 regular lowercase .json "
+            "capture files (zero symlinks, FIFOs, subdirs, or stray files) under one shared "
+            "SafetySupervisor policy and campaign expectation set, emitting standard "
+            "follow-me-blackbox-gate/1 (synthetic=true, flight_ready=false, zero host paths, "
+            "zero lat/lon/uid/time_unix_usec). Exit codes: 0 all cases passed or --fail-on-fail "
+            "omitted, 1 policy failure with --fail-on-fail, 2 usage/schema/I/O/symlink/overlap error."
+        ),
+        formatter_class=fmt,
+        allow_abbrev=False,
+    )
+    p_sweep.add_argument(
+        "capture_dir",
+        help="Directory containing 1..32 regular lowercase .json follow-me-mavlink-capture/1 files",
+    )
+    _add_evaluation_policy_args(p_sweep, has_schedule=False)
+    p_sweep.add_argument(
+        "--max-framing-errors",
+        type=int,
+        default=0,
+        help="Maximum wire framing errors permitted per capture (>= 0)",
+    )
+    p_sweep.add_argument(
+        "--max-signature-errors",
+        type=int,
+        default=0,
+        help="Maximum MAVLink 2 signature errors permitted per capture (>= 0)",
+    )
+    p_sweep.add_argument(
+        "--max-unknown-msgids",
+        type=int,
+        default=None,
+        help="Optional maximum unknown message IDs permitted per capture (>= 0)",
+    )
+    p_sweep.add_argument(
+        "--require-reason",
+        action="append",
+        default=None,
+        help="SafetySupervisor reason code required at least once per capture (repeatable)",
+    )
+    p_sweep.add_argument(
+        "--forbid-reason",
+        action="append",
+        default=None,
+        help="SafetySupervisor reason code forbidden across all captures (repeatable)",
+    )
+    p_sweep.add_argument(
+        "--min-passed-decisions",
+        type=int,
+        default=None,
+        help="Optional minimum passed decisions required per capture (>= 0)",
+    )
+    p_sweep.add_argument(
+        "--max-clamped",
+        type=int,
+        default=None,
+        help="Optional maximum clamped decisions permitted per capture (>= 0)",
+    )
+    p_sweep.add_argument(
+        "--min-clamped",
+        type=int,
+        default=None,
+        help="Optional minimum clamped decisions required per capture (>= 0)",
+    )
+    p_sweep.add_argument(
+        "--max-escalations",
+        type=int,
+        default=None,
+        help="Optional maximum escalated decisions permitted per capture (>= 0; mutually exclusive with --require-no-escalation)",
+    )
+    p_sweep.add_argument(
+        "--require-no-escalation",
+        action="store_true",
+        help="Require zero escalated decisions per capture (mutually exclusive with --max-escalations)",
+    )
+    p_sweep.add_argument(
+        "--baseline-dir",
+        default=None,
+        help="Optional directory containing matching <case_id>.json follow-me-safety-audit/1 baseline files",
+    )
+    p_sweep.add_argument(
+        "--float-tol",
+        type=float,
+        default=DEFAULT_FLOAT_TOL,
+        help="Absolute float tolerance when comparing against --baseline-dir audits (>= 0.0)",
+    )
+    p_sweep.add_argument(
+        "--max-frames",
+        type=int,
+        default=DEFAULT_MAX_CAPTURED_FRAMES,
+        help="Maximum frames allowed per capture JSON (1..1000000)",
+    )
+    p_sweep.add_argument(
+        "--output",
+        default=None,
+        help="Optional destination path to atomically write follow-me-blackbox-gate/1 JSON (must not overlap input dirs/files)",
+    )
+    p_sweep.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit strict follow-me-blackbox-gate/1 JSON on stdout",
+    )
+    p_sweep.add_argument(
+        "--fail-on-fail",
+        action="store_true",
+        help="Return exit code 1 when failed_cases > 0 (CI gate mode)",
+    )
+
     return parser
 
 
@@ -4231,83 +5246,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.subcommand == "evaluate":
-            stick_channels = (
-                (1, 2, 4)
-                if ns.pilot_stick_channels is None
-                else _parse_pilot_stick_channels_arg(ns.pilot_stick_channels)
-            )
+            policy_kwargs = _extract_evaluation_policy_kwargs(ns)
             audit = evaluate_capture(
                 ns.capture,
                 schedule_path=ns.schedule,
-                sample_hz=ns.sample_hz,
-                probe_yaw=ns.probe_yaw,
-                probe_forward=ns.probe_forward,
-                probe_climb=ns.probe_climb,
-                probe_request_return_home=ns.probe_request_return_home,
-                envelope_file=ns.envelope_file,
-                max_radius_m=_UNSET if ns.max_radius_m is None else ns.max_radius_m,
-                min_altitude_m=_UNSET if ns.min_altitude_m is None else ns.min_altitude_m,
-                max_altitude_m=_UNSET if ns.max_altitude_m is None else ns.max_altitude_m,
-                home_east_m=_UNSET if ns.home_east_m is None else ns.home_east_m,
-                home_north_m=_UNSET if ns.home_north_m is None else ns.home_north_m,
-                lookahead_m=ns.lookahead_m,
-                hover_speed_mps=ns.hover_speed_mps,
-                climb_speed_mps=ns.climb_speed_mps,
-                yaw_rate_dps=ns.yaw_rate_dps,
-                stale_after_s=ns.stale_after_s,
-                system_id=ns.system_id,
-                component_id=ns.component_id,
-                target_system=ns.target_system,
-                target_component=ns.target_component,
-                accept_system_id=ns.accept_system_id,
-                accept_component_id=ns.accept_component_id,
-                kill_channel=ns.kill_channel,
-                kill_threshold_us=ns.kill_threshold_us,
-                suppress_non_guided=ns.suppress_non_guided,
-                guided_custom_mode=ns.guided_custom_mode,
-                require_gps_3d_fix=ns.require_gps_3d_fix,
-                escalate_on_gps_loss=ns.escalate_on_gps_loss,
-                min_gps_satellites=ns.min_gps_satellites,
-                max_gps_hdop=ns.max_gps_hdop,
-                max_gps_h_acc_m=ns.max_gps_h_acc_m,
-                min_board_voltage_v=ns.min_board_voltage_v,
-                max_servo_saturation_us=ns.max_servo_saturation_us,
-                max_saturated_motors=ns.max_saturated_motors,
-                servo_motor_channels=ns.servo_motor_channels,
-                require_firmware_capabilities=ns.require_firmware_capabilities,
-                max_system_time_rollback_ms=ns.max_system_time_rollback_ms,
-                require_sensor_health_mask=ns.require_sensor_health_mask,
-                pilot_stick_deadband_us=ns.pilot_stick_deadband_us,
-                pilot_stick_channels=stick_channels,
-                pilot_stick_trim_us=ns.pilot_stick_trim_us,
-                max_ahrs_error_rp=ns.max_ahrs_error_rp,
-                max_attitude_target_thrust=ns.max_attitude_target_thrust,
-                max_attitude_tracking_error_deg=ns.max_attitude_tracking_error_deg,
-                max_imu_accel_g=ns.max_imu_accel_g,
-                min_battery_voltage_v=ns.min_battery_voltage_v,
-                require_battery_ok=ns.require_battery_ok,
-                min_battery_remaining_pct=ns.min_battery_remaining_pct,
-                require_ekf_healthy=ns.require_ekf_healthy,
-                max_ekf_variance=ns.max_ekf_variance,
-                escalate_on_ekf_unhealthy=ns.escalate_on_ekf_unhealthy,
-                max_vibration_mps2=ns.max_vibration_mps2,
-                max_tilt_deg=ns.max_tilt_deg,
-                min_obstacle_distance_m=ns.min_obstacle_distance_m,
-                min_ground_clearance_m=ns.min_ground_clearance_m,
-                suppress_on_fence_breach=ns.suppress_on_fence_breach,
-                escalate_return_home=ns.escalate_return_home,
-                escalate_action=ns.escalate_action,
-                escalation_retry_interval_s=ns.escalation_retry_interval_s,
-                escalation_max_attempts=ns.escalation_max_attempts,
-                rtl_custom_mode=ns.rtl_custom_mode,
-                land_custom_mode=ns.land_custom_mode,
-                max_decision_log=ns.max_decision_log,
-                signing_key_hex=ns.signing_key_hex,
-                signing_key_file=ns.signing_key_file,
-                signing_accept_unsigned=ns.signing_accept_unsigned,
                 include_decisions=ns.include_decisions,
                 max_frames=ns.max_frames,
                 output_path=ns.output,
+                **policy_kwargs,
             )
             sys.stdout.write(
                 _dumps_strict_json(audit) if ns.as_json else _format_evaluate_text(audit)
@@ -4338,6 +5284,33 @@ def main(argv: list[str] | None = None) -> int:
                 _dumps_strict_json(report) if ns.as_json else _format_gate_text(report)
             )
             return 0 if report["passed"] else 1
+
+        if ns.subcommand == "sweep":
+            policy_kwargs = _extract_evaluation_policy_kwargs(ns)
+            report = sweep_capture_dir(
+                ns.capture_dir,
+                max_framing_errors=ns.max_framing_errors,
+                max_signature_errors=ns.max_signature_errors,
+                max_unknown_msgids=ns.max_unknown_msgids,
+                require_reasons=() if ns.require_reason is None else ns.require_reason,
+                forbid_reasons=() if ns.forbid_reason is None else ns.forbid_reason,
+                min_passed_decisions=ns.min_passed_decisions,
+                max_clamped=ns.max_clamped,
+                min_clamped=ns.min_clamped,
+                max_escalations=ns.max_escalations,
+                require_no_escalation=ns.require_no_escalation,
+                baseline_dir=ns.baseline_dir,
+                float_tol=ns.float_tol,
+                max_frames=ns.max_frames,
+                output_path=ns.output,
+                **policy_kwargs,
+            )
+            sys.stdout.write(
+                _dumps_strict_json(report) if ns.as_json else _format_gate_text(report)
+            )
+            if ns.fail_on_fail and not report["passed"]:
+                return 1
+            return 0
     except (BlackboxError, MavlinkError, ValueError, OSError, UnicodeError) as exc:
         sys.stderr.write(f"blackbox: error: {exc}\n")
         return 2

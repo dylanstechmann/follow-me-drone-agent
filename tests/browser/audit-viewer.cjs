@@ -1,7 +1,7 @@
 "use strict";
 // Offline headless Chromium E2E test for audit.html and all 7 site pages:
 // - Zero external requests / zero WebSockets / zero non-GET requests
-// - Prebuilt Safety Audit, Black-Box Inspect, and Counterfactual Diff views
+// - Prebuilt Safety Audit, Black-Box Inspect, Counterfactual Diff, and Policy Gate views
 // - Local file upload: single audit, inspect, diff, gate, 2-file compare
 // - Negative fail-closed rejections: lat, uid, time_unix_usec, malformed JSON
 // - #forget-audit reset clears local marker and restores clean prebuilt view
@@ -160,13 +160,24 @@ const server = createServer(async (req, res) => {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
-    // 2. Switch to prebuilt Black-Box Inspect
+    // 2. Switch to prebuilt Black-Box Inspect (23 message types + all 7 Wave 18-19 telemetry_bounds cards)
     await page.locator("#btn-ex-inspect").click();
-    await page.waitForFunction(() =>
-      document.querySelector("#audit-view")?.textContent?.includes("follow-me-mavlink-inspect/1") &&
-      document.querySelector("#audit-view")?.textContent?.includes("SERVO_OUTPUT_RAW") &&
-      document.querySelector("#audit-view")?.textContent?.includes("FENCE_ENABLE"),
-    );
+    await page.waitForFunction(() => {
+      const txt = document.querySelector("#audit-view")?.textContent || "";
+      return (
+        txt.includes("follow-me-mavlink-inspect/1") &&
+        txt.includes("SERVO_OUTPUT_RAW") &&
+        txt.includes("POSITION_TARGET_LOCAL_NED") &&
+        txt.includes("IMU max accel") &&
+        txt.includes("Baro pressure") &&
+        txt.includes("RC max stick deflection") &&
+        txt.includes("AHRS max error_rp") &&
+        txt.includes("Attitude target thrust") &&
+        txt.includes("Max attitude tracking err") &&
+        txt.includes("SYS_STATUS unhealthy") &&
+        txt.includes("FENCE_ENABLE")
+      );
+    });
     assert.equal(await page.locator("#btn-ex-inspect").getAttribute("aria-pressed"), "true");
 
     // 3. Switch to prebuilt Counterfactual Diff
@@ -177,6 +188,30 @@ const server = createServer(async (req, res) => {
       document.querySelector("#audit-view")?.textContent?.includes("board_voltage_low"),
     );
     assert.equal(await page.locator("#btn-ex-diff").getAttribute("aria-pressed"), "true");
+
+    // 3b. Switch to 4th prebuilt Policy Gate example
+    await page.locator("#btn-ex-gate").click();
+    await page.waitForFunction(() => {
+      const txt = document.querySelector("#audit-view")?.textContent || "";
+      return (
+        txt.includes("follow-me-blackbox-gate/1") &&
+        txt.includes("ALL PASSED") &&
+        txt.includes("pilot_stick_override") &&
+        txt.includes("sensor_unhealthy") &&
+        txt.includes("attitude_target_thrust_high") &&
+        txt.includes("attitude_tracking_error_high") &&
+        txt.includes("imu_accel_high")
+      );
+    });
+    assert.equal(await page.locator("#btn-ex-gate").getAttribute("aria-pressed"), "true");
+
+    if (shotDir) {
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await page.screenshot({ path: join(shotDir, "fmd-w20-audit-light.png"), fullPage: true });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+      await page.screenshot({ path: join(shotDir, "fmd-w20-audit-dark.png"), fullPage: true });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    }
 
     // Load exact prebuilt JSON fixtures from disk to test local upload paths
     const baselineObj = JSON.parse(await readFile(resolve(root, "data/audit-example-baseline.json"), "utf8"));
@@ -421,12 +456,13 @@ const server = createServer(async (req, res) => {
       }
     }
 
-    // Also verify mobile (390x844) light & dark overflow on audit.html Inspect and Diff views!
+    // Also verify mobile (390x844) light & dark overflow on audit.html Inspect, Diff, and Policy Gate views!
     await page.goto(`${base}/audit.html`, { waitUntil: "networkidle" });
     await page.setViewportSize({ width: 390, height: 844 });
     for (const [btnSel, schemaText] of [
       ["#btn-ex-inspect", "follow-me-mavlink-inspect/1"],
       ["#btn-ex-diff", "follow-me-safety-audit-diff/1"],
+      ["#btn-ex-gate", "follow-me-blackbox-gate/1"],
     ]) {
       await page.locator(btnSel).click();
       await page.waitForFunction((s) => document.querySelector("#audit-view")?.textContent?.includes(s), schemaText);
@@ -446,7 +482,7 @@ const server = createServer(async (req, res) => {
         {
           browser: browser.version(),
           pagesChecked: ALL_PAGES.length,
-          layoutChecksPassed: overflowChecks.length + 4,
+          layoutChecksPassed: overflowChecks.length + 6,
           maxOverflowPx: 0,
           auditRequests: auditRequests.length,
           totalRequests: allRequests.length,

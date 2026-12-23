@@ -26,6 +26,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -263,12 +264,14 @@ def scenario_catalog() -> list[dict]:
 
 
 def audit_examples_data() -> dict[str, dict]:
-    """Build three deterministic synthetic black-box audit example JSONs at site-build time.
+    """Build four deterministic synthetic black-box audit example JSONs at site-build time.
 
     Exercises the real pure-stdlib `sitl_bridge` + `safety_supervisor` + `blackbox` pipeline
-    over a synthetic 35-message-capable capture (nominal GUIDED hover -> pilot LOITER takeover
-    -> moderate motor/rail dip -> motor saturation spike -> recovery), emitting strictly local
-    EN / health data with `synthetic: True`, `flight_ready: False`, and zero geo/privacy keys.
+    over a synthetic 35-message-capable capture emitting 23 zero-geo message types (nominal
+    GUIDED hover -> brief pilot RC1 stick deflection -> pilot LOITER takeover -> moderate
+    motor/rail dip + transient barometer health fault -> motor/thrust/tracking/IMU gust spike
+    -> recovery), emitting strictly local EN / health data with `synthetic: True`,
+    `flight_ready: False`, and zero geo/privacy keys.
     """
     seq = 0
 
@@ -277,6 +280,17 @@ def audit_examples_data() -> dict[str, dict]:
         out_seq = seq & 0xFF
         seq += 1
         return out_seq
+
+    def euler_to_q(roll: float, pitch: float, yaw: float) -> tuple[float, float, float, float]:
+        cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
+        cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
+        cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
+        return (
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        )
 
     frames: list[sitl_bridge.CapturedFrame] = []
 
@@ -328,11 +342,15 @@ def audit_examples_data() -> dict[str, dict]:
         | sitl_bridge.EKF_POS_HORIZ_ABS
         | sitl_bridge.EKF_POS_VERT_ABS
     )
+    sensor_mask = sitl_bridge.CORE_SENSOR_HEALTH_MASK
     # 21 deterministic steps (0.0 s .. 10.0 s at 2 Hz):
-    # - Steps 0..6: nominal GUIDED follow along a smooth local EN arc
+    # - Steps 0..3, 6: nominal GUIDED follow along a smooth local EN arc
+    # - Steps 4..5: brief pilot RC1 stick deflection (1750 us in GUIDED -> pilot_stick_override)
     # - Steps 7..11: pilot RC LOITER takeover (autopilot_non_guided clamp)
-    # - Steps 12..14: GUIDED resumed with moderate motor load (1790 us) & slight rail dip (4.93 V)
-    # - Steps 15..17: synthetic motor-1 saturation spike (1940 us -> servo_output_saturated clamp)
+    # - Steps 12..14: GUIDED resumed with moderate motor load (1790 us) & slight rail dip (4.93 V);
+    #                 steps 13..14 also inject a transient barometer health bit drop (sensor_unhealthy)
+    # - Steps 15..17: synthetic motor-1 saturation spike (1940 us -> servo_output_saturated clamp);
+    #                 steps 15..16 also inject a downdraft/gust pulse (thrust 0.78, 16 deg roll error, 1.92 g IMU)
     # - Steps 18..20: clean recovery to nominal GUIDED hover
     for k in range(21):
         t_s = k * 0.5
@@ -343,6 +361,9 @@ def audit_examples_data() -> dict[str, dict]:
         in_loiter = 7 <= k <= 11
         custom_mode = 5 if in_loiter else 4
         base_mode = 0x81 if in_loiter else 0x89
+        stick_override = 4 <= k <= 5
+        baro_fault = 13 <= k <= 14
+        gust_spike = 15 <= k <= 16
 
         if 15 <= k <= 17:
             servos = (1940, 1885, 1560, 1545)
@@ -361,6 +382,24 @@ def audit_examples_data() -> dict[str, dict]:
         batt_pct = max(80, 92 - k // 2)
         cell_mv = batt_mv // 4
         cells = (cell_mv, cell_mv, cell_mv, cell_mv, 65535, 65535, 65535, 65535, 65535, 65535)
+        roll_rad = 0.05 if not in_loiter else 0.01
+        pitch_rad = -0.06 if not in_loiter else 0.0
+        yaw_rad = 0.52
+        sensor_health = (
+            (sensor_mask & ~sitl_bridge.MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE)
+            if baro_fault
+            else sensor_mask
+        )
+        rc_ch1 = 1750 if stick_override else 1500
+        zacc_mg = -1920 if gust_spike else -1000
+        press_hpa = 1008.4 if baro_fault else round(1013.25 - 0.06 * alt_m, 2)
+        ahrs_err_rp = 0.08 if gust_spike else 0.02
+        target_thrust = 0.78 if gust_spike else (0.48 if not in_loiter else 0.44)
+        target_q = euler_to_q(
+            roll_rad + (math.radians(16.0) if gust_spike else 0.0),
+            pitch_rad,
+            yaw_rad,
+        )
 
         add(t_s, sitl_bridge.encode_heartbeat(seq=next_seq(), custom_mode=custom_mode, base_mode=base_mode))
         add(
@@ -391,15 +430,18 @@ def audit_examples_data() -> dict[str, dict]:
             sitl_bridge.encode_attitude(
                 seq=next_seq(),
                 time_boot_ms=boot_ms,
-                roll=0.05 if not in_loiter else 0.01,
-                pitch=-0.06 if not in_loiter else 0.0,
-                yaw=0.52,
+                roll=roll_rad,
+                pitch=pitch_rad,
+                yaw=yaw_rad,
             ),
         )
         add(
             t_s,
             sitl_bridge.encode_sys_status(
                 seq=next_seq(),
+                onboard_control_sensors_present=sensor_mask,
+                onboard_control_sensors_enabled=sensor_mask,
+                onboard_control_sensors_health=sensor_health,
                 voltage_battery=batt_mv,
                 battery_remaining=batt_pct,
             ),
@@ -460,13 +502,85 @@ def audit_examples_data() -> dict[str, dict]:
             ),
         )
         add(t_s, sitl_bridge.encode_system_time(seq=next_seq(), time_unix_usec=0, time_boot_ms=boot_ms))
+        add(
+            t_s,
+            sitl_bridge.encode_scaled_imu(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                xacc=0,
+                yacc=0,
+                zacc=zacc_mg,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_scaled_pressure(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                press_abs=press_hpa,
+                press_diff=0.05,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_mission_current(
+                seq=next_seq(),
+                mission_seq=0,
+                total=3,
+                mission_state=1,
+                mission_mode=0,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_rc_channels(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                channels=[rc_ch1, 1500, 1500, 1500, 1500, 1100],
+                chancount=6,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_attitude_target(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                q=target_q,
+                thrust=target_thrust,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_position_target_local_ned(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                x=north_m,
+                y=east_m,
+                z=-alt_m,
+                vx=0.9 if not in_loiter else 0.0,
+                vy=1.2 if not in_loiter else 0.0,
+                vz=0.0,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_ahrs(
+                seq=next_seq(),
+                error_rp=ahrs_err_rp,
+                error_yaw=0.015,
+            ),
+        )
 
-        if k == 7:
+        if k == 4:
+            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=5, text="Pilot RC1 stick deflection (1750 us in GUIDED)"))
+        elif k == 7:
             add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=5, text="Pilot RC mode switch: GUIDED -> LOITER"))
         elif k == 12:
             add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Pilot RC mode switch: LOITER -> GUIDED"))
+        elif k == 13:
+            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=4, text="Synthetic baro health drop (redundant active)"))
         elif k == 15:
-            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=4, text="Synthetic motor-1 saturation spike (1940 us)"))
+            add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=4, text="Motor-1 saturation & gust (1940 us, 1.92 g)"))
         elif k == 18:
             add(t_s, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Synthetic motor load recovered; nominal hover"))
 
@@ -475,11 +589,12 @@ def audit_examples_data() -> dict[str, dict]:
         synthetic=True,
         metadata={
             "scenario": "synthetic_audit_example",
-            "note": "Deterministic synthetic 35-message pre-flight example; nothing has flown.",
+            "note": "Deterministic synthetic 35-message pre-flight example (23 emitted message types); nothing has flown.",
         },
     )
     with tempfile.TemporaryDirectory(prefix="follow-me-audit-ex-") as tmpdir:
-        cap_path = Path(tmpdir).resolve() / "example_capture.json"
+        tmp_root = Path(tmpdir).resolve()
+        cap_path = tmp_root / "example_capture.json"
         cap_path.write_text(capture_json, encoding="utf-8")
         inspect_report = blackbox.inspect_capture(cap_path, guided_custom_mode=4)
         baseline_audit = blackbox.evaluate_capture(
@@ -512,7 +627,90 @@ def audit_examples_data() -> dict[str, dict]:
         )
         diff_report = blackbox.diff_audits(baseline_audit, tighter_audit)
 
-    for payload in (inspect_report, baseline_audit, diff_report):
+        baseline_path = tmp_root / "baseline_audit.json"
+        baseline_path.write_text(
+            json.dumps(baseline_audit, allow_nan=False), encoding="utf-8"
+        )
+        suite_path = tmp_root / "example_suite.json"
+        suite_payload = {
+            "schema": blackbox.GATE_SUITE_SCHEMA,
+            "description": "Deterministic synthetic 3-case pre-flight policy gate exercising baseline parity and Wave 18-19 gates.",
+            "cases": [
+                {
+                    "id": "baseline_parity_takeover_servo",
+                    "capture": "example_capture.json",
+                    "gates": {
+                        "sample_hz": 2.0,
+                        "probe_forward": 0.5,
+                        "suppress_non_guided": True,
+                        "guided_custom_mode": 4,
+                        "max_servo_saturation_us": 1900,
+                        "min_board_voltage_v": 4.85,
+                        "require_ekf_healthy": True,
+                        "require_battery_ok": True,
+                        "require_firmware_capabilities": req_caps,
+                        "max_system_time_rollback_ms": 0,
+                    },
+                    "expect": {
+                        "baseline_audit": "baseline_audit.json",
+                        "require_reasons": ["autopilot_non_guided", "servo_output_saturated"],
+                        "forbid_reasons": ["telemetry_stale", "manual_kill_latched"],
+                        "min_passed_decisions": 10,
+                        "exact_escalated_decisions": 0,
+                    },
+                },
+                {
+                    "id": "sensor_health_stick_override",
+                    "capture": "example_capture.json",
+                    "gates": {
+                        "sample_hz": 2.0,
+                        "probe_forward": 0.5,
+                        "suppress_non_guided": True,
+                        "guided_custom_mode": 4,
+                        "require_sensor_health_mask": sensor_mask,
+                        "pilot_stick_deadband_us": 100,
+                        "pilot_stick_channels": [1, 2, 4],
+                        "pilot_stick_trim_us": 1500,
+                        "max_ahrs_error_rp": 0.25,
+                    },
+                    "expect": {
+                        "require_reasons": ["pilot_stick_override", "sensor_unhealthy"],
+                        "forbid_reasons": ["telemetry_stale", "manual_kill_latched", "ahrs_error_rp_high"],
+                        "min_passed_decisions": 10,
+                        "exact_escalated_decisions": 0,
+                    },
+                },
+                {
+                    "id": "wind_authority_attitude_imu",
+                    "capture": "example_capture.json",
+                    "gates": {
+                        "sample_hz": 2.0,
+                        "probe_forward": 0.5,
+                        "suppress_non_guided": True,
+                        "guided_custom_mode": 4,
+                        "max_attitude_target_thrust": 0.70,
+                        "max_attitude_tracking_error_deg": 12.0,
+                        "max_imu_accel_g": 1.60,
+                    },
+                    "expect": {
+                        "require_reasons": [
+                            "attitude_target_thrust_high",
+                            "attitude_tracking_error_high",
+                            "imu_accel_high",
+                        ],
+                        "forbid_reasons": ["telemetry_stale", "manual_kill_latched"],
+                        "min_passed_decisions": 10,
+                        "exact_escalated_decisions": 0,
+                    },
+                },
+            ],
+        }
+        suite_path.write_text(
+            json.dumps(suite_payload, allow_nan=False), encoding="utf-8"
+        )
+        gate_report = blackbox.run_gate_suite(suite_path)
+
+    for payload in (inspect_report, baseline_audit, diff_report, gate_report):
         blackbox.assert_no_forbidden_geo_keys(payload)
         blackbox.assert_no_forbidden_privacy_keys(payload)
 
@@ -520,6 +718,7 @@ def audit_examples_data() -> dict[str, dict]:
         "inspect": inspect_report,
         "baseline": baseline_audit,
         "diff": diff_report,
+        "gate": gate_report,
     }
 
 
@@ -869,6 +1068,7 @@ def build(
     _write_json(out / "data" / "audit-example-inspect.json", audit_examples["inspect"])
     _write_json(out / "data" / "audit-example-baseline.json", audit_examples["baseline"])
     _write_json(out / "data" / "audit-example-diff.json", audit_examples["diff"])
+    _write_json(out / "data" / "audit-example-gate.json", audit_examples["gate"])
     shutil.copy2(root / "examples" / "replay.example.json", out / "data" / "replay.example.json")
     package = out / "py" / "follow_me"
     package.mkdir(parents=True)
