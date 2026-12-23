@@ -918,6 +918,32 @@ function validateInspect(obj) {
       bounds.max_attitude_tracking_error_deg = val;
     }
   }
+  // Wave 21 optional 39-message redundancy & ESC telemetry_bounds keys (validated strictly when
+  // present; omitted on Wave 15-20 inspect JSONs for backward compatibility).
+  if (Object.hasOwn(tb, "max_imu_disagreement_g")) {
+    bounds.max_imu_disagreement_g = optFiniteNonNeg(tb.max_imu_disagreement_g, "max_imu_disagreement_g");
+  }
+  if (Object.hasOwn(tb, "max_baro_discrepancy_hpa")) {
+    bounds.max_baro_discrepancy_hpa = optFiniteNonNeg(tb.max_baro_discrepancy_hpa, "max_baro_discrepancy_hpa");
+  }
+  if (Object.hasOwn(tb, "max_esc_rpm")) {
+    bounds.max_esc_rpm = optFiniteNonNeg(tb.max_esc_rpm, "max_esc_rpm");
+  }
+  if (Object.hasOwn(tb, "max_esc_rpm_imbalance_pct")) {
+    const val = tb.max_esc_rpm_imbalance_pct;
+    if (val === null || val === undefined) {
+      bounds.max_esc_rpm_imbalance_pct = null;
+    } else if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 100) {
+      throw new Error(
+        "inspect.telemetry_bounds.max_esc_rpm_imbalance_pct must be a finite number in 0..100 or null.",
+      );
+    } else {
+      bounds.max_esc_rpm_imbalance_pct = val;
+    }
+  }
+  if (Object.hasOwn(tb, "max_esc_temp_c")) {
+    bounds.max_esc_temp_c = optFiniteNonNeg(tb.max_esc_temp_c, "max_esc_temp_c");
+  }
   if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
     bounds.rc_max_stick_deflection_us = optNonNegInt(tb.rc_max_stick_deflection_us, "rc_max_stick_deflection_us");
   }

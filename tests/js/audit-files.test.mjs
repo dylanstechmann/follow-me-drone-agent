@@ -981,3 +981,65 @@ test("Wave 20: multi-case sweep gate payload validates strictly and audit.js wir
   assert.ok(styleCss.includes(".audit-wrap-code { overflow-wrap: break-word; }"), "style.css must use break-word (not anywhere) on audit-wrap-code");
   assert.ok(styleCss.includes(".audit-case-id { white-space: nowrap; }"), "style.css must enforce single-line nowrap on audit-case-id");
 });
+
+test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and keep Wave 15-20 compatibility", () => {
+  const baseInspect = makeInspect();
+  // Wave 15-20 payload without the 5 new keys stays valid
+  const legacyRes = classifyAuditPayload(parseStrictAuditText(JSON.stringify(baseInspect)));
+  assert.equal(legacyRes.kind, "inspect");
+  assert.equal(Object.hasOwn(legacyRes.data.telemetry_bounds, "max_imu_disagreement_g"), false);
+
+  // Null values accepted cleanly
+  const withNulls = structuredClone(baseInspect);
+  withNulls.telemetry_bounds.max_imu_disagreement_g = null;
+  withNulls.telemetry_bounds.max_baro_discrepancy_hpa = null;
+  withNulls.telemetry_bounds.max_esc_rpm = null;
+  withNulls.telemetry_bounds.max_esc_rpm_imbalance_pct = null;
+  withNulls.telemetry_bounds.max_esc_temp_c = null;
+  const nullRes = classifyAuditPayload(parseStrictAuditText(JSON.stringify(withNulls)));
+  assert.equal(nullRes.data.telemetry_bounds.max_esc_rpm, null);
+
+  // Valid non-null bounds pass and preserve numeric values
+  const withValues = structuredClone(baseInspect);
+  withValues.telemetry_bounds.max_imu_disagreement_g = 0.41;
+  withValues.telemetry_bounds.max_baro_discrepancy_hpa = 2.8;
+  withValues.telemetry_bounds.max_esc_rpm = 6400;
+  withValues.telemetry_bounds.max_esc_rpm_imbalance_pct = 24.5;
+  withValues.telemetry_bounds.max_esc_temp_c = 35;
+  const valRes = classifyAuditPayload(parseStrictAuditText(JSON.stringify(withValues)));
+  assert.equal(valRes.data.telemetry_bounds.max_imu_disagreement_g, 0.41);
+  assert.equal(valRes.data.telemetry_bounds.max_baro_discrepancy_hpa, 2.8);
+  assert.equal(valRes.data.telemetry_bounds.max_esc_rpm, 6400);
+  assert.equal(valRes.data.telemetry_bounds.max_esc_rpm_imbalance_pct, 24.5);
+  assert.equal(valRes.data.telemetry_bounds.max_esc_temp_c, 35);
+
+  // Out-of-range and wrong-type values rejected fail-closed
+  for (const [k, badVal] of [
+    ["max_imu_disagreement_g", -0.01],
+    ["max_baro_discrepancy_hpa", -0.5],
+    ["max_esc_rpm", -1],
+    ["max_esc_rpm_imbalance_pct", -0.1],
+    ["max_esc_rpm_imbalance_pct", 100.1],
+    ["max_esc_temp_c", -5],
+    ["max_esc_rpm", "5000"],
+  ]) {
+    const bad = structuredClone(baseInspect);
+    bad.telemetry_bounds[k] = badVal;
+    assert.throws(() => classifyAuditPayload(parseStrictAuditText(JSON.stringify(bad))), new RegExp(k));
+  }
+
+  // audit.js renders cards conditionally (zero innerHTML) and audit.html reports 39-message
+  const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
+  assert.ok(!auditJsSrc.includes("innerHTML"), "audit.js must not use innerHTML");
+  for (const label of [
+    "Max IMU1/2 disagreement",
+    "Max Baro1/2 discrepancy",
+    "Max ESC RPM",
+    "Max ESC RPM imbalance",
+    "Max ESC temp",
+  ]) {
+    assert.ok(auditJsSrc.includes(label), `audit.js missing label ${label}`);
+  }
+  const auditHtmlSrc = readFileSync(new URL("../../site/audit.html", import.meta.url), "utf8");
+  assert.ok(auditHtmlSrc.includes("39-message"), "audit.html must state 39-message");
+});

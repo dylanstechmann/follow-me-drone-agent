@@ -3941,3 +3941,232 @@ def test_wave19_attitude_target_thrust_tracking_error_and_imu_accel_gates() -> N
         "attitude_tracking_stale",
         "scaled_imu_stale",
     }
+
+
+def test_wave21_redundancy_and_esc_gates_validation_filter_and_step_adapter() -> None:
+    """TDD coverage for Wave 21 opt-in dual-IMU, dual-baro, and ESC propulsion gates."""
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.0, 0.5, 0.0)
+
+    # 1. Strict __init__ validation: reject bool, <= 0, NaN, Inf, 10**400, and > 100 pct
+    for kw in (
+        {"max_imu_disagreement_g": 0.0},
+        {"max_imu_disagreement_g": -0.1},
+        {"max_imu_disagreement_g": float("nan")},
+        {"max_imu_disagreement_g": float("inf")},
+        {"max_imu_disagreement_g": True},
+        {"max_imu_disagreement_g": 10**400},
+        {"max_baro_discrepancy_hpa": 0.0},
+        {"max_baro_discrepancy_hpa": -1.0},
+        {"max_baro_discrepancy_hpa": float("nan")},
+        {"max_baro_discrepancy_hpa": False},
+        {"max_baro_discrepancy_hpa": 10**400},
+        {"max_esc_rpm": 0},
+        {"max_esc_rpm": -500},
+        {"max_esc_rpm": float("inf")},
+        {"max_esc_rpm": True},
+        {"max_esc_rpm": 10**400},
+        {"max_esc_rpm_imbalance_pct": 0.0},
+        {"max_esc_rpm_imbalance_pct": -5.0},
+        {"max_esc_rpm_imbalance_pct": 100.1},
+        {"max_esc_rpm_imbalance_pct": float("nan")},
+        {"max_esc_rpm_imbalance_pct": True},
+        {"max_esc_rpm_imbalance_pct": 10**400},
+        {"max_esc_temp_c": 0},
+        {"max_esc_temp_c": -10},
+        {"max_esc_temp_c": float("inf")},
+        {"max_esc_temp_c": False},
+        {"max_esc_temp_c": 10**400},
+    ):
+        with pytest.raises(ValueError):
+            SafetySupervisor(**kw)  # type: ignore[arg-type]
+
+    # Boundary 100.0% is valid
+    assert SafetySupervisor(max_esc_rpm_imbalance_pct=100.0).max_esc_rpm_imbalance_pct == 100.0
+
+    # 2. Direct filter() checks for each gate
+    sup_imu = SafetySupervisor(max_imu_disagreement_g=0.25)
+    assert sup_imu.filter(cmd, pose, 5.0, False).reasons == ("imu_redundancy_stale",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_disagreement_g=0.1, imu_redundancy_stale=True).reasons == (
+        "imu_redundancy_stale",
+    )
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_disagreement_g=0.25).clamped is False
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_disagreement_g=0.26).reasons == ("imu_disagreement_high",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_disagreement_g=-0.01).reasons == ("imu_disagreement_high",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_disagreement_g=float("nan")).reasons == ("imu_disagreement_high",)
+    assert sup_imu.filter(cmd, pose, 5.0, False, imu_disagreement_g=10**400).reasons == ("imu_disagreement_high",)
+    with pytest.raises(ValueError, match="imu_disagreement_g"):
+        sup_imu.filter(cmd, pose, 5.0, False, imu_disagreement_g=True)  # type: ignore[arg-type]
+
+    sup_baro = SafetySupervisor(max_baro_discrepancy_hpa=1.5)
+    assert sup_baro.filter(cmd, pose, 5.0, False).reasons == ("baro_redundancy_stale",)
+    assert sup_baro.filter(cmd, pose, 5.0, False, baro_discrepancy_hpa=0.5, baro_redundancy_stale=True).reasons == (
+        "baro_redundancy_stale",
+    )
+    assert sup_baro.filter(cmd, pose, 5.0, False, baro_discrepancy_hpa=1.5).clamped is False
+    assert sup_baro.filter(cmd, pose, 5.0, False, baro_discrepancy_hpa=1.51).reasons == ("baro_discrepancy_high",)
+    assert sup_baro.filter(cmd, pose, 5.0, False, baro_discrepancy_hpa=-0.1).reasons == ("baro_discrepancy_high",)
+    assert sup_baro.filter(cmd, pose, 5.0, False, baro_discrepancy_hpa=10**400).reasons == ("baro_discrepancy_high",)
+    with pytest.raises(ValueError, match="baro_discrepancy_hpa"):
+        sup_baro.filter(cmd, pose, 5.0, False, baro_discrepancy_hpa=False)  # type: ignore[arg-type]
+
+    sup_esc = SafetySupervisor(max_esc_rpm=9000, max_esc_rpm_imbalance_pct=15.0, max_esc_temp_c=80)
+    # Missing all three emits esc_telemetry_stale ONCE (no duplicates)
+    assert sup_esc.filter(cmd, pose, 5.0, False).reasons == ("esc_telemetry_stale",)
+    assert sup_esc.filter(
+        cmd, pose, 5.0, False, esc_max_rpm=5000, esc_rpm_imbalance_pct=5.0, esc_max_temp_c=40, esc_telemetry_stale=True
+    ).reasons == ("esc_telemetry_stale",)
+    assert sup_esc.filter(
+        cmd, pose, 5.0, False, esc_max_rpm=9000, esc_rpm_imbalance_pct=15.0, esc_max_temp_c=80
+    ).clamped is False
+    assert sup_esc.filter(
+        cmd, pose, 5.0, False, esc_max_rpm=9500, esc_rpm_imbalance_pct=20.0, esc_max_temp_c=85
+    ).reasons == ("esc_rpm_high", "esc_rpm_imbalance_high", "esc_temp_high")
+    assert sup_esc.filter(
+        cmd, pose, 5.0, False, esc_max_rpm=10**400, esc_rpm_imbalance_pct=float("nan"), esc_max_temp_c=-1
+    ).reasons == ("esc_rpm_high", "esc_rpm_imbalance_high", "esc_temp_high")
+
+    # Disabled gates reject non-finite inputs with non_finite_input
+    sup_off = SafetySupervisor()
+    assert sup_off.filter(cmd, pose, 5.0, False, imu_disagreement_g=10**400).reasons == ("non_finite_input",)
+    assert sup_off.filter(cmd, pose, 5.0, False, baro_discrepancy_hpa=float("nan")).reasons == ("non_finite_input",)
+    assert sup_off.filter(cmd, pose, 5.0, False, esc_max_rpm=float("inf")).reasons == ("non_finite_input",)
+    assert sup_off.filter(cmd, pose, 5.0, False, esc_rpm_imbalance_pct=float("nan")).reasons == ("non_finite_input",)
+    assert sup_off.filter(cmd, pose, 5.0, False, esc_max_temp_c=10**400).reasons == ("non_finite_input",)
+
+    # 3. Full step_adapter() integration with real MavlinkAdapter
+    bridge, clk, transport, adapter, next_seq, push_fresh, _ = _make_bridge_harness(300.0)
+    sup_live = SafetySupervisor(
+        max_imu_disagreement_g=0.25,
+        max_baro_discrepancy_hpa=1.5,
+        max_esc_rpm=9000,
+        max_esc_rpm_imbalance_pct=15.0,
+        max_esc_temp_c=80,
+        record_decisions=True,
+    )
+    push_fresh(custom_mode=4)
+    r_stale = sup_live.step_adapter(adapter, cmd)
+    assert set(r_stale.reasons) == {"imu_redundancy_stale", "baro_redundancy_stale", "esc_telemetry_stale"}
+
+    # Healthy baseline -> unclamped pass
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.extend([
+        bridge.encode_scaled_imu(seq=next_seq(), time_boot_ms=1000, xacc=0, yacc=0, zacc=-1000),
+        bridge.encode_scaled_imu2(seq=next_seq(), time_boot_ms=1000, xacc=10, yacc=-10, zacc=-1010),
+        bridge.encode_scaled_pressure(seq=next_seq(), time_boot_ms=1000, press_abs=1013.25),
+        bridge.encode_scaled_pressure2(seq=next_seq(), time_boot_ms=1000, press_abs=1013.10),
+        bridge.encode_esc_telemetry_1_to_4(
+            seq=next_seq(), temperature=(32, 33, 32, 34), rpm=(5200, 5150, 5220, 5180)
+        ),
+    ])
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Fault A: IMU2 bias spike (400 mG = 0.4 g > 0.25 g) -> clamp & recover
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_scaled_imu2(seq=next_seq(), time_boot_ms=1100, xacc=0, yacc=0, zacc=-1400)
+    )
+    assert sup_live.step_adapter(adapter, cmd).reasons == ("imu_disagreement_high",)
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_scaled_imu2(seq=next_seq(), time_boot_ms=1200, xacc=0, yacc=0, zacc=-1005)
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Fault B: Baro2 glitch (2.5 hPa > 1.5 hPa) -> clamp & recover
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_scaled_pressure2(seq=next_seq(), time_boot_ms=1300, press_abs=1010.75)
+    )
+    assert sup_live.step_adapter(adapter, cmd).reasons == ("baro_discrepancy_high",)
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_scaled_pressure2(seq=next_seq(), time_boot_ms=1400, press_abs=1013.20)
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Fault C: ESC RPM overspeed, imbalance (including dead motor 100%), and overtemp -> clamp & recover
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_esc_telemetry_1_to_4(
+            seq=next_seq(), temperature=(85, 32, 32, 32), rpm=(9500, 5000, 5000, 5000)
+        )
+    )
+    assert sup_live.step_adapter(adapter, cmd).reasons == (
+        "esc_rpm_high",
+        "esc_rpm_imbalance_high",
+        "esc_temp_high",
+    )
+
+    # Dead motor in flight (0 RPM on ch2 while others spin at 5200) -> 100% imbalance!
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_esc_telemetry_1_to_4(
+            seq=next_seq(), temperature=(32, 32, 32, 32), rpm=(5200, 0, 5200, 5200)
+        )
+    )
+    assert sup_live.step_adapter(adapter, cmd).reasons == ("esc_rpm_imbalance_high",)
+
+    # Idle on ground (all motors 0 RPM) -> 0.0% imbalance -> passes cleanly
+    clk.t += 0.1
+    push_fresh(custom_mode=4)
+    transport.inbox.append(
+        bridge.encode_esc_telemetry_1_to_4(
+            seq=next_seq(), temperature=(32, 32, 32, 32), rpm=(0, 0, 0, 0)
+        )
+    )
+    assert sup_live.step_adapter(adapter, cmd).clamped is False
+
+    # Partial staleness: refresh only IMU1 & BARO1 while IMU2/BARO2/ESC expire (> 2.0s)
+    clk.t += 2.2
+    push_fresh(custom_mode=4)
+    transport.inbox.extend([
+        bridge.encode_scaled_imu(seq=next_seq(), time_boot_ms=4000, xacc=0, yacc=0, zacc=-1000),
+        bridge.encode_scaled_pressure(seq=next_seq(), time_boot_ms=4000, press_abs=1013.25),
+    ])
+    r_part_stale = sup_live.step_adapter(adapter, cmd)
+    assert set(r_part_stale.reasons) == {
+        "imu_redundancy_stale",
+        "baro_redundancy_stale",
+        "esc_telemetry_stale",
+    }
+
+    # Exact follow-me-safety-audit/1 schema preserved
+    from follow_me.safety_supervisor import validate_safety_audit
+
+    audit = sup_live.audit_summary(include_decisions=True)
+    validate_safety_audit(audit, require_decisions=True)
+    assert audit["reason_counts"]["imu_disagreement_high"] == 1
+    assert audit["reason_counts"]["baro_discrepancy_high"] == 1
+    assert audit["reason_counts"]["esc_rpm_imbalance_high"] == 2
+    assert audit["reason_counts"]["esc_rpm_high"] == 1
+    assert audit["reason_counts"]["esc_temp_high"] == 1
+
+    # Duck-typed adapter without convenience imu_disagreement_g / baro_discrepancy_hpa methods
+    from types import SimpleNamespace
+
+    class _DuckRedundancyAdapter(FakeAutopilot):
+        def scaled_imu(self) -> object:
+            return SimpleNamespace(xacc=0, yacc=0, zacc=-1000)
+
+        def scaled_imu2(self) -> object:
+            return SimpleNamespace(xacc=0, yacc=0, zacc=-1500)
+
+        def scaled_pressure(self) -> object:
+            return SimpleNamespace(press_abs=1013.0)
+
+        def scaled_pressure2(self) -> object:
+            return SimpleNamespace(press_abs=1010.0)
+
+        def esc_telemetry_1_to_4(self) -> object:
+            return SimpleNamespace(max_rpm=5000, max_temp_c=40, rpm_imbalance_pct=lambda: 5.0)
+
+    r_duck = sup_live.step_adapter(_DuckRedundancyAdapter(pose, altitude_m=5.0), cmd)
+    assert r_duck.reasons == ("imu_disagreement_high", "baro_discrepancy_high")

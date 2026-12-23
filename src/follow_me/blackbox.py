@@ -64,12 +64,14 @@ from follow_me.sitl_bridge import (
     MSG_AHRS,
     MSG_ALTITUDE,
     MSG_ATTITUDE,
+    MSG_ATTITUDE_QUATERNION,
     MSG_ATTITUDE_TARGET,
     MSG_BATTERY_STATUS,
     MSG_COMMAND_ACK,
     MSG_COMMAND_LONG,
     MSG_DISTANCE_SENSOR,
     MSG_EKF_STATUS_REPORT,
+    MSG_ESC_TELEMETRY_1_TO_4,
     MSG_EXTENDED_SYS_STATE,
     MSG_FENCE_STATUS,
     MSG_GLOBAL_POSITION_INT,
@@ -86,7 +88,9 @@ from follow_me.sitl_bridge import (
     MSG_POWER_STATUS,
     MSG_RC_CHANNELS,
     MSG_SCALED_IMU,
+    MSG_SCALED_IMU2,
     MSG_SCALED_PRESSURE,
+    MSG_SCALED_PRESSURE2,
     MSG_SERVO_OUTPUT_RAW,
     MSG_SETUP_SIGNING,
     MSG_SET_POSITION_TARGET_LOCAL_NED,
@@ -173,8 +177,11 @@ _STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
         MSG_PARAM_REQUEST_READ,
         MSG_PARAM_VALUE,
         MSG_SCALED_IMU,
+        MSG_SCALED_IMU2,
         MSG_SCALED_PRESSURE,
+        MSG_SCALED_PRESSURE2,
         MSG_ATTITUDE,
+        MSG_ATTITUDE_QUATERNION,
         MSG_LOCAL_POSITION_NED,
         MSG_SERVO_OUTPUT_RAW,
         MSG_MISSION_CURRENT,
@@ -196,6 +203,7 @@ _STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
         MSG_EXTENDED_SYS_STATE,
         MSG_STATUSTEXT,
         MSG_OBSTACLE_DISTANCE,
+        MSG_ESC_TELEMETRY_1_TO_4,
     }
 )
 _SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
@@ -352,6 +360,11 @@ _GATE_FLOAT_KEYS: Final[frozenset[str]] = frozenset(
         "max_attitude_target_thrust",
         "max_attitude_tracking_error_deg",
         "max_imu_accel_g",
+        "max_imu_disagreement_g",
+        "max_baro_discrepancy_hpa",
+        "max_esc_rpm",
+        "max_esc_rpm_imbalance_pct",
+        "max_esc_temp_c",
         "min_obstacle_distance_m",
         "min_ground_clearance_m",
         "escalation_retry_interval_s",
@@ -1690,6 +1703,11 @@ def inspect_capture(
     ahrs_max_error_rp: float | None = None
     att_target_max_thrust: float | None = None
     max_attitude_tracking_error_deg: float | None = None
+    max_imu_disagreement_g: float | None = None
+    max_baro_discrepancy_hpa: float | None = None
+    max_esc_rpm: int | None = None
+    max_esc_rpm_imbalance_pct: float | None = None
+    max_esc_temp_c: int | None = None
     rc_max_stick_deflection_us: int | None = None
     sys_status_unhealthy_samples = 0
     statustexts: list[dict[str, Any]] = []
@@ -1736,8 +1754,14 @@ def inspect_capture(
             prev_snapshot = adapter.system_time()
         elif peek_msgid == MSG_SCALED_IMU:
             prev_snapshot = adapter.scaled_imu()
+        elif peek_msgid == MSG_SCALED_IMU2:
+            prev_snapshot = adapter.scaled_imu2()
         elif peek_msgid == MSG_SCALED_PRESSURE:
             prev_snapshot = adapter.scaled_pressure()
+        elif peek_msgid == MSG_SCALED_PRESSURE2:
+            prev_snapshot = adapter.scaled_pressure2()
+        elif peek_msgid == MSG_ESC_TELEMETRY_1_TO_4:
+            prev_snapshot = adapter.esc_telemetry_1_to_4()
         elif peek_msgid == MSG_AHRS:
             prev_snapshot = adapter.ahrs()
         elif peek_msgid == MSG_ATTITUDE_TARGET:
@@ -1862,12 +1886,50 @@ def inspect_capture(
                 system_time_rollback_count = st.rollback_count
         elif peek_msgid == MSG_SCALED_IMU:
             imu = adapter.scaled_imu()
-            if imu is not None and imu is not prev_snapshot and math.isfinite(imu.accel_norm_g):
-                imu_max_accel_g = _update_max(imu_max_accel_g, imu.accel_norm_g)
+            if imu is not None and imu is not prev_snapshot:
+                if math.isfinite(imu.accel_norm_g):
+                    imu_max_accel_g = _update_max(imu_max_accel_g, imu.accel_norm_g)
+                imu_dis = adapter.imu_disagreement_g(now=replay_transport.now())
+                if imu_dis is not None and math.isfinite(imu_dis):
+                    max_imu_disagreement_g = _update_max(max_imu_disagreement_g, imu_dis)
+        elif peek_msgid == MSG_SCALED_IMU2:
+            imu2 = adapter.scaled_imu2()
+            if imu2 is not None and imu2 is not prev_snapshot:
+                imu_dis = adapter.imu_disagreement_g(now=replay_transport.now())
+                if imu_dis is not None and math.isfinite(imu_dis):
+                    max_imu_disagreement_g = _update_max(max_imu_disagreement_g, imu_dis)
         elif peek_msgid == MSG_SCALED_PRESSURE:
             sp = adapter.scaled_pressure()
-            if sp is not None and sp is not prev_snapshot and math.isfinite(sp.press_abs):
-                baro_min, baro_max = _update_bounds(baro_min, baro_max, sp.press_abs)
+            if sp is not None and sp is not prev_snapshot:
+                if math.isfinite(sp.press_abs):
+                    baro_min, baro_max = _update_bounds(baro_min, baro_max, sp.press_abs)
+                b_dis = adapter.baro_discrepancy_hpa(now=replay_transport.now())
+                if b_dis is not None and math.isfinite(b_dis):
+                    max_baro_discrepancy_hpa = _update_max(max_baro_discrepancy_hpa, b_dis)
+        elif peek_msgid == MSG_SCALED_PRESSURE2:
+            sp2 = adapter.scaled_pressure2()
+            if sp2 is not None and sp2 is not prev_snapshot:
+                b_dis = adapter.baro_discrepancy_hpa(now=replay_transport.now())
+                if b_dis is not None and math.isfinite(b_dis):
+                    max_baro_discrepancy_hpa = _update_max(max_baro_discrepancy_hpa, b_dis)
+        elif peek_msgid == MSG_ESC_TELEMETRY_1_TO_4:
+            esc = adapter.esc_telemetry_1_to_4()
+            if (
+                esc is not None
+                and esc is not prev_snapshot
+                and adapter.esc_telemetry_1_to_4_fresh(now=replay_transport.now())
+            ):
+                max_esc_rpm = (
+                    esc.max_rpm if max_esc_rpm is None else max(max_esc_rpm, esc.max_rpm)
+                )
+                imb = esc.rpm_imbalance_pct()
+                if imb is not None and math.isfinite(imb):
+                    max_esc_rpm_imbalance_pct = _update_max(max_esc_rpm_imbalance_pct, imb)
+                max_esc_temp_c = (
+                    esc.max_temp_c
+                    if max_esc_temp_c is None
+                    else max(max_esc_temp_c, esc.max_temp_c)
+                )
         elif peek_msgid == MSG_AHRS:
             ahrs = adapter.ahrs()
             if ahrs is not None and ahrs is not prev_snapshot and math.isfinite(ahrs.error_rp):
@@ -2004,6 +2066,11 @@ def inspect_capture(
             "ahrs_max_error_rp": ahrs_max_error_rp,
             "attitude_target_max_thrust": att_target_max_thrust,
             "max_attitude_tracking_error_deg": max_attitude_tracking_error_deg,
+            "max_imu_disagreement_g": max_imu_disagreement_g,
+            "max_baro_discrepancy_hpa": max_baro_discrepancy_hpa,
+            "max_esc_rpm": max_esc_rpm,
+            "max_esc_rpm_imbalance_pct": max_esc_rpm_imbalance_pct,
+            "max_esc_temp_c": max_esc_temp_c,
             "rc_max_stick_deflection_us": rc_max_stick_deflection_us,
             "sys_status_unhealthy_samples": sys_status_unhealthy_samples,
         },
@@ -2435,6 +2502,11 @@ def _evaluate_capture_core(
     max_attitude_target_thrust: float | None = None,
     max_attitude_tracking_error_deg: float | None = None,
     max_imu_accel_g: float | None = None,
+    max_imu_disagreement_g: float | None = None,
+    max_baro_discrepancy_hpa: float | None = None,
+    max_esc_rpm: int | float | None = None,
+    max_esc_rpm_imbalance_pct: float | None = None,
+    max_esc_temp_c: int | float | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -2548,6 +2620,11 @@ def _evaluate_capture_core(
             max_attitude_target_thrust=max_attitude_target_thrust,
             max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
             max_imu_accel_g=max_imu_accel_g,
+            max_imu_disagreement_g=max_imu_disagreement_g,
+            max_baro_discrepancy_hpa=max_baro_discrepancy_hpa,
+            max_esc_rpm=max_esc_rpm,
+            max_esc_rpm_imbalance_pct=max_esc_rpm_imbalance_pct,
+            max_esc_temp_c=max_esc_temp_c,
             record_decisions=True,
             max_decision_log=max_decision_log,
         )
@@ -2685,6 +2762,11 @@ def evaluate_capture(
     max_attitude_target_thrust: float | None = None,
     max_attitude_tracking_error_deg: float | None = None,
     max_imu_accel_g: float | None = None,
+    max_imu_disagreement_g: float | None = None,
+    max_baro_discrepancy_hpa: float | None = None,
+    max_esc_rpm: int | float | None = None,
+    max_esc_rpm_imbalance_pct: float | None = None,
+    max_esc_temp_c: int | float | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -2765,6 +2847,11 @@ def evaluate_capture(
         max_attitude_target_thrust=max_attitude_target_thrust,
         max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
         max_imu_accel_g=max_imu_accel_g,
+        max_imu_disagreement_g=max_imu_disagreement_g,
+        max_baro_discrepancy_hpa=max_baro_discrepancy_hpa,
+        max_esc_rpm=max_esc_rpm,
+        max_esc_rpm_imbalance_pct=max_esc_rpm_imbalance_pct,
+        max_esc_temp_c=max_esc_temp_c,
         min_battery_voltage_v=min_battery_voltage_v,
         require_battery_ok=require_battery_ok,
         min_battery_remaining_pct=min_battery_remaining_pct,
@@ -3551,6 +3638,11 @@ def sweep_capture_dir(
     max_attitude_target_thrust: float | None = None,
     max_attitude_tracking_error_deg: float | None = None,
     max_imu_accel_g: float | None = None,
+    max_imu_disagreement_g: float | None = None,
+    max_baro_discrepancy_hpa: float | None = None,
+    max_esc_rpm: int | float | None = None,
+    max_esc_rpm_imbalance_pct: float | None = None,
+    max_esc_temp_c: int | float | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -3720,6 +3812,11 @@ def sweep_capture_dir(
             max_attitude_target_thrust=max_attitude_target_thrust,
             max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
             max_imu_accel_g=max_imu_accel_g,
+            max_imu_disagreement_g=max_imu_disagreement_g,
+            max_baro_discrepancy_hpa=max_baro_discrepancy_hpa,
+            max_esc_rpm=max_esc_rpm,
+            max_esc_rpm_imbalance_pct=max_esc_rpm_imbalance_pct,
+            max_esc_temp_c=max_esc_temp_c,
             record_decisions=True,
             max_decision_log=max_decision_log,
         )
@@ -3856,6 +3953,11 @@ def sweep_capture_dir(
                 max_attitude_target_thrust=max_attitude_target_thrust,
                 max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
                 max_imu_accel_g=max_imu_accel_g,
+                max_imu_disagreement_g=max_imu_disagreement_g,
+                max_baro_discrepancy_hpa=max_baro_discrepancy_hpa,
+                max_esc_rpm=max_esc_rpm,
+                max_esc_rpm_imbalance_pct=max_esc_rpm_imbalance_pct,
+                max_esc_temp_c=max_esc_temp_c,
                 min_battery_voltage_v=min_battery_voltage_v,
                 require_battery_ok=require_battery_ok,
                 min_battery_remaining_pct=min_battery_remaining_pct,
@@ -4129,6 +4231,16 @@ def _format_inspect_text(report: Mapping[str, Any]) -> str:
         bound_parts.append(f"att_thrust={tb['attitude_target_max_thrust']:.2f}")
     if tb.get("max_attitude_tracking_error_deg") is not None:
         bound_parts.append(f"att_err={tb['max_attitude_tracking_error_deg']:.1f}deg")
+    if tb.get("max_imu_disagreement_g") is not None:
+        bound_parts.append(f"imu_dis={tb['max_imu_disagreement_g']:.3f}g")
+    if tb.get("max_baro_discrepancy_hpa") is not None:
+        bound_parts.append(f"baro_dis={tb['max_baro_discrepancy_hpa']:.2f}hPa")
+    if tb.get("max_esc_rpm") is not None:
+        bound_parts.append(f"esc_rpm={tb['max_esc_rpm']}")
+    if tb.get("max_esc_rpm_imbalance_pct") is not None:
+        bound_parts.append(f"esc_imb={tb['max_esc_rpm_imbalance_pct']:.1f}%")
+    if tb.get("max_esc_temp_c") is not None:
+        bound_parts.append(f"esc_temp={tb['max_esc_temp_c']}C")
     if tb.get("rc_max_stick_deflection_us") is not None:
         bound_parts.append(f"rc_max_defl={tb['rc_max_stick_deflection_us']}us")
     if tb.get("sys_status_unhealthy_samples"):
@@ -4692,6 +4804,36 @@ def _add_evaluation_policy_args(
         help="Fail closed when SCALED_IMU Euclidean specific-force norm exceeds this limit in g (> 0)",
     )
     parser.add_argument(
+        "--max-imu-disagreement-g",
+        type=float,
+        default=None,
+        help="Fail closed when dual-IMU 3D accelerometer disagreement ||a1 - a2||_2 exceeds this limit in g (> 0)",
+    )
+    parser.add_argument(
+        "--max-baro-discrepancy-hpa",
+        type=float,
+        default=None,
+        help="Fail closed when dual-barometer pressure discrepancy |p1 - p2| exceeds this limit in hPa (> 0)",
+    )
+    parser.add_argument(
+        "--max-esc-rpm",
+        type=float,
+        default=None,
+        help="Fail closed when ESC_TELEMETRY_1_TO_4 max motor RPM exceeds this limit (> 0)",
+    )
+    parser.add_argument(
+        "--max-esc-rpm-imbalance-pct",
+        type=float,
+        default=None,
+        help="Fail closed when ESC_TELEMETRY_1_TO_4 active RPM spread exceeds this limit in (0, 100] percent",
+    )
+    parser.add_argument(
+        "--max-esc-temp-c",
+        type=float,
+        default=None,
+        help="Fail closed when ESC_TELEMETRY_1_TO_4 max ESC temperature exceeds this limit in degC (> 0)",
+    )
+    parser.add_argument(
         "--min-battery-voltage-v",
         type=float,
         default=None,
@@ -4850,6 +4992,11 @@ def _extract_evaluation_policy_kwargs(ns: argparse.Namespace) -> dict[str, Any]:
         "max_attitude_target_thrust": ns.max_attitude_target_thrust,
         "max_attitude_tracking_error_deg": ns.max_attitude_tracking_error_deg,
         "max_imu_accel_g": ns.max_imu_accel_g,
+        "max_imu_disagreement_g": ns.max_imu_disagreement_g,
+        "max_baro_discrepancy_hpa": ns.max_baro_discrepancy_hpa,
+        "max_esc_rpm": ns.max_esc_rpm,
+        "max_esc_rpm_imbalance_pct": ns.max_esc_rpm_imbalance_pct,
+        "max_esc_temp_c": ns.max_esc_temp_c,
         "min_battery_voltage_v": ns.min_battery_voltage_v,
         "require_battery_ok": ns.require_battery_ok,
         "min_battery_remaining_pct": ns.min_battery_remaining_pct,

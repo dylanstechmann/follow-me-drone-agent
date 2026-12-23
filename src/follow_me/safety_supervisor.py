@@ -31,6 +31,8 @@ from follow_me.sitl_bridge import (
     MAV_RESULT_ACCEPTED,
     MAV_RESULT_IN_PROGRESS,
     attitude_tracking_error_deg as _bridge_attitude_tracking_error_deg,
+    baro_discrepancy_hpa as _bridge_baro_discrepancy_hpa,
+    imu_disagreement_g as _bridge_imu_disagreement_g,
 )
 
 # Retained legacy name; the module is SITL-exercised but pre-flight only.
@@ -875,6 +877,11 @@ class SafetySupervisor:
         max_attitude_target_thrust: float | None = None,
         max_attitude_tracking_error_deg: float | None = None,
         max_imu_accel_g: float | None = None,
+        max_imu_disagreement_g: float | None = None,
+        max_baro_discrepancy_hpa: float | None = None,
+        max_esc_rpm: int | float | None = None,
+        max_esc_rpm_imbalance_pct: float | None = None,
+        max_esc_temp_c: int | float | None = None,
         record_decisions: bool = False,
         max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
     ) -> None:
@@ -1075,6 +1082,24 @@ class SafetySupervisor:
                 raise ValueError("max_attitude_tracking_error_deg must be in (0, 180]")
         if max_imu_accel_g is not None:
             max_imu_accel_g = _check_finite_positive(max_imu_accel_g, "max_imu_accel_g")
+        if max_imu_disagreement_g is not None:
+            max_imu_disagreement_g = _check_finite_positive(
+                max_imu_disagreement_g, "max_imu_disagreement_g"
+            )
+        if max_baro_discrepancy_hpa is not None:
+            max_baro_discrepancy_hpa = _check_finite_positive(
+                max_baro_discrepancy_hpa, "max_baro_discrepancy_hpa"
+            )
+        if max_esc_rpm is not None:
+            max_esc_rpm = _check_finite_positive(max_esc_rpm, "max_esc_rpm")
+        if max_esc_rpm_imbalance_pct is not None:
+            max_esc_rpm_imbalance_pct = _check_finite_positive(
+                max_esc_rpm_imbalance_pct, "max_esc_rpm_imbalance_pct"
+            )
+            if max_esc_rpm_imbalance_pct > 100.0:
+                raise ValueError("max_esc_rpm_imbalance_pct must be in (0, 100]")
+        if max_esc_temp_c is not None:
+            max_esc_temp_c = _check_finite_positive(max_esc_temp_c, "max_esc_temp_c")
         if not isinstance(record_decisions, bool):
             raise ValueError("record_decisions must be a bool")
         if (
@@ -1121,6 +1146,11 @@ class SafetySupervisor:
         self.max_attitude_target_thrust = max_attitude_target_thrust
         self.max_attitude_tracking_error_deg = max_attitude_tracking_error_deg
         self.max_imu_accel_g = max_imu_accel_g
+        self.max_imu_disagreement_g = max_imu_disagreement_g
+        self.max_baro_discrepancy_hpa = max_baro_discrepancy_hpa
+        self.max_esc_rpm = max_esc_rpm
+        self.max_esc_rpm_imbalance_pct = max_esc_rpm_imbalance_pct
+        self.max_esc_temp_c = max_esc_temp_c
         self.record_decisions = record_decisions
         self.max_decision_log = max_decision_log
         self._decision_log: deque[SafetyDecisionRecord] = deque(maxlen=max_decision_log)
@@ -1370,6 +1400,14 @@ class SafetySupervisor:
         attitude_tracking_stale: bool = False,
         imu_accel_g: float | None = None,
         scaled_imu_stale: bool = False,
+        imu_disagreement_g: float | None = None,
+        imu_redundancy_stale: bool = False,
+        baro_discrepancy_hpa: float | None = None,
+        baro_redundancy_stale: bool = False,
+        esc_max_rpm: int | float | None = None,
+        esc_rpm_imbalance_pct: float | None = None,
+        esc_max_temp_c: int | float | None = None,
+        esc_telemetry_stale: bool = False,
         timestamp_s: float | None = None,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
@@ -1498,6 +1536,31 @@ class SafetySupervisor:
             isinstance(imu_accel_g, bool) or not isinstance(imu_accel_g, (int, float))
         ):
             raise ValueError("imu_accel_g must be a number or None")
+        if not isinstance(imu_redundancy_stale, bool):
+            raise ValueError("imu_redundancy_stale must be a bool")
+        if imu_disagreement_g is not None and (
+            isinstance(imu_disagreement_g, bool)
+            or not isinstance(imu_disagreement_g, (int, float))
+        ):
+            raise ValueError("imu_disagreement_g must be a number or None")
+        if not isinstance(baro_redundancy_stale, bool):
+            raise ValueError("baro_redundancy_stale must be a bool")
+        if baro_discrepancy_hpa is not None and (
+            isinstance(baro_discrepancy_hpa, bool)
+            or not isinstance(baro_discrepancy_hpa, (int, float))
+        ):
+            raise ValueError("baro_discrepancy_hpa must be a number or None")
+        if not isinstance(esc_telemetry_stale, bool):
+            raise ValueError("esc_telemetry_stale must be a bool")
+        for esc_opt_name, esc_opt_val in (
+            ("esc_max_rpm", esc_max_rpm),
+            ("esc_rpm_imbalance_pct", esc_rpm_imbalance_pct),
+            ("esc_max_temp_c", esc_max_temp_c),
+        ):
+            if esc_opt_val is not None and (
+                isinstance(esc_opt_val, bool) or not isinstance(esc_opt_val, (int, float))
+            ):
+                raise ValueError(f"{esc_opt_name} must be a number or None")
         if system_time_rollback_ms is not None and (
             isinstance(system_time_rollback_ms, bool)
             or not isinstance(system_time_rollback_ms, int)
@@ -1650,6 +1713,26 @@ class SafetySupervisor:
             self.max_imu_accel_g is None
             and imu_accel_g is not None
             and not _is_finite_number(imu_accel_g)
+        ) or (
+            self.max_imu_disagreement_g is None
+            and imu_disagreement_g is not None
+            and not _is_finite_number(imu_disagreement_g)
+        ) or (
+            self.max_baro_discrepancy_hpa is None
+            and baro_discrepancy_hpa is not None
+            and not _is_finite_number(baro_discrepancy_hpa)
+        ) or (
+            self.max_esc_rpm is None
+            and esc_max_rpm is not None
+            and not _is_finite_number(esc_max_rpm)
+        ) or (
+            self.max_esc_rpm_imbalance_pct is None
+            and esc_rpm_imbalance_pct is not None
+            and not _is_finite_number(esc_rpm_imbalance_pct)
+        ) or (
+            self.max_esc_temp_c is None
+            and esc_max_temp_c is not None
+            and not _is_finite_number(esc_max_temp_c)
         ):
             return self._record_decision(
                 SafeCommand(
@@ -1846,6 +1929,66 @@ class SafetySupervisor:
                 or float(imu_accel_g) > self.max_imu_accel_g + _EDGE_TOL
             ):
                 health_reasons.append("imu_accel_high")
+        if self.max_imu_disagreement_g is not None:
+            if imu_redundancy_stale or imu_disagreement_g is None:
+                health_reasons.append("imu_redundancy_stale")
+            elif (
+                not _is_finite_number(imu_disagreement_g)
+                or float(imu_disagreement_g) < 0.0
+                or float(imu_disagreement_g) > self.max_imu_disagreement_g + _EDGE_TOL
+            ):
+                health_reasons.append("imu_disagreement_high")
+        if self.max_baro_discrepancy_hpa is not None:
+            if baro_redundancy_stale or baro_discrepancy_hpa is None:
+                health_reasons.append("baro_redundancy_stale")
+            elif (
+                not _is_finite_number(baro_discrepancy_hpa)
+                or float(baro_discrepancy_hpa) < 0.0
+                or float(baro_discrepancy_hpa) > self.max_baro_discrepancy_hpa + _EDGE_TOL
+            ):
+                health_reasons.append("baro_discrepancy_high")
+        esc_gate_enabled = (
+            self.max_esc_rpm is not None
+            or self.max_esc_rpm_imbalance_pct is not None
+            or self.max_esc_temp_c is not None
+        )
+        if esc_gate_enabled:
+            if esc_telemetry_stale:
+                health_reasons.append("esc_telemetry_stale")
+            else:
+                esc_stale_added = False
+                if self.max_esc_rpm is not None:
+                    if esc_max_rpm is None:
+                        health_reasons.append("esc_telemetry_stale")
+                        esc_stale_added = True
+                    elif (
+                        not _is_finite_number(esc_max_rpm)
+                        or float(esc_max_rpm) < 0.0
+                        or float(esc_max_rpm) > self.max_esc_rpm + _EDGE_TOL
+                    ):
+                        health_reasons.append("esc_rpm_high")
+                if self.max_esc_rpm_imbalance_pct is not None:
+                    if esc_rpm_imbalance_pct is None:
+                        if not esc_stale_added:
+                            health_reasons.append("esc_telemetry_stale")
+                            esc_stale_added = True
+                    elif (
+                        not _is_finite_number(esc_rpm_imbalance_pct)
+                        or float(esc_rpm_imbalance_pct) < 0.0
+                        or float(esc_rpm_imbalance_pct) > self.max_esc_rpm_imbalance_pct + _EDGE_TOL
+                    ):
+                        health_reasons.append("esc_rpm_imbalance_high")
+                if self.max_esc_temp_c is not None:
+                    if esc_max_temp_c is None:
+                        if not esc_stale_added:
+                            health_reasons.append("esc_telemetry_stale")
+                            esc_stale_added = True
+                    elif (
+                        not _is_finite_number(esc_max_temp_c)
+                        or float(esc_max_temp_c) < 0.0
+                        or float(esc_max_temp_c) > self.max_esc_temp_c + _EDGE_TOL
+                    ):
+                        health_reasons.append("esc_temp_high")
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
@@ -2828,6 +2971,124 @@ class SafetySupervisor:
                     else:
                         scaled_imu_stale = True
 
+        imu_disagreement_g: float | None = None
+        imu_redundancy_stale = False
+        if self.max_imu_disagreement_g is not None:
+            dis_getter = getattr(adapter, "imu_disagreement_g", None)
+            if callable(dis_getter):
+                try:
+                    raw_dis = (
+                        dis_getter(now=current)
+                        if current is not None and _accepts_kwarg(dis_getter, "now")
+                        else dis_getter()
+                    )
+                except TypeError:
+                    raw_dis = None
+                if _is_finite_number(raw_dis):
+                    imu_disagreement_g = float(raw_dis)
+                else:
+                    imu_redundancy_stale = True
+            else:
+                imu1_g = getattr(adapter, "scaled_imu", None)
+                imu2_g = getattr(adapter, "scaled_imu2", None)
+                imu1_v = imu1_g() if callable(imu1_g) else None
+                imu2_v = imu2_g() if callable(imu2_g) else None
+                if imu1_v is None or imu2_v is None:
+                    imu_redundancy_stale = True
+                else:
+                    imu1_f = getattr(adapter, "scaled_imu_fresh", None)
+                    imu2_f = getattr(adapter, "scaled_imu2_fresh", None)
+                    ok1 = _call_health_fresh(imu1_f, current) if callable(imu1_f) else True
+                    ok2 = _call_health_fresh(imu2_f, current) if callable(imu2_f) else True
+                    if not (ok1 and ok2):
+                        imu_redundancy_stale = True
+                    else:
+                        comp = _bridge_imu_disagreement_g(imu1_v, imu2_v)
+                        if comp is None:
+                            imu_redundancy_stale = True
+                        else:
+                            imu_disagreement_g = comp
+
+        baro_discrepancy_hpa: float | None = None
+        baro_redundancy_stale = False
+        if self.max_baro_discrepancy_hpa is not None:
+            bdis_getter = getattr(adapter, "baro_discrepancy_hpa", None)
+            if callable(bdis_getter):
+                try:
+                    raw_bdis = (
+                        bdis_getter(now=current)
+                        if current is not None and _accepts_kwarg(bdis_getter, "now")
+                        else bdis_getter()
+                    )
+                except TypeError:
+                    raw_bdis = None
+                if _is_finite_number(raw_bdis):
+                    baro_discrepancy_hpa = float(raw_bdis)
+                else:
+                    baro_redundancy_stale = True
+            else:
+                sp1_g = getattr(adapter, "scaled_pressure", None)
+                sp2_g = getattr(adapter, "scaled_pressure2", None)
+                sp1_v = sp1_g() if callable(sp1_g) else None
+                sp2_v = sp2_g() if callable(sp2_g) else None
+                if sp1_v is None or sp2_v is None:
+                    baro_redundancy_stale = True
+                else:
+                    sp1_f = getattr(adapter, "scaled_pressure_fresh", None)
+                    sp2_f = getattr(adapter, "scaled_pressure2_fresh", None)
+                    ok1 = _call_health_fresh(sp1_f, current) if callable(sp1_f) else True
+                    ok2 = _call_health_fresh(sp2_f, current) if callable(sp2_f) else True
+                    if not (ok1 and ok2):
+                        baro_redundancy_stale = True
+                    else:
+                        comp_b = _bridge_baro_discrepancy_hpa(sp1_v, sp2_v)
+                        if comp_b is None:
+                            baro_redundancy_stale = True
+                        else:
+                            baro_discrepancy_hpa = comp_b
+
+        esc_max_rpm: float | None = None
+        esc_rpm_imbalance_pct: float | None = None
+        esc_max_temp_c: float | None = None
+        esc_telemetry_stale = False
+        if (
+            self.max_esc_rpm is not None
+            or self.max_esc_rpm_imbalance_pct is not None
+            or self.max_esc_temp_c is not None
+        ):
+            esc_getter = getattr(adapter, "esc_telemetry_1_to_4", None)
+            esc_val = esc_getter() if callable(esc_getter) else None
+            if esc_val is None:
+                esc_telemetry_stale = True
+            else:
+                esc_fresh_getter = getattr(adapter, "esc_telemetry_1_to_4_fresh", None)
+                if callable(esc_fresh_getter):
+                    esc_fresh = _call_health_fresh(esc_fresh_getter, current)
+                else:
+                    esc_fresh = True
+                if esc_fresh is not True:
+                    esc_telemetry_stale = True
+                else:
+                    if self.max_esc_rpm is not None:
+                        raw_rpm = getattr(esc_val, "max_rpm", None)
+                        if _is_finite_number(raw_rpm):
+                            esc_max_rpm = float(raw_rpm)
+                        else:
+                            esc_telemetry_stale = True
+                    if self.max_esc_rpm_imbalance_pct is not None:
+                        imb_fn = getattr(esc_val, "rpm_imbalance_pct", None)
+                        raw_imb = imb_fn() if callable(imb_fn) else imb_fn
+                        if _is_finite_number(raw_imb):
+                            esc_rpm_imbalance_pct = float(raw_imb)
+                        else:
+                            esc_telemetry_stale = True
+                    if self.max_esc_temp_c is not None:
+                        raw_temp = getattr(esc_val, "max_temp_c", None)
+                        if _is_finite_number(raw_temp):
+                            esc_max_temp_c = float(raw_temp)
+                        else:
+                            esc_telemetry_stale = True
+
         kill_getter = adapter.manual_kill_active
         manual_kill = (
             kill_getter(now=current)
@@ -2890,6 +3151,14 @@ class SafetySupervisor:
             attitude_tracking_stale=attitude_tracking_stale,
             imu_accel_g=imu_accel_g,
             scaled_imu_stale=scaled_imu_stale,
+            imu_disagreement_g=imu_disagreement_g,
+            imu_redundancy_stale=imu_redundancy_stale,
+            baro_discrepancy_hpa=baro_discrepancy_hpa,
+            baro_redundancy_stale=baro_redundancy_stale,
+            esc_max_rpm=esc_max_rpm,
+            esc_rpm_imbalance_pct=esc_rpm_imbalance_pct,
+            esc_max_temp_c=esc_max_temp_c,
+            esc_telemetry_stale=esc_telemetry_stale,
             timestamp_s=current,
         )
         if self._land_requested and not safe.kill_latched:
