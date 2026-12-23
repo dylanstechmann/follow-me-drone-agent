@@ -4202,10 +4202,13 @@ def test_wave19_strip_inspect_evaluate_gate_35msg_and_control_authority_gates(
         ["--max-attitude-target-thrust", "0"],
         ["--max-attitude-target-thrust", "1.1"],
         ["--max-attitude-target-thrust", "-0.1"],
+        ["--max-attitude-target-thrust", "nan"],
         ["--max-attitude-tracking-error-deg", "0"],
         ["--max-attitude-tracking-error-deg", "181"],
+        ["--max-attitude-tracking-error-deg", "inf"],
         ["--max-imu-accel-g", "0"],
         ["--max-imu-accel-g", "-1.0"],
+        ["--max-imu-accel-g", "1e400"],
     ):
         assert blackbox.main(["evaluate", str(stripped_path), *bad_args]) == 2
         _ = capsys.readouterr()
@@ -4264,3 +4267,81 @@ def test_wave19_strip_inspect_evaluate_gate_35msg_and_control_authority_gates(
         )
         assert blackbox.main(["gate", str(bad_suite)]) == 2
         _ = capsys.readouterr()
+
+
+def test_wave19_r1_inspect_attitude_tracking_error_requires_fresh_pair(tmp_path: Path) -> None:
+    """inspect_capture() delegates tracking error to adapter freshness so RF gaps cannot fabricate spikes."""
+    def _roll_q(roll_deg: float) -> tuple[float, float, float, float]:
+        half = math.radians(roll_deg) * 0.5
+        return (math.cos(half), math.sin(half), 0.0, 0.0)
+
+    # Case 1: ATTITUDE and ATTITUDE_TARGET separated by > DEFAULT_STALE_AFTER_S -> None
+    stale_gap = bridge.DEFAULT_STALE_AFTER_S + 3.0
+    sep_frames = [
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_attitude(seq=0, time_boot_ms=1000, roll=0.0, pitch=0.0, yaw=0.0),
+        ),
+        bridge.CapturedFrame(
+            stale_gap,
+            "in",
+            bridge.encode_attitude_target(
+                seq=1,
+                time_boot_ms=int((stale_gap + 1.0) * 1000),
+                q=_roll_q(90.0),
+                thrust=0.5,
+            ),
+        ),
+    ]
+    sep_path = tmp_path / "separated_pair.json"
+    sep_path.write_text(bridge.dumps_capture_json(sep_frames, synthetic=True), encoding="utf-8")
+    sep_insp = blackbox.inspect_capture(sep_path)
+    assert sep_insp["telemetry_bounds"]["max_attitude_tracking_error_deg"] is None
+
+    # Case 2: Matched pair before RF gap, then matched 90 deg pair after gap with ATTITUDE arriving
+    # first (and another gap with ATTITUDE_TARGET arriving first) -> must stay ~0 deg, not 90 deg.
+    gap_frames = [
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_attitude(seq=0, time_boot_ms=1000, roll=0.0, pitch=0.0, yaw=0.0),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_attitude_target(seq=1, time_boot_ms=1000, q=_roll_q(0.0), thrust=0.5),
+        ),
+        # Gap > DEFAULT_STALE_AFTER_S: ATTITUDE(t=10.0) precedes ATTITUDE_TARGET(t=10.0)
+        bridge.CapturedFrame(
+            10.0,
+            "in",
+            bridge.encode_attitude(
+                seq=2, time_boot_ms=11000, roll=math.radians(90.0), pitch=0.0, yaw=0.0
+            ),
+        ),
+        bridge.CapturedFrame(
+            10.0,
+            "in",
+            bridge.encode_attitude_target(seq=3, time_boot_ms=11000, q=_roll_q(90.0), thrust=0.5),
+        ),
+        # Second gap > DEFAULT_STALE_AFTER_S: ATTITUDE_TARGET(t=20.0) precedes ATTITUDE(t=20.0)
+        bridge.CapturedFrame(
+            20.0,
+            "in",
+            bridge.encode_attitude_target(seq=4, time_boot_ms=21000, q=_roll_q(45.0), thrust=0.5),
+        ),
+        bridge.CapturedFrame(
+            20.0,
+            "in",
+            bridge.encode_attitude(
+                seq=5, time_boot_ms=21000, roll=math.radians(45.0), pitch=0.0, yaw=0.0
+            ),
+        ),
+    ]
+    gap_path = tmp_path / "rf_gap_pair.json"
+    gap_path.write_text(bridge.dumps_capture_json(gap_frames, synthetic=True), encoding="utf-8")
+    gap_insp = blackbox.inspect_capture(gap_path)
+    assert gap_insp["telemetry_bounds"]["max_attitude_tracking_error_deg"] == pytest.approx(
+        0.0, abs=1e-3
+    )

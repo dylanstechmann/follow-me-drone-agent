@@ -98,7 +98,6 @@ from follow_me.sitl_bridge import (
     MavlinkSigning,
     ReplayTransport,
     SIGNATURE_SECRET_KEY_LEN,
-    attitude_tracking_error_deg,
     export_capture_dict,
     iter_wire_packets,
     loads_capture_envelope,
@@ -1535,18 +1534,11 @@ def inspect_capture(
                 val = att.total_tilt_deg
                 if math.isfinite(val):
                     max_tilt = _update_max(max_tilt, val)
-                att_t = adapter.attitude_target()
-                if att_t is not None:
-                    trk_err = attitude_tracking_error_deg(
-                        math.radians(att.roll_deg),
-                        math.radians(att.pitch_deg),
-                        math.radians(att.yaw_deg),
-                        att_t.q,
+                trk_err = adapter.attitude_tracking_error_deg(now=replay_transport.now())
+                if trk_err is not None and math.isfinite(trk_err):
+                    max_attitude_tracking_error_deg = _update_max(
+                        max_attitude_tracking_error_deg, trk_err
                     )
-                    if trk_err is not None and math.isfinite(trk_err):
-                        max_attitude_tracking_error_deg = _update_max(
-                            max_attitude_tracking_error_deg, trk_err
-                        )
         elif peek_msgid == MSG_GPS_RAW_INT:
             gps = adapter.gps_raw()
             if gps is not None and gps is not prev_snapshot:
@@ -1609,18 +1601,11 @@ def inspect_capture(
             if att_t is not None and att_t is not prev_snapshot:
                 if math.isfinite(att_t.thrust):
                     att_target_max_thrust = _update_max(att_target_max_thrust, att_t.thrust)
-                att = adapter.attitude()
-                if att is not None:
-                    trk_err = attitude_tracking_error_deg(
-                        math.radians(att.roll_deg),
-                        math.radians(att.pitch_deg),
-                        math.radians(att.yaw_deg),
-                        att_t.q,
+                trk_err = adapter.attitude_tracking_error_deg(now=replay_transport.now())
+                if trk_err is not None and math.isfinite(trk_err):
+                    max_attitude_tracking_error_deg = _update_max(
+                        max_attitude_tracking_error_deg, trk_err
                     )
-                    if trk_err is not None and math.isfinite(trk_err):
-                        max_attitude_tracking_error_deg = _update_max(
-                            max_attitude_tracking_error_deg, trk_err
-                        )
         elif peek_msgid == MSG_RC_CHANNELS:
             rc_ch = adapter.rc_channels()
             if rc_ch is not None and rc_ch is not prev_snapshot:

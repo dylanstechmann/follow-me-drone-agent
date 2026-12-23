@@ -11242,6 +11242,7 @@ def test_wave19_attitude_tracking_error_deg_and_adapter_method() -> None:
     assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, None) is None  # type: ignore[arg-type]
     assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (0.0, 0.0, 0.0, 0.0)) is None
     assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1e-7, 0.0, 0.0, 0.0)) is None
+    assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1e308, 1e308, 1e308, 1e308)) is None
 
     # Adapter convenience method requires both fresh ATTITUDE and fresh ATTITUDE_TARGET
     clock = [30.0]

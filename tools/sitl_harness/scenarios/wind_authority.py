@@ -18,11 +18,17 @@ from follow_me.sitl_bridge import (
     MSG_AHRS,
     MSG_ATTITUDE,
     MSG_ATTITUDE_TARGET,
+    MSG_AUTOPILOT_VERSION,
     MSG_EXTENDED_SYS_STATE,
+    MSG_GLOBAL_POSITION_INT,
+    MSG_GPS_RAW_INT,
+    MSG_HOME_POSITION,
     MSG_MISSION_CURRENT,
     MSG_POSITION_TARGET_LOCAL_NED,
     MSG_SCALED_IMU,
     MSG_SCALED_PRESSURE,
+    MSG_SETUP_SIGNING,
+    MSG_SYSTEM_TIME,
     MavlinkAdapter,
     RecordingTransport,
     ReplayTransport,
@@ -639,6 +645,16 @@ def run_wind_authority_attitude_phase(
             MSG_MISSION_CURRENT,
             MSG_AHRS,
         }.issubset(kept_msgids)
+        and kept_msgids.isdisjoint(
+            {
+                MSG_SYSTEM_TIME,
+                MSG_GPS_RAW_INT,
+                MSG_GLOBAL_POSITION_INT,
+                MSG_AUTOPILOT_VERSION,
+                MSG_HOME_POSITION,
+                MSG_SETUP_SIGNING,
+            }
+        )
         and filtered.stripped_global_position_frames > 0
     )
 
