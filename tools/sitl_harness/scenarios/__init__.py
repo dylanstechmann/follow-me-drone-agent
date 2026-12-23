@@ -32,6 +32,7 @@ from .security_resilience import (
     run_link_recovery_phase,
     run_signed_rtl_phase,
 )
+from .sensor_health import run_sensor_health_stick_override_phase
 
 __all__ = [
     "run_altitude_phase",
@@ -51,5 +52,6 @@ __all__ = [
     "run_param_audit_replay_phase",
     "run_pilot_takeover_actuator_phase",
     "run_polygon_phase",
+    "run_sensor_health_stick_override_phase",
     "run_signed_rtl_phase",
 ]

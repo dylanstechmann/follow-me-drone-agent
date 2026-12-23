@@ -57,6 +57,9 @@ from .config import (
     PARAM_AUDIT_REPLAY_LOW_SATS,
     PILOT_TAKEOVER_DISARM_LIMIT_S,
     PILOT_TAKEOVER_SATURATION_US,
+    SENSOR_HEALTH_BARO_MIN_DROP_HPA,
+    SENSOR_HEALTH_DISARM_LIMIT_S,
+    SENSOR_HEALTH_STICK_DEFLECT_PWM,
 )
 from .helpers import (
     _is_autopilot_msg,
@@ -2551,3 +2554,318 @@ def _ingest_impaired_escalation_messages(
                 elif obs.gcs_disarmed and obs.armed_last:
                     obs.gcs_rearmed_after_disarm = True
                     obs.gcs_disarmed = False
+
+
+@dataclass
+class SensorHealthStickOverrideObservation:
+    """Observed live outcomes for Scenario #19 (`sensor_health_stick_override`)."""
+
+    modes_available: bool = False
+    guided_custom_mode: int | None = None
+    rtl_custom_mode: int | None = None
+    interval_acks_accepted: bool = False
+    scaled_imu_received: bool = False
+    scaled_imu_accel_norm_g: float | None = None
+    scaled_pressure_received: bool = False
+    baseline_pressure_hpa: float | None = None
+    mission_current_received: bool = False
+    attitude_target_received: bool = False
+    ahrs_received: bool = False
+    ahrs_baseline_error_rp: float | None = None
+    rc_channels_received: bool = False
+    core_sensor_health_ok_ground: bool = False
+    rc_receiver_health_observed: bool | None = None
+    ground_landed_state_seen: bool = False
+    checked_arm_accepted: bool = False
+    in_air_landed_state_seen: bool = False
+    baseline_guided_follow_pass: bool = False
+    stick_override_rc_observed: int | None = None
+    stick_override_stayed_guided: bool = False
+    stick_override_clamped_zero: bool = False
+    stick_override_restored_passed: bool = False
+    sim_baro_glitch_set: bool = False
+    baro_glitch_pressure_hpa: float | None = None
+    baro_glitch_pressure_drop_hpa: float | None = None
+    sim_baro_disable_set: bool = False
+    baro_health_bit_cleared: bool = False
+    baro_disable_stayed_guided: bool = False
+    baro_disable_sensor_unhealthy_clamped: bool = False
+    sim_baro_restored: bool = False
+    baro_health_recovered: bool = False
+    post_baro_recovery_follow_passed: bool = False
+    altitude_before_rtl_m: float = 0.0
+    rtl_ack_accepted: bool = False
+    rtl_mode_gcs: bool = False
+    rtl_mode_adapter: bool = False
+    rtl_mode_stays_rtl: bool = False
+    gcs_rtl_mode_exited: bool = False
+    min_altitude_m: float = math.inf
+    final_altitude_m: float = math.inf
+    ext_state_landing_seen: bool = False
+    ext_state_on_ground_final: bool = False
+    sim_hit_ground_seen: bool = False
+    disarm_statustext_gcs: bool = False
+    disarm_statustext_adapter: bool = False
+    gcs_disarmed: bool = False
+    gcs_rearmed_after_disarm: bool = False
+    armed_last: bool = False
+    adapter_disarmed: bool = False
+    disarm_s: float | None = None
+    no_fence_breach: bool = True
+    captured_frame_count: int = 0
+    captured_frames_dropped: int = 0
+    capture_envelope_roundtrip_ok: bool = False
+    privacy_strip_policy_ok: bool = False
+    replay_telemetry_parity_ok: bool = False
+    audit_decisions_match: bool = False
+    replay_framing_errors: int = 0
+    replay_disarmed_final: bool = False
+    audit_output_geo_free: bool = False
+    adapter_framing_errors_delta: int = 0
+    adapter_unknown_msgid_count: int = 0
+    adapter_decode_counter_consistent: bool = False
+    statustexts: list[str] = field(default_factory=list)
+    adapter_statustexts: list[str] = field(default_factory=list)
+
+
+def sensor_health_stick_override_decisions_match(
+    live_audit: dict[str, object],
+    replay_audit: dict[str, object],
+    expected_steps: int,
+) -> bool:
+    """Verify aggregate AND step-by-step per-decision parity for Scenario #19."""
+    live_reasons = live_audit.get("reason_counts")
+    replay_reasons = replay_audit.get("reason_counts")
+    if not isinstance(live_reasons, dict) or not isinstance(replay_reasons, dict):
+        return False
+    live_decisions = live_audit.get("decisions")
+    replay_decisions = replay_audit.get("decisions")
+    if not isinstance(live_decisions, list) or not isinstance(replay_decisions, list):
+        return False
+    if len(live_decisions) != expected_steps or len(replay_decisions) != expected_steps:
+        return False
+    return (
+        live_audit.get("total_decisions") == replay_audit.get("total_decisions") == expected_steps
+        and live_audit.get("clamped_decisions") == replay_audit.get("clamped_decisions")
+        and live_audit.get("passed_decisions") == replay_audit.get("passed_decisions")
+        and live_audit.get("kill_latched_decisions") == replay_audit.get("kill_latched_decisions")
+        and live_reasons == replay_reasons
+        and int(live_reasons.get("pilot_stick_override", 0)) >= 1
+        and int(live_reasons.get("sensor_unhealthy", 0)) >= 1
+        and all(
+            isinstance(ld, dict)
+            and isinstance(rd, dict)
+            and ld.get("seq") == rd.get("seq")
+            and ld.get("clamped") == rd.get("clamped")
+            and ld.get("kill_latched") == rd.get("kill_latched")
+            and ld.get("reasons") == rd.get("reasons")
+            and ld.get("safe_command") == rd.get("safe_command")
+            for ld, rd in zip(live_decisions, replay_decisions)
+        )
+    )
+
+
+def evaluate_sensor_health_stick_override_observation(
+    report: Report, obs: SensorHealthStickOverrideObservation
+) -> bool:
+    """Record every live sensor_health_stick_override check fail-closed and return overall pass."""
+    baro_drop_ok = (
+        obs.baro_glitch_pressure_drop_hpa is not None
+        and math.isfinite(obs.baro_glitch_pressure_drop_hpa)
+        and obs.baro_glitch_pressure_drop_hpa >= SENSOR_HEALTH_BARO_MIN_DROP_HPA
+    )
+    results = [
+        report.check("shso_modes_available", obs.modes_available),
+        report.check("shso_interval_acks_accepted", obs.interval_acks_accepted),
+        report.check(
+            "shso_new_5msg_and_rc_live",
+            obs.scaled_imu_received
+            and obs.scaled_imu_accel_norm_g is not None
+            and 0.5 <= obs.scaled_imu_accel_norm_g <= 2.5
+            and obs.scaled_pressure_received
+            and obs.baseline_pressure_hpa is not None
+            and 700.0 <= obs.baseline_pressure_hpa <= 1100.0
+            and obs.mission_current_received
+            and obs.attitude_target_received
+            and obs.ahrs_received
+            and obs.ahrs_baseline_error_rp is not None
+            and abs(obs.ahrs_baseline_error_rp) < 0.5
+            and obs.rc_channels_received,
+            f"imu={obs.scaled_imu_received} press={obs.scaled_pressure_received} "
+            f"mc={obs.mission_current_received} att_t={obs.attitude_target_received} "
+            f"ahrs={obs.ahrs_received} rc={obs.rc_channels_received}",
+        ),
+        report.check("shso_core_sensor_health_ground", obs.core_sensor_health_ok_ground),
+        report.check("shso_ground_landed_state", obs.ground_landed_state_seen),
+        report.check("shso_checked_arm_accepted", obs.checked_arm_accepted),
+        report.check("shso_in_air_landed_state", obs.in_air_landed_state_seen),
+        report.check("shso_baseline_guided_follow_pass", obs.baseline_guided_follow_pass),
+        report.check(
+            "shso_pilot_stick_override_clamped_in_guided",
+            obs.stick_override_rc_observed == SENSOR_HEALTH_STICK_DEFLECT_PWM
+            and obs.stick_override_stayed_guided
+            and obs.stick_override_clamped_zero,
+            f"rc1={obs.stick_override_rc_observed!r} guided={obs.stick_override_stayed_guided} "
+            f"clamped={obs.stick_override_clamped_zero}",
+        ),
+        report.check("shso_pilot_stick_restored_resumed", obs.stick_override_restored_passed),
+        report.check(
+            "shso_baro_glitch_pressure_drop",
+            obs.sim_baro_glitch_set and baro_drop_ok,
+            f"drop_hpa={obs.baro_glitch_pressure_drop_hpa!r}",
+        ),
+        report.check(
+            "shso_baro_disable_sensor_unhealthy_clamped",
+            obs.sim_baro_disable_set
+            and obs.baro_health_bit_cleared
+            and obs.baro_disable_stayed_guided
+            and obs.baro_disable_sensor_unhealthy_clamped,
+            f"cleared={obs.baro_health_bit_cleared} guided={obs.baro_disable_stayed_guided} "
+            f"clamped={obs.baro_disable_sensor_unhealthy_clamped}",
+        ),
+        report.check(
+            "shso_baro_recovery_resumed",
+            obs.sim_baro_restored
+            and obs.baro_health_recovered
+            and obs.post_baro_recovery_follow_passed,
+        ),
+        report.check(
+            "shso_altitude_before_rtl_4m",
+            math.isfinite(obs.altitude_before_rtl_m) and obs.altitude_before_rtl_m >= 4.0,
+            round(obs.altitude_before_rtl_m, 3)
+            if math.isfinite(obs.altitude_before_rtl_m)
+            else None,
+        ),
+        report.check("shso_rtl_ack_accepted", obs.rtl_ack_accepted),
+        report.check(
+            "shso_rtl_mode_confirmed",
+            obs.rtl_mode_gcs
+            and obs.rtl_mode_adapter
+            and obs.rtl_mode_stays_rtl
+            and not obs.gcs_rtl_mode_exited,
+        ),
+        report.check(
+            "shso_descended_to_touchdown",
+            math.isfinite(obs.min_altitude_m)
+            and math.isfinite(obs.final_altitude_m)
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.min_altitude_m <= 0.6
+            and COMBINED_TOUCHDOWN_MIN_ALT_M <= obs.final_altitude_m <= 0.6,
+            f"min={obs.min_altitude_m:.2f} final={obs.final_altitude_m:.2f}"
+            if math.isfinite(obs.min_altitude_m) and math.isfinite(obs.final_altitude_m)
+            else None,
+        ),
+        report.check("shso_ext_state_landing_seen", obs.ext_state_landing_seen),
+        report.check("shso_ext_state_on_ground_final", obs.ext_state_on_ground_final),
+        report.check("shso_sim_hit_ground", obs.sim_hit_ground_seen),
+        report.check("shso_disarm_statustext_gcs", obs.disarm_statustext_gcs),
+        report.check("shso_disarm_statustext_adapter", obs.disarm_statustext_adapter),
+        report.check(
+            "shso_gcs_auto_disarmed",
+            obs.gcs_disarmed and not obs.gcs_rearmed_after_disarm and not obs.armed_last,
+        ),
+        report.check("shso_adapter_auto_disarmed", obs.adapter_disarmed),
+        report.check(
+            "shso_auto_disarm_time",
+            obs.disarm_s is not None and 0.0 < obs.disarm_s <= SENSOR_HEALTH_DISARM_LIMIT_S,
+            obs.disarm_s,
+        ),
+        report.check("shso_no_fence_breach", obs.no_fence_breach),
+        report.check(
+            "shso_capture_and_privacy_strip",
+            obs.captured_frame_count > 0
+            and obs.captured_frames_dropped == 0
+            and obs.capture_envelope_roundtrip_ok
+            and obs.privacy_strip_policy_ok,
+            f"frames={obs.captured_frame_count} dropped={obs.captured_frames_dropped}",
+        ),
+        report.check(
+            "shso_replay_telemetry_parity",
+            obs.replay_telemetry_parity_ok and obs.replay_disarmed_final,
+        ),
+        report.check("shso_replay_audit_parity_exact", obs.audit_decisions_match),
+        report.check(
+            "shso_replay_framing_errors_zero",
+            obs.replay_framing_errors == 0,
+            obs.replay_framing_errors,
+        ),
+        report.check("shso_audit_output_geo_free", obs.audit_output_geo_free),
+        report.check(
+            "shso_adapter_framing_errors_zero",
+            obs.adapter_framing_errors_delta == 0,
+            obs.adapter_framing_errors_delta,
+        ),
+        report.check(
+            "shso_adapter_unknown_msgid_split",
+            obs.adapter_unknown_msgid_count > 0 and obs.adapter_decode_counter_consistent,
+            obs.adapter_unknown_msgid_count,
+        ),
+    ]
+    return all(results)
+
+
+def _record_shso_fence_status(
+    obs: SensorHealthStickOverrideObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    fence_status: object | None = None,
+) -> None:
+    if fence_status is not None and getattr(fence_status, "breach_status", 0) != 0:
+        obs.no_fence_breach = False
+    for msg in messages:
+        if (
+            msg.get_srcSystem() != target_system
+            or msg.get_srcComponent() != AUTOPILOT_COMPONENT
+        ):
+            continue
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            if int(getattr(msg, "breach_status", 0)) != 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            text = str(getattr(msg, "text", ""))
+            if text:
+                obs.statustexts.append(text)
+            if is_fence_breach_text(text):
+                obs.no_fence_breach = False
+
+
+def _ingest_shso_rtl_messages(
+    obs: SensorHealthStickOverrideObservation,
+    messages: list[object],
+    *,
+    target_system: int,
+    rtl_custom_mode: int,
+    t0: float,
+) -> None:
+    for msg in messages:
+        if not _is_autopilot_msg(msg, target_system):
+            continue
+        kind = msg.get_type()
+        if kind == "FENCE_STATUS":
+            if int(getattr(msg, "breach_status", 0)) != 0:
+                obs.no_fence_breach = False
+        elif kind == "STATUSTEXT":
+            text = str(getattr(msg, "text", ""))
+            if text:
+                obs.statustexts.append(text)
+            if is_fence_breach_text(text):
+                obs.no_fence_breach = False
+            if "sim hit ground" in text.lower():
+                obs.sim_hit_ground_seen = True
+            if is_disarming_text(text):
+                obs.disarm_statustext_gcs = True
+        elif kind == "HEARTBEAT":
+            cm = int(msg.custom_mode)
+            obs.armed_last = bool(int(msg.base_mode) & MAV_MODE_FLAG_SAFETY_ARMED)
+            if cm == rtl_custom_mode:
+                obs.rtl_mode_gcs = True
+                if not obs.armed_last:
+                    if obs.disarm_s is None and not obs.gcs_rearmed_after_disarm:
+                        obs.disarm_s = time.monotonic() - t0
+                    obs.gcs_disarmed = not obs.gcs_rearmed_after_disarm
+                elif obs.gcs_disarmed:
+                    obs.gcs_rearmed_after_disarm = True
+                    obs.gcs_disarmed = False
+            elif obs.rtl_mode_gcs:
+                obs.gcs_rtl_mode_exited = True

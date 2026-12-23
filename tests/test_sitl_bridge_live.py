@@ -1231,3 +1231,54 @@ PILOT_TAKEOVER_ACTUATOR_REQUIRED_CHECKS = (
 
 def test_live_sitl_pilot_takeover_actuator_gate() -> None:
     _run_failsafe_gate("pilot_takeover_actuator", PILOT_TAKEOVER_ACTUATOR_REQUIRED_CHECKS)
+
+
+SENSOR_HEALTH_STICK_OVERRIDE_REQUIRED_CHECKS = (
+    "shso_params_applied",
+    "shso_param_arming_check",
+    "shso_param_fence_enable",
+    "shso_param_fence_radius",
+    "shso_param_fs_thr_enable",
+    "shso_param_fs_gcs_enable",
+    "shso_param_sr1_ext_stat",
+    "shso_modes_available",
+    "shso_interval_acks_accepted",
+    "shso_new_5msg_and_rc_live",
+    "shso_core_sensor_health_ground",
+    "shso_ground_landed_state",
+    "shso_checked_arm_accepted",
+    "shso_in_air_landed_state",
+    "shso_baseline_guided_follow_pass",
+    "shso_pilot_stick_override_clamped_in_guided",
+    "shso_pilot_stick_restored_resumed",
+    "shso_baro_glitch_pressure_drop",
+    "shso_baro_disable_sensor_unhealthy_clamped",
+    "shso_baro_recovery_resumed",
+    "shso_altitude_before_rtl_4m",
+    "shso_rtl_ack_accepted",
+    "shso_rtl_mode_confirmed",
+    "shso_descended_to_touchdown",
+    "shso_ext_state_landing_seen",
+    "shso_ext_state_on_ground_final",
+    "shso_sim_hit_ground",
+    "shso_disarm_statustext_gcs",
+    "shso_disarm_statustext_adapter",
+    "shso_gcs_auto_disarmed",
+    "shso_adapter_auto_disarmed",
+    "shso_auto_disarm_time",
+    "shso_no_fence_breach",
+    "shso_capture_and_privacy_strip",
+    "shso_replay_telemetry_parity",
+    "shso_replay_audit_parity_exact",
+    "shso_replay_framing_errors_zero",
+    "shso_audit_output_geo_free",
+    "shso_adapter_framing_errors_zero",
+    "shso_adapter_unknown_msgid_split",
+    "shso_response_complete",
+)
+
+
+def test_live_sitl_sensor_health_stick_override_gate() -> None:
+    _run_failsafe_gate(
+        "sensor_health_stick_override", SENSOR_HEALTH_STICK_OVERRIDE_REQUIRED_CHECKS
+    )

@@ -2124,8 +2124,8 @@ def test_subprocess_cli_end_to_end_exit_codes_and_help(tmp_path: Path) -> None:
     assert "Traceback" not in r_usage.stderr
 
 
-def test_inspect_all_29_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
-    """Verify wire_summary recognizes all 29 known MAVLink 2 bridge message IDs."""
+def test_inspect_all_34_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
+    """Verify wire_summary recognizes all 34 known MAVLink 2 bridge message IDs."""
     seq = 0
 
     def nxt() -> int:
@@ -2147,15 +2147,19 @@ def test_inspect_all_29_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.02, "out", bridge.encode_param_request_read(seq=0, param_id="ARMING_CHECK")),
         bridge.CapturedFrame(0.03, "in", bridge.encode_param_value(seq=nxt(), param_id="ARMING_CHECK", param_value=1.0)),
         bridge.CapturedFrame(0.04, "in", bridge.encode_gps_raw_int(seq=nxt(), fix_type=3, lat=1, lon=2, satellites_visible=12)),
+        bridge.CapturedFrame(0.042, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=42, zacc=-1000)),
+        bridge.CapturedFrame(0.045, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=45, press_abs=1013.25)),
         bridge.CapturedFrame(0.05, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=50)),
         bridge.CapturedFrame(0.06, "in", bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=60, x=0.0, y=0.0, z=-3.0, vx=0.0, vy=0.0, vz=0.0)),
         bridge.CapturedFrame(0.07, "in", bridge.encode_global_position_int(seq=nxt(), lat=1, lon=2)),
         bridge.CapturedFrame(0.075, "in", bridge.encode_servo_output_raw(seq=nxt(), time_usec=75000, port=0, servos=(1500, 1620, 1510, 1490))),
+        bridge.CapturedFrame(0.076, "in", bridge.encode_mission_current(seq=nxt(), mission_seq=0, total=1)),
         bridge.CapturedFrame(0.078, "in", bridge.encode_nav_controller_output(seq=nxt(), xtrack_error=-1.25, wp_dist=10)),
         bridge.CapturedFrame(0.08, "in", bridge.encode_rc_channels(seq=nxt(), time_boot_ms=80, channels=[1500] * 8)),
         bridge.CapturedFrame(0.09, "in", bridge.encode_vfr_hud(seq=nxt(), airspeed=1.0, groundspeed=1.5)),
         bridge.CapturedFrame(0.10, "out", bridge.encode_command_long(seq=1, command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH)),
         bridge.CapturedFrame(0.11, "in", bridge.encode_command_ack(seq=nxt(), command=bridge.MAV_CMD_NAV_RETURN_TO_LAUNCH, result=0)),
+        bridge.CapturedFrame(0.115, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=115, thrust=0.5)),
         bridge.CapturedFrame(
             0.12,
             "out",
@@ -2171,6 +2175,7 @@ def test_inspect_all_29_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.16, "in", bridge.encode_battery_status(seq=nxt(), id=0, battery_remaining=88)),
         bridge.CapturedFrame(0.165, "in", bridge.encode_autopilot_version(seq=nxt(), capabilities=caps, flight_sw_version=fsw, flight_custom_version=b"92b0cd78", uid=0xDEADBEEF, uid2=b"\xBB" * 18)),
         bridge.CapturedFrame(0.17, "in", bridge.encode_fence_status(seq=nxt(), breach_status=0)),
+        bridge.CapturedFrame(0.175, "in", bridge.encode_ahrs(seq=nxt(), error_rp=0.02, error_yaw=0.01)),
         bridge.CapturedFrame(0.18, "in", bridge.encode_ekf_status_report(seq=nxt(), flags=bridge.EKF_ATTITUDE | bridge.EKF_VELOCITY_HORIZ | bridge.EKF_POS_HORIZ_ABS)),
         bridge.CapturedFrame(0.19, "in", bridge.encode_vibration(seq=nxt(), vibration_x=1.0)),
         bridge.CapturedFrame(0.20, "in", bridge.encode_home_position(seq=nxt(), latitude=1, longitude=2)),
@@ -2179,9 +2184,9 @@ def test_inspect_all_29_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.23, "out", bridge.encode_setup_signing(seq=3, secret_key=b"\x11" * 32, initial_timestamp=100)),
         bridge.CapturedFrame(0.24, "out", bridge.encode_obstacle_distance(seq=4, distances=(500,) * 72)),
     ]
-    cap_path = _write_capture(tmp_path / "all29.json", frames)
+    cap_path = _write_capture(tmp_path / "all34.json", frames)
     res_match = blackbox.inspect_capture(cap_path, guided_custom_mode=4)
-    assert len(res_match["wire_summary"]["known_msgids"]) == 29
+    assert len(res_match["wire_summary"]["known_msgids"]) == 34
     assert set(res_match["wire_summary"]["known_msgids"].keys()) == set(bridge.MESSAGE_NAMES.values())
     assert res_match["adapter_diagnostics"]["autopilot_state"]["guided_ready"] is True
     assert res_match["autopilot_version"] == {
@@ -3943,4 +3948,165 @@ def test_wave16_r1_review_fixes_output_collisions_gate_pairings_and_privacy_api(
         )
         rc = blackbox.main(["gate", str(sp)])
         assert rc == 2, f"expected exit 2 for {name}, got {rc}"
+        _ = capsys.readouterr()
+
+
+def test_wave18_strip_inspect_evaluate_gate_34msg_and_new_gates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TDD coverage for Wave 18 34-message blackbox strip, inspect bounds, evaluate CLI, and gate suite."""
+    mask = bridge.CORE_SENSOR_HEALTH_MASK
+    degraded = mask & ~bridge.MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE
+    seq = 0
+
+    def nxt() -> int:
+        nonlocal seq
+        val = seq & 0xFF
+        seq += 1
+        return val
+
+    frames: list[bridge.CapturedFrame] = []
+
+    def add(t_s: float, raw: bytes) -> None:
+        frames.append(bridge.CapturedFrame(t_s, "in", raw))
+
+    # 4 timesteps:
+    # t=0.0: healthy baseline (all 5 new messages + RC neutral + SYS_STATUS healthy)
+    # t=0.5: RC1 stick override (1750 us)
+    # t=1.0: SYS_STATUS baro unhealthy + lower pressure + higher IMU accel + higher AHRS error
+    # t=1.5: full recovery
+    for step_idx, t_s in enumerate((0.0, 0.5, 1.0, 1.5)):
+        boot_ms = int((t_s + 1.0) * 1000)
+        rc_ch1 = 1750 if step_idx == 1 else 1500
+        health = degraded if step_idx == 2 else mask
+        press = 980.5 if step_idx == 2 else 1013.25
+        zacc = -1500 if step_idx == 2 else -1000
+        err_rp = 0.72 if step_idx == 2 else 0.04
+        thrust = 0.65 if step_idx == 2 else 0.45
+
+        add(t_s, bridge.encode_heartbeat(seq=nxt(), custom_mode=4, base_mode=0x89))
+        add(t_s, bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=boot_ms, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0))
+        add(t_s, bridge.encode_altitude(seq=nxt(), time_usec=boot_ms * 1000, altitude_relative=5.0, compid=190))
+        add(t_s, bridge.encode_sys_status(
+            seq=nxt(),
+            onboard_control_sensors_present=mask,
+            onboard_control_sensors_enabled=mask,
+            onboard_control_sensors_health=health,
+            voltage_battery=15800,
+            battery_remaining=85,
+        ))
+        add(t_s, bridge.encode_rc_channels(seq=nxt(), time_boot_ms=boot_ms, channels=[rc_ch1] + [1500] * 15, chancount=16))
+        add(t_s, bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=boot_ms, xacc=0, yacc=0, zacc=zacc))
+        add(t_s, bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=boot_ms, press_abs=press, press_diff=0.1))
+        add(t_s, bridge.encode_mission_current(seq=nxt(), mission_seq=0, total=2, mission_state=1, mission_mode=0))
+        add(t_s, bridge.encode_attitude_target(seq=nxt(), time_boot_ms=boot_ms, thrust=thrust))
+        add(t_s, bridge.encode_ahrs(seq=nxt(), error_rp=err_rp, error_yaw=0.02))
+
+    cap_path = tmp_path / "cap_w18.json"
+    cap_path.write_text(bridge.dumps_capture_json(frames, synthetic=True), encoding="utf-8")
+
+    # 1. Strip keeps all 5 new message IDs {26, 29, 42, 83, 163}
+    stripped_path = tmp_path / "cap_w18_stripped.json"
+    receipt = blackbox.strip_capture(cap_path, stripped_path)
+    assert receipt["output_frames"] == len(frames)
+    assert receipt["stripped_frames"] == 0
+
+    # 2. Inspect computes all 6 new telemetry_bounds accurately
+    insp = blackbox.inspect_capture(stripped_path)
+    tb = insp["telemetry_bounds"]
+    assert tb["imu_max_accel_g"] == pytest.approx(1.5)
+    assert tb["baro_pressure_hpa"] == {"min": pytest.approx(980.5), "max": pytest.approx(1013.25)}
+    assert tb["ahrs_max_error_rp"] == pytest.approx(0.72)
+    assert tb["attitude_target_max_thrust"] == pytest.approx(0.65)
+    assert tb["rc_max_stick_deflection_us"] == 250
+    assert tb["sys_status_unhealthy_samples"] == 1
+    for mname in ("SCALED_IMU", "SCALED_PRESSURE", "MISSION_CURRENT", "ATTITUDE_TARGET", "AHRS"):
+        assert mname in insp["wire_summary"]["known_msgids"]
+
+    # 3. Evaluate CLI wires all 3 new opt-in gates (including hex mask and comma-separated channels)
+    rc_eval = blackbox.main([
+        "evaluate",
+        str(stripped_path),
+        "--sample-hz", "2.0",
+        "--probe-forward", "0.5",
+        "--require-sensor-health-mask", f"0x{mask:08X}",
+        "--pilot-stick-deadband-us", "100",
+        "--pilot-stick-channels", "1,2,4",
+        "--pilot-stick-trim-us", "1500",
+        "--max-ahrs-error-rp", "0.5",
+        "--json",
+    ])
+    assert rc_eval == 0
+    ev_out = json.loads(capsys.readouterr().out)
+    assert ev_out["passed_decisions"] == 2
+    assert ev_out["clamped_decisions"] == 2
+    assert ev_out["reason_counts"]["pilot_stick_override"] == 1
+    assert ev_out["reason_counts"]["sensor_unhealthy"] == 1
+    assert ev_out["reason_counts"]["ahrs_error_rp_high"] == 1
+
+    # Invalid CLI values fail cleanly with exit 2
+    for bad_args in (
+        ["--pilot-stick-channels", "1,1"],
+        ["--pilot-stick-channels", "0,2"],
+        ["--pilot-stick-channels", ""],
+        ["--pilot-stick-channels", "1,abc"],
+        ["--pilot-stick-deadband-us", "-5"],
+        ["--pilot-stick-trim-us", "500"],
+        ["--require-sensor-health-mask", "0"],
+        ["--max-ahrs-error-rp", "0"],
+    ):
+        assert blackbox.main(["evaluate", str(stripped_path), *bad_args]) == 2
+        _ = capsys.readouterr()
+
+    # 4. Gate suite supports all 5 new keys in case.gates and rejects invalid types/channels
+    suite_dir = tmp_path / "suite_w18"
+    suite_dir.mkdir()
+    (suite_dir / "cap.json").write_text(stripped_path.read_text(encoding="utf-8"), encoding="utf-8")
+    good_suite = suite_dir / "suite.json"
+    good_suite.write_text(
+        json.dumps({
+            "schema": "follow-me-blackbox-gate-suite/1",
+            "cases": [{
+                "id": "w18_sensor_stick_ahrs",
+                "capture": "cap.json",
+                "gates": {
+                    "sample_hz": 2.0,
+                    "probe_forward": 0.5,
+                    "require_sensor_health_mask": mask,
+                    "pilot_stick_deadband_us": 100,
+                    "pilot_stick_channels": [1, 2, 4],
+                    "pilot_stick_trim_us": 1500,
+                    "max_ahrs_error_rp": 0.5,
+                },
+                "expect": {
+                    "require_reasons": ["pilot_stick_override", "sensor_unhealthy", "ahrs_error_rp_high"],
+                    "min_passed_decisions": 2,
+                    "min_clamped_decisions": 2,
+                },
+            }],
+        }),
+        encoding="utf-8",
+    )
+    assert blackbox.main(["gate", str(good_suite), "--json"]) == 0
+    gate_report = json.loads(capsys.readouterr().out)
+    assert gate_report["passed"] is True
+
+    for bad_gates in (
+        {"pilot_stick_channels": [1, True]},
+        {"pilot_stick_channels": [1, 1]},
+        {"pilot_stick_channels": []},
+        {"pilot_stick_channels": "1,2,4"},
+        {"pilot_stick_deadband_us": True},
+        {"require_sensor_health_mask": False},
+        {"max_ahrs_error_rp": False},
+    ):
+        bad_suite = suite_dir / "bad_suite.json"
+        bad_suite.write_text(
+            json.dumps({
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "bad", "capture": "cap.json", "gates": bad_gates}],
+            }),
+            encoding="utf-8",
+        )
+        assert blackbox.main(["gate", str(bad_suite)]) == 2
         _ = capsys.readouterr()

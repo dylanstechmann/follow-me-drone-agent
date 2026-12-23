@@ -88,6 +88,8 @@ from .params import (
     pilot_takeover_actuator_param_mismatches,
     polygon_expected,
     polygon_param_mismatches,
+    sensor_health_stick_override_expected,
+    sensor_health_stick_override_param_mismatches,
     signed_rtl_expected,
     signed_rtl_param_mismatches,
 )
@@ -302,6 +304,9 @@ class RcSender(threading.Thread):
         self.port = port
         self.kill = False
         self.neutral = False
+        self.roll_pwm = 1500
+        self.pitch_pwm = 1500
+        self.yaw_pwm = 1500
         self.mode_pwm = 1500
         self._stop_event = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -316,7 +321,10 @@ class RcSender(threading.Thread):
         next_t = time.monotonic()
         while not self._stop_event.is_set():
             values = [1500] * 16
+            values[0] = max(1000, min(2000, int(self.roll_pwm)))
+            values[1] = max(1000, min(2000, int(self.pitch_pwm)))
             values[2] = 1000 if self.neutral else 1500
+            values[3] = max(1000, min(2000, int(self.yaw_pwm)))
             values[4] = max(1000, min(2000, int(self.mode_pwm)))
             values[5] = 1800 if self.kill else 1000
             try:
@@ -1210,6 +1218,23 @@ class Runner:
         report.require("pta_params_applied", not mismatches, "; ".join(mismatches))
         return values
 
+    def sensor_health_stick_override_params(self, report: Report) -> dict[str, float | None]:
+        expected = sensor_health_stick_override_expected()
+        values = {name: self.param(name) for name in expected}
+        report.metric("sensor_health_stick_override_params", values)
+        mismatches = sensor_health_stick_override_param_mismatches(values)
+        for name, want in expected.items():
+            ok = (
+                values[name] is not None
+                and math.isfinite(values[name])
+                and abs(values[name] - want) <= 0.01
+            )
+            report.check(
+                f"shso_param_{name.lower()}", ok, f"{values[name]!r} expected {want:g}"
+            )
+        report.require("shso_params_applied", not mismatches, "; ".join(mismatches))
+        return values
+
     def ingest_failsafe(
         self,
         obs: FailsafeObservation,
@@ -1511,6 +1536,13 @@ def mark_cleaning_up(value: bool = True) -> None:
     """Toggle signal-handler cleanup guard so teardown is not interrupted."""
     global _CLEANING_UP
     _CLEANING_UP = value
+
+
+def reset_stop_state() -> None:
+    """Reset process-global signal/cleanup guards between in-process harness invocations."""
+    global _CLEANING_UP, _STOP_SIGNAL
+    _CLEANING_UP = False
+    _STOP_SIGNAL = None
 
 
 @dataclass

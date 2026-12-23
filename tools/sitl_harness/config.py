@@ -60,7 +60,7 @@ HARNESS_DESCRIPTION = """Opt-in live ArduPilot SITL gate for the pure-stdlib MAV
 Launches a pinned ArduPilot Copter SITL binary (`--profile copter-4.6.3` default or
 `--profile copter-4.5.7`, also selectable via `FOLLOW_ME_SITL_PROFILE`) in a fresh `/tmp`
 work directory, connects a pymavlink GCS on serial0, and exercises the real
-`Council -> SafetySupervisor -> MavlinkAdapter` pipeline across 18 additive scenarios over
+`Council -> SafetySupervisor -> MavlinkAdapter` pipeline across 19 additive scenarios over
 serial1, writing a JSON pass/fail report (and optional black-box capture / safety-audit JSON).
 
 Nothing here is flight evidence. All runs are synthetic SITL only."""
@@ -152,9 +152,14 @@ SCENARIOS = (
     "health_gates",
     "param_audit_replay",
     "pilot_takeover_actuator",
+    "sensor_health_stick_override",
 )
 
-AUDIT_EXPORT_SCENARIOS = ("param_audit_replay", "pilot_takeover_actuator")
+AUDIT_EXPORT_SCENARIOS = (
+    "param_audit_replay",
+    "pilot_takeover_actuator",
+    "sensor_health_stick_override",
+)
 EXPORT_CAPABLE_SCENARIOS = AUDIT_EXPORT_SCENARIOS
 
 FENCE_RADIUS_M = 30.0
@@ -571,6 +576,30 @@ PILOT_TAKEOVER_ENGINE_MUL = 0.50
 PILOT_TAKEOVER_SATURATION_US = 1850
 
 PILOT_TAKEOVER_DISARM_LIMIT_S = 45.0
+
+SENSOR_HEALTH_IMU_INTERVAL_US = 200_000
+
+SENSOR_HEALTH_PRESSURE_INTERVAL_US = 200_000
+
+SENSOR_HEALTH_MISSION_INTERVAL_US = 500_000
+
+SENSOR_HEALTH_ATT_TARGET_INTERVAL_US = 200_000
+
+SENSOR_HEALTH_AHRS_INTERVAL_US = 200_000
+
+SENSOR_HEALTH_STICK_DEADBAND_US = 100
+
+SENSOR_HEALTH_STICK_DEFLECT_PWM = 1750
+
+SENSOR_HEALTH_STICK_TRIM_PWM = 1500
+
+SENSOR_HEALTH_MAX_AHRS_ERROR_RP = 0.5
+
+SENSOR_HEALTH_BARO_GLITCH_M = 25.0
+
+SENSOR_HEALTH_BARO_MIN_DROP_HPA = 1.5
+
+SENSOR_HEALTH_DISARM_LIMIT_S = 45.0
 
 def resolve_profile(
     profile_name: str | None = None,

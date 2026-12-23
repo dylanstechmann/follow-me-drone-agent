@@ -28,7 +28,7 @@ const EXAMPLES = {
   inspect: {
     file: "data/audit-example-inspect.json",
     btnId: "btn-ex-inspect",
-    label: "Synthetic Black-Box Inspect (29-message-capable capture, 16 message types)",
+    label: "Synthetic Black-Box Inspect (34-message-capable capture, 16 message types)",
   },
   diff: {
     file: "data/audit-example-diff.json",
@@ -976,32 +976,54 @@ function renderInspectView(root, classified) {
 
   // Telemetry bounds grid
   const boundsCard = h("div", { class: "card" }, h("h2", {}, "Local & health telemetry bounds"));
+  const boundEntries = [
+    ["Altitude (local)", fmtBounds(tb.altitude_m, 2, " m")],
+    ["Groundspeed", fmtBounds(tb.groundspeed_mps, 2, " m/s")],
+    ["Airspeed", fmtBounds(tb.airspeed_mps, 2, " m/s")],
+    ["Battery voltage", fmtBounds(tb.battery_voltage_v, 2, " V")],
+    ["Battery remaining", fmtBounds(tb.battery_remaining_pct, 0, "%")],
+    ["Board rail Vcc", fmtBounds(tb.board_voltage_v, 2, " V")],
+    ["Max vibration", fmtNum(tb.max_vibration_mps2, 2, " m/s²")],
+    ["Max tilt", fmtNum(tb.max_tilt_deg, 1, "°")],
+    ["Max EKF variance", fmtNum(tb.max_ekf_variance, 3)],
+    ["EKF unhealthy samples", String(tb.ekf_unhealthy_samples)],
+    ["Fence breach samples", String(tb.fence_breach_samples)],
+    ["Max servo raw PWM", tb.max_servo_raw_us === null ? "—" : `${tb.max_servo_raw_us} µs`],
+    ["Nav max xtrack error", fmtNum(tb.nav_max_xtrack_error_m, 2, " m")],
+    ["Min GPS sats", tb.min_gps_satellites === null ? "—" : String(tb.min_gps_satellites)],
+    ["Max GPS HDOP / h_acc", `${fmtNum(tb.max_gps_hdop, 2)} / ${fmtNum(tb.max_gps_h_acc_m, 2, " m")}`],
+    [
+      "Boot-clock rollback",
+      tb.system_time_max_rollback_ms === null
+        ? "—"
+        : `${tb.system_time_max_rollback_ms} ms (n=${tb.system_time_rollback_count})`,
+    ],
+  ];
+  if (Object.hasOwn(tb, "imu_max_accel_g")) {
+    boundEntries.push(["IMU max accel", fmtNum(tb.imu_max_accel_g, 2, " g")]);
+  }
+  if (Object.hasOwn(tb, "baro_pressure_hpa")) {
+    boundEntries.push(["Baro pressure", fmtBounds(tb.baro_pressure_hpa, 1, " hPa")]);
+  }
+  if (Object.hasOwn(tb, "ahrs_max_error_rp")) {
+    boundEntries.push(["AHRS max error_rp", fmtNum(tb.ahrs_max_error_rp, 3)]);
+  }
+  if (Object.hasOwn(tb, "attitude_target_max_thrust")) {
+    boundEntries.push(["Attitude target thrust", fmtNum(tb.attitude_target_max_thrust, 2)]);
+  }
+  if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
+    boundEntries.push([
+      "RC max stick deflection",
+      tb.rc_max_stick_deflection_us === null ? "—" : `${tb.rc_max_stick_deflection_us} µs`,
+    ]);
+  }
+  if (Object.hasOwn(tb, "sys_status_unhealthy_samples")) {
+    boundEntries.push(["SYS_STATUS unhealthy", String(tb.sys_status_unhealthy_samples)]);
+  }
   const boundsGrid = h(
     "div",
     { class: "audit-bounds-grid" },
-    ...[
-      ["Altitude (local)", fmtBounds(tb.altitude_m, 2, " m")],
-      ["Groundspeed", fmtBounds(tb.groundspeed_mps, 2, " m/s")],
-      ["Airspeed", fmtBounds(tb.airspeed_mps, 2, " m/s")],
-      ["Battery voltage", fmtBounds(tb.battery_voltage_v, 2, " V")],
-      ["Battery remaining", fmtBounds(tb.battery_remaining_pct, 0, "%")],
-      ["Board rail Vcc", fmtBounds(tb.board_voltage_v, 2, " V")],
-      ["Max vibration", fmtNum(tb.max_vibration_mps2, 2, " m/s²")],
-      ["Max tilt", fmtNum(tb.max_tilt_deg, 1, "°")],
-      ["Max EKF variance", fmtNum(tb.max_ekf_variance, 3)],
-      ["EKF unhealthy samples", String(tb.ekf_unhealthy_samples)],
-      ["Fence breach samples", String(tb.fence_breach_samples)],
-      ["Max servo raw PWM", tb.max_servo_raw_us === null ? "—" : `${tb.max_servo_raw_us} µs`],
-      ["Nav max xtrack error", fmtNum(tb.nav_max_xtrack_error_m, 2, " m")],
-      ["Min GPS sats", tb.min_gps_satellites === null ? "—" : String(tb.min_gps_satellites)],
-      ["Max GPS HDOP / h_acc", `${fmtNum(tb.max_gps_hdop, 2)} / ${fmtNum(tb.max_gps_h_acc_m, 2, " m")}`],
-      [
-        "Boot-clock rollback",
-        tb.system_time_max_rollback_ms === null
-          ? "—"
-          : `${tb.system_time_max_rollback_ms} ms (n=${tb.system_time_rollback_count})`,
-      ],
-    ].map(([label, val]) =>
+    ...boundEntries.map(([label, val]) =>
       h("div", { class: "audit-bound-item" }, h("span", { class: "small muted" }, label), h("strong", {}, val)),
     ),
   );

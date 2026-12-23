@@ -529,6 +529,13 @@ PILOT_TAKEOVER_ACTUATOR_PARAM_LINES = (
 )
 
 
+# Scenario #19 (`sensor_health_stick_override`): safety-checked baseline with dual SITL baros
+# (default SIM_BARO_COUNT=2), leaving SR1_EXTRA2/SR1_EXTRA3 absent (0); explicitly requests
+# SCALED_IMU (26), SCALED_PRESSURE (29), MISSION_CURRENT (42), ATTITUDE_TARGET (83),
+# AHRS (163), and EXTENDED_SYS_STATE (245) via MAV_CMD_SET_MESSAGE_INTERVAL on serial1.
+SENSOR_HEALTH_STICK_OVERRIDE_PARAM_LINES = PARAM_AUDIT_REPLAY_PARAM_LINES
+
+
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
         "FENCE_ENABLE": 1.0,
@@ -840,6 +847,10 @@ def pilot_takeover_actuator_expected() -> dict[str, float]:
     return expected
 
 
+def sensor_health_stick_override_expected() -> dict[str, float]:
+    return param_audit_replay_expected()
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
@@ -869,6 +880,8 @@ def param_lines(scenario: str) -> tuple[str, ...]:
         return PARAM_AUDIT_REPLAY_PARAM_LINES
     if scenario == "pilot_takeover_actuator":
         return PILOT_TAKEOVER_ACTUATOR_PARAM_LINES
+    if scenario == "sensor_health_stick_override":
+        return SENSOR_HEALTH_STICK_OVERRIDE_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -944,3 +957,9 @@ def param_audit_replay_param_mismatches(values: dict[str, float | None]) -> list
 
 def pilot_takeover_actuator_param_mismatches(values: dict[str, float | None]) -> list[str]:
     return param_mismatches(values, pilot_takeover_actuator_expected())
+
+
+def sensor_health_stick_override_param_mismatches(
+    values: dict[str, float | None],
+) -> list[str]:
+    return param_mismatches(values, sensor_health_stick_override_expected())
