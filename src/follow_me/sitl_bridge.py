@@ -4,10 +4,11 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against two pinned ArduPilot Copter SITL builds through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for thirty-five
-messages (thirty-three `common`-dialect messages plus two `ardupilotmega`-dialect messages,
-`AHRS` 163 and `EKF_STATUS_REPORT` 193, added because ArduCopter 4.5.7 and 4.6.3 emit IDs
-163 and 193 and do not emit PX4-only `ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for thirty-nine
+messages (thirty-six `common`-dialect messages plus three `ardupilotmega`-dialect messages,
+`AHRS` 163, `EKF_STATUS_REPORT` 193, and `ESC_TELEMETRY_1_TO_4` 11030, added because
+ArduCopter 4.5.7 and 4.6.3 emit IDs 163, 193, and 11030 and do not emit PX4-only
+`ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
 a loopback-only UDP transport, deterministic test/SITL transport wrappers
 (`AltitudeRefreshTransport`, `LinkImpairmentTransport`, `RecordingTransport`,
 `ReplayTransport`) with black-box JSON wire capture/replay, and a `MavlinkAdapter`
@@ -69,6 +70,7 @@ MSG_GPS_RAW_INT: Final[int] = 24
 MSG_SCALED_IMU: Final[int] = 26
 MSG_SCALED_PRESSURE: Final[int] = 29
 MSG_ATTITUDE: Final[int] = 30
+MSG_ATTITUDE_QUATERNION: Final[int] = 31
 MSG_LOCAL_POSITION_NED: Final[int] = 32
 MSG_GLOBAL_POSITION_INT: Final[int] = 33
 MSG_SERVO_OUTPUT_RAW: Final[int] = 36
@@ -81,8 +83,10 @@ MSG_COMMAND_ACK: Final[int] = 77
 MSG_ATTITUDE_TARGET: Final[int] = 83
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
 MSG_POSITION_TARGET_LOCAL_NED: Final[int] = 85
+MSG_SCALED_IMU2: Final[int] = 116
 MSG_POWER_STATUS: Final[int] = 125
 MSG_DISTANCE_SENSOR: Final[int] = 132
+MSG_SCALED_PRESSURE2: Final[int] = 137
 MSG_ALTITUDE: Final[int] = 141
 MSG_BATTERY_STATUS: Final[int] = 147
 MSG_AUTOPILOT_VERSION: Final[int] = 148
@@ -95,8 +99,10 @@ MSG_EXTENDED_SYS_STATE: Final[int] = 245
 MSG_STATUSTEXT: Final[int] = 253
 MSG_SETUP_SIGNING: Final[int] = 256
 MSG_OBSTACLE_DISTANCE: Final[int] = 330
+MSG_ESC_TELEMETRY_1_TO_4: Final[int] = 11030
 
 SERVO_OUTPUT_CHANNELS: Final[int] = 16
+ESC_TELEMETRY_CHANNELS: Final[int] = 4
 AUTOPILOT_CUSTOM_VERSION_LEN: Final[int] = 8
 AUTOPILOT_UID2_LEN: Final[int] = 18
 
@@ -457,6 +463,27 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         28,
         39,
     ),
+    # Full MAVLink 2 common dialect layout (48B, including float[4] repr_offset_q extension;
+    # 32B base frames decode cleanly via MAVLink 2 zero-extension).
+    MSG_ATTITUDE_QUATERNION: _MessageDef(
+        MSG_ATTITUDE_QUATERNION,
+        "ATTITUDE_QUATERNION",
+        "<Ifffffff4f",
+        (
+            "time_boot_ms",
+            "q1",
+            "q2",
+            "q3",
+            "q4",
+            "rollspeed",
+            "pitchspeed",
+            "yawspeed",
+            "repr_offset_q",
+        ),
+        48,
+        246,
+        array_fields=(("repr_offset_q", 4),),
+    ),
     MSG_LOCAL_POSITION_NED: _MessageDef(
         MSG_LOCAL_POSITION_NED,
         "LOCAL_POSITION_NED",
@@ -645,6 +672,26 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         51,
         140,
     ),
+    MSG_SCALED_IMU2: _MessageDef(
+        MSG_SCALED_IMU2,
+        "SCALED_IMU2",
+        "<Ihhhhhhhhhh",
+        (
+            "time_boot_ms",
+            "xacc",
+            "yacc",
+            "zacc",
+            "xgyro",
+            "ygyro",
+            "zgyro",
+            "xmag",
+            "ymag",
+            "zmag",
+            "temperature",
+        ),
+        24,
+        76,
+    ),
     MSG_POWER_STATUS: _MessageDef(
         MSG_POWER_STATUS,
         "POWER_STATUS",
@@ -674,6 +721,20 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         39,
         85,
         array_fields=(("quaternion", 4),),
+    ),
+    MSG_SCALED_PRESSURE2: _MessageDef(
+        MSG_SCALED_PRESSURE2,
+        "SCALED_PRESSURE2",
+        "<Iffhh",
+        (
+            "time_boot_ms",
+            "press_abs",
+            "press_diff",
+            "temperature",
+            "temperature_press_diff",
+        ),
+        16,
+        195,
     ),
     MSG_ALTITUDE: _MessageDef(
         MSG_ALTITUDE,
@@ -882,6 +943,31 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         167,
         23,
         array_fields=(("distances", OBSTACLE_DISTANCE_BINS),),
+    ),
+    # Third ardupilotmega-dialect message in the bridge (44B, zero geo/UID/epoch).
+    # Wire order puts the five uint16[4] arrays first in declaration order, then uint8[4] temperature.
+    MSG_ESC_TELEMETRY_1_TO_4: _MessageDef(
+        MSG_ESC_TELEMETRY_1_TO_4,
+        "ESC_TELEMETRY_1_TO_4",
+        "<4H4H4H4H4H4B",
+        (
+            "voltage",
+            "current",
+            "totalcurrent",
+            "rpm",
+            "count",
+            "temperature",
+        ),
+        44,
+        144,
+        array_fields=(
+            ("voltage", ESC_TELEMETRY_CHANNELS),
+            ("current", ESC_TELEMETRY_CHANNELS),
+            ("totalcurrent", ESC_TELEMETRY_CHANNELS),
+            ("rpm", ESC_TELEMETRY_CHANNELS),
+            ("count", ESC_TELEMETRY_CHANNELS),
+            ("temperature", ESC_TELEMETRY_CHANNELS),
+        ),
     ),
 }
 
@@ -1934,7 +2020,7 @@ class SystemTime:
 
 @dataclass(frozen=True)
 class ScaledImu:
-    """Read-only SCALED_IMU (ID 26) snapshot decoded from accepted autopilot frames."""
+    """Read-only SCALED_IMU (ID 26) / SCALED_IMU2 (ID 116) snapshot decoded from autopilot frames."""
 
     time_boot_ms: int
     xacc: int
@@ -1957,7 +2043,7 @@ class ScaledImu:
 
 @dataclass(frozen=True)
 class ScaledPressure:
-    """Read-only SCALED_PRESSURE (ID 29) snapshot decoded from accepted autopilot frames."""
+    """Read-only SCALED_PRESSURE (ID 29) / SCALED_PRESSURE2 (ID 137) snapshot decoded from autopilot frames."""
 
     time_boot_ms: int
     press_abs: float
@@ -1965,6 +2051,79 @@ class ScaledPressure:
     temperature: int
     temperature_press_diff: int
     updated_s: float
+
+
+@dataclass(frozen=True)
+class AttitudeQuaternion:
+    """Read-only ATTITUDE_QUATERNION (ID 31) snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    q1: float
+    q2: float
+    q3: float
+    q4: float
+    rollspeed: float
+    pitchspeed: float
+    yawspeed: float
+    repr_offset_q: tuple[float, float, float, float]
+    updated_s: float
+
+    @property
+    def q(self) -> tuple[float, float, float, float]:
+        """Attitude unit quaternion `(q1, q2, q3, q4)` = `(w, x, y, z)`."""
+        return (self.q1, self.q2, self.q3, self.q4)
+
+
+@dataclass(frozen=True)
+class EscTelemetry1To4:
+    """Read-only ESC_TELEMETRY_1_TO_4 (ID 11030, ardupilotmega) snapshot decoded from autopilot frames."""
+
+    temperature_c: tuple[int, int, int, int]
+    voltage_v: tuple[float, float, float, float]
+    current_a: tuple[float, float, float, float]
+    totalcurrent_mah: tuple[int, int, int, int]
+    rpm: tuple[int, int, int, int]
+    count: tuple[int, int, int, int]
+    updated_s: float
+
+    @property
+    def max_rpm(self) -> int:
+        return max(self.rpm)
+
+    @property
+    def max_temp_c(self) -> int:
+        return max(self.temperature_c)
+
+    def rpm_imbalance_pct(self, min_active_rpm: int = 100) -> float | None:
+        """Percent spread `(max(rpm) - min(rpm)) / max(rpm) * 100` across all 4 channels when spinning.
+
+        Returns `0.0` when all channels are idle/below `min_active_rpm`, `100.0` when at least
+        one motor is active (`>= min_active_rpm`) while another is stalled at `0`, and `None`
+        fail-closed on invalid `min_active_rpm` or malformed `rpm` channels.
+        """
+        if (
+            isinstance(min_active_rpm, bool)
+            or not isinstance(min_active_rpm, int)
+            or min_active_rpm <= 0
+        ):
+            return None
+        if (
+            not isinstance(self.rpm, Sequence)
+            or isinstance(self.rpm, (str, bytes, bytearray, memoryview))
+            or len(self.rpm) != ESC_TELEMETRY_CHANNELS
+        ):
+            return None
+        checked: list[int] = []
+        for val in self.rpm:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                return None
+            checked.append(val)
+        hi = max(checked)
+        if hi < min_active_rpm:
+            return 0.0
+        lo = min(checked)
+        pct = ((hi - lo) / hi) * 100.0
+        return pct if math.isfinite(pct) else None
 
 
 @dataclass(frozen=True)
@@ -2077,6 +2236,52 @@ def attitude_tracking_error_deg(
     if not math.isfinite(dot):
         return None
     return math.degrees(2.0 * math.acos(min(1.0, dot)))
+
+
+def imu_disagreement_g(
+    imu1: ScaledImu | None,
+    imu2: ScaledImu | None,
+) -> float | None:
+    """3D Euclidean accelerometer disagreement norm `||a1 - a2||_2` in g, or `None` fail-closed."""
+    if imu1 is None or imu2 is None:
+        return None
+    x1 = _finite_real(getattr(imu1, "xacc", None))
+    y1 = _finite_real(getattr(imu1, "yacc", None))
+    z1 = _finite_real(getattr(imu1, "zacc", None))
+    x2 = _finite_real(getattr(imu2, "xacc", None))
+    y2 = _finite_real(getattr(imu2, "yacc", None))
+    z2 = _finite_real(getattr(imu2, "zacc", None))
+    if (
+        x1 is None
+        or y1 is None
+        or z1 is None
+        or x2 is None
+        or y2 is None
+        or z2 is None
+    ):
+        return None
+    dx = x1 - x2
+    dy = y1 - y2
+    dz = z1 - z2
+    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+        return None
+    diff_g = math.hypot(dx, dy, dz) / 1000.0
+    return diff_g if math.isfinite(diff_g) else None
+
+
+def baro_discrepancy_hpa(
+    baro1: ScaledPressure | None,
+    baro2: ScaledPressure | None,
+) -> float | None:
+    """Absolute barometric pressure discrepancy `|p1 - p2|` in hPa, or `None` fail-closed."""
+    if baro1 is None or baro2 is None:
+        return None
+    p1 = _finite_real(getattr(baro1, "press_abs", None))
+    p2 = _finite_real(getattr(baro2, "press_abs", None))
+    if p1 is None or p2 is None:
+        return None
+    diff = abs(p1 - p2)
+    return diff if math.isfinite(diff) else None
 
 
 @dataclass(frozen=True)
@@ -3904,7 +4109,11 @@ class MavlinkAdapter:
         self._system_time_max_rollback_ms: int = 0
         self._system_time_rollback_count: int = 0
         self._scaled_imu: ScaledImu | None = None
+        self._scaled_imu2: ScaledImu | None = None
         self._scaled_pressure: ScaledPressure | None = None
+        self._scaled_pressure2: ScaledPressure | None = None
+        self._attitude_quaternion: AttitudeQuaternion | None = None
+        self._esc_telemetry_1_to_4: EscTelemetry1To4 | None = None
         self._mission_current: MissionCurrent | None = None
         self._attitude_target: AttitudeTarget | None = None
         self._position_target_local_ned: PositionTargetLocalNed | None = None
@@ -4766,6 +4975,25 @@ class MavlinkAdapter:
             )
             with self._lock:
                 self._scaled_imu = imu_snap
+        elif frame.msgid == MSG_SCALED_IMU2:
+            if not self._is_autopilot_source(frame):
+                return
+            imu2_snap = ScaledImu(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                xacc=int(frame.fields["xacc"]),
+                yacc=int(frame.fields["yacc"]),
+                zacc=int(frame.fields["zacc"]),
+                xgyro=int(frame.fields["xgyro"]),
+                ygyro=int(frame.fields["ygyro"]),
+                zgyro=int(frame.fields["zgyro"]),
+                xmag=int(frame.fields["xmag"]),
+                ymag=int(frame.fields["ymag"]),
+                zmag=int(frame.fields["zmag"]),
+                temperature=int(frame.fields["temperature"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._scaled_imu2 = imu2_snap
         elif frame.msgid == MSG_SCALED_PRESSURE:
             if not self._is_autopilot_source(frame):
                 return
@@ -4786,6 +5014,127 @@ class MavlinkAdapter:
             )
             with self._lock:
                 self._scaled_pressure = sp_snap
+        elif frame.msgid == MSG_SCALED_PRESSURE2:
+            if not self._is_autopilot_source(frame):
+                return
+            press_abs = frame.fields["press_abs"]
+            press_diff = frame.fields["press_diff"]
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in (press_abs, press_diff)
+            ):
+                return
+            sp2_snap = ScaledPressure(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                press_abs=float(press_abs),
+                press_diff=float(press_diff),
+                temperature=int(frame.fields["temperature"]),
+                temperature_press_diff=int(frame.fields["temperature_press_diff"]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._scaled_pressure2 = sp2_snap
+        elif frame.msgid == MSG_ATTITUDE_QUATERNION:
+            if not self._is_autopilot_source(frame):
+                return
+            repr_raw = frame.fields["repr_offset_q"]
+            if not isinstance(repr_raw, tuple) or len(repr_raw) != 4:
+                return
+            quat_and_rates = (
+                frame.fields["q1"],
+                frame.fields["q2"],
+                frame.fields["q3"],
+                frame.fields["q4"],
+                frame.fields["rollspeed"],
+                frame.fields["pitchspeed"],
+                frame.fields["yawspeed"],
+            )
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in (*quat_and_rates, *repr_raw)
+            ):
+                return
+            q1_f = float(quat_and_rates[0])
+            q2_f = float(quat_and_rates[1])
+            q3_f = float(quat_and_rates[2])
+            q4_f = float(quat_and_rates[3])
+            q_norm = math.hypot(q1_f, q2_f, q3_f, q4_f)
+            if not math.isfinite(q_norm) or q_norm < 1e-6:
+                return
+            aq_snap = AttitudeQuaternion(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                q1=q1_f,
+                q2=q2_f,
+                q3=q3_f,
+                q4=q4_f,
+                rollspeed=float(quat_and_rates[4]),
+                pitchspeed=float(quat_and_rates[5]),
+                yawspeed=float(quat_and_rates[6]),
+                repr_offset_q=(
+                    float(repr_raw[0]),
+                    float(repr_raw[1]),
+                    float(repr_raw[2]),
+                    float(repr_raw[3]),
+                ),
+                updated_s=now,
+            )
+            with self._lock:
+                self._attitude_quaternion = aq_snap
+        elif frame.msgid == MSG_ESC_TELEMETRY_1_TO_4:
+            if not self._is_autopilot_source(frame):
+                return
+            raw_v = frame.fields["voltage"]
+            raw_c = frame.fields["current"]
+            raw_tc = frame.fields["totalcurrent"]
+            raw_rpm = frame.fields["rpm"]
+            raw_cnt = frame.fields["count"]
+            raw_temp = frame.fields["temperature"]
+            if not all(
+                isinstance(arr, tuple) and len(arr) == ESC_TELEMETRY_CHANNELS
+                for arr in (raw_v, raw_c, raw_tc, raw_rpm, raw_cnt, raw_temp)
+            ):
+                return
+            esc_snap = EscTelemetry1To4(
+                temperature_c=(
+                    int(raw_temp[0]),
+                    int(raw_temp[1]),
+                    int(raw_temp[2]),
+                    int(raw_temp[3]),
+                ),
+                voltage_v=(
+                    int(raw_v[0]) / 100.0,
+                    int(raw_v[1]) / 100.0,
+                    int(raw_v[2]) / 100.0,
+                    int(raw_v[3]) / 100.0,
+                ),
+                current_a=(
+                    int(raw_c[0]) / 100.0,
+                    int(raw_c[1]) / 100.0,
+                    int(raw_c[2]) / 100.0,
+                    int(raw_c[3]) / 100.0,
+                ),
+                totalcurrent_mah=(
+                    int(raw_tc[0]),
+                    int(raw_tc[1]),
+                    int(raw_tc[2]),
+                    int(raw_tc[3]),
+                ),
+                rpm=(
+                    int(raw_rpm[0]),
+                    int(raw_rpm[1]),
+                    int(raw_rpm[2]),
+                    int(raw_rpm[3]),
+                ),
+                count=(
+                    int(raw_cnt[0]),
+                    int(raw_cnt[1]),
+                    int(raw_cnt[2]),
+                    int(raw_cnt[3]),
+                ),
+                updated_s=now,
+            )
+            with self._lock:
+                self._esc_telemetry_1_to_4 = esc_snap
         elif frame.msgid == MSG_MISSION_CURRENT:
             if not self._is_autopilot_source(frame):
                 return
@@ -5366,6 +5715,50 @@ class MavlinkAdapter:
             imu = self._scaled_imu
         return imu is not None and current - imu.updated_s <= limit
 
+    def scaled_imu2(self) -> ScaledImu | None:
+        """Read-only SCALED_IMU2 snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._scaled_imu2
+
+    def scaled_imu2_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a SCALED_IMU2 snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            imu2 = self._scaled_imu2
+        return imu2 is not None and current - imu2.updated_s <= limit
+
+    def imu_disagreement_g(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> float | None:
+        """3D accelerometer disagreement norm (g) when BOTH SCALED_IMU and SCALED_IMU2 are fresh."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            imu1 = self._scaled_imu
+            imu2 = self._scaled_imu2
+        if imu1 is None or imu2 is None:
+            return None
+        if current - imu1.updated_s > limit or current - imu2.updated_s > limit:
+            return None
+        return imu_disagreement_g(imu1, imu2)
+
     def scaled_pressure(self) -> ScaledPressure | None:
         """Read-only SCALED_PRESSURE snapshot from accepted autopilot, or None."""
         with self._lock:
@@ -5387,6 +5780,94 @@ class MavlinkAdapter:
         with self._lock:
             sp = self._scaled_pressure
         return sp is not None and current - sp.updated_s <= limit
+
+    def scaled_pressure2(self) -> ScaledPressure | None:
+        """Read-only SCALED_PRESSURE2 snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._scaled_pressure2
+
+    def scaled_pressure2_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a SCALED_PRESSURE2 snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            sp2 = self._scaled_pressure2
+        return sp2 is not None and current - sp2.updated_s <= limit
+
+    def baro_discrepancy_hpa(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> float | None:
+        """Absolute pressure discrepancy (hPa) when BOTH SCALED_PRESSURE and SCALED_PRESSURE2 are fresh."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            sp1 = self._scaled_pressure
+            sp2 = self._scaled_pressure2
+        if sp1 is None or sp2 is None:
+            return None
+        if current - sp1.updated_s > limit or current - sp2.updated_s > limit:
+            return None
+        return baro_discrepancy_hpa(sp1, sp2)
+
+    def attitude_quaternion(self) -> AttitudeQuaternion | None:
+        """Read-only ATTITUDE_QUATERNION snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._attitude_quaternion
+
+    def attitude_quaternion_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when an ATTITUDE_QUATERNION snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            aq = self._attitude_quaternion
+        return aq is not None and current - aq.updated_s <= limit
+
+    def esc_telemetry_1_to_4(self) -> EscTelemetry1To4 | None:
+        """Read-only ESC_TELEMETRY_1_TO_4 snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._esc_telemetry_1_to_4
+
+    def esc_telemetry_1_to_4_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when an ESC_TELEMETRY_1_TO_4 snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            esc = self._esc_telemetry_1_to_4
+        return esc is not None and current - esc.updated_s <= limit
 
     def mission_current(self) -> MissionCurrent | None:
         """Read-only MISSION_CURRENT snapshot from accepted autopilot, or None."""
@@ -7325,6 +7806,194 @@ def encode_ahrs(
     return encode_message(
         MSG_AHRS,
         vals,
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_attitude_quaternion(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    q1: float = 1.0,
+    q2: float = 0.0,
+    q3: float = 0.0,
+    q4: float = 0.0,
+    rollspeed: float = 0.0,
+    pitchspeed: float = 0.0,
+    yawspeed: float = 0.0,
+    repr_offset_q: Sequence[float] = (0.0, 0.0, 0.0, 0.0),
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode ATTITUDE_QUATERNION (ID 31, 48-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    q1_f = _check_finite_float32(q1, "q1")
+    q2_f = _check_finite_float32(q2, "q2")
+    q3_f = _check_finite_float32(q3, "q3")
+    q4_f = _check_finite_float32(q4, "q4")
+    q_norm = math.hypot(q1_f, q2_f, q3_f, q4_f)
+    if not math.isfinite(q_norm) or q_norm < 1e-6:
+        raise FrameError("attitude quaternion norm must be finite and non-zero")
+    rs = _check_finite_float32(rollspeed, "rollspeed")
+    ps = _check_finite_float32(pitchspeed, "pitchspeed")
+    ys = _check_finite_float32(yawspeed, "yawspeed")
+    if not isinstance(repr_offset_q, Sequence) or isinstance(
+        repr_offset_q, (str, bytes, bytearray, memoryview)
+    ):
+        raise FrameError("repr_offset_q must be a sequence of 4 finite numbers")
+    if len(repr_offset_q) != 4:
+        raise FrameError(f"repr_offset_q must have length 4, got {len(repr_offset_q)}")
+    checked_repr = tuple(
+        _check_finite_float32(val, f"repr_offset_q[{idx}]")
+        for idx, val in enumerate(repr_offset_q)
+    )
+    return encode_message(
+        MSG_ATTITUDE_QUATERNION,
+        (time_boot_ms, q1_f, q2_f, q3_f, q4_f, rs, ps, ys, checked_repr),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_scaled_imu2(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    xacc: int = 0,
+    yacc: int = 0,
+    zacc: int = 0,
+    xgyro: int = 0,
+    ygyro: int = 0,
+    zgyro: int = 0,
+    xmag: int = 0,
+    ymag: int = 0,
+    zmag: int = 0,
+    temperature: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode SCALED_IMU2 (ID 116, 24-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    for name, val in (
+        ("xacc", xacc),
+        ("yacc", yacc),
+        ("zacc", zacc),
+        ("xgyro", xgyro),
+        ("ygyro", ygyro),
+        ("zgyro", zgyro),
+        ("xmag", xmag),
+        ("ymag", ymag),
+        ("zmag", zmag),
+        ("temperature", temperature),
+    ):
+        _check_int(val, name, -0x8000, 0x7FFF)
+    return encode_message(
+        MSG_SCALED_IMU2,
+        (
+            time_boot_ms,
+            xacc,
+            yacc,
+            zacc,
+            xgyro,
+            ygyro,
+            zgyro,
+            xmag,
+            ymag,
+            zmag,
+            temperature,
+        ),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_scaled_pressure2(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    press_abs: float = 0.0,
+    press_diff: float = 0.0,
+    temperature: int = 0,
+    temperature_press_diff: int = 0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode SCALED_PRESSURE2 (ID 137, 16-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    p_abs = _check_finite_float32(press_abs, "press_abs")
+    p_diff = _check_finite_float32(press_diff, "press_diff")
+    _check_int(temperature, "temperature", -0x8000, 0x7FFF)
+    _check_int(temperature_press_diff, "temperature_press_diff", -0x8000, 0x7FFF)
+    return encode_message(
+        MSG_SCALED_PRESSURE2,
+        (time_boot_ms, p_abs, p_diff, temperature, temperature_press_diff),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def _check_esc_int_array(
+    values: Sequence[int], name: str, minimum: int, maximum: int
+) -> tuple[int, int, int, int]:
+    if not isinstance(values, Sequence) or isinstance(
+        values, (str, bytes, bytearray, memoryview)
+    ):
+        raise FrameError(f"{name} must be a sequence of {ESC_TELEMETRY_CHANNELS} integers")
+    if len(values) != ESC_TELEMETRY_CHANNELS:
+        raise FrameError(
+            f"{name} must contain exactly {ESC_TELEMETRY_CHANNELS} slots, got {len(values)}"
+        )
+    checked = tuple(_check_int(v, f"{name}[{idx}]", minimum, maximum) for idx, v in enumerate(values))
+    return (checked[0], checked[1], checked[2], checked[3])
+
+
+def encode_esc_telemetry_1_to_4(
+    *,
+    seq: int,
+    temperature: Sequence[int] = (0, 0, 0, 0),
+    voltage: Sequence[int] = (0, 0, 0, 0),
+    current: Sequence[int] = (0, 0, 0, 0),
+    totalcurrent: Sequence[int] = (0, 0, 0, 0),
+    rpm: Sequence[int] = (0, 0, 0, 0),
+    count: Sequence[int] = (0, 0, 0, 0),
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode ESC_TELEMETRY_1_TO_4 (ID 11030, 44-byte MAVLink 2 ardupilotmega dialect layout).
+
+    Wire units match MAVLink `ardupilotmega`: `temperature` in degC (`uint8[4]`),
+    `voltage` in cV (`V * 100`, `uint16[4]`), `current` in cA (`A * 100`, `uint16[4]`),
+    `totalcurrent` in mAh (`uint16[4]`), `rpm` in RPM (`uint16[4]`), and `count` (`uint16[4]`).
+    """
+    checked_voltage = _check_esc_int_array(voltage, "voltage", 0, 0xFFFF)
+    checked_current = _check_esc_int_array(current, "current", 0, 0xFFFF)
+    checked_totalcurrent = _check_esc_int_array(totalcurrent, "totalcurrent", 0, 0xFFFF)
+    checked_rpm = _check_esc_int_array(rpm, "rpm", 0, 0xFFFF)
+    checked_count = _check_esc_int_array(count, "count", 0, 0xFFFF)
+    checked_temp = _check_esc_int_array(temperature, "temperature", 0, 255)
+    return encode_message(
+        MSG_ESC_TELEMETRY_1_TO_4,
+        (
+            checked_voltage,
+            checked_current,
+            checked_totalcurrent,
+            checked_rpm,
+            checked_count,
+            checked_temp,
+        ),
         seq=seq,
         sysid=sysid,
         compid=compid,
