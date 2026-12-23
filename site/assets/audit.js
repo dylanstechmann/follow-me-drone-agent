@@ -28,7 +28,7 @@ const EXAMPLES = {
   inspect: {
     file: "data/audit-example-inspect.json",
     btnId: "btn-ex-inspect",
-    label: "Synthetic Black-Box Inspect (34-message-capable capture, 16 message types)",
+    label: "Synthetic Black-Box Inspect (35-message-capable capture, 16 message types)",
   },
   diff: {
     file: "data/audit-example-diff.json",
@@ -1010,6 +1010,9 @@ function renderInspectView(root, classified) {
   }
   if (Object.hasOwn(tb, "attitude_target_max_thrust")) {
     boundEntries.push(["Attitude target thrust", fmtNum(tb.attitude_target_max_thrust, 2)]);
+  }
+  if (Object.hasOwn(tb, "max_attitude_tracking_error_deg")) {
+    boundEntries.push(["Max attitude tracking err", fmtNum(tb.max_attitude_tracking_error_deg, 1, "°")]);
   }
   if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
     boundEntries.push([

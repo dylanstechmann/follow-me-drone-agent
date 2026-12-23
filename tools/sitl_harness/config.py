@@ -60,7 +60,7 @@ HARNESS_DESCRIPTION = """Opt-in live ArduPilot SITL gate for the pure-stdlib MAV
 Launches a pinned ArduPilot Copter SITL binary (`--profile copter-4.6.3` default or
 `--profile copter-4.5.7`, also selectable via `FOLLOW_ME_SITL_PROFILE`) in a fresh `/tmp`
 work directory, connects a pymavlink GCS on serial0, and exercises the real
-`Council -> SafetySupervisor -> MavlinkAdapter` pipeline across 19 additive scenarios over
+`Council -> SafetySupervisor -> MavlinkAdapter` pipeline across 20 additive scenarios over
 serial1, writing a JSON pass/fail report (and optional black-box capture / safety-audit JSON).
 
 Nothing here is flight evidence. All runs are synthetic SITL only."""
@@ -153,12 +153,14 @@ SCENARIOS = (
     "param_audit_replay",
     "pilot_takeover_actuator",
     "sensor_health_stick_override",
+    "wind_authority_attitude_gate",
 )
 
 AUDIT_EXPORT_SCENARIOS = (
     "param_audit_replay",
     "pilot_takeover_actuator",
     "sensor_health_stick_override",
+    "wind_authority_attitude_gate",
 )
 EXPORT_CAPABLE_SCENARIOS = AUDIT_EXPORT_SCENARIOS
 
@@ -600,6 +602,48 @@ SENSOR_HEALTH_BARO_GLITCH_M = 25.0
 SENSOR_HEALTH_BARO_MIN_DROP_HPA = 1.5
 
 SENSOR_HEALTH_DISARM_LIMIT_S = 45.0
+
+WIND_AUTHORITY_POS_TARGET_INTERVAL_US = 100_000
+
+WIND_AUTHORITY_ATT_TARGET_INTERVAL_US = 100_000
+
+WIND_AUTHORITY_ATTITUDE_INTERVAL_US = 100_000
+
+WIND_AUTHORITY_IMU_INTERVAL_US = 100_000
+
+WIND_AUTHORITY_PRESSURE_INTERVAL_US = 200_000
+
+WIND_AUTHORITY_MISSION_INTERVAL_US = 500_000
+
+WIND_AUTHORITY_AHRS_INTERVAL_US = 200_000
+
+WIND_AUTHORITY_HOVER_SPEED_MPS = 1.5
+
+WIND_AUTHORITY_ECHO_CMD_FORWARD = 0.6
+
+WIND_AUTHORITY_ECHO_CMD_CLIMB = 0.25
+
+WIND_AUTHORITY_ECHO_VEL_TOL_MPS = 0.30
+
+WIND_AUTHORITY_MAX_THRUST = 0.55
+
+WIND_AUTHORITY_DOWNDRAFT_SPD_MPS = 10.5
+
+WIND_AUTHORITY_DOWNDRAFT_DIR_Z_DEG = -90.0
+
+WIND_AUTHORITY_MAX_TRACKING_ERROR_DEG = 3.0
+
+WIND_AUTHORITY_GUST_SPD_MPS = 13.0
+
+WIND_AUTHORITY_GUST_TURB = 3.0
+
+WIND_AUTHORITY_MAX_IMU_ACCEL_G = 1.50
+
+WIND_AUTHORITY_ACC_RND_MPS2 = 12.0
+
+WIND_AUTHORITY_VIB_FREQ_Z_HZ = 4.0
+
+WIND_AUTHORITY_DISARM_LIMIT_S = 45.0
 
 def resolve_profile(
     profile_name: str | None = None,

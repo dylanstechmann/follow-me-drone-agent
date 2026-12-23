@@ -892,7 +892,7 @@ function validateInspect(obj) {
     system_time_max_rollback_ms: optNonNegInt(tb.system_time_max_rollback_ms, "system_time_max_rollback_ms"),
     system_time_rollback_count: reqNonNegInt(tb.system_time_rollback_count, "system_time_rollback_count"),
   };
-  // Wave 18 optional 34-message telemetry_bounds keys (validated strictly when present;
+  // Wave 18-19 optional 34/35-message telemetry_bounds keys (validated strictly when present;
   // omitted on Wave 15-17 18-key inspect JSONs for backward compatibility).
   if (Object.hasOwn(tb, "imu_max_accel_g")) {
     bounds.imu_max_accel_g = optFiniteNonNeg(tb.imu_max_accel_g, "imu_max_accel_g");
@@ -905,6 +905,18 @@ function validateInspect(obj) {
   }
   if (Object.hasOwn(tb, "attitude_target_max_thrust")) {
     bounds.attitude_target_max_thrust = optFinite(tb.attitude_target_max_thrust, "attitude_target_max_thrust");
+  }
+  if (Object.hasOwn(tb, "max_attitude_tracking_error_deg")) {
+    const val = tb.max_attitude_tracking_error_deg;
+    if (val === null || val === undefined) {
+      bounds.max_attitude_tracking_error_deg = null;
+    } else if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 180) {
+      throw new Error(
+        "inspect.telemetry_bounds.max_attitude_tracking_error_deg must be a finite number in 0..180 or null.",
+      );
+    } else {
+      bounds.max_attitude_tracking_error_deg = val;
+    }
   }
   if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
     bounds.rc_max_stick_deflection_us = optNonNegInt(tb.rc_max_stick_deflection_us, "rc_max_stick_deflection_us");

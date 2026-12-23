@@ -4,8 +4,8 @@ SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against two pinned ArduPilot Copter SITL builds through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
 nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for thirty-four
-messages (thirty-two `common`-dialect messages plus two `ardupilotmega`-dialect messages,
+no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for thirty-five
+messages (thirty-three `common`-dialect messages plus two `ardupilotmega`-dialect messages,
 `AHRS` 163 and `EKF_STATUS_REPORT` 193, added because ArduCopter 4.5.7 and 4.6.3 emit IDs
 163 and 193 and do not emit PX4-only `ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
 a loopback-only UDP transport, deterministic test/SITL transport wrappers
@@ -80,6 +80,7 @@ MSG_COMMAND_LONG: Final[int] = 76
 MSG_COMMAND_ACK: Final[int] = 77
 MSG_ATTITUDE_TARGET: Final[int] = 83
 MSG_SET_POSITION_TARGET_LOCAL_NED: Final[int] = 84
+MSG_POSITION_TARGET_LOCAL_NED: Final[int] = 85
 MSG_POWER_STATUS: Final[int] = 125
 MSG_DISTANCE_SENSOR: Final[int] = 132
 MSG_ALTITUDE: Final[int] = 141
@@ -147,6 +148,7 @@ _GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
 )
 
 MAV_FRAME_GLOBAL: Final[int] = 0
+MAV_FRAME_LOCAL_NED: Final[int] = 1
 MAV_FRAME_BODY_NED: Final[int] = 8
 MAV_FRAME_BODY_FRD: Final[int] = 12
 MAV_TYPE_QUADROTOR: Final[int] = 2
@@ -619,6 +621,29 @@ _MESSAGES: Final[dict[int, _MessageDef]] = {
         ),
         53,
         143,
+    ),
+    MSG_POSITION_TARGET_LOCAL_NED: _MessageDef(
+        MSG_POSITION_TARGET_LOCAL_NED,
+        "POSITION_TARGET_LOCAL_NED",
+        "<I11fHB",
+        (
+            "time_boot_ms",
+            "x",
+            "y",
+            "z",
+            "vx",
+            "vy",
+            "vz",
+            "afx",
+            "afy",
+            "afz",
+            "yaw",
+            "yaw_rate",
+            "type_mask",
+            "coordinate_frame",
+        ),
+        51,
+        140,
     ),
     MSG_POWER_STATUS: _MessageDef(
         MSG_POWER_STATUS,
@@ -1965,6 +1990,93 @@ class AttitudeTarget:
     thrust: float
     type_mask: int
     updated_s: float
+
+
+@dataclass(frozen=True)
+class PositionTargetLocalNed:
+    """Read-only POSITION_TARGET_LOCAL_NED (ID 85) snapshot decoded from accepted autopilot frames."""
+
+    time_boot_ms: int
+    coordinate_frame: int
+    type_mask: int
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    afx: float
+    afy: float
+    afz: float
+    yaw: float
+    yaw_rate: float
+    updated_s: float
+
+
+def _finite_real(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def attitude_tracking_error_deg(
+    roll_rad: float,
+    pitch_rad: float,
+    yaw_rad: float,
+    target_q: tuple[float, float, float, float],
+) -> float | None:
+    """Geodesic 3D attitude tracking error in degrees between ZYX Euler and target_q.
+
+    Converts aerospace intrinsic ZYX Euler `(roll_rad, pitch_rad, yaw_rad)` to unit
+    quaternion `q_cur` matching `AP_Math/quaternion.cpp:421-434`, normalizes
+    `target_q = (w, x, y, z)`, and returns `degrees(2 * acos(min(1, |dot(q_cur, q_tgt)|)))`
+    in `[0.0, 180.0]`. Returns `None` fail-closed on non-finite/bool/degenerate inputs.
+    """
+    roll = _finite_real(roll_rad)
+    pitch = _finite_real(pitch_rad)
+    yaw = _finite_real(yaw_rad)
+    if roll is None or pitch is None or yaw is None:
+        return None
+    if (
+        not isinstance(target_q, Sequence)
+        or isinstance(target_q, (str, bytes, bytearray, memoryview))
+        or len(target_q) != 4
+    ):
+        return None
+    qw = _finite_real(target_q[0])
+    qx = _finite_real(target_q[1])
+    qy = _finite_real(target_q[2])
+    qz = _finite_real(target_q[3])
+    if qw is None or qx is None or qy is None or qz is None:
+        return None
+    norm = math.hypot(qw, qx, qy, qz)
+    if not math.isfinite(norm) or norm < 1e-6:
+        return None
+    qw /= norm
+    qx /= norm
+    qy /= norm
+    qz /= norm
+
+    cr = math.cos(0.5 * roll)
+    sr = math.sin(0.5 * roll)
+    cp = math.cos(0.5 * pitch)
+    sp = math.sin(0.5 * pitch)
+    cy = math.cos(0.5 * yaw)
+    sy = math.sin(0.5 * yaw)
+
+    cw = cr * cp * cy + sr * sp * sy
+    cx = sr * cp * cy - cr * sp * sy
+    cy_q = cr * sp * cy + sr * cp * sy
+    cz = cr * cp * sy - sr * sp * cy
+
+    dot = abs(cw * qw + cx * qx + cy_q * qy + cz * qz)
+    if not math.isfinite(dot):
+        return None
+    return math.degrees(2.0 * math.acos(min(1.0, dot)))
 
 
 @dataclass(frozen=True)
@@ -3795,6 +3907,7 @@ class MavlinkAdapter:
         self._scaled_pressure: ScaledPressure | None = None
         self._mission_current: MissionCurrent | None = None
         self._attitude_target: AttitudeTarget | None = None
+        self._position_target_local_ned: PositionTargetLocalNed | None = None
         self._ahrs: AhrsStatus | None = None
         self._rc_channels: RcChannels | None = None
         self._gps_raw: GpsRaw | None = None
@@ -4227,7 +4340,7 @@ class MavlinkAdapter:
                 isinstance(v, (int, float)) and math.isfinite(v)
                 for v in (roll, pitch, rollspeed, pitchspeed, yawspeed)
             ):
-                self._attitude = AttitudeState(
+                att_state = AttitudeState(
                     time_boot_ms=int(frame.fields["time_boot_ms"]),
                     roll_deg=math.degrees(float(roll)),
                     pitch_deg=math.degrees(float(pitch)),
@@ -4237,6 +4350,8 @@ class MavlinkAdapter:
                     yawspeed_rps=float(yawspeed),
                     updated_s=now,
                 )
+                with self._lock:
+                    self._attitude = att_state
         elif frame.msgid == MSG_LOCAL_POSITION_NED:
             x = frame.fields["x"]
             y = frame.fields["y"]
@@ -4712,6 +4827,46 @@ class MavlinkAdapter:
             )
             with self._lock:
                 self._attitude_target = att_snap
+        elif frame.msgid == MSG_POSITION_TARGET_LOCAL_NED:
+            if not self._is_autopilot_source(frame):
+                return
+            float_vals = (
+                frame.fields["x"],
+                frame.fields["y"],
+                frame.fields["z"],
+                frame.fields["vx"],
+                frame.fields["vy"],
+                frame.fields["vz"],
+                frame.fields["afx"],
+                frame.fields["afy"],
+                frame.fields["afz"],
+                frame.fields["yaw"],
+                frame.fields["yaw_rate"],
+            )
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in float_vals
+            ):
+                return
+            pt_snap = PositionTargetLocalNed(
+                time_boot_ms=int(frame.fields["time_boot_ms"]),
+                coordinate_frame=int(frame.fields["coordinate_frame"]),
+                type_mask=int(frame.fields["type_mask"]),
+                x=float(float_vals[0]),
+                y=float(float_vals[1]),
+                z=float(float_vals[2]),
+                vx=float(float_vals[3]),
+                vy=float(float_vals[4]),
+                vz=float(float_vals[5]),
+                afx=float(float_vals[6]),
+                afy=float(float_vals[7]),
+                afz=float(float_vals[8]),
+                yaw=float(float_vals[9]),
+                yaw_rate=float(float_vals[10]),
+                updated_s=now,
+            )
+            with self._lock:
+                self._position_target_local_ned = pt_snap
         elif frame.msgid == MSG_AHRS:
             if not self._is_autopilot_source(frame):
                 return
@@ -4896,15 +5051,15 @@ class MavlinkAdapter:
 
     def attitude(self) -> AttitudeState | None:
         """Read-only full ATTITUDE snapshot (roll/pitch/yaw/rates) from accepted autopilot, or None."""
-        return self._attitude
+        with self._lock:
+            return self._attitude
 
     def attitude_state_fresh(self, now: float | None = None) -> bool:
         """True when a complete finite ATTITUDE snapshot arrived within `stale_after_s`."""
         current = self._now(now)
-        return (
-            self._attitude is not None
-            and current - self._attitude.updated_s <= self.stale_after_s
-        )
+        with self._lock:
+            att = self._attitude
+        return att is not None and current - att.updated_s <= self.stale_after_s
 
     def autopilot_state(self) -> AutopilotState | None:
         """Read-only autopilot HEARTBEAT snapshot, or None until one is accepted."""
@@ -5276,6 +5431,55 @@ class MavlinkAdapter:
         with self._lock:
             att = self._attitude_target
         return att is not None and current - att.updated_s <= limit
+
+    def position_target_local_ned(self) -> PositionTargetLocalNed | None:
+        """Read-only POSITION_TARGET_LOCAL_NED snapshot from accepted autopilot, or None."""
+        with self._lock:
+            return self._position_target_local_ned
+
+    def position_target_local_ned_fresh(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """True when a POSITION_TARGET_LOCAL_NED snapshot arrived within `max_age_s`."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            pt = self._position_target_local_ned
+        return pt is not None and current - pt.updated_s <= limit
+
+    def attitude_tracking_error_deg(
+        self,
+        max_age_s: float | None = None,
+        *,
+        now: float | None = None,
+    ) -> float | None:
+        """Geodesic 3D attitude tracking error (deg) between fresh ATTITUDE and ATTITUDE_TARGET."""
+        limit = (
+            self.stale_after_s
+            if max_age_s is None
+            else _finite_positive(max_age_s, "max_age_s")
+        )
+        current = self._now(now)
+        with self._lock:
+            att = self._attitude
+            tgt = self._attitude_target
+        if att is None or tgt is None:
+            return None
+        if current - att.updated_s > limit or current - tgt.updated_s > limit:
+            return None
+        return attitude_tracking_error_deg(
+            math.radians(att.roll_deg),
+            math.radians(att.pitch_deg),
+            math.radians(att.yaw_deg),
+            tgt.q,
+        )
 
     def ahrs(self) -> AhrsStatus | None:
         """Read-only AHRS snapshot from accepted autopilot, or None."""
@@ -7039,6 +7243,54 @@ def encode_attitude_target(
     return encode_message(
         MSG_ATTITUDE_TARGET,
         (time_boot_ms, checked_q, roll_r, pitch_r, yaw_r, thrust_f, type_mask),
+        seq=seq,
+        sysid=sysid,
+        compid=compid,
+        signing=signing,
+    )
+
+
+def encode_position_target_local_ned(
+    *,
+    seq: int,
+    time_boot_ms: int = 0,
+    coordinate_frame: int = MAV_FRAME_LOCAL_NED,
+    type_mask: int = 0,
+    x: float = 0.0,
+    y: float = 0.0,
+    z: float = 0.0,
+    vx: float = 0.0,
+    vy: float = 0.0,
+    vz: float = 0.0,
+    afx: float = 0.0,
+    afy: float = 0.0,
+    afz: float = 0.0,
+    yaw: float = 0.0,
+    yaw_rate: float = 0.0,
+    sysid: int = 1,
+    compid: int = 1,
+    signing: MavlinkSigning | None = None,
+) -> bytes:
+    """Encode POSITION_TARGET_LOCAL_NED (ID 85, 51-byte MAVLink 2 common dialect layout)."""
+    _check_int(time_boot_ms, "time_boot_ms", 0, 0xFFFFFFFF)
+    _check_int(coordinate_frame, "coordinate_frame", 0, 255)
+    _check_int(type_mask, "type_mask", 0, 0xFFFF)
+    vals = (
+        _check_finite_float32(x, "x"),
+        _check_finite_float32(y, "y"),
+        _check_finite_float32(z, "z"),
+        _check_finite_float32(vx, "vx"),
+        _check_finite_float32(vy, "vy"),
+        _check_finite_float32(vz, "vz"),
+        _check_finite_float32(afx, "afx"),
+        _check_finite_float32(afy, "afy"),
+        _check_finite_float32(afz, "afz"),
+        _check_finite_float32(yaw, "yaw"),
+        _check_finite_float32(yaw_rate, "yaw_rate"),
+    )
+    return encode_message(
+        MSG_POSITION_TARGET_LOCAL_NED,
+        (time_boot_ms, *vals, type_mask, coordinate_frame),
         seq=seq,
         sysid=sysid,
         compid=compid,

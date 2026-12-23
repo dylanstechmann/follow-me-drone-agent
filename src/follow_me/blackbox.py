@@ -80,6 +80,7 @@ from follow_me.sitl_bridge import (
     MSG_OBSTACLE_DISTANCE,
     MSG_PARAM_REQUEST_READ,
     MSG_PARAM_VALUE,
+    MSG_POSITION_TARGET_LOCAL_NED,
     MSG_POWER_STATUS,
     MSG_RC_CHANNELS,
     MSG_SCALED_IMU,
@@ -181,6 +182,7 @@ _STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
         MSG_COMMAND_ACK,
         MSG_ATTITUDE_TARGET,
         MSG_SET_POSITION_TARGET_LOCAL_NED,
+        MSG_POSITION_TARGET_LOCAL_NED,
         MSG_POWER_STATUS,
         MSG_DISTANCE_SENSOR,
         MSG_ALTITUDE,
@@ -345,6 +347,9 @@ _GATE_FLOAT_KEYS: Final[frozenset[str]] = frozenset(
         "max_vibration_mps2",
         "max_tilt_deg",
         "max_ahrs_error_rp",
+        "max_attitude_target_thrust",
+        "max_attitude_tracking_error_deg",
+        "max_imu_accel_g",
         "min_obstacle_distance_m",
         "min_ground_clearance_m",
         "escalation_retry_interval_s",
@@ -1408,6 +1413,7 @@ def inspect_capture(
     baro_max: float | None = None
     ahrs_max_error_rp: float | None = None
     att_target_max_thrust: float | None = None
+    max_attitude_tracking_error_deg: float | None = None
     rc_max_stick_deflection_us: int | None = None
     sys_status_unhealthy_samples = 0
     statustexts: list[dict[str, Any]] = []
@@ -1528,6 +1534,11 @@ def inspect_capture(
                 val = att.total_tilt_deg
                 if math.isfinite(val):
                     max_tilt = _update_max(max_tilt, val)
+                trk_err = adapter.attitude_tracking_error_deg(now=replay_transport.now())
+                if trk_err is not None and math.isfinite(trk_err):
+                    max_attitude_tracking_error_deg = _update_max(
+                        max_attitude_tracking_error_deg, trk_err
+                    )
         elif peek_msgid == MSG_GPS_RAW_INT:
             gps = adapter.gps_raw()
             if gps is not None and gps is not prev_snapshot:
@@ -1587,8 +1598,14 @@ def inspect_capture(
                 ahrs_max_error_rp = _update_max(ahrs_max_error_rp, abs(ahrs.error_rp))
         elif peek_msgid == MSG_ATTITUDE_TARGET:
             att_t = adapter.attitude_target()
-            if att_t is not None and att_t is not prev_snapshot and math.isfinite(att_t.thrust):
-                att_target_max_thrust = _update_max(att_target_max_thrust, att_t.thrust)
+            if att_t is not None and att_t is not prev_snapshot:
+                if math.isfinite(att_t.thrust):
+                    att_target_max_thrust = _update_max(att_target_max_thrust, att_t.thrust)
+                trk_err = adapter.attitude_tracking_error_deg(now=replay_transport.now())
+                if trk_err is not None and math.isfinite(trk_err):
+                    max_attitude_tracking_error_deg = _update_max(
+                        max_attitude_tracking_error_deg, trk_err
+                    )
         elif peek_msgid == MSG_RC_CHANNELS:
             rc_ch = adapter.rc_channels()
             if rc_ch is not None and rc_ch is not prev_snapshot:
@@ -1710,6 +1727,7 @@ def inspect_capture(
             "baro_pressure_hpa": _bounds_dict(baro_min, baro_max),
             "ahrs_max_error_rp": ahrs_max_error_rp,
             "attitude_target_max_thrust": att_target_max_thrust,
+            "max_attitude_tracking_error_deg": max_attitude_tracking_error_deg,
             "rc_max_stick_deflection_us": rc_max_stick_deflection_us,
             "sys_status_unhealthy_samples": sys_status_unhealthy_samples,
         },
@@ -2091,6 +2109,9 @@ def _evaluate_capture_core(
     pilot_stick_channels: Sequence[int] = (1, 2, 4),
     pilot_stick_trim_us: int = 1500,
     max_ahrs_error_rp: float | None = None,
+    max_attitude_target_thrust: float | None = None,
+    max_attitude_tracking_error_deg: float | None = None,
+    max_imu_accel_g: float | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -2226,6 +2247,9 @@ def _evaluate_capture_core(
             pilot_stick_channels=pilot_stick_channels,
             pilot_stick_trim_us=pilot_stick_trim_us,
             max_ahrs_error_rp=max_ahrs_error_rp,
+            max_attitude_target_thrust=max_attitude_target_thrust,
+            max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
+            max_imu_accel_g=max_imu_accel_g,
             record_decisions=True,
             max_decision_log=max_decision_log,
         )
@@ -2355,6 +2379,9 @@ def evaluate_capture(
     pilot_stick_channels: Sequence[int] = (1, 2, 4),
     pilot_stick_trim_us: int = 1500,
     max_ahrs_error_rp: float | None = None,
+    max_attitude_target_thrust: float | None = None,
+    max_attitude_tracking_error_deg: float | None = None,
+    max_imu_accel_g: float | None = None,
     min_battery_voltage_v: float | None = None,
     require_battery_ok: bool = False,
     min_battery_remaining_pct: int | None = None,
@@ -2432,6 +2459,9 @@ def evaluate_capture(
         pilot_stick_channels=pilot_stick_channels,
         pilot_stick_trim_us=pilot_stick_trim_us,
         max_ahrs_error_rp=max_ahrs_error_rp,
+        max_attitude_target_thrust=max_attitude_target_thrust,
+        max_attitude_tracking_error_deg=max_attitude_tracking_error_deg,
+        max_imu_accel_g=max_imu_accel_g,
         min_battery_voltage_v=min_battery_voltage_v,
         require_battery_ok=require_battery_ok,
         min_battery_remaining_pct=min_battery_remaining_pct,
@@ -3276,6 +3306,8 @@ def _format_inspect_text(report: Mapping[str, Any]) -> str:
         bound_parts.append(f"ahrs_err_rp={tb['ahrs_max_error_rp']:.3f}")
     if tb.get("attitude_target_max_thrust") is not None:
         bound_parts.append(f"att_thrust={tb['attitude_target_max_thrust']:.2f}")
+    if tb.get("max_attitude_tracking_error_deg") is not None:
+        bound_parts.append(f"att_err={tb['max_attitude_tracking_error_deg']:.1f}deg")
     if tb.get("rc_max_stick_deflection_us") is not None:
         bound_parts.append(f"rc_max_defl={tb['rc_max_stick_deflection_us']}us")
     if tb.get("sys_status_unhealthy_samples"):
@@ -3929,6 +3961,24 @@ def build_parser() -> _BlackboxParser:
         help="Fail closed when AHRS |error_rp| exceeds this limit (> 0)",
     )
     p_eval.add_argument(
+        "--max-attitude-target-thrust",
+        type=float,
+        default=None,
+        help="Fail closed when ATTITUDE_TARGET.thrust exceeds this normalized limit in (0, 1]",
+    )
+    p_eval.add_argument(
+        "--max-attitude-tracking-error-deg",
+        type=float,
+        default=None,
+        help="Fail closed when geodesic 3D attitude tracking error exceeds this limit in (0, 180] deg",
+    )
+    p_eval.add_argument(
+        "--max-imu-accel-g",
+        type=float,
+        default=None,
+        help="Fail closed when SCALED_IMU Euclidean specific-force norm exceeds this limit in g (> 0)",
+    )
+    p_eval.add_argument(
         "--min-battery-voltage-v",
         type=float,
         default=None,
@@ -4231,6 +4281,9 @@ def main(argv: list[str] | None = None) -> int:
                 pilot_stick_channels=stick_channels,
                 pilot_stick_trim_us=ns.pilot_stick_trim_us,
                 max_ahrs_error_rp=ns.max_ahrs_error_rp,
+                max_attitude_target_thrust=ns.max_attitude_target_thrust,
+                max_attitude_tracking_error_deg=ns.max_attitude_tracking_error_deg,
+                max_imu_accel_g=ns.max_imu_accel_g,
                 min_battery_voltage_v=ns.min_battery_voltage_v,
                 require_battery_ok=ns.require_battery_ok,
                 min_battery_remaining_pct=ns.min_battery_remaining_pct,

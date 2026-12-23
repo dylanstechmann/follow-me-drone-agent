@@ -898,3 +898,27 @@ test("Wave 18 optional 6 telemetry_bounds keys preserve Wave 15-17 18-key inspec
     assert.throws(() => classifyAuditPayload(bad), `expected rejection for ${JSON.stringify(patch)}`);
   }
 });
+
+test("Wave 19 optional max_attitude_tracking_error_deg preserves Wave 15-18 compatibility and validates 0..180", () => {
+  // 1. Wave 15-18 inspect JSON without max_attitude_tracking_error_deg stays valid
+  const legacy = makeInspect();
+  const resLegacy = classifyAuditPayload(legacy);
+  assert.equal(resLegacy.kind, "inspect");
+  assert.equal(Object.hasOwn(resLegacy.data.telemetry_bounds, "max_attitude_tracking_error_deg"), false);
+
+  // 2. Valid boundary values (0, 14.5, 180, null) pass
+  for (const goodVal of [0, 14.5, 180, null]) {
+    const w19 = makeInspect();
+    w19.telemetry_bounds = { ...w19.telemetry_bounds, max_attitude_tracking_error_deg: goodVal };
+    const res = classifyAuditPayload(w19);
+    assert.equal(res.kind, "inspect");
+    assert.equal(res.data.telemetry_bounds.max_attitude_tracking_error_deg, goodVal);
+  }
+
+  // 3. Out-of-range or non-numeric values fail closed
+  for (const badVal of [-0.01, 180.01, NaN, Infinity, -Infinity, "15", true, false, {}]) {
+    const bad = makeInspect();
+    bad.telemetry_bounds = { ...bad.telemetry_bounds, max_attitude_tracking_error_deg: badVal };
+    assert.throws(() => classifyAuditPayload(bad), `expected rejection for ${String(badVal)}`);
+  }
+});

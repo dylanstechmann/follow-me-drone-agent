@@ -1282,3 +1282,53 @@ def test_live_sitl_sensor_health_stick_override_gate() -> None:
     _run_failsafe_gate(
         "sensor_health_stick_override", SENSOR_HEALTH_STICK_OVERRIDE_REQUIRED_CHECKS
     )
+
+
+WIND_AUTHORITY_ATTITUDE_GATE_REQUIRED_CHECKS = (
+    "waag_params_applied",
+    "waag_param_arming_check",
+    "waag_param_fence_enable",
+    "waag_param_fence_radius",
+    "waag_param_fs_thr_enable",
+    "waag_param_fs_gcs_enable",
+    "waag_param_sr1_ext_stat",
+    "waag_modes_available",
+    "waag_interval_acks_accepted",
+    "waag_streams_live_ground",
+    "waag_ground_landed_state",
+    "waag_checked_arm_accepted",
+    "waag_in_air_landed_state",
+    "waag_guided_setpoint_echo_matched",
+    "waag_downdraft_thrust_clamped",
+    "waag_downdraft_recovery_resumed",
+    "waag_gust_tracking_error_clamped",
+    "waag_imu_accel_clamped",
+    "waag_post_recovery_resumed",
+    "waag_altitude_before_rtl_4m",
+    "waag_rtl_ack_accepted",
+    "waag_rtl_mode_confirmed",
+    "waag_descended_to_touchdown",
+    "waag_ext_state_landing_seen",
+    "waag_ext_state_on_ground_final",
+    "waag_sim_hit_ground",
+    "waag_disarm_statustext_gcs",
+    "waag_disarm_statustext_adapter",
+    "waag_gcs_auto_disarmed",
+    "waag_adapter_auto_disarmed",
+    "waag_auto_disarm_time",
+    "waag_no_fence_breach",
+    "waag_capture_and_privacy_strip",
+    "waag_replay_telemetry_parity",
+    "waag_replay_audit_parity_exact",
+    "waag_replay_framing_errors_zero",
+    "waag_audit_output_geo_free",
+    "waag_adapter_framing_errors_zero",
+    "waag_adapter_unknown_msgid_split",
+    "waag_response_complete",
+)
+
+
+def test_live_sitl_wind_authority_attitude_gate() -> None:
+    _run_failsafe_gate(
+        "wind_authority_attitude_gate", WIND_AUTHORITY_ATTITUDE_GATE_REQUIRED_CHECKS
+    )

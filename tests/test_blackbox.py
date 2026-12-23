@@ -2124,8 +2124,8 @@ def test_subprocess_cli_end_to_end_exit_codes_and_help(tmp_path: Path) -> None:
     assert "Traceback" not in r_usage.stderr
 
 
-def test_inspect_all_34_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
-    """Verify wire_summary recognizes all 34 known MAVLink 2 bridge message IDs."""
+def test_inspect_all_35_known_msgids_and_guided_custom_mode(tmp_path: Path) -> None:
+    """Verify wire_summary recognizes all 35 known MAVLink 2 bridge message IDs."""
     seq = 0
 
     def nxt() -> int:
@@ -2169,6 +2169,7 @@ def test_inspect_all_34_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
                 seq=2,
             ),
         ),
+        bridge.CapturedFrame(0.125, "in", bridge.encode_position_target_local_ned(seq=nxt(), time_boot_ms=125, vx=1.0, vy=0.0, vz=0.0)),
         bridge.CapturedFrame(0.13, "in", bridge.encode_power_status(seq=nxt(), vcc=5000)),
         bridge.CapturedFrame(0.14, "in", bridge.encode_distance_sensor(seq=nxt(), current_distance=300)),
         bridge.CapturedFrame(0.15, "in", bridge.encode_altitude(seq=nxt(), time_usec=150_000, altitude_relative=3.0, compid=190)),
@@ -2184,9 +2185,9 @@ def test_inspect_all_34_known_msgids_and_guided_custom_mode(tmp_path: Path) -> N
         bridge.CapturedFrame(0.23, "out", bridge.encode_setup_signing(seq=3, secret_key=b"\x11" * 32, initial_timestamp=100)),
         bridge.CapturedFrame(0.24, "out", bridge.encode_obstacle_distance(seq=4, distances=(500,) * 72)),
     ]
-    cap_path = _write_capture(tmp_path / "all34.json", frames)
+    cap_path = _write_capture(tmp_path / "all35.json", frames)
     res_match = blackbox.inspect_capture(cap_path, guided_custom_mode=4)
-    assert len(res_match["wire_summary"]["known_msgids"]) == 34
+    assert len(res_match["wire_summary"]["known_msgids"]) == 35
     assert set(res_match["wire_summary"]["known_msgids"].keys()) == set(bridge.MESSAGE_NAMES.values())
     assert res_match["adapter_diagnostics"]["autopilot_state"]["guided_ready"] is True
     assert res_match["autopilot_version"] == {
@@ -4110,3 +4111,237 @@ def test_wave18_strip_inspect_evaluate_gate_34msg_and_new_gates(
         )
         assert blackbox.main(["gate", str(bad_suite)]) == 2
         _ = capsys.readouterr()
+
+
+def test_wave19_strip_inspect_evaluate_gate_35msg_and_control_authority_gates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TDD coverage for Wave 19 35-message blackbox strip, tracking error inspect bound, evaluate CLI, and gate suite."""
+    def _euler_to_q(r: float, p: float, y: float) -> tuple[float, float, float, float]:
+        cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
+        cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
+        cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
+        return (
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        )
+
+    seq = 0
+
+    def nxt() -> int:
+        nonlocal seq
+        val = seq & 0xFF
+        seq += 1
+        return val
+
+    frames: list[bridge.CapturedFrame] = []
+
+    def add(t_s: float, raw: bytes) -> None:
+        frames.append(bridge.CapturedFrame(t_s, "in", raw))
+
+    # 5 timesteps:
+    # t=0.0: nominal hover + POSITION_TARGET_LOCAL_NED echo
+    # t=0.5: downdraft thrust saturation (0.86 > 0.75)
+    # t=1.0: gust attitude tracking excursion (24 deg > 15 deg)
+    # t=1.5: IMU accel spike (2.1g > 1.8g)
+    # t=2.0: full recovery
+    for step_idx, t_s in enumerate((0.0, 0.5, 1.0, 1.5, 2.0)):
+        boot_ms = int((t_s + 1.0) * 1000)
+        thrust = 0.86 if step_idx == 1 else 0.50
+        target_roll = math.radians(24.0) if step_idx == 2 else 0.0
+        zacc = -2100 if step_idx == 3 else -1000
+
+        add(t_s, bridge.encode_heartbeat(seq=nxt(), custom_mode=4, base_mode=0x89))
+        add(t_s, bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=boot_ms, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0))
+        add(t_s, bridge.encode_altitude(seq=nxt(), time_usec=boot_ms * 1000, altitude_relative=5.0, compid=190))
+        add(t_s, bridge.encode_attitude(seq=nxt(), time_boot_ms=boot_ms, roll=0.0, pitch=0.0, yaw=0.0))
+        add(t_s, bridge.encode_attitude_target(seq=nxt(), time_boot_ms=boot_ms, q=_euler_to_q(target_roll, 0.0, 0.0), thrust=thrust))
+        add(t_s, bridge.encode_position_target_local_ned(seq=nxt(), time_boot_ms=boot_ms, vx=1.0, vy=0.0, vz=0.0))
+        add(t_s, bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=boot_ms, xacc=0, yacc=0, zacc=zacc))
+
+    cap_path = tmp_path / "cap_w19.json"
+    cap_path.write_text(bridge.dumps_capture_json(frames, synthetic=True), encoding="utf-8")
+
+    # 1. Strip keeps POSITION_TARGET_LOCAL_NED (85)
+    stripped_path = tmp_path / "cap_w19_stripped.json"
+    receipt = blackbox.strip_capture(cap_path, stripped_path)
+    assert receipt["output_frames"] == len(frames)
+    assert receipt["stripped_frames"] == 0
+
+    # 2. Inspect recognizes POSITION_TARGET_LOCAL_NED and computes max_attitude_tracking_error_deg
+    insp = blackbox.inspect_capture(stripped_path)
+    assert "POSITION_TARGET_LOCAL_NED" in insp["wire_summary"]["known_msgids"]
+    tb = insp["telemetry_bounds"]
+    assert tb["max_attitude_tracking_error_deg"] == pytest.approx(24.0, abs=1e-2)
+    assert tb["attitude_target_max_thrust"] == pytest.approx(0.86)
+    assert tb["imu_max_accel_g"] == pytest.approx(2.1)
+
+    # 3. Evaluate CLI wires all 3 new opt-in gates
+    rc_eval = blackbox.main([
+        "evaluate",
+        str(stripped_path),
+        "--sample-hz", "2.0",
+        "--probe-forward", "0.5",
+        "--max-attitude-target-thrust", "0.75",
+        "--max-attitude-tracking-error-deg", "15.0",
+        "--max-imu-accel-g", "1.8",
+        "--json",
+    ])
+    assert rc_eval == 0
+    ev_out = json.loads(capsys.readouterr().out)
+    assert ev_out["passed_decisions"] == 2
+    assert ev_out["clamped_decisions"] == 3
+    assert ev_out["reason_counts"]["attitude_target_thrust_high"] == 1
+    assert ev_out["reason_counts"]["attitude_tracking_error_high"] == 1
+    assert ev_out["reason_counts"]["imu_accel_high"] == 1
+
+    # Invalid CLI values fail cleanly with exit 2
+    for bad_args in (
+        ["--max-attitude-target-thrust", "0"],
+        ["--max-attitude-target-thrust", "1.1"],
+        ["--max-attitude-target-thrust", "-0.1"],
+        ["--max-attitude-target-thrust", "nan"],
+        ["--max-attitude-tracking-error-deg", "0"],
+        ["--max-attitude-tracking-error-deg", "181"],
+        ["--max-attitude-tracking-error-deg", "inf"],
+        ["--max-imu-accel-g", "0"],
+        ["--max-imu-accel-g", "-1.0"],
+        ["--max-imu-accel-g", "1e400"],
+    ):
+        assert blackbox.main(["evaluate", str(stripped_path), *bad_args]) == 2
+        _ = capsys.readouterr()
+
+    # 4. Gate suite supports all 3 new keys and rejects invalid types/ranges
+    suite_dir = tmp_path / "suite_w19"
+    suite_dir.mkdir()
+    (suite_dir / "cap.json").write_text(stripped_path.read_text(encoding="utf-8"), encoding="utf-8")
+    good_suite = suite_dir / "suite.json"
+    good_suite.write_text(
+        json.dumps({
+            "schema": "follow-me-blackbox-gate-suite/1",
+            "cases": [{
+                "id": "w19_wind_authority_imu",
+                "capture": "cap.json",
+                "gates": {
+                    "sample_hz": 2.0,
+                    "probe_forward": 0.5,
+                    "max_attitude_target_thrust": 0.75,
+                    "max_attitude_tracking_error_deg": 15.0,
+                    "max_imu_accel_g": 1.8,
+                },
+                "expect": {
+                    "require_reasons": [
+                        "attitude_target_thrust_high",
+                        "attitude_tracking_error_high",
+                        "imu_accel_high",
+                    ],
+                    "min_passed_decisions": 2,
+                    "min_clamped_decisions": 3,
+                },
+            }],
+        }),
+        encoding="utf-8",
+    )
+    assert blackbox.main(["gate", str(good_suite), "--json"]) == 0
+    gate_report = json.loads(capsys.readouterr().out)
+    assert gate_report["passed"] is True
+
+    for bad_gates in (
+        {"max_attitude_target_thrust": True},
+        {"max_attitude_target_thrust": 1.5},
+        {"max_attitude_target_thrust": 0.0},
+        {"max_attitude_tracking_error_deg": False},
+        {"max_attitude_tracking_error_deg": 180.5},
+        {"max_imu_accel_g": True},
+        {"max_imu_accel_g": -0.2},
+    ):
+        bad_suite = suite_dir / "bad_suite.json"
+        bad_suite.write_text(
+            json.dumps({
+                "schema": "follow-me-blackbox-gate-suite/1",
+                "cases": [{"id": "bad", "capture": "cap.json", "gates": bad_gates}],
+            }),
+            encoding="utf-8",
+        )
+        assert blackbox.main(["gate", str(bad_suite)]) == 2
+        _ = capsys.readouterr()
+
+
+def test_wave19_r1_inspect_attitude_tracking_error_requires_fresh_pair(tmp_path: Path) -> None:
+    """inspect_capture() delegates tracking error to adapter freshness so RF gaps cannot fabricate spikes."""
+    def _roll_q(roll_deg: float) -> tuple[float, float, float, float]:
+        half = math.radians(roll_deg) * 0.5
+        return (math.cos(half), math.sin(half), 0.0, 0.0)
+
+    # Case 1: ATTITUDE and ATTITUDE_TARGET separated by > DEFAULT_STALE_AFTER_S -> None
+    stale_gap = bridge.DEFAULT_STALE_AFTER_S + 3.0
+    sep_frames = [
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_attitude(seq=0, time_boot_ms=1000, roll=0.0, pitch=0.0, yaw=0.0),
+        ),
+        bridge.CapturedFrame(
+            stale_gap,
+            "in",
+            bridge.encode_attitude_target(
+                seq=1,
+                time_boot_ms=int((stale_gap + 1.0) * 1000),
+                q=_roll_q(90.0),
+                thrust=0.5,
+            ),
+        ),
+    ]
+    sep_path = tmp_path / "separated_pair.json"
+    sep_path.write_text(bridge.dumps_capture_json(sep_frames, synthetic=True), encoding="utf-8")
+    sep_insp = blackbox.inspect_capture(sep_path)
+    assert sep_insp["telemetry_bounds"]["max_attitude_tracking_error_deg"] is None
+
+    # Case 2: Matched pair before RF gap, then matched 90 deg pair after gap with ATTITUDE arriving
+    # first (and another gap with ATTITUDE_TARGET arriving first) -> must stay ~0 deg, not 90 deg.
+    gap_frames = [
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_attitude(seq=0, time_boot_ms=1000, roll=0.0, pitch=0.0, yaw=0.0),
+        ),
+        bridge.CapturedFrame(
+            0.0,
+            "in",
+            bridge.encode_attitude_target(seq=1, time_boot_ms=1000, q=_roll_q(0.0), thrust=0.5),
+        ),
+        # Gap > DEFAULT_STALE_AFTER_S: ATTITUDE(t=10.0) precedes ATTITUDE_TARGET(t=10.0)
+        bridge.CapturedFrame(
+            10.0,
+            "in",
+            bridge.encode_attitude(
+                seq=2, time_boot_ms=11000, roll=math.radians(90.0), pitch=0.0, yaw=0.0
+            ),
+        ),
+        bridge.CapturedFrame(
+            10.0,
+            "in",
+            bridge.encode_attitude_target(seq=3, time_boot_ms=11000, q=_roll_q(90.0), thrust=0.5),
+        ),
+        # Second gap > DEFAULT_STALE_AFTER_S: ATTITUDE_TARGET(t=20.0) precedes ATTITUDE(t=20.0)
+        bridge.CapturedFrame(
+            20.0,
+            "in",
+            bridge.encode_attitude_target(seq=4, time_boot_ms=21000, q=_roll_q(45.0), thrust=0.5),
+        ),
+        bridge.CapturedFrame(
+            20.0,
+            "in",
+            bridge.encode_attitude(
+                seq=5, time_boot_ms=21000, roll=math.radians(45.0), pitch=0.0, yaw=0.0
+            ),
+        ),
+    ]
+    gap_path = tmp_path / "rf_gap_pair.json"
+    gap_path.write_text(bridge.dumps_capture_json(gap_frames, synthetic=True), encoding="utf-8")
+    gap_insp = blackbox.inspect_capture(gap_path)
+    assert gap_insp["telemetry_bounds"]["max_attitude_tracking_error_deg"] == pytest.approx(
+        0.0, abs=1e-3
+    )

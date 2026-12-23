@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from follow_me.motion import Pose
 
-from .cli import main, new_report, parse_args, run
+from .cli import export_universal_capture, main, new_report, parse_args, run
 from .config import (
     AUDIT_EXPORT_SCENARIOS,
     DEFAULT_PROFILE,
@@ -72,6 +72,7 @@ from .observations_advanced import (
     ParamAuditReplayObservation,
     PilotTakeoverActuatorObservation,
     SensorHealthStickOverrideObservation,
+    WindAuthorityAttitudeObservation,
     _ingest_health_gates_messages,
     _ingest_impaired_escalation_messages,
     evaluate_avoidance_observation,
@@ -83,9 +84,11 @@ from .observations_advanced import (
     evaluate_param_audit_replay_observation,
     evaluate_pilot_takeover_actuator_observation,
     evaluate_sensor_health_stick_override_observation,
+    evaluate_wind_authority_attitude_observation,
     param_audit_replay_decisions_match,
     pilot_takeover_actuator_decisions_match,
     sensor_health_stick_override_decisions_match,
+    wind_authority_attitude_decisions_match,
 )
 from .observations_core import (
     AltitudeFenceObservation,
@@ -146,6 +149,8 @@ from .params import (
     sensor_health_stick_override_param_mismatches,
     signed_rtl_expected,
     signed_rtl_param_mismatches,
+    wind_authority_attitude_gate_expected,
+    wind_authority_attitude_gate_param_mismatches,
 )
 from .runtime import (
     ClearObstaclePumper,
@@ -183,6 +188,7 @@ from .scenarios import (
     run_polygon_phase,
     run_sensor_health_stick_override_phase,
     run_signed_rtl_phase,
+    run_wind_authority_attitude_phase,
 )
 
 __all__ = [
@@ -239,6 +245,7 @@ __all__ = [
     "SensorHealthStickOverrideObservation",
     "SignedRtlObservation",
     "SitlProfile",
+    "WindAuthorityAttitudeObservation",
     "_ingest_combined_messages",
     "_ingest_dynamic_rtl_messages",
     "_ingest_health_gates_messages",
@@ -274,8 +281,10 @@ __all__ = [
     "evaluate_polygon_fence_observation",
     "evaluate_sensor_health_stick_override_observation",
     "evaluate_signed_rtl_observation",
+    "evaluate_wind_authority_attitude_observation",
     "exclusion_expected",
     "exclusion_param_mismatches",
+    "export_universal_capture",
     "failsafe_expected",
     "failsafe_param_mismatches",
     "fence_expected",
@@ -341,6 +350,7 @@ __all__ = [
     "run_polygon_phase",
     "run_sensor_health_stick_override_phase",
     "run_signed_rtl_phase",
+    "run_wind_authority_attitude_phase",
     "select_injection_frames",
     "sensor_health_stick_override_decisions_match",
     "sensor_health_stick_override_expected",
@@ -351,6 +361,9 @@ __all__ = [
     "upload_inclusion_polygon",
     "verify_profile_pins",
     "virtual_wall_obstacle_bins",
+    "wind_authority_attitude_decisions_match",
+    "wind_authority_attitude_gate_expected",
+    "wind_authority_attitude_gate_param_mismatches",
     "write_capture_and_audit_exports",
     "write_param_audit_replay_exports",
 ]

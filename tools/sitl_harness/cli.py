@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from follow_me.blackbox import (
@@ -94,6 +94,7 @@ from .scenarios import (
     run_polygon_phase,
     run_sensor_health_stick_override_phase,
     run_signed_rtl_phase,
+    run_wind_authority_attitude_phase,
 )
 
 
@@ -117,7 +118,7 @@ def parse_args(
         "--capture-out",
         default=None,
         help=(
-            "export follow-me-mavlink-capture/1 JSON on any of the 19 scenarios "
+            "export follow-me-mavlink-capture/1 JSON on any of the 20 scenarios "
             "(must be a non-symlink regular file distinct from --audit-out and --report; "
             "NOTE: unstripped captures of signed scenarios signed_rtl, link_recovery, "
             "gps_land_escalation, and impaired_escalation retain deterministic test "
@@ -142,7 +143,8 @@ def parse_args(
         default=None,
         help=(
             "export follow-me-safety-audit/1 JSON (only with --scenario "
-            "param_audit_replay, pilot_takeover_actuator, or sensor_health_stick_override; "
+            "param_audit_replay, pilot_takeover_actuator, sensor_health_stick_override, "
+            "or wind_authority_attitude_gate; "
             "multi-supervisor and non-audit scenarios do not emit a single canonical "
             "supervisor audit; must be a non-symlink regular file distinct from "
             "--capture-out and --report)"
@@ -157,9 +159,10 @@ def parse_args(
     if args.audit_out is not None and args.scenario not in AUDIT_EXPORT_SCENARIOS:
         parser.error(
             "--audit-out is only supported with --scenario param_audit_replay, "
-            "pilot_takeover_actuator, or sensor_health_stick_override (other scenarios do "
+            "pilot_takeover_actuator, sensor_health_stick_override, or "
+            "wind_authority_attitude_gate (other scenarios do "
             "not emit a single canonical supervisor audit; --capture-out is supported on "
-            "all 19 scenarios)"
+            "all 20 scenarios)"
         )
     if args.capture_strip_global and args.capture_out is None:
         parser.error("--capture-strip-global requires --capture-out")
@@ -212,6 +215,62 @@ def parse_args(
         except ValueError as exc:
             parser.error(str(exc))
     return args
+
+
+def export_universal_capture(
+    *,
+    report: Report,
+    scenario: str,
+    capture_out_path: Path | None,
+    capture_strip_global: bool,
+    recorder: RecordingTransport | None,
+    lock: threading.RLock,
+    adapter_a: MavlinkAdapter | None = None,
+    adapter_b: MavlinkAdapter | None = None,
+    already_exported: bool = False,
+    require_nonempty: bool = False,
+    contain_errors: bool = False,
+    exporter: Callable[..., None] = write_capture_and_audit_exports,
+) -> bool:
+    """Export captured MAVLink frames once for any scenario, optionally containing post-mortem errors.
+
+    Returns True when a capture has been exported (either previously or in this call),
+    and False when skipped (e.g. empty frames with `require_nonempty=True`) or contained.
+    """
+    if (
+        already_exported
+        or "capture_out" in report.paths
+        or capture_out_path is None
+        or recorder is None
+    ):
+        return bool(already_exported or "capture_out" in report.paths)
+    try:
+        with lock:
+            frames_snapshot = recorder.frames()
+            frames_dropped = recorder.frames_dropped
+            av = adapter_a.autopilot_version() if adapter_a is not None else None
+            if av is None and adapter_b is not None:
+                av = adapter_b.autopilot_version()
+        if require_nonempty and not frames_snapshot:
+            return False
+        fw_version = av.fw_version_str if av is not None else None
+        report.metric("capture_frame_count", len(frames_snapshot))
+        report.metric("capture_frames_dropped", frames_dropped)
+        exporter(
+            captured_frames=frames_snapshot,
+            profile=report.profile,
+            scenario=scenario,
+            fw_version=fw_version,
+            capture_out=capture_out_path,
+            capture_strip_global=capture_strip_global,
+        )
+        report.paths["capture_out"] = str(capture_out_path.resolve())
+        return True
+    except Exception as exc:
+        if not contain_errors:
+            raise
+        report.note(f"post-mortem capture export failed: {type(exc).__name__}: {exc}")
+        return False
 
 
 def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
@@ -304,7 +363,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
     if audit_out_arg is not None and args.scenario not in AUDIT_EXPORT_SCENARIOS:
         raise HarnessFailure(
             "--audit-out is only supported with --scenario param_audit_replay, "
-            "pilot_takeover_actuator, or sensor_health_stick_override"
+            "pilot_takeover_actuator, sensor_health_stick_override, or "
+            "wind_authority_attitude_gate"
         )
     if capture_strip_global and capture_out_arg is None:
         raise HarnessFailure("--capture-strip-global requires --capture-out")
@@ -370,36 +430,24 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
     pids_before = _arducopter_pids()
     report.cleanup["arducopter_pids_preexisting"] = sorted(pids_before)
 
-    def _export_universal_capture(*, require_nonempty: bool = False) -> None:
+    def _export_universal_capture(
+        *, require_nonempty: bool = False, contain_errors: bool = False
+    ) -> None:
         nonlocal capture_exported
-        if (
-            capture_exported
-            or "capture_out" in report.paths
-            or capture_out_path is None
-            or recorder is None
-        ):
-            return
-        with lock:
-            frames_snapshot = recorder.frames()
-            frames_dropped = recorder.frames_dropped
-            av = adapter_a.autopilot_version() if adapter_a is not None else None
-            if av is None and default_cleanup.adapter_b is not None:
-                av = default_cleanup.adapter_b.autopilot_version()
-        if require_nonempty and not frames_snapshot:
-            return
-        fw_version = av.fw_version_str if av is not None else None
-        report.metric("capture_frame_count", len(frames_snapshot))
-        report.metric("capture_frames_dropped", frames_dropped)
-        write_capture_and_audit_exports(
-            captured_frames=frames_snapshot,
-            profile=report.profile,
+        if export_universal_capture(
+            report=report,
             scenario=args.scenario,
-            fw_version=fw_version,
-            capture_out=capture_out_path,
+            capture_out_path=capture_out_path,
             capture_strip_global=capture_strip_global,
-        )
-        report.paths["capture_out"] = str(capture_out_path.resolve())
-        capture_exported = True
+            recorder=recorder,
+            lock=lock,
+            adapter_a=adapter_a,
+            adapter_b=default_cleanup.adapter_b,
+            already_exported=capture_exported,
+            require_nonempty=require_nonempty,
+            contain_errors=contain_errors,
+        ):
+            capture_exported = True
 
     try:
         rc = RcSender(ports["rc"])
@@ -505,6 +553,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             "param_audit_replay",
             "pilot_takeover_actuator",
             "sensor_health_stick_override",
+            "wind_authority_attitude_gate",
         ):
             gcs_heartbeat = GcsHeartbeat(master)
             gcs_heartbeat.start()
@@ -580,6 +629,8 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             runner.pilot_takeover_actuator_params(report)
         elif args.scenario == "sensor_health_stick_override":
             runner.sensor_health_stick_override_params(report)
+        elif args.scenario == "wind_authority_attitude_gate":
+            runner.wind_authority_attitude_gate_params(report)
 
         if args.scenario == "combined":
             run_combined_phase(runner, report, adapter_a, transport, master, rc)
@@ -765,6 +816,23 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             )
             finish_adapter_a(report, poller_a, adapter_a, transport)
             return
+        if args.scenario == "wind_authority_attitude_gate":
+            assert recorder is not None
+            run_wind_authority_attitude_phase(
+                runner,
+                report,
+                adapter_a,
+                transport,
+                recorder,
+                master,
+                rc,
+                framing_errors_before=framing_errors_at_fresh,
+                capture_out=capture_out_path,
+                capture_strip_global=capture_strip_global,
+                audit_out=audit_out_path,
+            )
+            finish_adapter_a(report, poller_a, adapter_a, transport)
+            return
         if args.scenario in FAILSAFE_SCENARIOS:
             runner.setup_supervisor(
                 max_radius_m=FAILSAFE_SUPERVISOR_RADIUS_M,
@@ -851,13 +919,7 @@ def run(report: Report, args: argparse.Namespace, temp: Path) -> None:
             poller_a.stop()
             if "poller_a_error_none" not in report.checks:
                 report.check("poller_a_error_none", poller_a.error is None, poller_a.error)
-        if not capture_exported and "capture_out" not in report.paths:
-            try:
-                _export_universal_capture(require_nonempty=True)
-            except Exception as exc:
-                report.note(
-                    f"post-mortem capture export failed: {type(exc).__name__}: {exc}"
-                )
+        _export_universal_capture(require_nonempty=True, contain_errors=True)
         for adapter in (default_cleanup.adapter_b, adapter_a):
             if adapter is not None:
                 try:

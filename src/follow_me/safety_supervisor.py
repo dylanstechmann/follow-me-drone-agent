@@ -30,6 +30,7 @@ from follow_me.sitl_bridge import (
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
     MAV_RESULT_ACCEPTED,
     MAV_RESULT_IN_PROGRESS,
+    attitude_tracking_error_deg as _bridge_attitude_tracking_error_deg,
 )
 
 # Retained legacy name; the module is SITL-exercised but pre-flight only.
@@ -871,6 +872,9 @@ class SafetySupervisor:
         pilot_stick_channels: Sequence[int] = (1, 2, 4),
         pilot_stick_trim_us: int = 1500,
         max_ahrs_error_rp: float | None = None,
+        max_attitude_target_thrust: float | None = None,
+        max_attitude_tracking_error_deg: float | None = None,
+        max_imu_accel_g: float | None = None,
         record_decisions: bool = False,
         max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
     ) -> None:
@@ -1057,6 +1061,20 @@ class SafetySupervisor:
             checked_stick_channels.append(ch)
         if max_ahrs_error_rp is not None:
             max_ahrs_error_rp = _check_finite_positive(max_ahrs_error_rp, "max_ahrs_error_rp")
+        if max_attitude_target_thrust is not None:
+            max_attitude_target_thrust = _check_finite_positive(
+                max_attitude_target_thrust, "max_attitude_target_thrust"
+            )
+            if max_attitude_target_thrust > 1.0:
+                raise ValueError("max_attitude_target_thrust must be in (0, 1]")
+        if max_attitude_tracking_error_deg is not None:
+            max_attitude_tracking_error_deg = _check_finite_positive(
+                max_attitude_tracking_error_deg, "max_attitude_tracking_error_deg"
+            )
+            if max_attitude_tracking_error_deg > 180.0:
+                raise ValueError("max_attitude_tracking_error_deg must be in (0, 180]")
+        if max_imu_accel_g is not None:
+            max_imu_accel_g = _check_finite_positive(max_imu_accel_g, "max_imu_accel_g")
         if not isinstance(record_decisions, bool):
             raise ValueError("record_decisions must be a bool")
         if (
@@ -1100,6 +1118,9 @@ class SafetySupervisor:
         self.pilot_stick_channels = tuple(checked_stick_channels)
         self.pilot_stick_trim_us = pilot_stick_trim_us
         self.max_ahrs_error_rp = max_ahrs_error_rp
+        self.max_attitude_target_thrust = max_attitude_target_thrust
+        self.max_attitude_tracking_error_deg = max_attitude_tracking_error_deg
+        self.max_imu_accel_g = max_imu_accel_g
         self.record_decisions = record_decisions
         self.max_decision_log = max_decision_log
         self._decision_log: deque[SafetyDecisionRecord] = deque(maxlen=max_decision_log)
@@ -1343,6 +1364,12 @@ class SafetySupervisor:
         rc_channels_stale: bool = False,
         ahrs_error_rp: float | None = None,
         ahrs_stale: bool = False,
+        attitude_target_thrust: float | None = None,
+        attitude_target_stale: bool = False,
+        attitude_tracking_error_deg: float | None = None,
+        attitude_tracking_stale: bool = False,
+        imu_accel_g: float | None = None,
+        scaled_imu_stale: bool = False,
         timestamp_s: float | None = None,
     ) -> SafeCommand:
         """Filter one normalized command against manual kill, geofence, and altitude bounds.
@@ -1451,6 +1478,26 @@ class SafetySupervisor:
             isinstance(ahrs_error_rp, bool) or not isinstance(ahrs_error_rp, (int, float))
         ):
             raise ValueError("ahrs_error_rp must be a number or None")
+        if not isinstance(attitude_target_stale, bool):
+            raise ValueError("attitude_target_stale must be a bool")
+        if attitude_target_thrust is not None and (
+            isinstance(attitude_target_thrust, bool)
+            or not isinstance(attitude_target_thrust, (int, float))
+        ):
+            raise ValueError("attitude_target_thrust must be a number or None")
+        if not isinstance(attitude_tracking_stale, bool):
+            raise ValueError("attitude_tracking_stale must be a bool")
+        if attitude_tracking_error_deg is not None and (
+            isinstance(attitude_tracking_error_deg, bool)
+            or not isinstance(attitude_tracking_error_deg, (int, float))
+        ):
+            raise ValueError("attitude_tracking_error_deg must be a number or None")
+        if not isinstance(scaled_imu_stale, bool):
+            raise ValueError("scaled_imu_stale must be a bool")
+        if imu_accel_g is not None and (
+            isinstance(imu_accel_g, bool) or not isinstance(imu_accel_g, (int, float))
+        ):
+            raise ValueError("imu_accel_g must be a number or None")
         if system_time_rollback_ms is not None and (
             isinstance(system_time_rollback_ms, bool)
             or not isinstance(system_time_rollback_ms, int)
@@ -1591,6 +1638,18 @@ class SafetySupervisor:
             self.max_ahrs_error_rp is None
             and ahrs_error_rp is not None
             and not _is_finite_number(ahrs_error_rp)
+        ) or (
+            self.max_attitude_target_thrust is None
+            and attitude_target_thrust is not None
+            and not _is_finite_number(attitude_target_thrust)
+        ) or (
+            self.max_attitude_tracking_error_deg is None
+            and attitude_tracking_error_deg is not None
+            and not _is_finite_number(attitude_tracking_error_deg)
+        ) or (
+            self.max_imu_accel_g is None
+            and imu_accel_g is not None
+            and not _is_finite_number(imu_accel_g)
         ):
             return self._record_decision(
                 SafeCommand(
@@ -1755,10 +1814,38 @@ class SafetySupervisor:
             if ahrs_stale or ahrs_error_rp is None:
                 health_reasons.append("ahrs_stale")
             elif (
-                not math.isfinite(ahrs_error_rp)
+                not _is_finite_number(ahrs_error_rp)
                 or abs(float(ahrs_error_rp)) > self.max_ahrs_error_rp + _EDGE_TOL
             ):
                 health_reasons.append("ahrs_error_rp_high")
+        if self.max_attitude_target_thrust is not None:
+            if attitude_target_stale or attitude_target_thrust is None:
+                health_reasons.append("attitude_target_stale")
+            elif (
+                not _is_finite_number(attitude_target_thrust)
+                or float(attitude_target_thrust) < 0.0
+                or float(attitude_target_thrust) > self.max_attitude_target_thrust + _EDGE_TOL
+            ):
+                health_reasons.append("attitude_target_thrust_high")
+        if self.max_attitude_tracking_error_deg is not None:
+            if attitude_tracking_stale or attitude_tracking_error_deg is None:
+                health_reasons.append("attitude_tracking_stale")
+            elif (
+                not _is_finite_number(attitude_tracking_error_deg)
+                or float(attitude_tracking_error_deg) < 0.0
+                or float(attitude_tracking_error_deg)
+                > self.max_attitude_tracking_error_deg + _EDGE_TOL
+            ):
+                health_reasons.append("attitude_tracking_error_high")
+        if self.max_imu_accel_g is not None:
+            if scaled_imu_stale or imu_accel_g is None:
+                health_reasons.append("scaled_imu_stale")
+            elif (
+                not _is_finite_number(imu_accel_g)
+                or float(imu_accel_g) < 0.0
+                or float(imu_accel_g) > self.max_imu_accel_g + _EDGE_TOL
+            ):
+                health_reasons.append("imu_accel_high")
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
@@ -2627,10 +2714,119 @@ class SafetySupervisor:
                     ahrs_stale = True
                 else:
                     raw_err = getattr(ahrs_val, "error_rp", None)
-                    if isinstance(raw_err, bool) or not isinstance(raw_err, (int, float)):
-                        ahrs_stale = True
-                    else:
+                    if _is_finite_number(raw_err):
                         ahrs_error_rp = float(raw_err)
+                    else:
+                        ahrs_stale = True
+
+        attitude_target_thrust: float | None = None
+        attitude_target_stale = False
+        if self.max_attitude_target_thrust is not None:
+            at_getter = getattr(adapter, "attitude_target", None)
+            at_val = at_getter() if callable(at_getter) else None
+            if at_val is None:
+                attitude_target_stale = True
+            else:
+                at_fresh_getter = getattr(adapter, "attitude_target_fresh", None)
+                if callable(at_fresh_getter):
+                    at_fresh = _call_health_fresh(at_fresh_getter, current)
+                else:
+                    at_fresh = True
+                if at_fresh is not True:
+                    attitude_target_stale = True
+                else:
+                    raw_thrust = getattr(at_val, "thrust", None)
+                    if _is_finite_number(raw_thrust):
+                        attitude_target_thrust = float(raw_thrust)
+                    else:
+                        attitude_target_stale = True
+
+        attitude_tracking_error_deg: float | None = None
+        attitude_tracking_stale = False
+        if self.max_attitude_tracking_error_deg is not None:
+            err_getter = getattr(adapter, "attitude_tracking_error_deg", None)
+            if callable(err_getter):
+                try:
+                    raw_trk = (
+                        err_getter(now=current)
+                        if current is not None and _accepts_kwarg(err_getter, "now")
+                        else err_getter()
+                    )
+                except TypeError:
+                    raw_trk = None
+                if _is_finite_number(raw_trk):
+                    attitude_tracking_error_deg = float(raw_trk)
+                else:
+                    attitude_tracking_stale = True
+            else:
+                att_getter = getattr(adapter, "attitude", None)
+                at_getter = getattr(adapter, "attitude_target", None)
+                att_val = att_getter() if callable(att_getter) else None
+                at_val = at_getter() if callable(at_getter) else None
+                if att_val is None or at_val is None:
+                    attitude_tracking_stale = True
+                else:
+                    att_f_getter = getattr(adapter, "attitude_state_fresh", None) or getattr(
+                        adapter, "attitude_fresh", None
+                    )
+                    at_f_getter = getattr(adapter, "attitude_target_fresh", None)
+                    att_ok = (
+                        _call_with_optional_now(att_f_getter, current) is True
+                        if callable(att_f_getter)
+                        else True
+                    )
+                    at_ok = (
+                        _call_health_fresh(at_f_getter, current)
+                        if callable(at_f_getter)
+                        else True
+                    )
+                    if not (att_ok and at_ok):
+                        attitude_tracking_stale = True
+                    else:
+                        r_deg = getattr(att_val, "roll_deg", None)
+                        p_deg = getattr(att_val, "pitch_deg", None)
+                        y_deg = getattr(att_val, "yaw_deg", None)
+                        tgt_q = getattr(at_val, "q", None)
+                        if (
+                            _is_finite_number(r_deg)
+                            and _is_finite_number(p_deg)
+                            and _is_finite_number(y_deg)
+                            and tgt_q is not None
+                        ):
+                            computed_err = _bridge_attitude_tracking_error_deg(
+                                math.radians(float(r_deg)),
+                                math.radians(float(p_deg)),
+                                math.radians(float(y_deg)),
+                                tgt_q,
+                            )
+                            if computed_err is None:
+                                attitude_tracking_stale = True
+                            else:
+                                attitude_tracking_error_deg = computed_err
+                        else:
+                            attitude_tracking_stale = True
+
+        imu_accel_g: float | None = None
+        scaled_imu_stale = False
+        if self.max_imu_accel_g is not None:
+            imu_getter = getattr(adapter, "scaled_imu", None)
+            imu_val = imu_getter() if callable(imu_getter) else None
+            if imu_val is None:
+                scaled_imu_stale = True
+            else:
+                imu_fresh_getter = getattr(adapter, "scaled_imu_fresh", None)
+                if callable(imu_fresh_getter):
+                    imu_fresh = _call_health_fresh(imu_fresh_getter, current)
+                else:
+                    imu_fresh = True
+                if imu_fresh is not True:
+                    scaled_imu_stale = True
+                else:
+                    raw_accel = getattr(imu_val, "accel_norm_g", None)
+                    if _is_finite_number(raw_accel):
+                        imu_accel_g = float(raw_accel)
+                    else:
+                        scaled_imu_stale = True
 
         kill_getter = adapter.manual_kill_active
         manual_kill = (
@@ -2688,6 +2884,12 @@ class SafetySupervisor:
             rc_channels_stale=rc_channels_stale,
             ahrs_error_rp=ahrs_error_rp,
             ahrs_stale=ahrs_stale,
+            attitude_target_thrust=attitude_target_thrust,
+            attitude_target_stale=attitude_target_stale,
+            attitude_tracking_error_deg=attitude_tracking_error_deg,
+            attitude_tracking_stale=attitude_tracking_stale,
+            imu_accel_g=imu_accel_g,
+            scaled_imu_stale=scaled_imu_stale,
             timestamp_s=current,
         )
         if self._land_requested and not safe.kill_latched:

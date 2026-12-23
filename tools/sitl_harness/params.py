@@ -536,6 +536,14 @@ PILOT_TAKEOVER_ACTUATOR_PARAM_LINES = (
 SENSOR_HEALTH_STICK_OVERRIDE_PARAM_LINES = PARAM_AUDIT_REPLAY_PARAM_LINES
 
 
+# Scenario #20 (`wind_authority_attitude_gate`): safety-checked baseline leaving
+# SR1_EXTRA2/SR1_EXTRA3 absent (0); explicitly requests POSITION_TARGET_LOCAL_NED (85),
+# ATTITUDE_TARGET (83), ATTITUDE (30), SCALED_IMU (26), SCALED_PRESSURE (29),
+# MISSION_CURRENT (42), AHRS (163), and EXTENDED_SYS_STATE (245) via
+# MAV_CMD_SET_MESSAGE_INTERVAL on serial1. Never sets 4.6.3-only SIM_WIND_TC.
+WIND_AUTHORITY_ATTITUDE_GATE_PARAM_LINES = PARAM_AUDIT_REPLAY_PARAM_LINES
+
+
 def fence_expected(scenario: str) -> dict[str, float]:
     expected = {
         "FENCE_ENABLE": 1.0,
@@ -851,6 +859,10 @@ def sensor_health_stick_override_expected() -> dict[str, float]:
     return param_audit_replay_expected()
 
 
+def wind_authority_attitude_gate_expected() -> dict[str, float]:
+    return param_audit_replay_expected()
+
+
 def param_lines(scenario: str) -> tuple[str, ...]:
     if scenario == "default":
         return PARAM_LINES
@@ -882,6 +894,8 @@ def param_lines(scenario: str) -> tuple[str, ...]:
         return PILOT_TAKEOVER_ACTUATOR_PARAM_LINES
     if scenario == "sensor_health_stick_override":
         return SENSOR_HEALTH_STICK_OVERRIDE_PARAM_LINES
+    if scenario == "wind_authority_attitude_gate":
+        return WIND_AUTHORITY_ATTITUDE_GATE_PARAM_LINES
     if scenario in FAILSAFE_SCENARIO_PARAM_LINES:
         return FAILSAFE_BASE_PARAM_LINES + FAILSAFE_SCENARIO_PARAM_LINES[scenario]
     if scenario not in FENCE_SCENARIO_PARAM_LINES:
@@ -963,3 +977,9 @@ def sensor_health_stick_override_param_mismatches(
     values: dict[str, float | None],
 ) -> list[str]:
     return param_mismatches(values, sensor_health_stick_override_expected())
+
+
+def wind_authority_attitude_gate_param_mismatches(
+    values: dict[str, float | None],
+) -> list[str]:
+    return param_mismatches(values, wind_authority_attitude_gate_expected())
