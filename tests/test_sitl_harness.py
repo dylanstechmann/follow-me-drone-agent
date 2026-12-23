@@ -30,11 +30,13 @@ def _load_shim_offline() -> types.ModuleType:
     saved_pymavlink = sys.modules.get("pymavlink")
     saved_mavutil = sys.modules.get("pymavlink.mavutil")
     saved_mod = sys.modules.get("sitl_bridge_live_harness_test_shim")
+    injected_stub = False
     if "pymavlink" not in sys.modules:
         pymavlink = types.ModuleType("pymavlink")
         pymavlink.mavutil = types.ModuleType("pymavlink.mavutil")
         sys.modules["pymavlink"] = pymavlink
         sys.modules["pymavlink.mavutil"] = pymavlink.mavutil
+        injected_stub = True
     try:
         spec = importlib.util.spec_from_file_location("sitl_bridge_live_harness_test_shim", SHIM_PATH)
         assert spec is not None and spec.loader is not None
@@ -47,13 +49,15 @@ def _load_shim_offline() -> types.ModuleType:
             sys.modules.pop("sitl_bridge_live_harness_test_shim", None)
         else:
             sys.modules["sitl_bridge_live_harness_test_shim"] = saved_mod
-        if saved_pymavlink is None and "pymavlink" in sys.modules and not hasattr(sys.modules["pymavlink"], "__file__"):
-            # Keep stub if tests/test_sitl_bridge.py already expects it or restore cleanly
-            pass
-        elif saved_pymavlink is not None:
-            sys.modules["pymavlink"] = saved_pymavlink
-        if saved_mavutil is not None:
-            sys.modules["pymavlink.mavutil"] = saved_mavutil
+        if injected_stub:
+            if saved_pymavlink is None:
+                sys.modules.pop("pymavlink", None)
+            else:
+                sys.modules["pymavlink"] = saved_pymavlink
+            if saved_mavutil is None:
+                sys.modules.pop("pymavlink.mavutil", None)
+            else:
+                sys.modules["pymavlink.mavutil"] = saved_mavutil
 
 
 def _collect_all_keys(obj: object) -> set[str]:
@@ -87,8 +91,12 @@ def test_shim_reexports_all_130_test_sitl_bridge_symbols_and_acyclic_package() -
     missing = sorted(name for name in accessed if not hasattr(shim, name))
     assert missing == [], f"Shim missing symbols required by tests/test_sitl_bridge.py: {missing}"
 
-    assert len(shim.SCENARIOS) == 18
-    assert shim.AUDIT_EXPORT_SCENARIOS == ("param_audit_replay", "pilot_takeover_actuator")
+    assert len(shim.SCENARIOS) == 19
+    assert shim.AUDIT_EXPORT_SCENARIOS == (
+        "param_audit_replay",
+        "pilot_takeover_actuator",
+        "sensor_health_stick_override",
+    )
     assert shim.EXPORT_CAPABLE_SCENARIOS == shim.AUDIT_EXPORT_SCENARIOS
     assert hasattr(shim, "write_capture_and_audit_exports")
     assert shim.write_param_audit_replay_exports is shim.write_capture_and_audit_exports
@@ -98,7 +106,9 @@ def test_shim_reexports_all_130_test_sitl_bridge_symbols_and_acyclic_package() -
     for py_file in sorted(PKG_ROOT.rglob("*.py")):
         rel = py_file.relative_to(PKG_ROOT).with_suffix("")
         mod_name = ".".join(rel.parts)
-        if mod_name.endswith(".__init__"):
+        if mod_name == "__init__":
+            mod_name = ""
+        elif mod_name.endswith(".__init__"):
             mod_name = mod_name[:-9]
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         # Zero top-level .mavlink attribute access (must use getattr(_MAVLINK, ..., fallback))
@@ -115,21 +125,33 @@ def test_shim_reexports_all_130_test_sitl_bridge_symbols_and_acyclic_package() -
         def _walk_runtime(node: ast.AST) -> None:
             if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
                 return
-            if isinstance(node, ast.ImportFrom) and node.level > 0:
-                parts = mod_name.split(".") if mod_name else []
-                if py_file.name != "__init__.py" and parts:
-                    parts = parts[:-1]
-                up = node.level - 1
-                if up:
-                    parts = parts[:-up]
-                if node.module:
-                    parts.extend(node.module.split("."))
-                deps.add(".".join(parts))
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    parts = mod_name.split(".") if mod_name else []
+                    if py_file.name != "__init__.py" and parts:
+                        parts = parts[:-1]
+                    up = node.level - 1
+                    if up:
+                        parts = parts[:-up]
+                    if node.module:
+                        parts.extend(node.module.split("."))
+                    deps.add(".".join(parts))
+                elif node.module == "sitl_harness":
+                    deps.add("")
+                elif node.module and node.module.startswith("sitl_harness."):
+                    deps.add(node.module[len("sitl_harness.") :])
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "sitl_harness":
+                        deps.add("")
+                    elif alias.name.startswith("sitl_harness."):
+                        deps.add(alias.name[len("sitl_harness.") :])
             for child in ast.iter_child_nodes(node):
                 _walk_runtime(child)
 
         _walk_runtime(tree)
         edges[mod_name] = deps
+    assert "" in edges and "__init__" not in edges
 
     visiting: set[str] = set()
     visited: set[str] = set()
@@ -191,6 +213,7 @@ def test_universal_capture_out_cli_across_all_18_scenarios_and_audit_gating(tmp_
         assert exc_info.value.code == 2
         assert "param_audit_replay" in err.getvalue()
         assert "pilot_takeover_actuator" in err.getvalue()
+        assert "sensor_health_stick_override" in err.getvalue()
 
 
 def test_universal_capture_cli_rejects_report_collisions_and_unsafe_paths(tmp_path: Path) -> None:
@@ -224,8 +247,11 @@ def test_universal_capture_cli_rejects_report_collisions_and_unsafe_paths(tmp_pa
         ["--scenario", "default", "--capture-out", str(real_sub)],
         ["--scenario", "default", "--capture-out", f"{reg}/../escaped.json"],
         ["--scenario", "default", "--capture-out", ""],
-        # Symlink --report paired with --capture-out
+        # Symlink --report paired with --capture-out AND standalone --report validation (Wave 17 R1 Minor 3)
         ["--scenario", "default", "--capture-out", str(tmp_path / "ok.json"), "--report", str(sym_target)],
+        ["--scenario", "default", "--report", str(sym_target)],
+        ["--scenario", "default", "--report", str(real_sub)],
+        ["--scenario", "default", "--report", str(sym_dir / "rep.json")],
     ]
     for argv in bad_argvs:
         with pytest.raises(SystemExit) as exc_info:
@@ -404,3 +430,154 @@ def test_report_harness_path_invariance_and_sr1_extra_absent(tmp_path: Path) -> 
         lines = shim.param_lines(sc)
         assert not any(line.startswith("SR1_EXTRA2") for line in lines), sc
         assert not any(line.startswith("SR1_EXTRA3") for line in lines), sc
+
+
+def test_wave17_r1_minors_and_wave18_sensor_health_offline_contracts(tmp_path: Path) -> None:
+    """TDD coverage for all 6 Wave 17 R1 minor items + Scenario #19 offline contracts."""
+    # Minor 1: _load_shim_offline() does not leave a fake pymavlink stub behind when real pymavlink absent
+    had_real_pymavlink = (
+        "pymavlink" in sys.modules and hasattr(sys.modules["pymavlink"], "__file__")
+    )
+    shim = _load_shim_offline()
+    if not had_real_pymavlink:
+        assert "pymavlink" not in sys.modules
+        assert "pymavlink.mavutil" not in sys.modules
+
+    # Minor 4: reset_stop_state() clears _CLEANING_UP and _STOP_SIGNAL cleanly
+    import sitl_harness.runtime as rt
+
+    rt.mark_cleaning_up(True)
+    rt._STOP_SIGNAL = 15
+    assert rt._CLEANING_UP is True and rt._STOP_SIGNAL == 15
+    shim.reset_stop_state()
+    assert rt._CLEANING_UP is False and rt._STOP_SIGNAL is None
+
+    # Minor 5: scenarios/default.py uses `transport if recorder is None else recorder`
+    default_src = (PKG_ROOT / "scenarios" / "default.py").read_text(encoding="utf-8")
+    assert "recorder or transport" not in default_src
+    assert "transport if recorder is None else recorder" in default_src
+
+    # Minor 6: cli.py has post-phase finally capture export guard
+    cli_src = (PKG_ROOT / "cli.py").read_text(encoding="utf-8")
+    assert "require_nonempty=True" in cli_src
+
+    # Scenario #19 RcSender roll/pitch/yaw PWM attributes default to 1500
+    rc = shim.RcSender(0)
+    try:
+        assert rc.roll_pwm == 1500
+        assert rc.pitch_pwm == 1500
+        assert rc.yaw_pwm == 1500
+    finally:
+        rc.stop()
+
+    # Scenario #19 params and mismatch check
+    exp = shim.sensor_health_stick_override_expected()
+    assert exp["ARMING_CHECK"] == 1.0
+    assert exp["FENCE_ENABLE"] == 1.0
+    assert shim.sensor_health_stick_override_param_mismatches(exp) == []
+    bad_vals = dict(exp)
+    bad_vals["FENCE_ENABLE"] = 0.0
+    assert len(shim.sensor_health_stick_override_param_mismatches(bad_vals)) == 1
+
+    # Scenario #19 observation & evaluator positive + negative coverage
+    def _passing_obs():
+        return shim.SensorHealthStickOverrideObservation(
+            modes_available=True,
+            guided_custom_mode=4,
+            rtl_custom_mode=6,
+            interval_acks_accepted=True,
+            scaled_imu_received=True,
+            scaled_imu_accel_norm_g=1.0,
+            scaled_pressure_received=True,
+            baseline_pressure_hpa=945.0,
+            mission_current_received=True,
+            attitude_target_received=True,
+            ahrs_received=True,
+            ahrs_baseline_error_rp=0.02,
+            rc_channels_received=True,
+            core_sensor_health_ok_ground=True,
+            rc_receiver_health_observed=True,
+            ground_landed_state_seen=True,
+            checked_arm_accepted=True,
+            in_air_landed_state_seen=True,
+            baseline_guided_follow_pass=True,
+            stick_override_rc_observed=1750,
+            stick_override_stayed_guided=True,
+            stick_override_clamped_zero=True,
+            stick_override_restored_passed=True,
+            sim_baro_glitch_set=True,
+            baro_glitch_pressure_hpa=942.0,
+            baro_glitch_pressure_drop_hpa=3.0,
+            sim_baro_disable_set=True,
+            baro_health_bit_cleared=True,
+            baro_disable_stayed_guided=True,
+            baro_disable_sensor_unhealthy_clamped=True,
+            sim_baro_restored=True,
+            baro_health_recovered=True,
+            post_baro_recovery_follow_passed=True,
+            altitude_before_rtl_m=5.0,
+            rtl_ack_accepted=True,
+            rtl_mode_gcs=True,
+            rtl_mode_adapter=True,
+            rtl_mode_stays_rtl=True,
+            min_altitude_m=0.05,
+            final_altitude_m=0.05,
+            ext_state_landing_seen=True,
+            ext_state_on_ground_final=True,
+            sim_hit_ground_seen=True,
+            disarm_statustext_gcs=True,
+            disarm_statustext_adapter=True,
+            gcs_disarmed=True,
+            adapter_disarmed=True,
+            disarm_s=12.0,
+            no_fence_breach=True,
+            captured_frame_count=500,
+            captured_frames_dropped=0,
+            capture_envelope_roundtrip_ok=True,
+            privacy_strip_policy_ok=True,
+            replay_telemetry_parity_ok=True,
+            audit_decisions_match=True,
+            replay_framing_errors=0,
+            replay_disarmed_final=True,
+            audit_output_geo_free=True,
+            adapter_framing_errors_delta=0,
+            adapter_unknown_msgid_count=10,
+            adapter_decode_counter_consistent=True,
+        )
+
+    rep_ok = shim.Report()
+    assert shim.evaluate_sensor_health_stick_override_observation(rep_ok, _passing_obs()) is True
+    assert rep_ok.failures == []
+
+    # Negative: failing stick override or baro disable or audit parity must fail evaluator
+    for field_name, bad_val in (
+        ("stick_override_clamped_zero", False),
+        ("stick_override_stayed_guided", False),
+        ("baro_glitch_pressure_drop_hpa", 0.2),
+        ("baro_health_bit_cleared", False),
+        ("baro_disable_sensor_unhealthy_clamped", False),
+        ("baro_health_recovered", False),
+        ("audit_decisions_match", False),
+        ("audit_output_geo_free", False),
+        ("privacy_strip_policy_ok", False),
+    ):
+        obs_bad = _passing_obs()
+        setattr(obs_bad, field_name, bad_val)
+        rep_bad = shim.Report()
+        assert shim.evaluate_sensor_health_stick_override_observation(rep_bad, obs_bad) is False, field_name
+
+    # sensor_health_stick_override_decisions_match enforces exact parity + pilot_stick_override & sensor_unhealthy
+    sample_audit = {
+        "total_decisions": 2,
+        "clamped_decisions": 2,
+        "passed_decisions": 0,
+        "kill_latched_decisions": 0,
+        "reason_counts": {"pilot_stick_override": 1, "sensor_unhealthy": 1},
+        "decisions": [
+            {"seq": 1, "clamped": True, "kill_latched": False, "reasons": ["pilot_stick_override"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+            {"seq": 2, "clamped": True, "kill_latched": False, "reasons": ["sensor_unhealthy"], "safe_command": {"yaw": 0.0, "forward": 0.0, "climb": 0.0}},
+        ],
+    }
+    assert shim.sensor_health_stick_override_decisions_match(sample_audit, dict(sample_audit), 2) is True
+    missing_reason = {**sample_audit, "reason_counts": {"pilot_stick_override": 2}}
+    assert shim.sensor_health_stick_override_decisions_match(missing_reason, dict(missing_reason), 2) is False

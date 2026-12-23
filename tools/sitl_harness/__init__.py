@@ -71,6 +71,7 @@ from .observations_advanced import (
     LinkRecoveryObservation,
     ParamAuditReplayObservation,
     PilotTakeoverActuatorObservation,
+    SensorHealthStickOverrideObservation,
     _ingest_health_gates_messages,
     _ingest_impaired_escalation_messages,
     evaluate_avoidance_observation,
@@ -81,8 +82,10 @@ from .observations_advanced import (
     evaluate_link_recovery_observation,
     evaluate_param_audit_replay_observation,
     evaluate_pilot_takeover_actuator_observation,
+    evaluate_sensor_health_stick_override_observation,
     param_audit_replay_decisions_match,
     pilot_takeover_actuator_decisions_match,
+    sensor_health_stick_override_decisions_match,
 )
 from .observations_core import (
     AltitudeFenceObservation,
@@ -139,6 +142,8 @@ from .params import (
     pilot_takeover_actuator_param_mismatches,
     polygon_expected,
     polygon_param_mismatches,
+    sensor_health_stick_override_expected,
+    sensor_health_stick_override_param_mismatches,
     signed_rtl_expected,
     signed_rtl_param_mismatches,
 )
@@ -155,6 +160,7 @@ from .runtime import (
     adapter_arguments,
     finish_adapter_a,
     reserve_ports,
+    reset_stop_state,
     verify_profile_pins,
 )
 from .scenarios import (
@@ -175,6 +181,7 @@ from .scenarios import (
     run_param_audit_replay_phase,
     run_pilot_takeover_actuator_phase,
     run_polygon_phase,
+    run_sensor_health_stick_override_phase,
     run_signed_rtl_phase,
 )
 
@@ -229,6 +236,7 @@ __all__ = [
     "SCENARIOS",
     "SITL_PROFILES",
     "SelectiveDropTransport",
+    "SensorHealthStickOverrideObservation",
     "SignedRtlObservation",
     "SitlProfile",
     "_ingest_combined_messages",
@@ -264,6 +272,7 @@ __all__ = [
     "evaluate_param_audit_replay_observation",
     "evaluate_pilot_takeover_actuator_observation",
     "evaluate_polygon_fence_observation",
+    "evaluate_sensor_health_stick_override_observation",
     "evaluate_signed_rtl_observation",
     "exclusion_expected",
     "exclusion_param_mismatches",
@@ -309,6 +318,7 @@ __all__ = [
     "polygon_expected",
     "polygon_param_mismatches",
     "reserve_ports",
+    "reset_stop_state",
     "resolve_profile",
     "resolve_sitl_paths",
     "run",
@@ -329,8 +339,12 @@ __all__ = [
     "run_param_audit_replay_phase",
     "run_pilot_takeover_actuator_phase",
     "run_polygon_phase",
+    "run_sensor_health_stick_override_phase",
     "run_signed_rtl_phase",
     "select_injection_frames",
+    "sensor_health_stick_override_decisions_match",
+    "sensor_health_stick_override_expected",
+    "sensor_health_stick_override_param_mismatches",
     "signed_rtl_expected",
     "signed_rtl_param_mismatches",
     "upload_fence_polygons",

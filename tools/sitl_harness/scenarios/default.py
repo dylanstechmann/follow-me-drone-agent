@@ -134,7 +134,9 @@ def run_default_phase(
 
     poller_a.stop()
     report.check("poller_a_error_none", poller_a.error is None, poller_a.error)
-    adapter_b = MavlinkAdapter(recorder or transport, **adapter_arguments())
+    adapter_b = MavlinkAdapter(
+        transport if recorder is None else recorder, **adapter_arguments()
+    )
     cleanup_state.adapter_b = adapter_b
     poller_b = Poller(adapter_b, lock)
     cleanup_state.poller_b = poller_b
