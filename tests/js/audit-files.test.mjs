@@ -922,3 +922,58 @@ test("Wave 19 optional max_attitude_tracking_error_deg preserves Wave 15-18 comp
     assert.throws(() => classifyAuditPayload(bad), `expected rejection for ${String(badVal)}`);
   }
 });
+
+test("Wave 20: multi-case sweep gate payload validates strictly and audit.js wires Policy Gate example + wrap polish", () => {
+  const sweepGate = {
+    schema: GATE_SCHEMA,
+    synthetic: true,
+    flight_ready: false,
+    passed: false,
+    total_cases: 2,
+    passed_cases: 1,
+    failed_cases: 1,
+    cases: [
+      {
+        id: "01_nominal",
+        passed: true,
+        failures: [],
+        framing_errors: 0,
+        signature_errors: 0,
+        unknown_msgid_count: 0,
+        total_decisions: 10,
+        passed_decisions: 10,
+        clamped_decisions: 0,
+        escalated_decisions: 0,
+        reason_counts: {},
+        baseline_identical: true,
+      },
+      {
+        id: "02_wind_authority_attitude_imu",
+        passed: false,
+        failures: ["forbidden reason 'attitude_tracking_error_high' observed (2)"],
+        framing_errors: 0,
+        signature_errors: 0,
+        unknown_msgid_count: 0,
+        total_decisions: 10,
+        passed_decisions: 8,
+        clamped_decisions: 2,
+        escalated_decisions: 0,
+        reason_counts: { attitude_tracking_error_high: 2, imu_accel_high: 1 },
+        baseline_identical: false,
+      },
+    ],
+  };
+  const parsed = parseStrictAuditText(JSON.stringify(sweepGate));
+  const classified = classifyAuditPayload(parsed);
+  assert.equal(classified.kind, "gate");
+  assert.equal(classified.data.total_cases, 2);
+  assert.equal(classified.data.failed_cases, 1);
+
+  const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
+  assert.ok(auditJsSrc.includes("data/audit-example-gate.json"), "audit.js must reference audit-example-gate.json");
+  assert.ok(auditJsSrc.includes("btn-ex-gate"), "audit.js must wire btn-ex-gate");
+  assert.ok(auditJsSrc.includes("23 message types"), "audit.js must describe 23 message types in inspect example");
+  const gateFn = auditJsSrc.slice(auditJsSrc.indexOf("function renderGateView("), auditJsSrc.indexOf("function main("));
+  assert.ok(gateFn.includes('h("code", { class: "audit-wrap-code" }, c.id)'), "renderGateView must wrap c.id");
+  assert.ok(gateFn.includes('h("td", { class: "audit-wrap-code" }, c.failures.length'), "renderGateView must wrap c.failures");
+});

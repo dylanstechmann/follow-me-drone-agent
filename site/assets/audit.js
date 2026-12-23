@@ -28,12 +28,17 @@ const EXAMPLES = {
   inspect: {
     file: "data/audit-example-inspect.json",
     btnId: "btn-ex-inspect",
-    label: "Synthetic Black-Box Inspect (35-message-capable capture, 16 message types)",
+    label: "Synthetic Black-Box Inspect (35-message-capable capture, 23 message types)",
   },
   diff: {
     file: "data/audit-example-diff.json",
     btnId: "btn-ex-diff",
     label: "Synthetic Counterfactual Diff (baseline vs tighter servo & board-voltage thresholds)",
+  },
+  gate: {
+    file: "data/audit-example-gate.json",
+    btnId: "btn-ex-gate",
+    label: "Synthetic Policy Gate (3 cases: baseline parity + Wave 18–19 sensor, stick, thrust, tracking & IMU gates)",
   },
 };
 
@@ -1304,13 +1309,13 @@ function renderGateView(root, classified) {
       h(
         "tr",
         {},
-        h("td", {}, h("code", {}, c.id)),
+        h("td", {}, h("code", { class: "audit-wrap-code" }, c.id)),
         h("td", {}, c.passed ? makeChip("PASS", "var(--good)") : makeChip("FAIL", "var(--critical)")),
         h("td", { class: "num" }, `${c.total_decisions} (${c.passed_decisions}/${c.clamped_decisions}/${c.escalated_decisions})`),
         h("td", { class: "num" }, `${c.framing_errors} / ${c.signature_errors} / ${c.unknown_msgid_count}`),
         h("td", {}, c.baseline_identical === null ? "—" : c.baseline_identical ? "Identical" : "Mismatch"),
         h("td", {}, reasonsText ? h("code", { class: "audit-wrap-code" }, reasonsText) : "—"),
-        h("td", {}, c.failures.length ? c.failures.join("; ") : "—"),
+        h("td", { class: "audit-wrap-code" }, c.failures.length ? c.failures.join("; ") : "—"),
       ),
     );
   }
@@ -1354,6 +1359,7 @@ function main() {
     baseline: document.getElementById("btn-ex-baseline"),
     inspect: document.getElementById("btn-ex-inspect"),
     diff: document.getElementById("btn-ex-diff"),
+    gate: document.getElementById("btn-ex-gate"),
   };
 
   function setStatus(message, isError = false) {
