@@ -1506,6 +1506,7 @@ class Runner:
             self.arm()
             self.takeoff()
 
+
 def mark_cleaning_up(value: bool = True) -> None:
     """Toggle signal-handler cleanup guard so teardown is not interrupted."""
     global _CLEANING_UP
@@ -1519,4 +1520,3 @@ class DefaultCleanupState:
     adapter_b: MavlinkAdapter | None = None
     poller_b: Poller | None = None
     sitl_stopped: bool = False
-
