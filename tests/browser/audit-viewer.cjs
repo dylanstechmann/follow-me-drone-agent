@@ -173,6 +173,17 @@ const server = createServer(async (req, res) => {
     );
     assert.equal(await page.locator("#audit-view tbody tr").count(), 5);
 
+    // Clicking "Passed" while a reason filter is active symmetrically clears activeReason so passed rows render
+    await page.locator('#audit-view button[data-filter="passed"]').click();
+    assert.equal(await page.locator('#audit-view button[data-filter="passed"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
+    assert.equal(
+      await page.locator('#audit-view button.audit-bar-btn[data-reason="autopilot_non_guided"]').getAttribute("aria-pressed"),
+      "false",
+    );
+    assert.equal(await page.locator("#audit-view tbody tr").count(), passedRows);
+    assert.equal(await page.locator("#audit-view button.audit-reset-btn").isHidden(), false);
+
     // Reset filters restores all rows and hides Reset button
     await page.locator("#audit-view button.audit-reset-btn").click();
     assert.equal(await page.locator("#audit-view tbody tr").count(), initialRows);

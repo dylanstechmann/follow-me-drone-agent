@@ -1627,8 +1627,8 @@ const MAX_DIFF_STEM = 36;
 function sanitizeDiffStem(raw) {
   if (typeof raw !== "string") return "";
   const stripped = raw.replace(/[\x00-\x1f\x7f\uD800-\uDFFF]/g, "");
-  const segments = stripped.split(/[/\\]/).filter(Boolean);
-  const leaf = segments.length ? segments[segments.length - 1] : "";
+  const segments = stripped.split(/[/\\]/);
+  const leaf = segments[segments.length - 1] || "";
   const withoutExt = leaf.replace(/(?:\.diff\.json|\.json)+$/i, "");
   const cleaned = withoutExt
     .replace(/[^A-Za-z0-9._-]+/g, "-")
@@ -1658,6 +1658,9 @@ export function serializeAuditDiffForExport(diffData) {
     if (!DIFF_ROOT_SET.has(key) && key !== "client_side_compare") {
       throw new Error(`Cannot export diff: unexpected key "${escapeSegment(key)}".`);
     }
+  }
+  if (Object.hasOwn(diffData, "client_side_compare") && typeof diffData.client_side_compare !== "boolean") {
+    throw new Error("Cannot export diff: client_side_compare must be a boolean.");
   }
   const clean = {};
   for (const key of DIFF_ROOT_KEYS) {

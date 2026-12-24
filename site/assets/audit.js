@@ -843,6 +843,9 @@ function renderAuditView(root, classified, tooltip) {
         "aria-pressed": id === activeFilter ? "true" : "false",
         onclick: () => {
           activeFilter = id;
+          if (id === "passed" && activeReason) {
+            activeReason = "";
+          }
           pageIdx = 0;
           syncFilterControls();
           renderRows();
@@ -1255,20 +1258,28 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
             setActionMsg(`Could not export compare JSON: ${err?.message || err}`, true);
             return;
           }
-          if (typeof URL?.createObjectURL !== "function") {
+          if (
+            typeof Blob === "undefined" ||
+            typeof URL === "undefined" ||
+            !URL ||
+            typeof URL.createObjectURL !== "function"
+          ) {
             setActionMsg("Local file download is not available in this browser environment.", true);
             return;
           }
           const blob = new Blob([jsonText], { type: "application/json" });
           const url = URL.createObjectURL(blob);
-          const link = h("a", { href: url, download: exportFilename, hidden: true });
-          document.body.appendChild(link);
+          let link = null;
           try {
+            link = h("a", { href: url, download: exportFilename, hidden: true });
+            document.body.appendChild(link);
             link.click();
           } finally {
-            link.remove();
+            if (link && link.parentNode) link.remove();
             setTimeout(() => {
-              if (typeof URL?.revokeObjectURL === "function") URL.revokeObjectURL(url);
+              if (typeof URL !== "undefined" && URL && typeof URL.revokeObjectURL === "function") {
+                URL.revokeObjectURL(url);
+              }
             }, 1000);
           }
           setActionMsg(`Saved ${exportFilename} locally from this tab. Nothing was uploaded.`);
@@ -1284,7 +1295,12 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
         type: "button",
         id: "btn-copy-cli",
         onclick: async () => {
-          if (!navigator?.clipboard || typeof navigator.clipboard.writeText !== "function") {
+          if (
+            typeof navigator === "undefined" ||
+            !navigator ||
+            !navigator.clipboard ||
+            typeof navigator.clipboard.writeText !== "function"
+          ) {
             setActionMsg("Clipboard copy is unavailable in this browser context; select the command above to copy.", true);
             return;
           }
