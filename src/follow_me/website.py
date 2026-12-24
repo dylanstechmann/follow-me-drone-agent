@@ -267,11 +267,12 @@ def audit_examples_data() -> dict[str, dict]:
     """Build four deterministic synthetic black-box audit example JSONs at site-build time.
 
     Exercises the real pure-stdlib `sitl_bridge` + `safety_supervisor` + `blackbox` pipeline
-    over a synthetic 35-message-capable capture emitting 23 zero-geo message types (nominal
+    over a synthetic 39-message-capable capture emitting 27 zero-geo message types (nominal
     GUIDED hover -> brief pilot RC1 stick deflection -> pilot LOITER takeover -> moderate
-    motor/rail dip + transient barometer health fault -> motor/thrust/tracking/IMU gust spike
-    -> recovery), emitting strictly local EN / health data with `synthetic: True`,
-    `flight_ready: False`, and zero geo/privacy keys.
+    motor/rail dip + transient barometer health & dual-IMU/baro redundancy fault ->
+    motor/thrust/tracking/IMU gust & asymmetric ESC load spike -> recovery), emitting
+    strictly local EN / health data with `synthetic: True`, `flight_ready: False`, and
+    zero geo/privacy keys.
     """
     seq = 0
 
@@ -332,7 +333,7 @@ def audit_examples_data() -> dict[str, dict]:
                 param_index=idx,
             ),
         )
-    add(0.0, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Synthetic 35-msg hover started (GUIDED)"))
+    add(0.0, sitl_bridge.encode_statustext(seq=next_seq(), severity=6, text="Synthetic 39-msg hover started (GUIDED)"))
 
     ekf_healthy_flags = (
         sitl_bridge.EKF_ATTITUDE
@@ -349,7 +350,9 @@ def audit_examples_data() -> dict[str, dict]:
     # - Steps 7..11: pilot RC LOITER takeover (autopilot_non_guided clamp)
     # - Steps 12..14: GUIDED resumed with moderate motor load (1790 us) & slight rail dip (4.93 V);
     #                 steps 13..14 also inject a transient barometer health bit drop (sensor_unhealthy)
-    # - Steps 15..17: synthetic motor-1 saturation spike (1940 us -> servo_output_saturated clamp);
+    #                 and synthetic IMU2 z-bias (-380 mG -> 0.38 g) + dual-baro discrepancy (~4.35 hPa)
+    # - Steps 15..17: synthetic motor-1 saturation spike (1940 us -> servo_output_saturated clamp) and
+    #                 asymmetric ESC load (6800..5050 RPM, ~25.7% imbalance, 56 C max);
     #                 steps 15..16 also inject a downdraft/gust pulse (thrust 0.78, 16 deg roll error, 1.92 g IMU)
     # - Steps 18..20: clean recovery to nominal GUIDED hover
     for k in range(21):
@@ -369,22 +372,33 @@ def audit_examples_data() -> dict[str, dict]:
             servos = (1940, 1885, 1560, 1545)
             vcc_mv = 4910
             vib_z = 6.2
+            esc_rpm = (6800, 6450, 5100, 5050)
+            esc_temp = (56, 52, 46, 45)
+            esc_curr = (1820, 1680, 1210, 1190)
         elif 12 <= k <= 14:
             servos = (1790, 1740, 1550, 1530)
             vcc_mv = 4930
             vib_z = 4.1
+            esc_rpm = (5850, 5780, 5420, 5390)
+            esc_temp = (44, 43, 41, 41)
+            esc_curr = (1420, 1390, 1260, 1250)
         else:
             servos = (1525 + (k % 3) * 10, 1520, 1515, 1510)
             vcc_mv = 5020 - (k % 2) * 10
             vib_z = 2.4
+            esc_rpm = (5200 + (k % 3) * 5, 5205, 5200, 5210)
+            esc_temp = (34 + (k % 2), 34, 34, 35)
+            esc_curr = (1120, 1120, 1110, 1115)
 
         batt_mv = 16020 - k * 14
         batt_pct = max(80, 92 - k // 2)
         cell_mv = batt_mv // 4
         cells = (cell_mv, cell_mv, cell_mv, cell_mv, 65535, 65535, 65535, 65535, 65535, 65535)
+        esc_volt_cv = round(batt_mv / 10)
         roll_rad = 0.05 if not in_loiter else 0.01
         pitch_rad = -0.06 if not in_loiter else 0.0
         yaw_rad = 0.52
+        att_q = euler_to_q(roll_rad, pitch_rad, yaw_rad)
         sensor_health = (
             (sensor_mask & ~sitl_bridge.MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE)
             if baro_fault
@@ -392,7 +406,9 @@ def audit_examples_data() -> dict[str, dict]:
         )
         rc_ch1 = 1750 if stick_override else 1500
         zacc_mg = -1920 if gust_spike else -1000
-        press_hpa = 1008.4 if baro_fault else round(1013.25 - 0.06 * alt_m, 2)
+        imu2_zacc_mg = (zacc_mg - 380) if baro_fault else zacc_mg
+        nominal_press_hpa = round(1013.25 - 0.06 * alt_m, 2)
+        press_hpa = 1008.4 if baro_fault else nominal_press_hpa
         ahrs_err_rp = 0.08 if gust_spike else 0.02
         target_thrust = 0.78 if gust_spike else (0.48 if not in_loiter else 0.44)
         target_q = euler_to_q(
@@ -433,6 +449,17 @@ def audit_examples_data() -> dict[str, dict]:
                 roll=roll_rad,
                 pitch=pitch_rad,
                 yaw=yaw_rad,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_attitude_quaternion(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                q1=att_q[0],
+                q2=att_q[1],
+                q3=att_q[2],
+                q4=att_q[3],
             ),
         )
         add(
@@ -514,11 +541,42 @@ def audit_examples_data() -> dict[str, dict]:
         )
         add(
             t_s,
+            sitl_bridge.encode_scaled_imu2(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                xacc=0,
+                yacc=0,
+                zacc=imu2_zacc_mg,
+            ),
+        )
+        add(
+            t_s,
             sitl_bridge.encode_scaled_pressure(
                 seq=next_seq(),
                 time_boot_ms=boot_ms,
                 press_abs=press_hpa,
                 press_diff=0.05,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_scaled_pressure2(
+                seq=next_seq(),
+                time_boot_ms=boot_ms,
+                press_abs=nominal_press_hpa,
+                press_diff=0.05,
+            ),
+        )
+        add(
+            t_s,
+            sitl_bridge.encode_esc_telemetry_1_to_4(
+                seq=next_seq(),
+                temperature=esc_temp,
+                voltage=(esc_volt_cv, esc_volt_cv, esc_volt_cv, esc_volt_cv),
+                current=esc_curr,
+                totalcurrent=(25 + k * 4, 25 + k * 4, 24 + k * 4, 24 + k * 4),
+                rpm=esc_rpm,
+                count=(k + 1, k + 1, k + 1, k + 1),
             ),
         )
         add(
@@ -589,7 +647,7 @@ def audit_examples_data() -> dict[str, dict]:
         synthetic=True,
         metadata={
             "scenario": "synthetic_audit_example",
-            "note": "Deterministic synthetic 35-message pre-flight example (23 emitted message types); nothing has flown.",
+            "note": "Deterministic synthetic 39-message pre-flight example (27 emitted message types); nothing has flown.",
         },
     )
     with tempfile.TemporaryDirectory(prefix="follow-me-audit-ex-") as tmpdir:
@@ -634,7 +692,7 @@ def audit_examples_data() -> dict[str, dict]:
         suite_path = tmp_root / "example_suite.json"
         suite_payload = {
             "schema": blackbox.GATE_SUITE_SCHEMA,
-            "description": "Deterministic synthetic 3-case pre-flight policy gate exercising baseline parity and Wave 18-19 gates.",
+            "description": "Deterministic synthetic 4-case pre-flight policy gate exercising baseline parity plus sensor, stick, thrust, tracking, IMU, redundancy, and ESC gates.",
             "cases": [
                 {
                     "id": "baseline_parity_takeover_servo",
@@ -699,6 +757,36 @@ def audit_examples_data() -> dict[str, dict]:
                             "imu_accel_high",
                         ],
                         "forbid_reasons": ["telemetry_stale", "manual_kill_latched"],
+                        "min_passed_decisions": 10,
+                        "exact_escalated_decisions": 0,
+                    },
+                },
+                {
+                    "id": "redundancy_esc_gate",
+                    "capture": "example_capture.json",
+                    "gates": {
+                        "sample_hz": 2.0,
+                        "probe_forward": 0.5,
+                        "suppress_non_guided": True,
+                        "guided_custom_mode": 4,
+                        "max_imu_disagreement_g": 0.25,
+                        "max_baro_discrepancy_hpa": 2.0,
+                        "max_esc_rpm": 8000,
+                        "max_esc_rpm_imbalance_pct": 15.0,
+                        "max_esc_temp_c": 75,
+                    },
+                    "expect": {
+                        "require_reasons": [
+                            "imu_disagreement_high",
+                            "baro_discrepancy_high",
+                            "esc_rpm_imbalance_high",
+                        ],
+                        "forbid_reasons": [
+                            "telemetry_stale",
+                            "manual_kill_latched",
+                            "esc_rpm_high",
+                            "esc_temp_high",
+                        ],
                         "min_passed_decisions": 10,
                         "exact_escalated_decisions": 0,
                     },

@@ -927,7 +927,7 @@ function validateInspect(obj) {
     bounds.max_baro_discrepancy_hpa = optFiniteNonNeg(tb.max_baro_discrepancy_hpa, "max_baro_discrepancy_hpa");
   }
   if (Object.hasOwn(tb, "max_esc_rpm")) {
-    bounds.max_esc_rpm = optFiniteNonNeg(tb.max_esc_rpm, "max_esc_rpm");
+    bounds.max_esc_rpm = optNonNegInt(tb.max_esc_rpm, "max_esc_rpm");
   }
   if (Object.hasOwn(tb, "max_esc_rpm_imbalance_pct")) {
     const val = tb.max_esc_rpm_imbalance_pct;
@@ -942,7 +942,7 @@ function validateInspect(obj) {
     }
   }
   if (Object.hasOwn(tb, "max_esc_temp_c")) {
-    bounds.max_esc_temp_c = optFiniteNonNeg(tb.max_esc_temp_c, "max_esc_temp_c");
+    bounds.max_esc_temp_c = optNonNegInt(tb.max_esc_temp_c, "max_esc_temp_c");
   }
   if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
     bounds.rc_max_stick_deflection_us = optNonNegInt(tb.rc_max_stick_deflection_us, "rc_max_stick_deflection_us");
@@ -1619,4 +1619,69 @@ export function formatBlackboxDiffCommand(nameA = "audit_a.json", nameB = "audit
   const safeA = sanitizeCliFilename(nameA, "audit_a.json");
   const safeB = sanitizeCliFilename(nameB, "audit_b.json");
   return `PYTHONPATH=src python3 -m follow_me.blackbox diff ${safeA} ${safeB} --fail-on-diff --json`;
+}
+
+const WINDOWS_RESERVED_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const MAX_DIFF_STEM = 36;
+
+function sanitizeDiffStem(raw) {
+  if (typeof raw !== "string") return "";
+  const stripped = raw.replace(/[\x00-\x1f\x7f\uD800-\uDFFF]/g, "");
+  const segments = stripped.split(/[/\\]/);
+  const leaf = segments[segments.length - 1] || "";
+  const withoutExt = leaf.replace(/(?:\.diff\.json|\.json)+$/i, "");
+  const cleaned = withoutExt
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/[._-]+$/, "")
+    .slice(0, MAX_DIFF_STEM)
+    .replace(/[._-]+$/, "");
+  if (!cleaned || WINDOWS_RESERVED_STEM.test(cleaned)) return "";
+  return cleaned;
+}
+
+export function auditDiffDownloadName(nameA, nameB) {
+  const stemA = sanitizeDiffStem(nameA);
+  const stemB = sanitizeDiffStem(nameB);
+  if (!stemA || !stemB) return "audit-compare.diff.json";
+  return `${stemA}-vs-${stemB}.diff.json`;
+}
+
+export function serializeAuditDiffForExport(diffData) {
+  if (!isPlainObject(diffData)) {
+    throw new Error("Cannot export diff: expected a plain diff object.");
+  }
+  checkTreeSafety(diffData, "diff");
+  for (const key of Object.keys(diffData)) {
+    if (!DIFF_ROOT_SET.has(key) && key !== "client_side_compare") {
+      throw new Error(`Cannot export diff: unexpected key "${escapeSegment(key)}".`);
+    }
+  }
+  if (Object.hasOwn(diffData, "client_side_compare") && typeof diffData.client_side_compare !== "boolean") {
+    throw new Error("Cannot export diff: client_side_compare must be a boolean.");
+  }
+  const clean = {};
+  for (const key of DIFF_ROOT_KEYS) {
+    if (!Object.hasOwn(diffData, key)) {
+      throw new Error(`Cannot export diff: missing required key "${key}".`);
+    }
+    clean[key] = diffData[key];
+  }
+  const validated = classifyAuditPayload(clean);
+  if (validated.kind !== "diff") {
+    throw new Error(`Cannot export diff: expected ${DIFF_SCHEMA}, got "${validated.schema}".`);
+  }
+  const exportObj = {};
+  for (const key of DIFF_ROOT_KEYS) {
+    exportObj[key] = validated.data[key];
+  }
+  const text = `${JSON.stringify(exportObj, null, 2)}\n`;
+  const reparsed = parseStrictAuditText(text);
+  const rechecked = classifyAuditPayload(reparsed);
+  if (rechecked.kind !== "diff") {
+    throw new Error("Cannot export diff: serialized output failed round-trip validation.");
+  }
+  return text;
 }

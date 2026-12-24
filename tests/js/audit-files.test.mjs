@@ -9,12 +9,14 @@ import {
   INSPECT_SCHEMA,
   MAX_AUDIT_FILE_BYTES,
   MAX_JSON_DEPTH,
+  auditDiffDownloadName,
   auditFileSelection,
   classifyAuditPayload,
   compareAuditSummaries,
   formatBlackboxDiffCommand,
   parseStrictAuditText,
   scanStrictJson,
+  serializeAuditDiffForExport,
 } from "../../site/assets/audit-files.js";
 
 const mkFile = (name, size = 128) => ({ name, size });
@@ -972,8 +974,9 @@ test("Wave 20: multi-case sweep gate payload validates strictly and audit.js wir
   const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
   assert.ok(auditJsSrc.includes("data/audit-example-gate.json"), "audit.js must reference audit-example-gate.json");
   assert.ok(auditJsSrc.includes("btn-ex-gate"), "audit.js must wire btn-ex-gate");
-  assert.ok(auditJsSrc.includes("23 message types"), "audit.js must describe 23 message types in inspect example");
-  assert.ok(!auditJsSrc.includes("Wave 18"), "audit.js public UI labels must not leak internal wave jargon");
+  assert.ok(auditJsSrc.includes("39-message-capable capture, 27 message types"), "audit.js must describe 39-message / 27 message types in inspect example");
+  assert.ok(auditJsSrc.includes("4 cases: baseline parity + sensor, stick, thrust, tracking, IMU, redundancy & ESC gates"), "audit.js must describe 4-case policy gate example");
+  assert.ok(!/\bWave\s+\d+/i.test(auditJsSrc), "audit.js public UI labels must not leak internal wave jargon");
   const gateFn = auditJsSrc.slice(auditJsSrc.indexOf("function renderGateView("), auditJsSrc.indexOf("function main("));
   assert.ok(gateFn.includes('h("code", { class: "audit-case-id" }, c.id)'), "renderGateView must keep c.id single-line via audit-case-id");
   assert.ok(gateFn.includes('h("td", { class: "audit-wrap-code" }, c.failures.length'), "renderGateView must wrap c.failures");
@@ -1013,14 +1016,20 @@ test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and k
   assert.equal(valRes.data.telemetry_bounds.max_esc_rpm_imbalance_pct, 24.5);
   assert.equal(valRes.data.telemetry_bounds.max_esc_temp_c, 35);
 
-  // Out-of-range and wrong-type values rejected fail-closed
+  // Out-of-range, fractional float, boolean, and wrong-type values rejected fail-closed
   for (const [k, badVal] of [
     ["max_imu_disagreement_g", -0.01],
     ["max_baro_discrepancy_hpa", -0.5],
     ["max_esc_rpm", -1],
+    ["max_esc_rpm", 5000.5],
+    ["max_esc_rpm", true],
+    ["max_esc_rpm", false],
     ["max_esc_rpm_imbalance_pct", -0.1],
     ["max_esc_rpm_imbalance_pct", 100.1],
     ["max_esc_temp_c", -5],
+    ["max_esc_temp_c", 42.5],
+    ["max_esc_temp_c", true],
+    ["max_esc_temp_c", false],
     ["max_esc_rpm", "5000"],
   ]) {
     const bad = structuredClone(baseInspect);
@@ -1028,9 +1037,12 @@ test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and k
     assert.throws(() => classifyAuditPayload(parseStrictAuditText(JSON.stringify(bad))), new RegExp(k));
   }
 
-  // audit.js renders cards conditionally (zero innerHTML) and audit.html reports 39-message
+  // audit.js renders integer ESC bounds directly (zero innerHTML) and audit.html reports 39-message
   const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
   assert.ok(!auditJsSrc.includes("innerHTML"), "audit.js must not use innerHTML");
+  assert.ok(auditJsSrc.includes("`${tb.max_esc_rpm} RPM`"), "audit.js must render integer max_esc_rpm directly");
+  assert.ok(auditJsSrc.includes("`${tb.max_esc_temp_c} °C`"), "audit.js must render integer max_esc_temp_c directly");
+  assert.ok(!auditJsSrc.includes("Math.round(tb.max_esc_rpm)"), "audit.js must not round non-integer max_esc_rpm");
   for (const label of [
     "Max IMU1/2 disagreement",
     "Max Baro1/2 discrepancy",
@@ -1042,4 +1054,145 @@ test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and k
   }
   const auditHtmlSrc = readFileSync(new URL("../../site/audit.html", import.meta.url), "utf8");
   assert.ok(auditHtmlSrc.includes("39-message"), "audit.html must state 39-message");
+  const indexHtmlSrc = readFileSync(new URL("../../site/index.html", import.meta.url), "utf8");
+  assert.ok(indexHtmlSrc.includes("39-message capture summaries"), "index.html must state 39-message capture summaries");
+  assert.ok(indexHtmlSrc.includes("twenty-one scenarios"), "index.html must state twenty-one scenarios");
+});
+
+test("Wave 22: serializeAuditDiffForExport round-trips fail-closed and auditDiffDownloadName rejects adversarial stems", () => {
+  // 1. Round-trip identical and divergent 2-file compares into strict 12-key follow-me-safety-audit-diff/1
+  const a = makeAudit();
+  const b = makeAudit({
+    clamped_decisions: 2,
+    passed_decisions: 0,
+    reason_counts: { autopilot_non_guided: 1, board_voltage_low: 1 },
+    decisions: [
+      makeDecision(1, {
+        clamped: true,
+        reasons: ["board_voltage_low"],
+        safe_command: { yaw: 0.0, forward: 0.0, climb: 0.0 },
+      }),
+      makeDecision(2, {
+        clamped: true,
+        reasons: ["autopilot_non_guided"],
+        safe_command: { yaw: 0.0, forward: 0.0, climb: 0.0 },
+      }),
+    ],
+  });
+
+  for (const [label, diffObj] of [
+    ["identical", compareAuditSummaries(a, a)],
+    ["divergent", compareAuditSummaries(a, b)],
+  ]) {
+    assert.equal(diffObj.client_side_compare, true);
+    const exportedText = serializeAuditDiffForExport(diffObj);
+    assert.ok(exportedText.endsWith("\n"), `${label}: export must end with newline`);
+    const reparsed = parseStrictAuditText(exportedText);
+    assert.equal(Object.hasOwn(reparsed, "client_side_compare"), false, `${label}: must omit client_side_compare`);
+    assert.equal(Object.keys(reparsed).length, 12, `${label}: must emit exact 12 schema keys`);
+    const classified = classifyAuditPayload(reparsed);
+    assert.equal(classified.kind, "diff");
+    assert.equal(classified.schema, DIFF_SCHEMA);
+    assert.equal(classified.data.identical, diffObj.identical);
+    assert.equal(classified.data.decision_comparison.divergent_steps, diffObj.decision_comparison.divergent_steps);
+    assert.deepEqual(classified.data.added_reasons, diffObj.added_reasons);
+    assert.deepEqual(classified.data.removed_reasons, diffObj.removed_reasons);
+  }
+
+  // 2. Fail-closed rejections in serializeAuditDiffForExport
+  const validDiff = compareAuditSummaries(a, b);
+  for (const badInput of [
+    null,
+    undefined,
+    [],
+    "diff",
+    123,
+    makeAudit(),
+    { ...validDiff, lat: 26.37 },
+    { ...validDiff, extra_field: 1 },
+    { ...validDiff, client_side_compare: "bogus" },
+    { ...validDiff, flight_ready: true },
+    { ...validDiff, identical: true },
+    { ...validDiff, float_tol: Number.NaN },
+    {
+      ...validDiff,
+      reason_count_deltas: {
+        ...validDiff.reason_count_deltas,
+        uid: { before: 0, after: 1, delta: 1 },
+      },
+    },
+    (() => {
+      const missingKey = { ...validDiff };
+      delete missingKey.identical;
+      return missingKey;
+    })(),
+  ]) {
+    assert.throws(() => serializeAuditDiffForExport(badInput));
+  }
+
+  // 3. auditDiffDownloadName: valid normalization + adversarial path/control/surrogate/Windows-reserved handling
+  assert.equal(auditDiffDownloadName("before.json", "after.json"), "before-vs-after.diff.json");
+  assert.equal(auditDiffDownloadName("run1.diff.json", "run2.json"), "run1-vs-run2.diff.json");
+  assert.equal(auditDiffDownloadName("/etc/passwd/before.json", "C:\\tmp\\after.json"), "before-vs-after.diff.json");
+  assert.equal(auditDiffDownloadName("..hidden.json", "--dash.json"), "hidden-vs-dash.diff.json");
+  assert.equal(auditDiffDownloadName("a\x00\uD800b.json", "c\n\uDC00d.json"), "ab-vs-cd.diff.json");
+  assert.equal(auditDiffDownloadName("my audit (1).json", "my audit (2).json"), "my-audit-1-vs-my-audit-2.diff.json");
+
+  // Windows reserved stems (bare, with sub-extensions, any case) on either side -> fallback
+  for (const [left, right] of [
+    ["CON.json", "after.json"],
+    ["before.json", "NUL.json"],
+    ["prn.diff.json", "aux.json"],
+    ["COM1.json", "after.json"],
+    ["before.json", "com9.txt.json"],
+    ["LPT1.json", "lpt9.json"],
+    ["/home/alice/", "after.json"],
+    ["C:\\Users\\bob\\", "after.json"],
+    ["before.json", "/var/log/"],
+    ["", "after.json"],
+    ["before.json", ""],
+    ["...", "---"],
+    [null, undefined],
+    [123, {}],
+  ]) {
+    assert.equal(
+      auditDiffDownloadName(left, right),
+      "audit-compare.diff.json",
+      `expected fallback for (${String(left)}, ${String(right)})`,
+    );
+  }
+
+  // Bounded length on very long names
+  const longName = auditDiffDownloadName(`${"a".repeat(200)}.json`, `${"b".repeat(200)}.json`);
+  assert.ok(longName.endsWith(".diff.json"));
+  assert.ok(longName.length <= 90, `expected bounded length <= 90, got ${longName.length}`);
+  assert.match(longName, /^[a-z0-9._-]+-vs-[a-z0-9._-]+\.diff\.json$/i);
+
+  // 4. Static DOM-only & UX wiring checks on audit.js and style.css
+  const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
+  for (const forbidden of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
+    assert.ok(!auditJsSrc.includes(forbidden), `audit.js must not use ${forbidden}`);
+  }
+  for (const token of [
+    "serializeAuditDiffForExport",
+    "auditDiffDownloadName",
+    "btn-download-compare",
+    "btn-copy-cli",
+    "audit-bar-btn",
+    "audit-reason-select",
+    "audit-search-input",
+    "data-gate-filter",
+  ]) {
+    assert.ok(auditJsSrc.includes(token), `audit.js missing expected UX token ${token}`);
+  }
+  const styleCss = readFileSync(new URL("../../site/assets/style.css", import.meta.url), "utf8");
+  for (const selector of [
+    ".audit-bar-btn",
+    '.audit-bar-btn[aria-pressed="true"]',
+    ".audit-reason-select",
+    ".audit-search-input",
+    ".audit-cli-actions",
+  ]) {
+    assert.ok(styleCss.includes(selector), `style.css missing expected UX selector ${selector}`);
+  }
 });

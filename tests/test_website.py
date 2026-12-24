@@ -584,16 +584,17 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     assert inspect_data["autopilot_version"] is not None
     assert inspect_data["parameters"] and inspect_data["statustexts"]
     expected_msgids = (
-        "HEARTBEAT", "LOCAL_POSITION_NED", "ALTITUDE", "ATTITUDE", "SYS_STATUS",
-        "BATTERY_STATUS", "EKF_STATUS_REPORT", "VIBRATION", "VFR_HUD", "POWER_STATUS",
-        "SERVO_OUTPUT_RAW", "NAV_CONTROLLER_OUTPUT", "AUTOPILOT_VERSION", "SYSTEM_TIME",
-        "PARAM_VALUE", "STATUSTEXT", "SCALED_IMU", "SCALED_PRESSURE", "MISSION_CURRENT",
-        "RC_CHANNELS", "ATTITUDE_TARGET", "POSITION_TARGET_LOCAL_NED", "AHRS",
+        "HEARTBEAT", "LOCAL_POSITION_NED", "ALTITUDE", "ATTITUDE", "ATTITUDE_QUATERNION",
+        "SYS_STATUS", "BATTERY_STATUS", "EKF_STATUS_REPORT", "VIBRATION", "VFR_HUD",
+        "POWER_STATUS", "SERVO_OUTPUT_RAW", "NAV_CONTROLLER_OUTPUT", "AUTOPILOT_VERSION",
+        "SYSTEM_TIME", "PARAM_VALUE", "STATUSTEXT", "SCALED_IMU", "SCALED_IMU2",
+        "SCALED_PRESSURE", "SCALED_PRESSURE2", "MISSION_CURRENT", "RC_CHANNELS",
+        "ATTITUDE_TARGET", "POSITION_TARGET_LOCAL_NED", "AHRS", "ESC_TELEMETRY_1_TO_4",
     )
-    assert len(expected_msgids) == 23
+    assert len(expected_msgids) == 27
     for msg_name in expected_msgids:
         assert msg_name in inspect_data["wire_summary"]["known_msgids"], msg_name
-    assert len(inspect_data["wire_summary"]["known_msgids"]) == 23
+    assert len(inspect_data["wire_summary"]["known_msgids"]) == 27
 
     tb = inspect_data["telemetry_bounds"]
     assert tb["imu_max_accel_g"] is not None and tb["imu_max_accel_g"] > 1.5
@@ -601,6 +602,11 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     assert tb["ahrs_max_error_rp"] is not None and tb["ahrs_max_error_rp"] > 0.0
     assert tb["attitude_target_max_thrust"] is not None and tb["attitude_target_max_thrust"] > 0.7
     assert tb["max_attitude_tracking_error_deg"] is not None and tb["max_attitude_tracking_error_deg"] > 10.0
+    assert tb["max_imu_disagreement_g"] is not None and tb["max_imu_disagreement_g"] >= 0.35
+    assert tb["max_baro_discrepancy_hpa"] is not None and tb["max_baro_discrepancy_hpa"] >= 4.0
+    assert tb["max_esc_rpm"] == 6800
+    assert tb["max_esc_rpm_imbalance_pct"] is not None and tb["max_esc_rpm_imbalance_pct"] > 20.0
+    assert tb["max_esc_temp_c"] == 56
     assert tb["rc_max_stick_deflection_us"] is not None and tb["rc_max_stick_deflection_us"] >= 200
     assert tb["sys_status_unhealthy_samples"] >= 1
 
@@ -620,10 +626,16 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     assert gate_data["schema"] == "follow-me-blackbox-gate/1"
     assert gate_data["synthetic"] is True and gate_data["flight_ready"] is False
     assert gate_data["passed"] is True
-    assert gate_data["total_cases"] >= 3
-    assert gate_data["passed_cases"] == gate_data["total_cases"]
+    assert gate_data["total_cases"] == 4
+    assert gate_data["passed_cases"] == 4
     assert gate_data["failed_cases"] == 0
     assert gate_data["cases"][0]["baseline_identical"] is True
+    assert [case["id"] for case in gate_data["cases"]] == [
+        "baseline_parity_takeover_servo",
+        "sensor_health_stick_override",
+        "wind_authority_attitude_imu",
+        "redundancy_esc_gate",
+    ]
     all_gate_reasons = {
         reason
         for case in gate_data["cases"]
@@ -635,10 +647,17 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
         "attitude_target_thrust_high",
         "attitude_tracking_error_high",
         "imu_accel_high",
+        "imu_disagreement_high",
+        "baro_discrepancy_high",
+        "esc_rpm_imbalance_high",
     ):
         assert req_reason in all_gate_reasons, req_reason
 
-    # Zero host path leaks in any generated audit example JSON
+    # Built site file count stays strictly at 75 files (PY_MODULES == 16)
+    built_files = [p for p in site.rglob("*") if p.is_file()]
+    assert len(built_files) == 75
+
+    # Zero host path leaks or internal Wave jargon in any generated audit example JSON
     for name in (
         "audit-example-inspect.json",
         "audit-example-baseline.json",
@@ -647,6 +666,7 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     ):
         raw = (site / "data" / name).read_text(encoding="utf-8")
         assert "/workspace" not in raw and "/tmp" not in raw and "/home/" not in raw
+        assert "Wave " not in raw
 
     audit_html = (site / "audit.html").read_text(encoding="utf-8")
     assert "Nothing has flown" in audit_html

@@ -3073,21 +3073,21 @@ class SafetySupervisor:
                         raw_rpm = getattr(esc_val, "max_rpm", None)
                         if _is_finite_number(raw_rpm):
                             esc_max_rpm = float(raw_rpm)
-                        else:
-                            esc_telemetry_stale = True
                     if self.max_esc_rpm_imbalance_pct is not None:
                         imb_fn = getattr(esc_val, "rpm_imbalance_pct", None)
-                        raw_imb = imb_fn() if callable(imb_fn) else imb_fn
+                        if callable(imb_fn):
+                            try:
+                                raw_imb = imb_fn()
+                            except TypeError:
+                                raw_imb = None
+                        else:
+                            raw_imb = imb_fn
                         if _is_finite_number(raw_imb):
                             esc_rpm_imbalance_pct = float(raw_imb)
-                        else:
-                            esc_telemetry_stale = True
                     if self.max_esc_temp_c is not None:
                         raw_temp = getattr(esc_val, "max_temp_c", None)
                         if _is_finite_number(raw_temp):
                             esc_max_temp_c = float(raw_temp)
-                        else:
-                            esc_telemetry_stale = True
 
         kill_getter = adapter.manual_kill_active
         manual_kill = (

@@ -98,6 +98,7 @@ const server = createServer(async (req, res) => {
     const context = await browser.newContext({
       viewport: { width: 1280, height: 900 },
       serviceWorkers: "block",
+      acceptDownloads: true,
     });
 
     let trackingAuditOnly = true;
@@ -148,8 +149,50 @@ const server = createServer(async (req, res) => {
     await page.locator('#audit-view button[data-filter="passed"]').click();
     const passedRows = await page.locator("#audit-view tbody tr").count();
     assert.equal(clampedRows + passedRows, initialRows);
-    await page.locator('#audit-view button[data-filter="all"]').click();
+
+    // Interactive reason-code bar click while on "passed": auto-switches to "all", syncs <select>, filters rows
+    const barBtnCount = await page.locator("#audit-view button.audit-bar-btn").count();
+    assert.ok(barBtnCount >= 2, `expected >= 2 interactive reason bars, got ${barBtnCount}`);
+    const servoBar = page.locator('#audit-view button.audit-bar-btn[data-reason="servo_output_saturated"]');
+    await servoBar.click();
+    assert.equal(await servoBar.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('#audit-view button[data-filter="all"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('#audit-view button[data-filter="passed"]').getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "servo_output_saturated");
+    assert.equal(await page.locator("#audit-view button.audit-reset-btn").isHidden(), false);
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /reason: servo_output_saturated/);
+    const servoRows = await page.locator("#audit-view tbody tr").count();
+    assert.equal(servoRows, 3, `expected 3 servo_output_saturated rows, got ${servoRows}`);
+
+    // Synced <select> reason filter switches active reason bar & rows
+    await page.locator("#audit-view select.audit-reason-select").selectOption("autopilot_non_guided");
+    assert.equal(await servoBar.getAttribute("aria-pressed"), "false");
+    assert.equal(
+      await page.locator('#audit-view button.audit-bar-btn[data-reason="autopilot_non_guided"]').getAttribute("aria-pressed"),
+      "true",
+    );
+    assert.equal(await page.locator("#audit-view tbody tr").count(), 5);
+
+    // Clicking "Passed" while a reason filter is active symmetrically clears activeReason so passed rows render
+    await page.locator('#audit-view button[data-filter="passed"]').click();
+    assert.equal(await page.locator('#audit-view button[data-filter="passed"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
+    assert.equal(
+      await page.locator('#audit-view button.audit-bar-btn[data-reason="autopilot_non_guided"]').getAttribute("aria-pressed"),
+      "false",
+    );
+    assert.equal(await page.locator("#audit-view tbody tr").count(), passedRows);
+    assert.equal(await page.locator("#audit-view button.audit-reset-btn").isHidden(), false);
+
+    // Reset filters restores all rows and hides Reset button
+    await page.locator("#audit-view button.audit-reset-btn").click();
     assert.equal(await page.locator("#audit-view tbody tr").count(), initialRows);
+    assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
+    assert.equal(await page.locator("#audit-view button.audit-reset-btn").isHidden(), true);
+    assert.equal(
+      await page.locator('#audit-view button.audit-bar-btn[data-reason="autopilot_non_guided"]').getAttribute("aria-pressed"),
+      "false",
+    );
 
     // Optional light/dark desktop screenshots of audit.html
     if (shotDir) {
@@ -160,7 +203,7 @@ const server = createServer(async (req, res) => {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
-    // 2. Switch to prebuilt Black-Box Inspect (23 message types + all 7 Wave 18-19 telemetry_bounds cards)
+    // 2. Switch to prebuilt Black-Box Inspect (27 message types + all 12 Wave 18-21 telemetry_bounds cards)
     await page.locator("#btn-ex-inspect").click();
     await page.waitForFunction(() => {
       const txt = document.querySelector("#audit-view")?.textContent || "";
@@ -168,12 +211,21 @@ const server = createServer(async (req, res) => {
         txt.includes("follow-me-mavlink-inspect/1") &&
         txt.includes("SERVO_OUTPUT_RAW") &&
         txt.includes("POSITION_TARGET_LOCAL_NED") &&
+        txt.includes("ATTITUDE_QUATERNION") &&
+        txt.includes("SCALED_IMU2") &&
+        txt.includes("SCALED_PRESSURE2") &&
+        txt.includes("ESC_TELEMETRY_1_TO_4") &&
         txt.includes("IMU max accel") &&
         txt.includes("Baro pressure") &&
-        txt.includes("RC max stick deflection") &&
         txt.includes("AHRS max error_rp") &&
         txt.includes("Attitude target thrust") &&
         txt.includes("Max attitude tracking err") &&
+        txt.includes("Max IMU1/2 disagreement") &&
+        txt.includes("Max Baro1/2 discrepancy") &&
+        txt.includes("Max ESC RPM") &&
+        txt.includes("Max ESC RPM imbalance") &&
+        txt.includes("Max ESC temp") &&
+        txt.includes("RC max stick deflection") &&
         txt.includes("SYS_STATUS unhealthy") &&
         txt.includes("FENCE_ENABLE")
       );
@@ -189,7 +241,7 @@ const server = createServer(async (req, res) => {
     );
     assert.equal(await page.locator("#btn-ex-diff").getAttribute("aria-pressed"), "true");
 
-    // 3b. Switch to 4th prebuilt Policy Gate example
+    // 3b. Switch to 4th prebuilt Policy Gate example (4 cases including redundancy_esc_gate)
     await page.locator("#btn-ex-gate").click();
     await page.waitForFunction(() => {
       const txt = document.querySelector("#audit-view")?.textContent || "";
@@ -200,12 +252,16 @@ const server = createServer(async (req, res) => {
         txt.includes("sensor_unhealthy") &&
         txt.includes("attitude_target_thrust_high") &&
         txt.includes("attitude_tracking_error_high") &&
-        txt.includes("imu_accel_high")
+        txt.includes("imu_accel_high") &&
+        txt.includes("redundancy_esc_gate") &&
+        txt.includes("imu_disagreement_high") &&
+        txt.includes("baro_discrepancy_high") &&
+        txt.includes("esc_rpm_imbalance_high")
       );
     });
     assert.equal(await page.locator("#btn-ex-gate").getAttribute("aria-pressed"), "true");
 
-    // Verify desktop (1280x900) Policy Gate Case IDs stay single-line (no mid-word wrap)
+    // Verify all 4 desktop (1280x900) Policy Gate Case IDs stay single-line (no mid-word wrap)
     const gateCaseLineCounts = await page.evaluate(() =>
       Array.from(document.querySelectorAll("#audit-view code.audit-case-id")).map((el) => ({
         text: el.textContent,
@@ -213,7 +269,7 @@ const server = createServer(async (req, res) => {
         height: el.getBoundingClientRect().height,
       })),
     );
-    assert.ok(gateCaseLineCounts.length >= 2, "expected >= 2 Policy Gate Case ID cells");
+    assert.equal(gateCaseLineCounts.length, 4, `expected 4 Policy Gate Case ID cells, got ${gateCaseLineCounts.length}`);
     for (const item of gateCaseLineCounts) {
       assert.equal(
         item.rects,
@@ -228,11 +284,27 @@ const server = createServer(async (req, res) => {
 
     if (shotDir) {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
-      await page.screenshot({ path: join(shotDir, "fmd-w21-audit-light.png"), fullPage: true });
+      await page.screenshot({ path: join(shotDir, "fmd-w22-audit-light.png"), fullPage: true });
       await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
-      await page.screenshot({ path: join(shotDir, "fmd-w21-audit-dark.png"), fullPage: true });
+      await page.screenshot({ path: join(shotDir, "fmd-w22-audit-dark.png"), fullPage: true });
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
+
+    // Policy Gate interactive status filter + search input + Clear
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 4 of 4 cases\./);
+    await page.locator('#audit-view button[data-gate-filter="failed"]').click();
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 0 of 4 cases\./);
+    assert.equal(await page.locator("#audit-view button.audit-gate-clear").isHidden(), false);
+    await page.locator('#audit-view button[data-gate-filter="passed"]').click();
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 4 of 4 cases\./);
+    await page.locator("#audit-view input.audit-search-input").fill("esc_rpm_imbalance");
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 4 cases\./);
+    assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "redundancy_esc_gate");
+    await page.locator("#audit-view button.audit-gate-clear").click();
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 4 of 4 cases\./);
+    assert.equal(await page.locator("#audit-view input.audit-search-input").inputValue(), "");
+    assert.equal(await page.locator("#audit-view button.audit-gate-clear").isHidden(), true);
+    assert.equal(await page.locator('#audit-view button[data-gate-filter="all"]').getAttribute("aria-pressed"), "true");
 
     // Load exact prebuilt JSON fixtures from disk to test local upload paths
     const baselineObj = JSON.parse(await readFile(resolve(root, "data/audit-example-baseline.json"), "utf8"));
@@ -255,6 +327,17 @@ const server = createServer(async (req, res) => {
     );
     assert.match(await page.locator("#audit-status").textContent(), /Nothing was uploaded/);
 
+    // 4b. Summary-only audit keeps Reason-code breakdown static (no clickable bar buttons)
+    const summaryOnlyAudit = JSON.parse(JSON.stringify(baselineObj));
+    delete summaryOnlyAudit.decisions;
+    await uploadFiles([{ name: "summary-only.json", body: summaryOnlyAudit }]);
+    await page.waitForFunction(() =>
+      document.querySelector("#audit-status")?.textContent?.includes("summary-only.json") &&
+      document.querySelector("#audit-view")?.textContent?.includes("without --include-decisions"),
+    );
+    assert.equal(await page.locator("#audit-view button.audit-bar-btn").count(), 0);
+    assert.ok((await page.locator("#audit-view li.audit-bar-row").count()) >= 1);
+
     // 5. Local inspect upload
     await uploadFiles([{ name: "local-inspect.json", body: inspectObj }]);
     await page.waitForFunction(() =>
@@ -269,15 +352,15 @@ const server = createServer(async (req, res) => {
       document.querySelector("#audit-status")?.textContent?.includes("local-diff.json"),
     );
 
-    // 7. Local gate report upload
+    // 7. Local gate report upload (mixed pass/fail exercising Passed/Failed chips & failure-text search)
     const localGate = {
       schema: "follow-me-blackbox-gate/1",
       synthetic: true,
       flight_ready: false,
-      passed: true,
-      total_cases: 1,
+      passed: false,
+      total_cases: 2,
       passed_cases: 1,
-      failed_cases: 0,
+      failed_cases: 1,
       cases: [
         {
           id: "ci_case_alpha",
@@ -293,16 +376,38 @@ const server = createServer(async (req, res) => {
           reason_counts: { autopilot_non_guided: 1 },
           baseline_identical: true,
         },
+        {
+          id: "ci_case_beta",
+          passed: false,
+          failures: ["forbidden reason esc_temp_high observed"],
+          framing_errors: 0,
+          signature_errors: 0,
+          unknown_msgid_count: 0,
+          total_decisions: 4,
+          passed_decisions: 2,
+          clamped_decisions: 2,
+          escalated_decisions: 0,
+          reason_counts: { esc_temp_high: 2 },
+          baseline_identical: false,
+        },
       ],
     };
     await uploadFiles([{ name: "local-gate.json", body: localGate }]);
     await page.waitForFunction(() =>
       document.querySelector("#audit-view")?.textContent?.includes("follow-me-blackbox-gate/1") &&
-      document.querySelector("#audit-view")?.textContent?.includes("ALL PASSED") &&
-      document.querySelector("#audit-view")?.textContent?.includes("ci_case_alpha"),
+      document.querySelector("#audit-view")?.textContent?.includes("FAILED") &&
+      document.querySelector("#audit-view")?.textContent?.includes("ci_case_alpha") &&
+      document.querySelector("#audit-view")?.textContent?.includes("ci_case_beta"),
     );
+    await page.locator('#audit-view button[data-gate-filter="failed"]').click();
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 2 cases\./);
+    assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "ci_case_beta");
+    await page.locator('#audit-view button[data-gate-filter="all"]').click();
+    await page.locator("#audit-view input.audit-search-input").fill("forbidden reason");
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 2 cases\./);
+    assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "ci_case_beta");
 
-    // 8. Local 2-file compare upload
+    // 8. Local 2-file compare upload + real Blob download + re-upload round-trip + Copy CLI command
     await uploadFiles([
       { name: "before.json", body: baselineObj },
       { name: "after.json", body: localAudit },
@@ -310,6 +415,41 @@ const server = createServer(async (req, res) => {
     await page.waitForFunction((m) =>
       document.querySelector("#audit-view")?.textContent?.includes("Client-side 2-file compare") &&
       document.querySelector("#audit-view")?.textContent?.includes("follow_me.blackbox diff") &&
+      document.querySelector("#btn-download-compare") !== null &&
+      document.querySelector("#btn-copy-cli") !== null &&
+      document.querySelector("#audit-view")?.textContent?.includes(m), marker,
+    );
+
+    const [compareDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-download-compare").click(),
+    ]);
+    assert.equal(compareDownload.suggestedFilename(), "before-vs-after.diff.json");
+    assert.match(
+      await page.locator("#audit-status").textContent(),
+      /Saved before-vs-after\.diff\.json locally from this tab\. Nothing was uploaded\./,
+    );
+    const downloadedPath = await compareDownload.path();
+    assert.ok(downloadedPath, "expected browser download to produce a local temp file");
+    const downloadedText = await readFile(downloadedPath, "utf8");
+    const downloadedObj = JSON.parse(downloadedText);
+    assert.equal(downloadedObj.schema, "follow-me-safety-audit-diff/1");
+    assert.equal(Object.hasOwn(downloadedObj, "client_side_compare"), false);
+    assert.equal(Object.keys(downloadedObj).length, 12);
+
+    // Click Copy CLI command and confirm graceful handling (no uncaught errors)
+    await page.locator("#btn-copy-cli").click();
+    await page.waitForFunction(() => {
+      const txt = document.querySelector("#audit-view .audit-action-status")?.textContent || "";
+      return txt.includes("Copied") || txt.includes("Clipboard copy");
+    });
+
+    // Re-upload downloaded .diff.json back into audit.html and assert clean strict validation!
+    await uploadFiles([{ name: compareDownload.suggestedFilename(), body: downloadedText }]);
+    await page.waitForFunction((m) =>
+      document.querySelector("#audit-status")?.textContent?.includes("Loaded local file before-vs-after.diff.json (follow-me-safety-audit-diff/1)") &&
+      document.querySelector("#audit-view")?.textContent?.includes("DIVERGENT") &&
+      !document.querySelector("#audit-view")?.textContent?.includes("Client-side 2-file compare") &&
       document.querySelector("#audit-view")?.textContent?.includes(m), marker,
     );
 
@@ -477,7 +617,7 @@ const server = createServer(async (req, res) => {
       }
     }
 
-    // Also verify tablet (600x900) & mobile (390x844) light & dark overflow on audit.html Inspect, Diff, and Policy Gate views!
+    // Also verify tablet (600x900) & mobile (390x844) light & dark overflow on audit.html Inspect, Diff, Policy Gate, and 2-file compare views!
     await page.goto(`${base}/audit.html`, { waitUntil: "networkidle" });
     let extraLayoutChecks = 0;
     for (const vp of [
@@ -498,6 +638,17 @@ const server = createServer(async (req, res) => {
           assert.equal(ov, 0, `${vp.width}x${vp.height} overflow (${ov}px) on audit.html ${schemaText} (${theme})`);
           extraLayoutChecks += 1;
         }
+      }
+      await uploadFiles([
+        { name: "before.json", body: baselineObj },
+        { name: "after.json", body: localAudit },
+      ]);
+      await page.waitForFunction(() => document.querySelector("#btn-download-compare") !== null);
+      for (const theme of THEMES) {
+        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+        const ov = await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth));
+        assert.equal(ov, 0, `${vp.width}x${vp.height} overflow (${ov}px) on audit.html 2-file compare (${theme})`);
+        extraLayoutChecks += 1;
       }
     }
 
