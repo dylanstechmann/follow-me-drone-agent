@@ -28,7 +28,7 @@ const EXAMPLES = {
   inspect: {
     file: "data/audit-example-inspect.json",
     btnId: "btn-ex-inspect",
-    label: "Synthetic Black-Box Inspect (35-message-capable capture, 23 message types)",
+    label: "Synthetic Black-Box Inspect (39-message-capable capture, 27 message types)",
   },
   diff: {
     file: "data/audit-example-diff.json",
@@ -38,7 +38,7 @@ const EXAMPLES = {
   gate: {
     file: "data/audit-example-gate.json",
     btnId: "btn-ex-gate",
-    label: "Synthetic Policy Gate (3 cases: baseline parity + sensor, stick, thrust, tracking & IMU gates)",
+    label: "Synthetic Policy Gate (4 cases: baseline parity + sensor, stick, thrust, tracking, IMU, redundancy & ESC gates)",
   },
 };
 
