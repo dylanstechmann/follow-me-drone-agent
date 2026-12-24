@@ -11628,6 +11628,19 @@ def test_wave21_adapter_redundancy_esc_getters_freshness_and_helpers() -> None:
     assert _esc((5000, -1, 5000, 5000)).rpm_imbalance_pct() is None
     assert _esc((5000, True, 5000, 5000)).rpm_imbalance_pct() is None
     assert _esc((5000, 5000, 5000)).rpm_imbalance_pct() is None
+    # Empty tuples guard max_rpm and max_temp_c (matching ServoOutputRaw.max_servo_raw_us)
+    empty_esc = bridge.EscTelemetry1To4(
+        temperature_c=(),  # type: ignore[arg-type]
+        voltage_v=(),  # type: ignore[arg-type]
+        current_a=(),  # type: ignore[arg-type]
+        totalcurrent_mah=(),  # type: ignore[arg-type]
+        rpm=(),  # type: ignore[arg-type]
+        count=(),  # type: ignore[arg-type]
+        updated_s=1.0,
+    )
+    assert empty_esc.max_rpm == 0
+    assert empty_esc.max_temp_c == 0
+    assert empty_esc.rpm_imbalance_pct() is None
 
     assert bridge.imu_disagreement_g(None, imu2) is None
     assert bridge.imu_disagreement_g(imu2, None) is None

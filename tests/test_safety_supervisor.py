@@ -4170,3 +4170,51 @@ def test_wave21_redundancy_and_esc_gates_validation_filter_and_step_adapter() ->
 
     r_duck = sup_live.step_adapter(_DuckRedundancyAdapter(pose, altitude_m=5.0), cmd)
     assert r_duck.reasons == ("imu_disagreement_high", "baro_discrepancy_high")
+
+    # Wave 21 R1 minor #1: partial/missing/non-finite ESC subfields must not mask valid sibling
+    # faults and must deduplicate esc_telemetry_stale; TypeError in rpm_imbalance_pct() fails closed.
+    class _PartialEscAdapter(FakeAutopilot):
+        def __init__(self, esc_obj: object) -> None:
+            super().__init__(pose, altitude_m=5.0)
+            self._esc_obj = esc_obj
+
+        def esc_telemetry_1_to_4(self) -> object:
+            return self._esc_obj
+
+        def esc_telemetry_1_to_4_fresh(self, now: float | None = None) -> bool:
+            return True
+
+    sup_esc = SafetySupervisor(
+        max_esc_rpm=8000,
+        max_esc_rpm_imbalance_pct=15.0,
+        max_esc_temp_c=75,
+    )
+    # Missing/None imbalance must NOT mask overspeed & overtemp sibling faults
+    r_partial = sup_esc.step_adapter(
+        _PartialEscAdapter(
+            SimpleNamespace(max_rpm=9500, rpm_imbalance_pct=lambda: None, max_temp_c=85)
+        ),
+        cmd,
+    )
+    assert r_partial.reasons == ("esc_rpm_high", "esc_telemetry_stale", "esc_temp_high")
+
+    # Multiple missing/non-finite subfields deduplicate esc_telemetry_stale once while keeping sibling fault
+    r_dedup = sup_esc.step_adapter(
+        _PartialEscAdapter(
+            SimpleNamespace(max_rpm=float("nan"), rpm_imbalance_pct=None, max_temp_c=88)
+        ),
+        cmd,
+    )
+    assert r_dedup.reasons == ("esc_telemetry_stale", "esc_temp_high")
+
+    # Callable rpm_imbalance_pct raising TypeError fails closed to esc_telemetry_stale without crashing
+    def _bad_sig(required_arg: int) -> float:
+        return float(required_arg)
+
+    r_typeerr = sup_esc.step_adapter(
+        _PartialEscAdapter(
+            SimpleNamespace(max_rpm=9200, rpm_imbalance_pct=_bad_sig, max_temp_c=40)
+        ),
+        cmd,
+    )
+    assert r_typeerr.reasons == ("esc_rpm_high", "esc_telemetry_stale")

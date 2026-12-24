@@ -1026,13 +1026,13 @@ function renderInspectView(root, classified) {
     boundEntries.push(["Max Baro1/2 discrepancy", fmtNum(tb.max_baro_discrepancy_hpa, 2, " hPa")]);
   }
   if (tb.max_esc_rpm !== null && tb.max_esc_rpm !== undefined) {
-    boundEntries.push(["Max ESC RPM", `${Math.round(tb.max_esc_rpm)} RPM`]);
+    boundEntries.push(["Max ESC RPM", `${tb.max_esc_rpm} RPM`]);
   }
   if (tb.max_esc_rpm_imbalance_pct !== null && tb.max_esc_rpm_imbalance_pct !== undefined) {
     boundEntries.push(["Max ESC RPM imbalance", fmtNum(tb.max_esc_rpm_imbalance_pct, 1, "%")]);
   }
   if (tb.max_esc_temp_c !== null && tb.max_esc_temp_c !== undefined) {
-    boundEntries.push(["Max ESC temp", `${fmtNum(tb.max_esc_temp_c, 0, " °C")}`]);
+    boundEntries.push(["Max ESC temp", `${tb.max_esc_temp_c} °C`]);
   }
   if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
     boundEntries.push([

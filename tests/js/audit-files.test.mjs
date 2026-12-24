@@ -1013,14 +1013,20 @@ test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and k
   assert.equal(valRes.data.telemetry_bounds.max_esc_rpm_imbalance_pct, 24.5);
   assert.equal(valRes.data.telemetry_bounds.max_esc_temp_c, 35);
 
-  // Out-of-range and wrong-type values rejected fail-closed
+  // Out-of-range, fractional float, boolean, and wrong-type values rejected fail-closed
   for (const [k, badVal] of [
     ["max_imu_disagreement_g", -0.01],
     ["max_baro_discrepancy_hpa", -0.5],
     ["max_esc_rpm", -1],
+    ["max_esc_rpm", 5000.5],
+    ["max_esc_rpm", true],
+    ["max_esc_rpm", false],
     ["max_esc_rpm_imbalance_pct", -0.1],
     ["max_esc_rpm_imbalance_pct", 100.1],
     ["max_esc_temp_c", -5],
+    ["max_esc_temp_c", 42.5],
+    ["max_esc_temp_c", true],
+    ["max_esc_temp_c", false],
     ["max_esc_rpm", "5000"],
   ]) {
     const bad = structuredClone(baseInspect);
@@ -1028,9 +1034,12 @@ test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and k
     assert.throws(() => classifyAuditPayload(parseStrictAuditText(JSON.stringify(bad))), new RegExp(k));
   }
 
-  // audit.js renders cards conditionally (zero innerHTML) and audit.html reports 39-message
+  // audit.js renders integer ESC bounds directly (zero innerHTML) and audit.html reports 39-message
   const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
   assert.ok(!auditJsSrc.includes("innerHTML"), "audit.js must not use innerHTML");
+  assert.ok(auditJsSrc.includes("`${tb.max_esc_rpm} RPM`"), "audit.js must render integer max_esc_rpm directly");
+  assert.ok(auditJsSrc.includes("`${tb.max_esc_temp_c} °C`"), "audit.js must render integer max_esc_temp_c directly");
+  assert.ok(!auditJsSrc.includes("Math.round(tb.max_esc_rpm)"), "audit.js must not round non-integer max_esc_rpm");
   for (const label of [
     "Max IMU1/2 disagreement",
     "Max Baro1/2 discrepancy",
@@ -1042,4 +1051,7 @@ test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and k
   }
   const auditHtmlSrc = readFileSync(new URL("../../site/audit.html", import.meta.url), "utf8");
   assert.ok(auditHtmlSrc.includes("39-message"), "audit.html must state 39-message");
+  const indexHtmlSrc = readFileSync(new URL("../../site/index.html", import.meta.url), "utf8");
+  assert.ok(indexHtmlSrc.includes("39-message capture summaries"), "index.html must state 39-message capture summaries");
+  assert.ok(indexHtmlSrc.includes("twenty-one scenarios"), "index.html must state twenty-one scenarios");
 });

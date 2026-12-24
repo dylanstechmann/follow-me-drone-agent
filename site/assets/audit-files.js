@@ -927,7 +927,7 @@ function validateInspect(obj) {
     bounds.max_baro_discrepancy_hpa = optFiniteNonNeg(tb.max_baro_discrepancy_hpa, "max_baro_discrepancy_hpa");
   }
   if (Object.hasOwn(tb, "max_esc_rpm")) {
-    bounds.max_esc_rpm = optFiniteNonNeg(tb.max_esc_rpm, "max_esc_rpm");
+    bounds.max_esc_rpm = optNonNegInt(tb.max_esc_rpm, "max_esc_rpm");
   }
   if (Object.hasOwn(tb, "max_esc_rpm_imbalance_pct")) {
     const val = tb.max_esc_rpm_imbalance_pct;
@@ -942,7 +942,7 @@ function validateInspect(obj) {
     }
   }
   if (Object.hasOwn(tb, "max_esc_temp_c")) {
-    bounds.max_esc_temp_c = optFiniteNonNeg(tb.max_esc_temp_c, "max_esc_temp_c");
+    bounds.max_esc_temp_c = optNonNegInt(tb.max_esc_temp_c, "max_esc_temp_c");
   }
   if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
     bounds.rc_max_stick_deflection_us = optNonNegInt(tb.rc_max_stick_deflection_us, "rc_max_stick_deflection_us");

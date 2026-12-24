@@ -2088,11 +2088,11 @@ class EscTelemetry1To4:
 
     @property
     def max_rpm(self) -> int:
-        return max(self.rpm)
+        return max(self.rpm) if self.rpm else 0
 
     @property
     def max_temp_c(self) -> int:
-        return max(self.temperature_c)
+        return max(self.temperature_c) if self.temperature_c else 0
 
     def rpm_imbalance_pct(self, min_active_rpm: int = 100) -> float | None:
         """Percent spread `(max(rpm) - min(rpm)) / max(rpm) * 100` across all 4 channels when spinning.
