@@ -12,11 +12,13 @@ import {
   svg,
 } from "./common.js";
 import {
+  auditDiffDownloadName,
   auditFileSelection,
   classifyAuditPayload,
   compareAuditSummaries,
   formatBlackboxDiffCommand,
   parseStrictAuditText,
+  serializeAuditDiffForExport,
 } from "./audit-files.js";
 
 const EXAMPLES = {
@@ -695,25 +697,50 @@ function renderAuditView(root, classified, tooltip) {
     .map((k) => [k, data.reason_counts[k]])
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 
+  let activeFilter = "all";
+  let activeReason = "";
+  let pageIdx = 0;
+  const reasonBarButtons = Object.create(null);
+  let onReasonFilterChange = () => {};
+
   if (!reasonEntries.length) {
     reasonCard.appendChild(h("p", { class: "small muted" }, "No clamp or escalation reasons recorded."));
   } else {
+    if (decisions) {
+      reasonCard.appendChild(
+        h("p", { class: "small muted" }, "Click a reason bar to filter the decision trail below."),
+      );
+    }
     const maxCount = Math.max(1, reasonEntries[0][1]);
     const list = h("ul", { class: "audit-bar-list" });
     for (const [reason, count] of reasonEntries) {
       const pct = Math.max(4, Math.round((count / maxCount) * 100));
-      list.appendChild(
-        h(
-          "li",
-          { class: "audit-bar-row" },
-          h("div", { class: "audit-bar-head" }, h("code", {}, reason), h("strong", {}, String(count))),
-          h(
-            "div",
-            { class: "audit-bar-track", "aria-hidden": "true" },
-            h("div", { class: "audit-bar-fill", style: { width: `${pct}%` } }),
-          ),
-        ),
+      const head = h("span", { class: "audit-bar-head" }, h("code", {}, reason), h("strong", {}, String(count)));
+      const track = h(
+        "span",
+        { class: "audit-bar-track", "aria-hidden": "true" },
+        h("span", { class: "audit-bar-fill", style: { width: `${pct}%` } }),
       );
+      if (decisions) {
+        const barBtn = h(
+          "button",
+          {
+            type: "button",
+            class: "audit-bar-btn",
+            "data-reason": reason,
+            "aria-pressed": "false",
+            onclick: () => {
+              onReasonFilterChange(activeReason === reason ? "" : reason);
+            },
+          },
+          head,
+          track,
+        );
+        reasonBarButtons[reason] = barBtn;
+        list.appendChild(h("li", { class: "audit-bar-row" }, barBtn));
+      } else {
+        list.appendChild(h("li", { class: "audit-bar-row" }, head, track));
+      }
     }
     reasonCard.appendChild(list);
   }
@@ -752,9 +779,6 @@ function renderAuditView(root, classified, tooltip) {
     return;
   }
 
-  let activeFilter = "all";
-  let pageIdx = 0;
-
   const counts = {
     all: decisions.length,
     clamped: decisions.filter((d) => d.clamped).length,
@@ -764,6 +788,46 @@ function renderAuditView(root, classified, tooltip) {
 
   const filterBar = h("div", { class: "audit-filter-bar", role: "group", "aria-label": "Filter decisions" });
   const filterButtons = {};
+  let reasonSelect = null;
+
+  const resetBtn = h(
+    "button",
+    {
+      class: "btn audit-reset-btn",
+      type: "button",
+      hidden: true,
+      onclick: () => {
+        activeFilter = "all";
+        activeReason = "";
+        pageIdx = 0;
+        syncFilterControls();
+        renderRows();
+      },
+    },
+    "Reset filters",
+  );
+
+  function syncFilterControls() {
+    for (const [k, node] of Object.entries(filterButtons)) {
+      node.setAttribute("aria-pressed", k === activeFilter ? "true" : "false");
+    }
+    for (const reason of Object.keys(reasonBarButtons)) {
+      reasonBarButtons[reason].setAttribute("aria-pressed", reason === activeReason ? "true" : "false");
+    }
+    if (reasonSelect) reasonSelect.value = activeReason;
+    resetBtn.hidden = activeFilter === "all" && activeReason === "";
+  }
+
+  onReasonFilterChange = (reason) => {
+    activeReason = reason;
+    if (activeReason && activeFilter === "passed") {
+      activeFilter = "all";
+    }
+    pageIdx = 0;
+    syncFilterControls();
+    renderRows();
+  };
+
   for (const [id, label] of [
     ["all", `All (${counts.all})`],
     ["clamped", `Clamped (${counts.clamped})`],
@@ -780,9 +844,7 @@ function renderAuditView(root, classified, tooltip) {
         onclick: () => {
           activeFilter = id;
           pageIdx = 0;
-          for (const [k, node] of Object.entries(filterButtons)) {
-            node.setAttribute("aria-pressed", k === activeFilter ? "true" : "false");
-          }
+          syncFilterControls();
           renderRows();
         },
       },
@@ -791,6 +853,23 @@ function renderAuditView(root, classified, tooltip) {
     filterButtons[id] = btn;
     filterBar.appendChild(btn);
   }
+
+  if (reasonEntries.length) {
+    reasonSelect = h(
+      "select",
+      {
+        class: "audit-reason-select",
+        "aria-label": "Filter by reason code",
+        onchange: () => {
+          onReasonFilterChange(reasonSelect.value);
+        },
+      },
+      h("option", { value: "" }, "All reasons"),
+      ...reasonEntries.map(([reason, count]) => h("option", { value: reason }, `${reason} (${count})`)),
+    );
+    filterBar.appendChild(reasonSelect);
+  }
+  filterBar.appendChild(resetBtn);
   tableCard.appendChild(filterBar);
 
   const pageBar = h("div", { class: "audit-page-bar small muted" });
@@ -830,9 +909,10 @@ function renderAuditView(root, classified, tooltip) {
     clear(tbody);
     clear(pageBar);
     const filtered = decisions.filter((d) => {
-      if (activeFilter === "clamped") return d.clamped;
-      if (activeFilter === "passed") return !d.clamped;
-      if (activeFilter === "escalated") return d.escalated;
+      if (activeFilter === "clamped" && !d.clamped) return false;
+      if (activeFilter === "passed" && d.clamped) return false;
+      if (activeFilter === "escalated" && !d.escalated) return false;
+      if (activeReason && !d.reasons.includes(activeReason)) return false;
       return true;
     });
     const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
@@ -864,9 +944,10 @@ function renderAuditView(root, classified, tooltip) {
       }
     }
 
+    const reasonNote = activeReason ? ` · reason: ${activeReason}` : "";
     if (filtered.length > PAGE_SIZE) {
       pageBar.appendChild(
-        h("span", {}, `Showing ${start + 1}–${start + slice.length} of ${filtered.length} matching rows (page ${pageIdx + 1}/${totalPages})`),
+        h("span", {}, `Showing ${start + 1}–${start + slice.length} of ${filtered.length} matching rows${reasonNote} (page ${pageIdx + 1}/${totalPages})`),
       );
       pageBar.appendChild(
         h(
@@ -893,7 +974,7 @@ function renderAuditView(root, classified, tooltip) {
         ),
       );
     } else {
-      pageBar.appendChild(h("span", {}, `Showing all ${filtered.length} matching rows.`));
+      pageBar.appendChild(h("span", {}, `Showing all ${filtered.length} matching rows${reasonNote}.`));
     }
   }
 
@@ -1131,7 +1212,7 @@ function renderInspectView(root, classified) {
   root.appendChild(stCard);
 }
 
-function renderDiffView(root, diffData, compareNames = null) {
+function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
   const dc = diffData.decision_comparison;
   const statusChip = diffData.identical
     ? makeChip("✓ IDENTICAL", "var(--good)")
@@ -1150,12 +1231,84 @@ function renderDiffView(root, diffData, compareNames = null) {
 
   if (compareNames) {
     const cli = formatBlackboxDiffCommand(compareNames[0], compareNames[1]);
+    const exportFilename = auditDiffDownloadName(compareNames[0], compareNames[1]);
+    const actionStatus = h("p", { class: "small muted audit-action-status", hidden: true });
+
+    const setActionMsg = (msg, isErr = false) => {
+      actionStatus.hidden = !msg;
+      actionStatus.textContent = msg;
+      actionStatus.classList.toggle("error", isErr);
+      if (typeof onStatus === "function") onStatus(msg, isErr);
+    };
+
+    const downloadBtn = h(
+      "button",
+      {
+        class: "btn",
+        type: "button",
+        id: "btn-download-compare",
+        onclick: () => {
+          let jsonText;
+          try {
+            jsonText = serializeAuditDiffForExport(diffData);
+          } catch (err) {
+            setActionMsg(`Could not export compare JSON: ${err?.message || err}`, true);
+            return;
+          }
+          if (typeof URL?.createObjectURL !== "function") {
+            setActionMsg("Local file download is not available in this browser environment.", true);
+            return;
+          }
+          const blob = new Blob([jsonText], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const link = h("a", { href: url, download: exportFilename, hidden: true });
+          document.body.appendChild(link);
+          try {
+            link.click();
+          } finally {
+            link.remove();
+            setTimeout(() => {
+              if (typeof URL?.revokeObjectURL === "function") URL.revokeObjectURL(url);
+            }, 1000);
+          }
+          setActionMsg(`Saved ${exportFilename} locally from this tab. Nothing was uploaded.`);
+        },
+      },
+      "Download compare JSON",
+    );
+
+    const copyBtn = h(
+      "button",
+      {
+        class: "btn",
+        type: "button",
+        id: "btn-copy-cli",
+        onclick: async () => {
+          if (!navigator?.clipboard || typeof navigator.clipboard.writeText !== "function") {
+            setActionMsg("Clipboard copy is unavailable in this browser context; select the command above to copy.", true);
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(cli);
+            if (!actionStatus.isConnected) return;
+            setActionMsg("Copied blackbox diff CLI command to clipboard.");
+          } catch {
+            if (!actionStatus.isConnected) return;
+            setActionMsg("Clipboard copy was blocked by the browser; select the command above to copy.", true);
+          }
+        },
+      },
+      "Copy CLI command",
+    );
+
     root.appendChild(
       h(
         "div",
         { class: "card audit-cli-hint" },
         h("p", { class: "small muted" }, `Comparing local files ${compareNames[0]} (before) vs ${compareNames[1]} (after). For authoritative CLI verification in CI, run:`),
         h("pre", {}, cli),
+        h("div", { class: "audit-cli-actions" }, downloadBtn, copyBtn),
+        actionStatus,
       ),
     );
   }
@@ -1308,6 +1461,79 @@ function renderGateView(root, classified) {
   );
 
   const card = h("div", { class: "card" }, h("h2", {}, "Policy-suite case results"));
+  let activeStatus = "all";
+  let searchQuery = "";
+
+  const gateFilterBar = h("div", {
+    class: "audit-filter-bar",
+    role: "group",
+    "aria-label": "Filter policy gate cases",
+  });
+  const gateButtons = {};
+
+  const searchInput = h("input", {
+    type: "search",
+    class: "audit-search-input",
+    "aria-label": "Filter policy gate cases",
+    placeholder: "Search case ID, reason, or failure…",
+    oninput: () => {
+      searchQuery = searchInput.value;
+      syncGateControls();
+      renderGateRows();
+    },
+  });
+
+  const clearBtn = h(
+    "button",
+    {
+      class: "btn audit-gate-clear",
+      type: "button",
+      hidden: true,
+      onclick: () => {
+        activeStatus = "all";
+        searchQuery = "";
+        searchInput.value = "";
+        syncGateControls();
+        renderGateRows();
+      },
+    },
+    "Clear",
+  );
+
+  function syncGateControls() {
+    for (const [k, node] of Object.entries(gateButtons)) {
+      node.setAttribute("aria-pressed", k === activeStatus ? "true" : "false");
+    }
+    clearBtn.hidden = activeStatus === "all" && searchQuery === "";
+  }
+
+  for (const [id, label] of [
+    ["all", `All (${data.total_cases})`],
+    ["passed", `Passed (${data.passed_cases})`],
+    ["failed", `Failed (${data.failed_cases})`],
+  ]) {
+    const btn = h(
+      "button",
+      {
+        class: "btn",
+        type: "button",
+        "data-gate-filter": id,
+        "aria-pressed": id === activeStatus ? "true" : "false",
+        onclick: () => {
+          activeStatus = id;
+          syncGateControls();
+          renderGateRows();
+        },
+      },
+      label,
+    );
+    gateButtons[id] = btn;
+    gateFilterBar.appendChild(btn);
+  }
+  gateFilterBar.appendChild(searchInput);
+  gateFilterBar.appendChild(clearBtn);
+  card.appendChild(gateFilterBar);
+
   const wrap = h("div", {
     class: "table-wrap audit-table-wrap",
     tabindex: "0",
@@ -1315,25 +1541,50 @@ function renderGateView(root, classified) {
     "aria-label": "Policy-suite case results",
   });
   const tbody = h("tbody");
-  for (const c of data.cases) {
-    const reasonsText = Object.keys(c.reason_counts)
-      .sort()
-      .map((k) => `${k}=${c.reason_counts[k]}`)
-      .join(", ");
-    tbody.appendChild(
-      h(
-        "tr",
-        {},
-        h("td", {}, h("code", { class: "audit-case-id" }, c.id)),
-        h("td", {}, c.passed ? makeChip("PASS", "var(--good)") : makeChip("FAIL", "var(--critical)")),
-        h("td", { class: "num" }, `${c.total_decisions} (${c.passed_decisions}/${c.clamped_decisions}/${c.escalated_decisions})`),
-        h("td", { class: "num" }, `${c.framing_errors} / ${c.signature_errors} / ${c.unknown_msgid_count}`),
-        h("td", {}, c.baseline_identical === null ? "—" : c.baseline_identical ? "Identical" : "Mismatch"),
-        h("td", {}, reasonsText ? h("code", { class: "audit-wrap-code" }, reasonsText) : "—"),
-        h("td", { class: "audit-wrap-code" }, c.failures.length ? c.failures.join("; ") : "—"),
-      ),
-    );
+  const summaryBar = h("div", { class: "audit-page-bar small muted" });
+
+  function renderGateRows() {
+    clear(tbody);
+    clear(summaryBar);
+    const needle = searchQuery.trim().toLowerCase();
+    const visible = data.cases.filter((c) => {
+      if (activeStatus === "passed" && !c.passed) return false;
+      if (activeStatus === "failed" && c.passed) return false;
+      if (!needle) return true;
+      if (c.id.toLowerCase().includes(needle)) return true;
+      if (Object.keys(c.reason_counts).some((r) => r.toLowerCase().includes(needle))) return true;
+      if (c.failures.some((f) => f.toLowerCase().includes(needle))) return true;
+      return false;
+    });
+
+    if (!visible.length) {
+      tbody.appendChild(
+        h("tr", {}, h("td", { colspan: "7", class: "muted" }, "No policy gate cases match the active filter.")),
+      );
+    } else {
+      for (const c of visible) {
+        const reasonsText = Object.keys(c.reason_counts)
+          .sort()
+          .map((k) => `${k}=${c.reason_counts[k]}`)
+          .join(", ");
+        tbody.appendChild(
+          h(
+            "tr",
+            {},
+            h("td", {}, h("code", { class: "audit-case-id" }, c.id)),
+            h("td", {}, c.passed ? makeChip("PASS", "var(--good)") : makeChip("FAIL", "var(--critical)")),
+            h("td", { class: "num" }, `${c.total_decisions} (${c.passed_decisions}/${c.clamped_decisions}/${c.escalated_decisions})`),
+            h("td", { class: "num" }, `${c.framing_errors} / ${c.signature_errors} / ${c.unknown_msgid_count}`),
+            h("td", {}, c.baseline_identical === null ? "—" : c.baseline_identical ? "Identical" : "Mismatch"),
+            h("td", {}, reasonsText ? h("code", { class: "audit-wrap-code" }, reasonsText) : "—"),
+            h("td", { class: "audit-wrap-code" }, c.failures.length ? c.failures.join("; ") : "—"),
+          ),
+        );
+      }
+    }
+    summaryBar.appendChild(h("span", {}, `Showing ${visible.length} of ${data.cases.length} cases.`));
   }
+
   wrap.appendChild(
     h(
       "table",
@@ -1357,6 +1608,8 @@ function renderGateView(root, classified) {
     ),
   );
   card.appendChild(wrap);
+  card.appendChild(summaryBar);
+  renderGateRows();
   root.appendChild(card);
 }
 
@@ -1396,7 +1649,7 @@ function main() {
     } else if (classified.kind === "inspect") {
       renderInspectView(viewEl, classified);
     } else if (classified.kind === "diff") {
-      renderDiffView(viewEl, classified.data, compareNames);
+      renderDiffView(viewEl, classified.data, compareNames, setStatus);
     } else if (classified.kind === "gate") {
       renderGateView(viewEl, classified);
     }
