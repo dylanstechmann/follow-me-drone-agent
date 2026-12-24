@@ -2,7 +2,7 @@
 
 Read [AGENTS.md](../AGENTS.md) first for the rules, then this page. It is written for any coding agent (Claude Code, Codex, Grok, Cline or another) that picks up this repo with no memory of earlier sessions. It tells you what the project is, what exists, what is only a plan, what the owner wants, and what to avoid.
 
-Facts here are a snapshot dated 2026-12-23; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
+Facts here are a snapshot dated 2026-12-24; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
 
 ## 1. What this is
 
@@ -14,7 +14,7 @@ The repo holds five things today:
 2. **A data-driven cost and supply model** that prices building the drone in different ways, from retail parts to parts the owner designs and has made closer to the maker.
 3. **A public group-order plan** for the owner's IEEE club.
 4. **Documents**: plans, findings, decisions and this record.
-5. **A website** at https://dylanstechmann.github.io/follow-me-drone-agent/, built from the repo's data and published by GitHub Actions: a replay viewer that also simulates a visitor's GPX recording in the browser (opt-in, default-off, synthetic-only options: filtered follow, a simulated camera with a gate, BLE/ToF range checks; D38), a camera page with a person detector, an interactive synthetic 3D scenario sandbox, a zero-upload offline safety-audit & black-box inspector (`audit.html`; D46), a cost explorer, and the printable parts in 3D ([website.md](website.md)).
+5. **A website** at https://dylanstechmann.github.io/follow-me-drone-agent/, built from the repo's data and published by GitHub Actions: a replay viewer that also simulates a visitor's GPX recording in the browser (opt-in, default-off, synthetic-only options: filtered follow, a simulated camera with a gate, BLE/ToF range checks; D38), a camera page with a person detector, an interactive synthetic 3D scenario sandbox, a zero-upload offline safety-audit & black-box inspector (`audit.html`; D46, D50–D52), a cost explorer, and the printable parts in 3D ([website.md](website.md)).
 
 Nothing has flown. No hardware has been built or tested. No supplier has been contacted. Nothing has been ordered. Four printable parts exist as OpenSCAD models, rendered by an agent but never printed or tested. No PCB or firmware file exists. No tentacle, gripper, or waterproof hardware exists; those appear only in the synthetic scenario.
 
@@ -100,7 +100,7 @@ The independent `scenario.py` path is `preset/sandbox config -> deterministic z-
 | `group_order.py` | The group-order plan: lines, quotes, totals, per-member shares. | `test_group_order.py` |
 | `docs_sync.py` | Rewrites generated tables in the docs from the data. | `test_docs_sync.py` |
 | `parts.py` | The printable parts: print cards in `cad/parts.json` and each `.scad` file's adjustable values. | `test_parts.py` |
-| `website.py` | Builds the website from `site/` and data written by the modules above, including six prebuilt scenario traces, four deterministic synthetic black-box audit examples (`data/audit-example-{baseline,inspect,diff,gate}.json`, 23 emitted message types), and the read-only `settlement-007` R3 SPC/lip-trade summary (`data/spc_summary.json`); keeps `PY_MODULES = 16` unchanged; fetches its pinned browser libraries and renders parts/previews on request. | `test_website.py` |
+| `website.py` | Builds the website from `site/` and data written by the modules above, including six prebuilt scenario traces, four deterministic synthetic black-box audit examples (`data/audit-example-{baseline,inspect,diff,gate}.json`, 27 emitted message types populating all 12 optional telemetry-bounds cards and 4 Policy Gate cases including `redundancy_esc_gate`), and the read-only `settlement-007` R3 SPC/lip-trade summary (`data/spc_summary.json`); keeps `PY_MODULES = 16` and `75` built files unchanged; fetches its pinned browser libraries and renders parts/previews on request. | `test_website.py` |
 
 Everything is standard-library Python 3.10 or later, plus pytest. There is no package install step. Every module has tests, and the suite also checks that the generated docs are current and that this page lists every doc.
 
