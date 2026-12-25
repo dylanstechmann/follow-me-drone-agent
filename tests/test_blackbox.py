@@ -4133,17 +4133,6 @@ def test_wave19_strip_inspect_evaluate_gate_35msg_and_control_authority_gates(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """TDD coverage for Wave 19 35-message blackbox strip, tracking error inspect bound, evaluate CLI, and gate suite."""
-    def _euler_to_q(r: float, p: float, y: float) -> tuple[float, float, float, float]:
-        cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
-        cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
-        cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
-        return (
-            cr * cp * cy + sr * sp * sy,
-            sr * cp * cy - cr * sp * sy,
-            cr * sp * cy + sr * cp * sy,
-            cr * cp * sy - sr * sp * cy,
-        )
-
     seq = 0
 
     def nxt() -> int:
@@ -4173,7 +4162,7 @@ def test_wave19_strip_inspect_evaluate_gate_35msg_and_control_authority_gates(
         add(t_s, bridge.encode_local_position_ned(seq=nxt(), time_boot_ms=boot_ms, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0))
         add(t_s, bridge.encode_altitude(seq=nxt(), time_usec=boot_ms * 1000, altitude_relative=5.0, compid=190))
         add(t_s, bridge.encode_attitude(seq=nxt(), time_boot_ms=boot_ms, roll=0.0, pitch=0.0, yaw=0.0))
-        add(t_s, bridge.encode_attitude_target(seq=nxt(), time_boot_ms=boot_ms, q=_euler_to_q(target_roll, 0.0, 0.0), thrust=thrust))
+        add(t_s, bridge.encode_attitude_target(seq=nxt(), time_boot_ms=boot_ms, q=bridge.euler_to_quaternion(target_roll, 0.0, 0.0), thrust=thrust))
         add(t_s, bridge.encode_position_target_local_ned(seq=nxt(), time_boot_ms=boot_ms, vx=1.0, vy=0.0, vz=0.0))
         add(t_s, bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=boot_ms, xacc=0, yacc=0, zacc=zacc))
 

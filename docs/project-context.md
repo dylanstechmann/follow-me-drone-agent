@@ -2,7 +2,7 @@
 
 Read [AGENTS.md](../AGENTS.md) first for the rules, then this page. It is written for any coding agent (Claude Code, Codex, Grok, Cline or another) that picks up this repo with no memory of earlier sessions. It tells you what the project is, what exists, what is only a plan, what the owner wants, and what to avoid.
 
-Facts here are a snapshot dated 2026-12-24; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
+Facts here are a snapshot dated 2026-12-25; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
 
 ## 1. What this is
 
@@ -100,9 +100,10 @@ The independent `scenario.py` path is `preset/sandbox config -> deterministic z-
 | `group_order.py` | The group-order plan: lines, quotes, totals, per-member shares. | `test_group_order.py` |
 | `docs_sync.py` | Rewrites generated tables in the docs from the data. | `test_docs_sync.py` |
 | `parts.py` | The printable parts: print cards in `cad/parts.json` and each `.scad` file's adjustable values. | `test_parts.py` |
+| `blackbox_examples.py` | Site-build-only deterministic synthetic black-box audit example generator (kept outside `website.py` `PY_MODULES = 16` and re-exported by `website.py`) emitting the 27-message inspect capture (with 6-pair monotonic IMU ramp -> `max_imu_disagreement_g == 0.38`), baseline audit, counterfactual diff, and 4-case Policy Gate suite. | `test_website.py` |
 | `website.py` | Builds the website from `site/` and data written by the modules above, including six prebuilt scenario traces, four deterministic synthetic black-box audit examples (`data/audit-example-{baseline,inspect,diff,gate}.json`, 27 emitted message types populating all 12 optional telemetry-bounds cards and 4 Policy Gate cases including `redundancy_esc_gate`), and the read-only `settlement-007` R3 SPC/lip-trade summary (`data/spc_summary.json`); keeps `PY_MODULES = 16` and `75` built files unchanged; fetches its pinned browser libraries and renders parts/previews on request. | `test_website.py` |
 
-Everything is standard-library Python 3.10 or later, plus pytest. There is no package install step. Every module has tests, and the suite also checks that the generated docs are current and that this page lists every doc.
+Everything is standard-library Python 3.10 or later, plus pytest. Running `python3 -m pytest` also requires ESM-capable Node.js (Node 24 in CI) on `PATH`, because `tests/test_website.py` and `tests/test_blackbox.py` invoke `node` to cross-validate `site/assets/audit-files.js`. There is no package install step. Every module has tests, and the suite also checks that the generated docs are current and that this page lists every doc.
 
 ## 5. The cost and supply model
 
@@ -234,16 +235,16 @@ PYTHONPATH=src python3 -B -m follow_me.r3_spc_batch_harness emit --out examples/
 PYTHONPATH=src python3 -B -m follow_me.settlement_007 emit-settlement-007 --out examples/settlement-007/operations-contribution.json  # emit settlement-007 operations contribution v5
 PYTHONPATH=src python3 -B -m follow_me.settlement_007 check  # verify settlement-007 deterministic bytes and pins
 PYTHONPATH=src python3 -m follow_me.blackbox inspect CAPTURE.json --json  # offline black-box wire/telemetry inspection (zero lat/lon/uid/time_unix_usec)
-PYTHONPATH=src python3 -m follow_me.blackbox strip CAPTURE.json --output CLEAN.json --json  # fail-closed allowlist strip (drops geo/256/148/2, keeps 26/29/36/42/62/83/85/163)
+PYTHONPATH=src python3 -m follow_me.blackbox strip CAPTURE.json --output CLEAN.json --json  # fail-closed allowlist strip (drops geo/256/148/2, keeps 26/29/31/36/42/62/83/85/116/137/163/11030)
 PYTHONPATH=src python3 -m follow_me.blackbox evaluate CAPTURE.json --schedule AUDIT.json --include-decisions --output REPLAY.json  # counterfactual policy replay
 PYTHONPATH=src python3 -m follow_me.blackbox diff AUDIT_A.json AUDIT_B.json --fail-on-diff --json  # antisymmetric safety-audit diff
 PYTHONPATH=src python3 -m follow_me.blackbox gate SUITE.json --output GATE.json --json  # declarative multi-capture CI policy suite
 PYTHONPATH=src python3 -m follow_me.blackbox sweep CAP_DIR/ --fail-on-fail --output GATE.json --json  # fail-closed directory campaign sweep emitting follow-me-blackbox-gate/1
 tools/setup_sitl_live.sh --check                                         # verify default pinned Copter-4.6.3 SITL under /tmp/ardupilot-sitl
 tools/setup_sitl_live.sh --check --profile copter-4.5.7                  # verify pinned Copter-4.5.7 SITL under /tmp/ardupilot-sitl-45
-FOLLOW_ME_SITL=1 .venv/bin/python -m pytest -q tests/test_sitl_bridge_live.py                       # opt-in 22-test live SITL gate (Copter-4.6.3 default)
-FOLLOW_ME_SITL=1 FOLLOW_ME_SITL_PROFILE=copter-4.5.7 .venv/bin/python -m pytest -q tests/test_sitl_bridge_live.py  # opt-in 22-test live SITL gate (Copter-4.5.7)
-PYTHONPATH=src /tmp/sitl-venv/bin/python tools/sitl_bridge_live_harness.py --scenario default --capture-out /tmp/default-stripped.json --capture-strip-global  # universal stripped capture (any of 20 scenarios)
+FOLLOW_ME_SITL=1 .venv/bin/python -m pytest -q tests/test_sitl_bridge_live.py                       # opt-in 23-test live SITL gate (Copter-4.6.3 default)
+FOLLOW_ME_SITL=1 FOLLOW_ME_SITL_PROFILE=copter-4.5.7 .venv/bin/python -m pytest -q tests/test_sitl_bridge_live.py  # opt-in 23-test live SITL gate (Copter-4.5.7)
+PYTHONPATH=src /tmp/sitl-venv/bin/python tools/sitl_bridge_live_harness.py --scenario default --capture-out /tmp/default-stripped.json --capture-strip-global  # universal stripped capture (any of 21 scenarios)
 node --test "tests/js/*.test.mjs"                     # JavaScript tests (detector, rider, scenario, parts, and all 5 browser workers)
 node tools/detect_bench.mjs _site/assets/vendor        # time the person detector (needs a build made with --vendor)
 python3 tools/detector_recall.py prepare _site/recall-check  # then open it in a browser and run analyse: how far the detector sees

@@ -3726,17 +3726,6 @@ def test_wave19_attitude_target_thrust_tracking_error_and_imu_accel_gates() -> N
     """TDD coverage for Wave 19's 3 opt-in control-authority & IMU SafetySupervisor gates."""
     from follow_me.safety_supervisor import validate_safety_audit
 
-    def _euler_to_q(r: float, p: float, y: float) -> tuple[float, float, float, float]:
-        cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
-        cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
-        cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
-        return (
-            cr * cp * cy + sr * sp * sy,
-            sr * cp * cy - cr * sp * sy,
-            cr * sp * cy + sr * cp * sy,
-            cr * cp * sy - sr * sp * cy,
-        )
-
     # 1. Constructor validation (strict non-bool, finite, exact bounds)
     for bad_thrust in (0.0, -0.1, 1.0001, float("nan"), float("inf"), True, False, 10**400, "0.8"):
         with pytest.raises(ValueError, match="max_attitude_target_thrust"):
@@ -3846,7 +3835,7 @@ def test_wave19_attitude_target_thrust_tracking_error_and_imu_accel_gates() -> N
         bridge.encode_attitude_target(
             seq=next_seq(),
             time_boot_ms=1300,
-            q=_euler_to_q(math.radians(25.0), 0.0, 0.0),
+            q=bridge.euler_to_quaternion(math.radians(25.0), 0.0, 0.0),
             thrust=0.55,
         )
     )
@@ -4218,3 +4207,94 @@ def test_wave21_redundancy_and_esc_gates_validation_filter_and_step_adapter() ->
         cmd,
     )
     assert r_typeerr.reasons == ("esc_rpm_high", "esc_telemetry_stale")
+
+
+def test_wave23_empty_or_malformed_esc_telemetry_tuples_fail_closed_without_imbalance_gate() -> None:
+    """Empty, short, or non-finite EscTelemetry1To4 tuples fail closed even when max_esc_rpm_imbalance_pct is None."""
+    from types import SimpleNamespace
+
+    from follow_me.sitl_bridge import EscTelemetry1To4
+
+    pose = Pose(0.0, 0.0, 0.0)
+    cmd = Command(0.1, 0.5, 0.0)
+
+    class _EscOnlyAdapter(FakeAutopilot):
+        def __init__(self, esc_obj: object) -> None:
+            super().__init__(pose, altitude_m=5.0)
+            self._esc_obj = esc_obj
+
+        def esc_telemetry_1_to_4(self) -> object:
+            return self._esc_obj
+
+        def esc_telemetry_1_to_4_fresh(self, now: float | None = None) -> bool:
+            return True
+
+    sup_both = SafetySupervisor(max_esc_rpm=8000, max_esc_rpm_imbalance_pct=None, max_esc_temp_c=75)
+    sup_rpm = SafetySupervisor(max_esc_rpm=8000, max_esc_rpm_imbalance_pct=None, max_esc_temp_c=None)
+    sup_temp = SafetySupervisor(max_esc_rpm=None, max_esc_rpm_imbalance_pct=None, max_esc_temp_c=75)
+
+    # Empty-tuple EscTelemetry1To4 fails closed to esc_telemetry_stale (max_rpm/max_temp_c == 0 must not pass)
+    empty_esc = _EscOnlyAdapter(
+        EscTelemetry1To4(
+            temperature_c=(),
+            voltage_v=(16.0, 16.0, 16.0, 16.0),
+            current_a=(10.0, 10.0, 10.0, 10.0),
+            totalcurrent_mah=(100, 100, 100, 100),
+            rpm=(),
+            count=(1, 1, 1, 1),
+            updated_s=200.0,
+        )
+    )
+    assert sup_both.step_adapter(empty_esc, cmd).reasons == ("esc_telemetry_stale",)
+    assert sup_rpm.step_adapter(empty_esc, cmd).reasons == ("esc_telemetry_stale",)
+    assert sup_temp.step_adapter(empty_esc, cmd).reasons == ("esc_telemetry_stale",)
+
+    # Short or non-finite rpm / temperature_c tuples also fail closed to esc_telemetry_stale
+    for bad_esc in (
+        EscTelemetry1To4(
+            temperature_c=(40, 40, 40, 40),
+            voltage_v=(16.0, 16.0, 16.0, 16.0),
+            current_a=(10.0, 10.0, 10.0, 10.0),
+            totalcurrent_mah=(100, 100, 100, 100),
+            rpm=(5000, 5000, 5000),  # type: ignore[arg-type]
+            count=(1, 1, 1, 1),
+            updated_s=200.0,
+        ),
+        EscTelemetry1To4(
+            temperature_c=(40, 40),  # type: ignore[arg-type]
+            voltage_v=(16.0, 16.0, 16.0, 16.0),
+            current_a=(10.0, 10.0, 10.0, 10.0),
+            totalcurrent_mah=(100, 100, 100, 100),
+            rpm=(5000, 5000, 5000, 5000),
+            count=(1, 1, 1, 1),
+            updated_s=200.0,
+        ),
+        EscTelemetry1To4(
+            temperature_c=(40, 40, 40, 40),
+            voltage_v=(16.0, 16.0, 16.0, 16.0),
+            current_a=(10.0, 10.0, 10.0, 10.0),
+            totalcurrent_mah=(100, 100, 100, 100),
+            rpm=(5000, float("nan"), 5000, 5000),  # type: ignore[arg-type]
+            count=(1, 1, 1, 1),
+            updated_s=200.0,
+        ),
+        EscTelemetry1To4(
+            temperature_c=(40, float("inf"), 40, 40),  # type: ignore[arg-type]
+            voltage_v=(16.0, 16.0, 16.0, 16.0),
+            current_a=(10.0, 10.0, 10.0, 10.0),
+            totalcurrent_mah=(100, 100, 100, 100),
+            rpm=(5000, 5000, 5000, 5000),
+            count=(1, 1, 1, 1),
+            updated_s=200.0,
+        ),
+    ):
+        assert sup_both.step_adapter(_EscOnlyAdapter(bad_esc), cmd).reasons == ("esc_telemetry_stale",)
+
+    # Duck-typed SimpleNamespace adapters without .rpm / .temperature_c continue working
+    duck_ok = _EscOnlyAdapter(SimpleNamespace(max_rpm=5000, max_temp_c=40))
+    r_duck_ok = sup_both.step_adapter(duck_ok, cmd)
+    assert r_duck_ok.clamped is False
+    assert r_duck_ok.reasons == ()
+
+    duck_high = _EscOnlyAdapter(SimpleNamespace(max_rpm=9500, max_temp_c=40))
+    assert sup_both.step_adapter(duck_high, cmd).reasons == ("esc_rpm_high",)

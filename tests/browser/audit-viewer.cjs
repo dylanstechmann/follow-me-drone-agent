@@ -100,6 +100,7 @@ const server = createServer(async (req, res) => {
       serviceWorkers: "block",
       acceptDownloads: true,
     });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
 
     let trackingAuditOnly = true;
     await context.route("**/*", (route) => {
@@ -139,6 +140,7 @@ const server = createServer(async (req, res) => {
     );
     assert.equal(await page.locator("#btn-ex-baseline").getAttribute("aria-pressed"), "true");
     assert.equal(await page.locator("#forget-audit").isHidden(), true);
+    assert.equal(await page.locator("#audit-view").getAttribute("aria-live"), null);
 
     // Filter decision table: Clamped -> Passed -> Escalated -> All
     const initialRows = await page.locator("#audit-view tbody tr").count();
@@ -154,6 +156,7 @@ const server = createServer(async (req, res) => {
     const barBtnCount = await page.locator("#audit-view button.audit-bar-btn").count();
     assert.ok(barBtnCount >= 2, `expected >= 2 interactive reason bars, got ${barBtnCount}`);
     const servoBar = page.locator('#audit-view button.audit-bar-btn[data-reason="servo_output_saturated"]');
+    assert.match(await servoBar.getAttribute("aria-label"), /^Filter decisions by reason servo_output_saturated: 3$/);
     await servoBar.click();
     assert.equal(await servoBar.getAttribute("aria-pressed"), "true");
     assert.equal(await page.locator('#audit-view button[data-filter="all"]').getAttribute("aria-pressed"), "true");
@@ -164,7 +167,22 @@ const server = createServer(async (req, res) => {
     const servoRows = await page.locator("#audit-view tbody tr").count();
     assert.equal(servoRows, 3, `expected 3 servo_output_saturated rows, got ${servoRows}`);
 
+    // Second click on active reason bar toggles it off and restores all rows
+    await servoBar.click();
+    assert.equal(await servoBar.getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
+    assert.equal(await page.locator("#audit-view tbody tr").count(), initialRows);
+
+    // Selecting "escalated" + incompatible reason renders empty-state message
+    await page.locator('#audit-view button[data-filter="escalated"]').click();
+    await page.locator("#audit-view select.audit-reason-select").selectOption("servo_output_saturated");
+    assert.equal(
+      await page.locator("#audit-view tbody tr td").textContent(),
+      "No decisions match the active filter.",
+    );
+
     // Synced <select> reason filter switches active reason bar & rows
+    await page.locator('#audit-view button[data-filter="all"]').click();
     await page.locator("#audit-view select.audit-reason-select").selectOption("autopilot_non_guided");
     assert.equal(await servoBar.getAttribute("aria-pressed"), "false");
     assert.equal(
@@ -184,8 +202,13 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#audit-view tbody tr").count(), passedRows);
     assert.equal(await page.locator("#audit-view button.audit-reset-btn").isHidden(), false);
 
-    // Reset filters restores all rows and hides Reset button
+    // Reset filters restores all rows, hides Reset button, and retains focus on All button
     await page.locator("#audit-view button.audit-reset-btn").click();
+    assert.equal(
+      await page.evaluate(() => document.activeElement === document.querySelector('#audit-view button[data-filter="all"]')),
+      true,
+      "Reset filters must move focus to All filter button before hiding",
+    );
     assert.equal(await page.locator("#audit-view tbody tr").count(), initialRows);
     assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
     assert.equal(await page.locator("#audit-view button.audit-reset-btn").isHidden(), true);
@@ -290,7 +313,10 @@ const server = createServer(async (req, res) => {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
-    // Policy Gate interactive status filter + search input + Clear
+    // Policy Gate interactive status filter + search input + Clear (with distinct aria-labels & focus retention)
+    assert.equal(await page.locator("#audit-view .audit-filter-bar").getAttribute("aria-label"), "Filter policy gate cases");
+    assert.equal(await page.locator("#audit-view input.audit-search-input").getAttribute("aria-label"), "Search policy gate cases");
+    assert.equal(await page.locator("#audit-view button.audit-gate-clear").textContent(), "Reset filters");
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 4 of 4 cases\./);
     await page.locator('#audit-view button[data-gate-filter="failed"]').click();
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 0 of 4 cases\./);
@@ -301,6 +327,11 @@ const server = createServer(async (req, res) => {
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 4 cases\./);
     assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "redundancy_esc_gate");
     await page.locator("#audit-view button.audit-gate-clear").click();
+    assert.equal(
+      await page.evaluate(() => document.activeElement === document.querySelector('#audit-view button[data-gate-filter="all"]')),
+      true,
+      "Policy Gate Reset filters must move focus to All gate filter button before hiding",
+    );
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 4 of 4 cases\./);
     assert.equal(await page.locator("#audit-view input.audit-search-input").inputValue(), "");
     assert.equal(await page.locator("#audit-view button.audit-gate-clear").isHidden(), true);
@@ -326,6 +357,31 @@ const server = createServer(async (req, res) => {
       !document.querySelector("#forget-audit").hidden, marker,
     );
     assert.match(await page.locator("#audit-status").textContent(), /Nothing was uploaded/);
+
+    // 4a. Real escalated decision -> incompatible reason filter transition
+    const escalatedAudit = JSON.parse(JSON.stringify(baselineObj));
+    escalatedAudit.decisions[0].clamped = true;
+    escalatedAudit.decisions[0].kill_latched = true;
+    escalatedAudit.decisions[0].reasons = ["mission_rtl_requested"];
+    escalatedAudit.clamped_decisions += 1;
+    escalatedAudit.passed_decisions -= 1;
+    escalatedAudit.kill_latched_decisions += 1;
+    escalatedAudit.reason_counts.mission_rtl_requested = 1;
+    escalatedAudit.escalation.kill_latched = true;
+    escalatedAudit.escalation.rtl_requested = true;
+    await uploadFiles([{ name: "escalated-audit.json", body: escalatedAudit }]);
+    await page.waitForFunction(() =>
+      document.querySelector("#audit-status")?.textContent?.includes("escalated-audit.json") &&
+      document.querySelector("#audit-view")?.textContent?.includes("mission_rtl_requested"),
+    );
+    await page.locator('#audit-view button[data-filter="escalated"]').click();
+    assert.equal(await page.locator("#audit-view tbody tr").count(), 1);
+    assert.match(await page.locator("#audit-view tbody tr").textContent(), /mission_rtl_requested/);
+    await page.locator("#audit-view select.audit-reason-select").selectOption("servo_output_saturated");
+    assert.equal(
+      await page.locator("#audit-view tbody tr td").textContent(),
+      "No decisions match the active filter.",
+    );
 
     // 4b. Summary-only audit keeps Reason-code breakdown static (no clickable bar buttons)
     const summaryOnlyAudit = JSON.parse(JSON.stringify(baselineObj));
@@ -407,6 +463,15 @@ const server = createServer(async (req, res) => {
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 2 cases\./);
     assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "ci_case_beta");
 
+    // Policy Gate passed + searching failed case ID "ci_case_beta" -> 0 of 2 cases
+    await page.locator('#audit-view button[data-gate-filter="passed"]').click();
+    await page.locator("#audit-view input.audit-search-input").fill("ci_case_beta");
+    assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 0 of 2 cases\./);
+    assert.equal(
+      await page.locator("#audit-view tbody tr td").textContent(),
+      "No policy gate cases match the active filter.",
+    );
+
     // 8. Local 2-file compare upload + real Blob download + re-upload round-trip + Copy CLI command
     await uploadFiles([
       { name: "before.json", body: baselineObj },
@@ -437,11 +502,36 @@ const server = createServer(async (req, res) => {
     assert.equal(Object.hasOwn(downloadedObj, "client_side_compare"), false);
     assert.equal(Object.keys(downloadedObj).length, 12);
 
-    // Click Copy CLI command and confirm graceful handling (no uncaught errors)
+    // Click Copy CLI command with clipboard permissions granted -> exact copied CLI text + notice
     await page.locator("#btn-copy-cli").click();
-    await page.waitForFunction(() => {
-      const txt = document.querySelector("#audit-view .audit-action-status")?.textContent || "";
-      return txt.includes("Copied") || txt.includes("Clipboard copy");
+    await page.waitForFunction(() =>
+      (document.querySelector("#audit-view .audit-action-status")?.textContent || "") ===
+      "Copied blackbox diff CLI command to clipboard.",
+    );
+    const copiedCli = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(
+      copiedCli,
+      "PYTHONPATH=src python3 -m follow_me.blackbox diff before.json after.json --fail-on-diff --json",
+    );
+
+    // Blocked clipboard fallback renders graceful error notice
+    await page.evaluate(() => {
+      window.__origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = () => Promise.reject(new Error("blocked"));
+    });
+    await page.locator("#btn-copy-cli").click();
+    await page.waitForFunction(() =>
+      document.querySelector("#audit-view .audit-action-status")?.classList.contains("error"),
+    );
+    assert.equal(
+      await page.locator("#audit-view .audit-action-status").textContent(),
+      "Clipboard copy was blocked by the browser; select the command above to copy.",
+    );
+    await page.evaluate(() => {
+      if (window.__origWriteText) {
+        navigator.clipboard.writeText = window.__origWriteText;
+        delete window.__origWriteText;
+      }
     });
 
     // Re-upload downloaded .diff.json back into audit.html and assert clean strict validation!
@@ -503,7 +593,7 @@ const server = createServer(async (req, res) => {
       kill_latched_decisions: 5,
       retained_decisions: bigN,
       dropped_decisions: 50,
-      reason_counts: { geofence_radius: bigN + 49, battery_rtl_escalation: 1 },
+      reason_counts: { geofence_radius: bigN + 49, battery_rtl_escalation: 1, dropped_only_reason: 5 },
       escalation: {
         kill_latched: false,
         kill_cause: null,
@@ -539,6 +629,23 @@ const server = createServer(async (req, res) => {
     }
     assert.match(await page.locator("#audit-view").textContent(), /Escalated \(retained\)/);
     assert.match(await page.locator("#audit-view").textContent(), /In 900 retained rows/);
+    assert.match(
+      await page.locator("#audit-view").textContent(),
+      /Bar totals reflect lifetime counts across 950 decisions; the decision table holds the 900 retained rows \(50 earlier rows dropped\)\./,
+    );
+    assert.equal(
+      await page.locator('#audit-view button.audit-bar-btn[data-reason="dropped_only_reason"]').getAttribute("aria-label"),
+      "Filter decisions by reason dropped_only_reason: 0 retained / 5 total",
+    );
+    assert.equal(
+      await page.locator('#audit-view select.audit-reason-select option[value="dropped_only_reason"]').textContent(),
+      "dropped_only_reason (0 retained / 5 total)",
+    );
+    await page.locator("#audit-view select.audit-reason-select").selectOption("dropped_only_reason");
+    assert.equal(
+      await page.locator("#audit-view tbody tr td").textContent(),
+      'All 5 occurrence(s) of "dropped_only_reason" were in the 50 dropped earlier rows (not retained in this 900-row buffer).',
+    );
 
     // 9c. Stress test paginated inspect parameter table (150 params -> 100 rows on page 1)
     const manyParamsInspect = JSON.parse(JSON.stringify(inspectObj));
@@ -566,16 +673,18 @@ const server = createServer(async (req, res) => {
       !document.querySelector("#forget-audit").hidden, marker,
     );
 
-    // 10. #forget-audit synchronously wipes local DOM before async restore, hides button, removes marker
+    // 10. #forget-audit synchronously wipes local DOM before async restore, hides button, moves focus, removes marker
     const syncAfterForget = await page.evaluate(() => {
       document.querySelector("#forget-audit").click();
       return {
         viewText: document.querySelector("#audit-view").textContent,
         hidden: document.querySelector("#forget-audit").hidden,
+        focusedBaseline: document.activeElement === document.querySelector("#btn-ex-baseline"),
       };
     });
     assert.equal(syncAfterForget.viewText, "", "#forget-audit must wipe local DOM synchronously");
     assert.equal(syncAfterForget.hidden, true);
+    assert.equal(syncAfterForget.focusedBaseline, true, "#forget-audit must move focus to #btn-ex-baseline");
     await page.waitForFunction((m) =>
       document.querySelector("#forget-audit").hidden === true &&
       document.querySelector("#btn-ex-baseline").getAttribute("aria-pressed") === "true" &&

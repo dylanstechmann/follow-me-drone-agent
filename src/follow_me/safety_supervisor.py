@@ -26,6 +26,7 @@ from follow_me.mode import Mode
 from follow_me.motion import Pose
 from follow_me.sim import RiderFix
 from follow_me.sitl_bridge import (
+    ESC_TELEMETRY_CHANNELS,
     MAV_CMD_NAV_LAND,
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
     MAV_RESULT_ACCEPTED,
@@ -198,6 +199,22 @@ def _read_last_command_ack(adapter: object, cmd_id: int) -> object | None:
     if ack is not None and getattr(ack, "command", None) == cmd_id:
         return ack
     return None
+
+
+def _esc_channel_max(esc_val: object, seq_attr: str, max_attr: str) -> float | None:
+    # Empty/malformed EscTelemetry1To4 tuples must fail closed as stale (None)
+    # while preserving duck-typed adapters lacking .rpm/.temperature_c.
+    if hasattr(esc_val, seq_attr):
+        raw_seq = getattr(esc_val, seq_attr)
+        if (
+            not isinstance(raw_seq, Sequence)
+            or isinstance(raw_seq, (str, bytes, bytearray, memoryview))
+            or len(raw_seq) != ESC_TELEMETRY_CHANNELS
+            or not all(_is_finite_number(v) for v in raw_seq)
+        ):
+            return None
+    raw_max = getattr(esc_val, max_attr, None)
+    return float(raw_max) if _is_finite_number(raw_max) else None
 
 
 class AutopilotAdapter(Protocol):
@@ -3070,9 +3087,7 @@ class SafetySupervisor:
                     esc_telemetry_stale = True
                 else:
                     if self.max_esc_rpm is not None:
-                        raw_rpm = getattr(esc_val, "max_rpm", None)
-                        if _is_finite_number(raw_rpm):
-                            esc_max_rpm = float(raw_rpm)
+                        esc_max_rpm = _esc_channel_max(esc_val, "rpm", "max_rpm")
                     if self.max_esc_rpm_imbalance_pct is not None:
                         imb_fn = getattr(esc_val, "rpm_imbalance_pct", None)
                         if callable(imb_fn):
@@ -3085,9 +3100,7 @@ class SafetySupervisor:
                         if _is_finite_number(raw_imb):
                             esc_rpm_imbalance_pct = float(raw_imb)
                     if self.max_esc_temp_c is not None:
-                        raw_temp = getattr(esc_val, "max_temp_c", None)
-                        if _is_finite_number(raw_temp):
-                            esc_max_temp_c = float(raw_temp)
+                        esc_max_temp_c = _esc_channel_max(esc_val, "temperature_c", "max_temp_c")
 
         kill_getter = adapter.manual_kill_active
         manual_kill = (

@@ -2182,6 +2182,26 @@ def _finite_real(value: object) -> float | None:
     return out if math.isfinite(out) else None
 
 
+def euler_to_quaternion(
+    roll_rad: float,
+    pitch_rad: float,
+    yaw_rad: float,
+) -> tuple[float, float, float, float]:
+    """Convert intrinsic ZYX Euler angles (radians) to unit quaternion `(w, x, y, z)`."""
+    cr = math.cos(0.5 * roll_rad)
+    sr = math.sin(0.5 * roll_rad)
+    cp = math.cos(0.5 * pitch_rad)
+    sp = math.sin(0.5 * pitch_rad)
+    cy = math.cos(0.5 * yaw_rad)
+    sy = math.sin(0.5 * yaw_rad)
+    return (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
+
+
 def attitude_tracking_error_deg(
     roll_rad: float,
     pitch_rad: float,
@@ -2220,17 +2240,7 @@ def attitude_tracking_error_deg(
     qy /= norm
     qz /= norm
 
-    cr = math.cos(0.5 * roll)
-    sr = math.sin(0.5 * roll)
-    cp = math.cos(0.5 * pitch)
-    sp = math.sin(0.5 * pitch)
-    cy = math.cos(0.5 * yaw)
-    sy = math.sin(0.5 * yaw)
-
-    cw = cr * cp * cy + sr * sp * sy
-    cx = sr * cp * cy - cr * sp * sy
-    cy_q = cr * sp * cy + sr * cp * sy
-    cz = cr * cp * sy - sr * sp * cy
+    cw, cx, cy_q, cz = euler_to_quaternion(roll, pitch, yaw)
 
     dot = abs(cw * qw + cx * qx + cy_q * qy + cz * qz)
     if not math.isfinite(dot):
