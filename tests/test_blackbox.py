@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import errno
 import json
 import math
@@ -5437,3 +5438,307 @@ def test_wave21_strip_inspect_evaluate_gate_sweep_39msg_and_redundancy_esc_gates
     assert rc_sw == 0
     sw_rep = json.loads(capsys.readouterr().out)
     assert sw_rep["passed"] is True
+
+
+def test_wave24_blackbox_modular_acyclic_dag_and_reexports() -> None:
+    """Verify 4-module acyclic blackbox DAG (`io -> core -> gate -> facade`) and re-export parity."""
+    from follow_me import blackbox_core, blackbox_gate, blackbox_io
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "follow_me"
+
+    def _follow_me_imports(path: Path) -> set[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "follow_me" or alias.name.startswith("follow_me."):
+                        mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    mods.add(f"follow_me.{node.module}" if node.module else "follow_me")
+                elif node.module and (
+                    node.module == "follow_me" or node.module.startswith("follow_me.")
+                ):
+                    mods.add(node.module)
+        return mods
+
+    io_imports = _follow_me_imports(pkg_dir / "blackbox_io.py")
+    core_imports = _follow_me_imports(pkg_dir / "blackbox_core.py")
+    gate_imports = _follow_me_imports(pkg_dir / "blackbox_gate.py")
+    facade_imports = _follow_me_imports(pkg_dir / "blackbox.py")
+
+    # Strictly acyclic DAG: io (pure stdlib) -> core -> gate -> facade.
+    assert io_imports == set()
+    assert core_imports <= {
+        "follow_me.blackbox_io",
+        "follow_me.controller",
+        "follow_me.safety_supervisor",
+        "follow_me.sitl_bridge",
+    }
+    assert "follow_me.blackbox_io" in core_imports
+    assert "follow_me.blackbox_gate" not in core_imports
+    assert "follow_me.blackbox" not in core_imports
+
+    assert gate_imports <= {
+        "follow_me.blackbox_io",
+        "follow_me.blackbox_core",
+        "follow_me.safety_supervisor",
+        "follow_me.sitl_bridge",
+    }
+    assert {"follow_me.blackbox_io", "follow_me.blackbox_core"} <= gate_imports
+    assert "follow_me.blackbox" not in gate_imports
+
+    assert {
+        "follow_me.blackbox_io",
+        "follow_me.blackbox_core",
+        "follow_me.blackbox_gate",
+    } <= facade_imports
+
+    # Facade stays thin (retired from 5,477-LOC monolith) and keeps `json` imported.
+    facade_loc = len((pkg_dir / "blackbox.py").read_text(encoding="utf-8").splitlines())
+    assert facade_loc < 1650
+    assert blackbox.json is json
+
+    # Submodules import cleanly in isolation without pulling in `follow_me.blackbox`.
+    env = dict(os.environ)
+    src_path = str(pkg_dir.parent)
+    env["PYTHONPATH"] = (
+        src_path if not env.get("PYTHONPATH") else f"{src_path}{os.pathsep}{env['PYTHONPATH']}"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, follow_me.blackbox_io, follow_me.blackbox_core, follow_me.blackbox_gate; "
+                "assert 'follow_me.blackbox' not in sys.modules"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # Re-export contract parity: every public symbol on `follow_me.blackbox` matches its owner.
+    io_contract = (
+        "INSPECT_SCHEMA",
+        "STRIP_SCHEMA",
+        "AUDIT_DIFF_SCHEMA",
+        "ENVELOPE_SCHEMA",
+        "GATE_SCHEMA",
+        "GATE_SUITE_SCHEMA",
+        "MAX_CAPTURE_BYTES",
+        "MAX_AUDIT_BYTES",
+        "MAX_SCHEDULE_BYTES",
+        "MAX_ENVELOPE_BYTES",
+        "MAX_GATE_SUITE_BYTES",
+        "MAX_SIGNING_KEY_FILE_BYTES",
+        "MAX_JSON_DEPTH",
+        "MAX_GATE_CASES",
+        "MAX_STATUSTEXTS",
+        "FORBIDDEN_GEO_KEYS",
+        "FORBIDDEN_PRIVACY_KEYS",
+        "BlackboxError",
+        "assert_no_forbidden_geo_keys",
+        "assert_no_forbidden_privacy_keys",
+        "validate_output_destination",
+        "check_distinct_output_paths",
+        "atomic_write_pairs",
+        "atomic_write_text",
+        "_SUPPORTS_DIR_FD",
+        "_facade_attr",
+    )
+    for name in io_contract:
+        assert getattr(blackbox, name) is getattr(blackbox_io, name), name
+
+    core_contract = (
+        "StripFilterResult",
+        "_STRIP_SAFE_MSGIDS",
+        "filter_capture_frames_for_strip",
+        "inspect_capture",
+        "strip_capture",
+        "load_envelope_file",
+        "_evaluate_capture_core",
+        "evaluate_capture",
+        "diff_audits",
+        "diff_audit_files",
+    )
+    for name in core_contract:
+        assert getattr(blackbox, name) is getattr(blackbox_core, name), name
+
+    gate_contract = (
+        "_read_and_parse_sweep_capture",
+        "sweep_capture_dir",
+        "run_gate_suite",
+    )
+    for name in gate_contract:
+        assert getattr(blackbox, name) is getattr(blackbox_gate, name), name
+
+    for cli_name in ("build_parser", "main"):
+        assert callable(getattr(blackbox, cli_name)), cli_name
+
+
+def test_wave24_inspect_co_timestamped_cross_sensor_pair_flushing(tmp_path: Path) -> None:
+    """Co-timestamped cross-sensor pairs flush at `t_s` boundaries without ordering spikes."""
+    seq = 0
+
+    def nxt() -> int:
+        nonlocal seq
+        val = seq
+        seq = (seq + 1) % 256
+        return val
+
+    def _base_step(t_s: float, boot_ms: int) -> list[bridge.CapturedFrame]:
+        return [
+            bridge.CapturedFrame(t_s, "in", bridge.encode_heartbeat(seq=nxt(), custom_mode=4, base_mode=0x89)),
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_local_position_ned(
+                    seq=nxt(), time_boot_ms=boot_ms, x=0.0, y=0.0, z=-5.0, vx=0.0, vy=0.0, vz=0.0
+                ),
+            ),
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_altitude(seq=nxt(), time_usec=boot_ms * 1000, altitude_relative=5.0, compid=190),
+            ),
+            bridge.CapturedFrame(
+                t_s,
+                "in",
+                bridge.encode_rc_channels(
+                    seq=nxt(), time_boot_ms=boot_ms, channels=[1500, 1500, 1500, 1500, 1500, 1000]
+                ),
+            ),
+        ]
+
+    # A. Un-ramped co-timestamped step up (0.5 s) and reverse-ordered step down (1.0 s):
+    # IMU (-1000 -> -1920 -> -1000 mG), Baro (1013.0 -> 1008.0 -> 1013.0 hPa), Attitude (0 -> 20 -> 0 deg).
+    q_zero = bridge.euler_to_quaternion(0.0, 0.0, 0.0)
+    q_roll20 = bridge.euler_to_quaternion(math.radians(20.0), 0.0, 0.0)
+    stepped_frames: list[bridge.CapturedFrame] = []
+    stepped_frames.extend(_base_step(0.0, 1000))
+    stepped_frames.extend(
+        [
+            bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=1000, zacc=-1000)),
+            bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=1000, zacc=-1000)),
+            bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=1000, press_abs=1013.0)),
+            bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=1000, press_abs=1013.0)),
+            bridge.CapturedFrame(0.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=1000, roll=0.0, pitch=0.0, yaw=0.0)),
+            bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=1000, q=q_zero, thrust=0.5)),
+        ]
+    )
+    stepped_frames.extend(_base_step(0.5, 1500))
+    stepped_frames.extend(
+        [
+            bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=1500, zacc=-1920)),
+            bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=1500, zacc=-1920)),
+            bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=1500, press_abs=1008.0)),
+            bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=1500, press_abs=1008.0)),
+            bridge.CapturedFrame(0.5, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=1500, roll=math.radians(20.0), pitch=0.0, yaw=0.0)),
+            bridge.CapturedFrame(0.5, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=1500, q=q_roll20, thrust=0.6)),
+        ]
+    )
+    stepped_frames.extend(_base_step(1.0, 2000))
+    # Reverse intra-timestamp order at t_s = 1.0 to prove batch flush is order-independent.
+    stepped_frames.extend(
+        [
+            bridge.CapturedFrame(1.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=2000, zacc=-1000)),
+            bridge.CapturedFrame(1.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=2000, zacc=-1000)),
+            bridge.CapturedFrame(1.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=2000, press_abs=1013.0)),
+            bridge.CapturedFrame(1.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=2000, press_abs=1013.0)),
+            bridge.CapturedFrame(1.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=2000, q=q_zero, thrust=0.5)),
+            bridge.CapturedFrame(1.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=2000, roll=0.0, pitch=0.0, yaw=0.0)),
+        ]
+    )
+
+    stepped_cap = _write_capture(tmp_path / "stepped_co_ts.json", stepped_frames)
+    insp_stepped = blackbox.inspect_capture(stepped_cap)
+    tb = insp_stepped["telemetry_bounds"]
+    assert tb["max_imu_disagreement_g"] == pytest.approx(0.0, abs=1e-9)
+    assert tb["max_baro_discrepancy_hpa"] == pytest.approx(0.0, abs=1e-9)
+    assert tb["max_attitude_tracking_error_deg"] == pytest.approx(0.0, abs=1e-4)
+    # Single-sensor peak bounds still record the full un-ramped step amplitude.
+    assert tb["imu_max_accel_g"] == pytest.approx(1.92, abs=1e-4)
+    assert tb["max_tilt_deg"] == pytest.approx(20.0, abs=1e-3)
+    assert tb["baro_pressure_hpa"]["min"] == pytest.approx(1008.0, abs=1e-3)
+    assert tb["baro_pressure_hpa"]["max"] == pytest.approx(1013.0, abs=1e-3)
+
+    # Matches evaluate_capture() on the exact same capture with strict cross-sensor gates.
+    eval_stepped = blackbox.evaluate_capture(
+        stepped_cap,
+        sample_hz=2.0,
+        max_imu_disagreement_g=0.05,
+        max_baro_discrepancy_hpa=0.1,
+        max_attitude_tracking_error_deg=1.0,
+    )
+    assert eval_stepped["total_decisions"] == 3
+    assert eval_stepped["clamped_decisions"] == 0
+    assert eval_stepped["reason_counts"] == {}
+
+    # B. Genuine persistent bias at the final co-timestamped batch is detected on end-of-loop flush.
+    q_roll16 = bridge.euler_to_quaternion(math.radians(16.0), 0.0, 0.0)
+    bias_frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=100, press_abs=1012.76)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=100, press_abs=1012.76)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=100, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=100, q=q_zero, thrust=0.5)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=600, zacc=-1000)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=600, zacc=-1380)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=600, press_abs=1008.40)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=600, press_abs=1012.76)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=600, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=600, q=q_roll16, thrust=0.5)),
+    ]
+    bias_cap = _write_capture(tmp_path / "persistent_bias_co_ts.json", bias_frames)
+    tb_bias = blackbox.inspect_capture(bias_cap)["telemetry_bounds"]
+    assert tb_bias["max_imu_disagreement_g"] == pytest.approx(0.38, abs=1e-4)
+    assert tb_bias["max_baro_discrepancy_hpa"] == pytest.approx(4.36, abs=1e-3)
+    assert tb_bias["max_attitude_tracking_error_deg"] == pytest.approx(16.0, abs=1e-3)
+
+    # C. Distinct-timestamp captures still flush at every timestamp boundary (unchanged semantics).
+    q_roll10 = bridge.euler_to_quaternion(math.radians(10.0), 0.0, 0.0)
+    distinct_frames = [
+        bridge.CapturedFrame(0.00, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.00, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.00, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.00, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.00, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=100, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.00, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=100, q=q_zero, thrust=0.5)),
+        # Primary sensors step at t_s = 0.50; partners follow at distinct t_s = 0.52.
+        bridge.CapturedFrame(0.50, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=600, zacc=-1500)),
+        bridge.CapturedFrame(0.50, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=600, press_abs=1010.0)),
+        bridge.CapturedFrame(0.50, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=600, roll=math.radians(10.0), pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.52, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=620, zacc=-1500)),
+        bridge.CapturedFrame(0.52, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=620, press_abs=1010.0)),
+        bridge.CapturedFrame(0.52, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=620, q=q_roll10, thrust=0.5)),
+    ]
+    distinct_cap = _write_capture(tmp_path / "distinct_ts.json", distinct_frames)
+    tb_distinct = blackbox.inspect_capture(distinct_cap)["telemetry_bounds"]
+    assert tb_distinct["max_imu_disagreement_g"] == pytest.approx(0.50, abs=1e-4)
+    assert tb_distinct["max_baro_discrepancy_hpa"] == pytest.approx(3.0, abs=1e-3)
+    assert tb_distinct["max_attitude_tracking_error_deg"] == pytest.approx(10.0, abs=1e-3)
+
+    # D. Stale partners (> 2.0 s old) remain suppressed when only one sensor refreshes at t_s = 4.0.
+    stale_frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=100, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=100, q=q_zero, thrust=0.5)),
+        bridge.CapturedFrame(4.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=4100, zacc=-2500)),
+        bridge.CapturedFrame(4.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=4100, press_abs=990.0)),
+        bridge.CapturedFrame(4.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=4100, roll=math.radians(35.0), pitch=0.0, yaw=0.0)),
+    ]
+    stale_cap = _write_capture(tmp_path / "stale_partner_co_ts.json", stale_frames)
+    tb_stale = blackbox.inspect_capture(stale_cap)["telemetry_bounds"]
+    assert tb_stale["max_imu_disagreement_g"] == pytest.approx(0.0, abs=1e-9)
+    assert tb_stale["max_baro_discrepancy_hpa"] == pytest.approx(0.0, abs=1e-9)
+    assert tb_stale["max_attitude_tracking_error_deg"] == pytest.approx(0.0, abs=1e-6)
+
