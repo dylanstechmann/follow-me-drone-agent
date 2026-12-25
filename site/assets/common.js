@@ -199,3 +199,103 @@ export class ImportRace {
     return generation === this.#generation;
   }
 }
+
+const WINDOWS_RESERVED_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+// Pure filename stem sanitizer shared by replay, scenario, and audit download helpers.
+export function sanitizeDownloadStem(raw, opts = {}) {
+  const {
+    coerceString = true,
+    preprocess = null,
+    filterEmptySegments = true,
+    extPattern = null,
+    maxLength = 80,
+    reservedPrefix = "",
+  } = opts;
+  if (!coerceString && typeof raw !== "string") return "";
+  let text = String(raw ?? "");
+  if (typeof preprocess === "function") text = preprocess(text);
+  const stripped = text.replace(/[\x00-\x1f\x7f\uD800-\uDFFF]/g, "");
+  const rawSegments = stripped.split(/[/\\]/);
+  const segments = filterEmptySegments ? rawSegments.filter(Boolean) : rawSegments;
+  const leaf = filterEmptySegments
+    ? (segments.length ? segments[segments.length - 1] : stripped)
+    : (segments[segments.length - 1] || "");
+  const withoutExt = extPattern ? leaf.replace(extPattern, "") : leaf;
+  let cleaned = withoutExt
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/[._-]+$/, "")
+    .slice(0, maxLength)
+    .replace(/[._-]+$/, "");
+  if (!cleaned) return "";
+  if (WINDOWS_RESERVED_STEM.test(cleaned)) {
+    if (!reservedPrefix) return "";
+    cleaned = `${reservedPrefix}${cleaned}`.slice(0, maxLength).replace(/[._-]+$/, "");
+  }
+  return cleaned;
+}
+
+// Triggers a local Blob download and revokes the object URL after revokeDelayMs or on pagehide.
+export function triggerBlobDownload({
+  text,
+  filename,
+  mimeType = "application/json",
+  revokeDelayMs = 60_000,
+} = {}) {
+  if (typeof text !== "string") {
+    throw new Error("Download payload must be a string.");
+  }
+  if (typeof filename !== "string" || !filename) {
+    throw new Error("Download filename must be a non-empty string.");
+  }
+  if (
+    typeof Blob === "undefined" ||
+    typeof URL === "undefined" ||
+    !URL ||
+    typeof URL.createObjectURL !== "function" ||
+    typeof document === "undefined" ||
+    !document ||
+    !document.body
+  ) {
+    throw new Error("Local file download is not available in this browser environment.");
+  }
+  const blob = new Blob([text], { type: mimeType });
+  const objectUrl = URL.createObjectURL(blob);
+  let revoked = false;
+  let timerId = null;
+  const cleanup = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (typeof window !== "undefined" && window && typeof window.removeEventListener === "function") {
+      window.removeEventListener("pagehide", cleanup);
+    }
+    if (!revoked) {
+      revoked = true;
+      if (typeof URL !== "undefined" && URL && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+  };
+  const link = h("a", { href: objectUrl, download: filename, hidden: true });
+  let clicked = false;
+  try {
+    document.body.appendChild(link);
+    link.click();
+    clicked = true;
+  } finally {
+    if (link.parentNode) link.remove();
+    if (clicked) {
+      timerId = setTimeout(cleanup, revokeDelayMs);
+      if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+        window.addEventListener("pagehide", cleanup, { once: true });
+      }
+    } else {
+      cleanup();
+    }
+  }
+}

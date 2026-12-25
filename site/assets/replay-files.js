@@ -1,3 +1,5 @@
+import { sanitizeDownloadStem } from "./common.js";
+
 // Decide which local viewer handles the complete selection before reading any bytes.
 export function replayFileKind(files, recordingPicker = false) {
   if (!files.length) return null;
@@ -78,7 +80,6 @@ const GATE_TEXT = /^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const SIGNED_NUMBER_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const MAX_GNSS_NOISE_M = 100;
 const MAX_GNSS_BIAS_M = 500;
-const MAX_DOWNLOAD_STEM = 80;
 
 function parseBoundedSigned(raw, min, max, label) {
   const text = String(raw ?? "").trim();
@@ -125,28 +126,15 @@ export function buildSimOptions({
   return { options: Object.keys(options).length ? options : null, error: null };
 }
 
-const WINDOWS_RESERVED_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-
 function sanitizeStem(raw) {
-  const stripped = String(raw ?? "")
-    .replace(/^(?:gpx|file):/, "")
-    .replace(/:\d+$/, "")
-    .replace(/[\x00-\x1f\x7f]/g, "");
-  const segments = stripped.split(/[/\\]/).filter(Boolean);
-  const leaf = segments.length ? segments[segments.length - 1] : stripped;
-  const withoutExt = leaf.replace(/(?:\.trace\.json|\.json|\.gpx)+$/i, "");
-  let cleaned = withoutExt
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/\.{2,}/g, ".")
-    .replace(/-{2,}/g, "-")
-    .replace(/^[^A-Za-z0-9]+/, "")
-    .replace(/[._-]+$/, "")
-    .slice(0, MAX_DOWNLOAD_STEM)
-    .replace(/[._-]+$/, "");
-  if (WINDOWS_RESERVED_STEM.test(cleaned)) {
-    cleaned = `trace-${cleaned}`.slice(0, MAX_DOWNLOAD_STEM).replace(/[._-]+$/, "");
-  }
-  return cleaned;
+  return sanitizeDownloadStem(raw, {
+    coerceString: true,
+    preprocess: (text) => text.replace(/^(?:gpx|file):/, "").replace(/:\d+$/, ""),
+    filterEmptySegments: true,
+    extPattern: /(?:\.trace\.json|\.json|\.gpx)+$/i,
+    maxLength: 80,
+    reservedPrefix: "trace-",
+  });
 }
 
 export function traceDownloadName(key, label = "") {

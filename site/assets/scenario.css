@@ -34,8 +34,9 @@
 .scenario-select-row label, .sandbox-grid > label { font-size: .83rem; font-weight: 600; color: var(--ink-2); }
 .scenario-page select, .scenario-page input[type="number"] {
   width: 100%; font: inherit; font-size: .9rem; color: var(--ink); background: var(--surface);
-  border: 1px solid var(--border); border-radius: 5px; padding: 7px 9px; margin-top: 4px;
+  border: 1px solid var(--control-border); border-radius: 5px; padding: 7px 9px; margin-top: 4px;
 }
+.scenario-page input::placeholder { color: var(--placeholder); opacity: 1; }
 .sandbox-grid { display: grid; grid-template-columns: repeat(5, minmax(130px, 1fr)); gap: 12px; align-items: end; margin: 0; }
 .sandbox-grid .waterproof-control { min-height: 54px; display: flex; flex-wrap: wrap; align-content: center; gap: 3px 7px; padding: 5px 0; }
 .waterproof-control input { accent-color: var(--accent); width: 17px; height: 17px; margin: 0; }

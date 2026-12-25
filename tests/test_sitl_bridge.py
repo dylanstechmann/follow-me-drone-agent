@@ -11210,16 +11210,23 @@ def test_wave19_adapter_position_target_local_ned_getters_freshness_and_filters(
 
 
 def test_wave19_attitude_tracking_error_deg_and_adapter_method() -> None:
-    def _euler_to_q(r: float, p: float, y: float) -> tuple[float, float, float, float]:
-        cr, sr = math.cos(r * 0.5), math.sin(r * 0.5)
-        cp, sp = math.cos(p * 0.5), math.sin(p * 0.5)
-        cy, sy = math.cos(y * 0.5), math.sin(y * 0.5)
-        return (
-            cr * cp * cy + sr * sp * sy,
-            sr * cp * cy - cr * sp * sy,
-            cr * sp * cy + sr * cp * sy,
-            cr * cp * sy - sr * sp * cy,
-        )
+    # Direct euler_to_quaternion unit checks (components within 1e-12 & unit norm)
+    s2 = math.sqrt(0.5)
+    for euler, expected_q in (
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)),
+        ((math.pi / 2, 0.0, 0.0), (s2, s2, 0.0, 0.0)),
+        ((0.0, math.pi / 2, 0.0), (s2, 0.0, s2, 0.0)),
+        ((0.0, 0.0, -math.pi / 2), (s2, 0.0, 0.0, -s2)),
+        (
+            (0.25, -0.35, 1.1),
+            (0.8216075241978137, 0.19495893347532361, -0.08310276295790844, 0.5291937463996195),
+        ),
+    ):
+        q = bridge.euler_to_quaternion(*euler)
+        assert len(q) == 4
+        assert math.hypot(*q) == pytest.approx(1.0, abs=1e-12)
+        for got, want in zip(q, expected_q):
+            assert got == pytest.approx(want, abs=1e-12)
 
     # Zero error for identity and antipodal -q
     assert bridge.attitude_tracking_error_deg(0.0, 0.0, 0.0, (1.0, 0.0, 0.0, 0.0)) == pytest.approx(0.0, abs=1e-9)
@@ -11233,7 +11240,7 @@ def test_wave19_attitude_tracking_error_deg_and_adapter_method() -> None:
     assert bridge.attitude_tracking_error_deg(0.0, 0.0, math.radians(-90.0), (1.0, 0.0, 0.0, 0.0)) == pytest.approx(90.0, abs=1e-6)
 
     # Combined ZYX Euler matches ArduPilot AP_Math/quaternion.cpp exactly (and scales/antipodal)
-    q_ref = _euler_to_q(0.25, -0.35, 1.1)
+    q_ref = bridge.euler_to_quaternion(0.25, -0.35, 1.1)
     assert bridge.attitude_tracking_error_deg(0.25, -0.35, 1.1, q_ref) == pytest.approx(0.0, abs=1e-5)
     assert bridge.attitude_tracking_error_deg(0.25, -0.35, 1.1, tuple(-c for c in q_ref)) == pytest.approx(0.0, abs=1e-5)
     assert bridge.attitude_tracking_error_deg(0.25, -0.35, 1.1, tuple(3.5 * c for c in q_ref)) == pytest.approx(0.0, abs=1e-5)
@@ -11271,7 +11278,7 @@ def test_wave19_attitude_tracking_error_deg_and_adapter_method() -> None:
     assert adapter.attitude_tracking_error_deg() is None
 
     # Add matching ATTITUDE_TARGET (including negative yaw normalization invariance)
-    q_match = _euler_to_q(0.1, -0.2, -1.2)
+    q_match = bridge.euler_to_quaternion(0.1, -0.2, -1.2)
     transport.inbox.append(
         bridge.encode_attitude_target(seq=1, time_boot_ms=1000, q=q_match, thrust=0.5)
     )
@@ -11279,7 +11286,7 @@ def test_wave19_attitude_tracking_error_deg_and_adapter_method() -> None:
     assert adapter.attitude_tracking_error_deg() == pytest.approx(0.0, abs=1e-4)
 
     # Target shifted by 15 deg in roll
-    q_shifted = _euler_to_q(0.1 + math.radians(15.0), -0.2, -1.2)
+    q_shifted = bridge.euler_to_quaternion(0.1 + math.radians(15.0), -0.2, -1.2)
     clock[0] = 30.5
     transport.inbox.append(
         bridge.encode_attitude_target(seq=2, time_boot_ms=1500, q=q_shifted, thrust=0.5)

@@ -13,11 +13,18 @@ import {
   auditFileSelection,
   classifyAuditPayload,
   compareAuditSummaries,
+  computeAltitudeScale,
+  filterAuditDecisions,
+  filterPolicyGateCases,
+  fmtBoundNum,
   formatBlackboxDiffCommand,
+  formatTelemetryBoundsSummary,
   parseStrictAuditText,
   scanStrictJson,
   serializeAuditDiffForExport,
+  tallyRetainedReasons,
 } from "../../site/assets/audit-files.js";
+import { sanitizeDownloadStem } from "../../site/assets/common.js";
 
 const mkFile = (name, size = 128) => ({ name, size });
 
@@ -827,13 +834,23 @@ test("Wave 17 A3 (R2 minors): validateDiff bounds/own-keys, validateGate baselin
   }
   assert.doesNotThrow(() => scanStrictJson("{}", 1));
 
-  // 4. drawAltitudePlot: uses overflow-safe (spanAlt / 2) * i instead of (spanAlt * i) / 2
-  const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
-  assert.ok(auditJsSrc.includes("(spanAlt / 2) * i"), "audit.js must use overflow-safe (spanAlt / 2) * i");
-  assert.ok(!auditJsSrc.includes("(spanAlt * i) / 2"), "audit.js must not multiply spanAlt * i before dividing");
-  const extremeSpan = Number.MAX_VALUE;
-  assert.equal(Number.isFinite((extremeSpan / 2) * 2), true);
-  assert.equal(Number.isFinite((extremeSpan * 2) / 2), false);
+  // 4. computeAltitudeScale fails closed (null) on overflowing span and stays finite for near-MAX_VALUE finite spans
+  assert.equal(computeAltitudeScale(-Number.MAX_VALUE, Number.MAX_VALUE), null);
+
+  const extremeScale = computeAltitudeScale(0, Number.MAX_VALUE * 0.8);
+  assert.ok(extremeScale !== null);
+  assert.equal(extremeScale.baseAlt, 0);
+  assert.equal(Number.isFinite(extremeScale.spanAlt), true);
+  assert.ok(extremeScale.ticks.length === 3 && extremeScale.ticks.every(Number.isFinite));
+
+  const normalScale = computeAltitudeScale(2, 10);
+  assert.ok(normalScale !== null);
+  assert.equal(normalScale.baseAlt, 2);
+  assert.ok(normalScale.spanAlt > 8 && Number.isFinite(normalScale.spanAlt));
+  assert.equal(normalScale.ticks[0], 2);
+
+  assert.equal(computeAltitudeScale(NaN, 10), null);
+  assert.equal(computeAltitudeScale(0, Infinity), null);
 });
 
 test("Wave 18 optional 6 telemetry_bounds keys preserve Wave 15-17 18-key inspect compatibility and validate strictly", () => {
@@ -972,17 +989,7 @@ test("Wave 20: multi-case sweep gate payload validates strictly and audit.js wir
   assert.equal(classified.data.failed_cases, 1);
 
   const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
-  assert.ok(auditJsSrc.includes("data/audit-example-gate.json"), "audit.js must reference audit-example-gate.json");
-  assert.ok(auditJsSrc.includes("btn-ex-gate"), "audit.js must wire btn-ex-gate");
-  assert.ok(auditJsSrc.includes("39-message-capable capture, 27 message types"), "audit.js must describe 39-message / 27 message types in inspect example");
-  assert.ok(auditJsSrc.includes("4 cases: baseline parity + sensor, stick, thrust, tracking, IMU, redundancy & ESC gates"), "audit.js must describe 4-case policy gate example");
   assert.ok(!/\bWave\s+\d+/i.test(auditJsSrc), "audit.js public UI labels must not leak internal wave jargon");
-  const gateFn = auditJsSrc.slice(auditJsSrc.indexOf("function renderGateView("), auditJsSrc.indexOf("function main("));
-  assert.ok(gateFn.includes('h("code", { class: "audit-case-id" }, c.id)'), "renderGateView must keep c.id single-line via audit-case-id");
-  assert.ok(gateFn.includes('h("td", { class: "audit-wrap-code" }, c.failures.length'), "renderGateView must wrap c.failures");
-  const styleCss = readFileSync(new URL("../../site/assets/style.css", import.meta.url), "utf8");
-  assert.ok(styleCss.includes(".audit-wrap-code { overflow-wrap: break-word; }"), "style.css must use break-word (not anywhere) on audit-wrap-code");
-  assert.ok(styleCss.includes(".audit-case-id { white-space: nowrap; }"), "style.css must enforce single-line nowrap on audit-case-id");
 });
 
 test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and keep Wave 15-20 compatibility", () => {
@@ -1037,21 +1044,20 @@ test("Wave 21 optional 5 redundancy/ESC telemetry_bounds validate strictly and k
     assert.throws(() => classifyAuditPayload(parseStrictAuditText(JSON.stringify(bad))), new RegExp(k));
   }
 
-  // audit.js renders integer ESC bounds directly (zero innerHTML) and audit.html reports 39-message
+  // formatTelemetryBoundsSummary renders integer ESC bounds directly & omits absent optional keys
+  const baseBounds = Object.fromEntries(formatTelemetryBoundsSummary(baseInspect.telemetry_bounds).map((e) => [e.label, e.value]));
+  assert.equal(Object.hasOwn(baseBounds, "Max ESC RPM"), false);
+  assert.equal(Object.hasOwn(baseBounds, "Max ESC temp"), false);
+
+  const valBounds = Object.fromEntries(formatTelemetryBoundsSummary(valRes.data.telemetry_bounds).map((e) => [e.label, e.value]));
+  assert.equal(valBounds["Max IMU1/2 disagreement"], "0.410 g");
+  assert.equal(valBounds["Max Baro1/2 discrepancy"], "2.80 hPa");
+  assert.equal(valBounds["Max ESC RPM"], "6400 RPM");
+  assert.equal(valBounds["Max ESC RPM imbalance"], "24.5%");
+  assert.equal(valBounds["Max ESC temp"], "35 °C");
+
   const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
   assert.ok(!auditJsSrc.includes("innerHTML"), "audit.js must not use innerHTML");
-  assert.ok(auditJsSrc.includes("`${tb.max_esc_rpm} RPM`"), "audit.js must render integer max_esc_rpm directly");
-  assert.ok(auditJsSrc.includes("`${tb.max_esc_temp_c} °C`"), "audit.js must render integer max_esc_temp_c directly");
-  assert.ok(!auditJsSrc.includes("Math.round(tb.max_esc_rpm)"), "audit.js must not round non-integer max_esc_rpm");
-  for (const label of [
-    "Max IMU1/2 disagreement",
-    "Max Baro1/2 discrepancy",
-    "Max ESC RPM",
-    "Max ESC RPM imbalance",
-    "Max ESC temp",
-  ]) {
-    assert.ok(auditJsSrc.includes(label), `audit.js missing label ${label}`);
-  }
   const auditHtmlSrc = readFileSync(new URL("../../site/audit.html", import.meta.url), "utf8");
   assert.ok(auditHtmlSrc.includes("39-message"), "audit.html must state 39-message");
   const indexHtmlSrc = readFileSync(new URL("../../site/index.html", import.meta.url), "utf8");
@@ -1099,35 +1105,112 @@ test("Wave 22: serializeAuditDiffForExport round-trips fail-closed and auditDiff
     assert.deepEqual(classified.data.removed_reasons, diffObj.removed_reasons);
   }
 
-  // 2. Fail-closed rejections in serializeAuditDiffForExport
-  const validDiff = compareAuditSummaries(a, b);
-  for (const badInput of [
-    null,
-    undefined,
-    [],
-    "diff",
-    123,
-    makeAudit(),
-    { ...validDiff, lat: 26.37 },
-    { ...validDiff, extra_field: 1 },
-    { ...validDiff, client_side_compare: "bogus" },
-    { ...validDiff, flight_ready: true },
-    { ...validDiff, identical: true },
-    { ...validDiff, float_tol: Number.NaN },
-    {
-      ...validDiff,
-      reason_count_deltas: {
-        ...validDiff.reason_count_deltas,
-        uid: { before: 0, after: 1, delta: 1 },
-      },
+  // 1b. Expanded serializeAuditDiffForExport round-trips: neither_present, presence_mismatch, length_mismatch, escalation_changes
+  const summaryOnlyA = makeAudit();
+  delete summaryOnlyA.decisions;
+  const summaryOnlyB = makeAudit({
+    clamped_decisions: 2,
+    passed_decisions: 0,
+    kill_latched_decisions: 1,
+    reason_counts: { autopilot_non_guided: 1, mission_rtl_requested: 1 },
+    escalation: {
+      ...makeAudit().escalation,
+      kill_latched: true,
+      kill_cause: "manual_rc",
+      rtl_requested: true,
+      escalation_attempts: 2,
     },
-    (() => {
-      const missingKey = { ...validDiff };
-      delete missingKey.identical;
-      return missingKey;
-    })(),
+  });
+  delete summaryOnlyB.decisions;
+
+  const extraRoundTrips = [
+    ["neither_present", compareAuditSummaries(summaryOnlyA, summaryOnlyB), "neither_present"],
+    ["presence_mismatch_a_only", compareAuditSummaries(a, summaryOnlyB), "presence_mismatch"],
+    ["presence_mismatch_b_only", compareAuditSummaries(summaryOnlyA, b), "presence_mismatch"],
+    [
+      "length_mismatch_before_longer",
+      compareAuditSummaries(
+        makeAudit({
+          total_decisions: 3,
+          retained_decisions: 3,
+          passed_decisions: 2,
+          decisions: [makeDecision(1), makeDecision(2, { clamped: true, reasons: ["autopilot_non_guided"] }), makeDecision(3)],
+        }),
+        b,
+      ),
+      "both_present",
+    ],
+    [
+      "length_mismatch_after_longer",
+      compareAuditSummaries(
+        a,
+        makeAudit({
+          total_decisions: 3,
+          retained_decisions: 3,
+          clamped_decisions: 2,
+          passed_decisions: 1,
+          kill_latched_decisions: 1,
+          reason_counts: { autopilot_non_guided: 1, mission_rtl_requested: 1 },
+          escalation: {
+            ...makeAudit().escalation,
+            rtl_requested: true,
+            escalation_attempts: 1,
+          },
+          decisions: [
+            makeDecision(1),
+            makeDecision(2, { clamped: true, reasons: ["autopilot_non_guided"] }),
+            makeDecision(3, { clamped: true, kill_latched: true, reasons: ["mission_rtl_requested"] }),
+          ],
+        }),
+      ),
+      "both_present",
+    ],
+  ];
+  for (const [label, diffObj, wantDcStatus] of extraRoundTrips) {
+    assert.equal(diffObj.decision_comparison.status, wantDcStatus, label);
+    const exportedText = serializeAuditDiffForExport(diffObj);
+    const reparsed = parseStrictAuditText(exportedText);
+    assert.equal(Object.hasOwn(reparsed, "client_side_compare"), false, label);
+    const classified = classifyAuditPayload(reparsed);
+    assert.equal(classified.kind, "diff", label);
+    assert.equal(classified.data.decision_comparison.status, wantDcStatus, label);
+    assert.deepEqual(classified.data.escalation_changes, diffObj.escalation_changes, label);
+  }
+
+  // 2. Fail-closed rejections in serializeAuditDiffForExport (every case paired with anchored error regex)
+  const validDiff = compareAuditSummaries(a, b);
+  const missingKey = { ...validDiff };
+  delete missingKey.identical;
+  const ownProtoDiff = Object.assign(JSON.parse('{"__proto__":1}'), validDiff);
+
+  for (const [label, badInput, expectedError] of [
+    ["null", null, /^Cannot export diff: expected a plain diff object\.$/],
+    ["undefined", undefined, /^Cannot export diff: expected a plain diff object\.$/],
+    ["array", [], /^Cannot export diff: expected a plain diff object\.$/],
+    ["string", "diff", /^Cannot export diff: expected a plain diff object\.$/],
+    ["number", 123, /^Cannot export diff: expected a plain diff object\.$/],
+    ["wrong_schema_audit", makeAudit(), /^Cannot export diff: unexpected key "record_decisions"\.$/],
+    ["forbidden_lat", { ...validDiff, lat: 26.37 }, /^Forbidden geographic\/privacy key "lat" rejected at diff\.lat\.$/],
+    ["extra_field", { ...validDiff, extra_field: 1 }, /^Cannot export diff: unexpected key "extra_field"\.$/],
+    ["bad_client_side_compare", { ...validDiff, client_side_compare: "bogus" }, /^Cannot export diff: client_side_compare must be a boolean\.$/],
+    ["flight_ready_true", { ...validDiff, flight_ready: true }, /^diff\.flight_ready must be false\.$/],
+    ["contradictory_identical", { ...validDiff, identical: true }, /^diff\.identical \(true\) contradicts diff deltas\/divergences \(false\)\.$/],
+    ["nan_float_tol", { ...validDiff, float_tol: Number.NaN }, /^Non-finite number at diff\.float_tol\.$/],
+    [
+      "forbidden_uid_reason",
+      {
+        ...validDiff,
+        reason_count_deltas: {
+          ...validDiff.reason_count_deltas,
+          uid: { before: 0, after: 1, delta: 1 },
+        },
+      },
+      /^Forbidden geographic\/privacy key "uid" rejected at diff\.reason_count_deltas\.uid\.$/,
+    ],
+    ["missing_identical", missingKey, /^Cannot export diff: missing required key "identical"\.$/],
+    ["own_proto_key", ownProtoDiff, /^Cannot export diff: unexpected key "__proto__"\.$/],
   ]) {
-    assert.throws(() => serializeAuditDiffForExport(badInput));
+    assert.throws(() => serializeAuditDiffForExport(badInput), { name: "Error", message: expectedError }, label);
   }
 
   // 3. auditDiffDownloadName: valid normalization + adversarial path/control/surrogate/Windows-reserved handling
@@ -1168,31 +1251,101 @@ test("Wave 22: serializeAuditDiffForExport round-trips fail-closed and auditDiff
   assert.ok(longName.length <= 90, `expected bounded length <= 90, got ${longName.length}`);
   assert.match(longName, /^[a-z0-9._-]+-vs-[a-z0-9._-]+\.diff\.json$/i);
 
-  // 4. Static DOM-only & UX wiring checks on audit.js and style.css
-  const auditJsSrc = readFileSync(new URL("../../site/assets/audit.js", import.meta.url), "utf8");
-  for (const forbidden of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
-    assert.ok(!auditJsSrc.includes(forbidden), `audit.js must not use ${forbidden}`);
+  // 4. Genuine security & DOM-safety invariants across audit/common JS modules
+  for (const jsRel of ["../../site/assets/audit.js", "../../site/assets/audit-files.js", "../../site/assets/common.js"]) {
+    const src = readFileSync(new URL(jsRel, import.meta.url), "utf8");
+    for (const forbidden of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
+      assert.ok(!src.includes(forbidden), `${jsRel} must not use ${forbidden}`);
+    }
   }
-  for (const token of [
-    "serializeAuditDiffForExport",
-    "auditDiffDownloadName",
-    "btn-download-compare",
-    "btn-copy-cli",
-    "audit-bar-btn",
-    "audit-reason-select",
-    "audit-search-input",
-    "data-gate-filter",
-  ]) {
-    assert.ok(auditJsSrc.includes(token), `audit.js missing expected UX token ${token}`);
-  }
-  const styleCss = readFileSync(new URL("../../site/assets/style.css", import.meta.url), "utf8");
-  for (const selector of [
-    ".audit-bar-btn",
-    '.audit-bar-btn[aria-pressed="true"]',
-    ".audit-reason-select",
-    ".audit-search-input",
-    ".audit-cli-actions",
-  ]) {
-    assert.ok(styleCss.includes(selector), `style.css missing expected UX selector ${selector}`);
-  }
+  assert.ok(
+    !/\bWave\s+\d+/i.test(readFileSync(new URL("../../site/audit.html", import.meta.url), "utf8")),
+    "site/audit.html must not leak internal wave labels",
+  );
+});
+
+test("Wave 23 pure helpers: filterAuditDecisions, filterPolicyGateCases, formatTelemetryBoundsSummary, tallyRetainedReasons, and sanitizeDownloadStem", () => {
+  // 1. filterAuditDecisions
+  const decisions = [
+    makeDecision(1, { clamped: false, kill_latched: false, reasons: [] }),
+    makeDecision(2, { clamped: true, kill_latched: false, reasons: ["autopilot_non_guided"] }),
+    makeDecision(3, { clamped: true, kill_latched: true, reasons: ["manual_kill_latched"] }),
+    makeDecision(4, { clamped: true, kill_latched: false, reasons: ["mission_rtl_requested", "servo_output_saturated"] }),
+  ];
+  assert.deepEqual(filterAuditDecisions(null), []);
+  assert.deepEqual(filterAuditDecisions(decisions).map((d) => d.seq), [1, 2, 3, 4]);
+  assert.deepEqual(filterAuditDecisions(decisions, { filter: "clamped" }).map((d) => d.seq), [2, 3, 4]);
+  assert.deepEqual(filterAuditDecisions(decisions, { filter: "passed" }).map((d) => d.seq), [1]);
+  assert.deepEqual(filterAuditDecisions(decisions, { filter: "escalated" }).map((d) => d.seq), [3, 4]);
+  assert.deepEqual(filterAuditDecisions(decisions, { filter: "all", reason: "servo_output_saturated" }).map((d) => d.seq), [4]);
+  assert.deepEqual(filterAuditDecisions(decisions, { filter: "escalated", reason: "autopilot_non_guided" }), []);
+
+  // 2. filterPolicyGateCases
+  const cases = [
+    { id: "alpha_nominal", passed: true, failures: [], reason_counts: { autopilot_non_guided: 1 } },
+    { id: "beta_esc_fault", passed: false, failures: ["forbidden reason esc_temp_high"], reason_counts: { esc_temp_high: 2 } },
+  ];
+  assert.deepEqual(filterPolicyGateCases(undefined), []);
+  assert.deepEqual(filterPolicyGateCases(cases).map((c) => c.id), ["alpha_nominal", "beta_esc_fault"]);
+  assert.deepEqual(filterPolicyGateCases(cases, { status: "passed" }).map((c) => c.id), ["alpha_nominal"]);
+  assert.deepEqual(filterPolicyGateCases(cases, { status: "failed" }).map((c) => c.id), ["beta_esc_fault"]);
+  assert.deepEqual(filterPolicyGateCases(cases, { status: "all", query: "  ESC_TEMP_HIGH " }).map((c) => c.id), ["beta_esc_fault"]);
+  assert.deepEqual(filterPolicyGateCases(cases, { status: "all", query: "forbidden reason" }).map((c) => c.id), ["beta_esc_fault"]);
+  assert.deepEqual(filterPolicyGateCases(cases, { status: "passed", query: "beta_esc_fault" }), []);
+
+  // 3. formatTelemetryBoundsSummary
+  assert.deepEqual(formatTelemetryBoundsSummary(null), []);
+  const summary = formatTelemetryBoundsSummary({
+    ...makeInspect().telemetry_bounds,
+    max_imu_disagreement_g: 0.38,
+    max_baro_discrepancy_hpa: 4.36,
+    max_esc_rpm: 6800,
+    max_esc_rpm_imbalance_pct: 25.7,
+    max_esc_temp_c: 56,
+  });
+  const byLabel = Object.fromEntries(summary.map((item) => [item.label, item.value]));
+  assert.equal(byLabel["Altitude (local)"], "5.00 .. 6.00 m");
+  assert.equal(byLabel["Airspeed"], "—");
+  assert.equal(byLabel["Max IMU1/2 disagreement"], "0.380 g");
+  assert.equal(byLabel["Max Baro1/2 discrepancy"], "4.36 hPa");
+  assert.equal(byLabel["Max ESC RPM"], "6800 RPM");
+  assert.equal(byLabel["Max ESC RPM imbalance"], "25.7%");
+  assert.equal(byLabel["Max ESC temp"], "56 °C");
+
+  // Null or non-finite bounds/pairs return "—" without trailing units
+  assert.equal(fmtBoundNum(null, 2, " m"), "—");
+  assert.equal(fmtBoundNum(NaN, 2, " m"), "—");
+  assert.equal(fmtBoundNum(Infinity, 1, "°"), "—");
+  const missingPairSummary = Object.fromEntries(
+    formatTelemetryBoundsSummary({
+      ...makeInspect().telemetry_bounds,
+      altitude_m: { min: null, max: null },
+      groundspeed_mps: { min: NaN, max: Infinity },
+      max_vibration_mps2: NaN,
+    }).map((item) => [item.label, item.value]),
+  );
+  assert.equal(missingPairSummary["Altitude (local)"], "—");
+  assert.equal(missingPairSummary["Groundspeed"], "—");
+  assert.equal(missingPairSummary["Max vibration"], "—");
+
+  // 4. tallyRetainedReasons (null-prototype, prototype-key safe)
+  const tallied = tallyRetainedReasons([
+    { reasons: ["autopilot_non_guided", "__proto__"] },
+    { reasons: ["autopilot_non_guided", "constructor"] },
+    null,
+    { reasons: ["", 123] },
+  ]);
+  assert.equal(Object.getPrototypeOf(tallied), null);
+  assert.equal(tallied.autopilot_non_guided, 2);
+  assert.equal(tallied["__proto__"], 1);
+  assert.equal(tallied.constructor, 1);
+  assert.equal(({}).polluted, undefined);
+
+  // 5. sanitizeDownloadStem
+  assert.equal(sanitizeDownloadStem("/dir/sub/my--run..v1.json", { extPattern: /\.json$/i }), "my-run.v1");
+  assert.equal(sanitizeDownloadStem("a\x00\uD800b\uDC00c.json", { extPattern: /\.json$/i }), "abc");
+  assert.equal(sanitizeDownloadStem("/dir/", { coerceString: false, filterEmptySegments: false }), "");
+  assert.equal(sanitizeDownloadStem("CON.txt", { extPattern: /\.txt$/i, reservedPrefix: "" }), "");
+  assert.equal(sanitizeDownloadStem("CON.txt", { extPattern: /\.txt$/i, reservedPrefix: "trace-" }), "trace-CON");
+  assert.equal(sanitizeDownloadStem("a".repeat(100), { maxLength: 16 }), "a".repeat(16));
 });

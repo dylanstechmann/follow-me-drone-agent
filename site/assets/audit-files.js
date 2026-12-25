@@ -1,6 +1,8 @@
 // Pure ES module for validating and comparing offline follow_me.blackbox JSON artifacts.
 // Zero DOM access, zero external dependencies, strict no-geo / no-hardware-UID / no-Unix-epoch checks.
 
+import { fixed, sanitizeDownloadStem } from "./common.js";
+
 export const AUDIT_SCHEMA = "follow-me-safety-audit/1";
 export const INSPECT_SCHEMA = "follow-me-mavlink-inspect/1";
 export const DIFF_SCHEMA = "follow-me-safety-audit-diff/1";
@@ -1621,25 +1623,14 @@ export function formatBlackboxDiffCommand(nameA = "audit_a.json", nameB = "audit
   return `PYTHONPATH=src python3 -m follow_me.blackbox diff ${safeA} ${safeB} --fail-on-diff --json`;
 }
 
-const WINDOWS_RESERVED_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-const MAX_DIFF_STEM = 36;
-
 function sanitizeDiffStem(raw) {
-  if (typeof raw !== "string") return "";
-  const stripped = raw.replace(/[\x00-\x1f\x7f\uD800-\uDFFF]/g, "");
-  const segments = stripped.split(/[/\\]/);
-  const leaf = segments[segments.length - 1] || "";
-  const withoutExt = leaf.replace(/(?:\.diff\.json|\.json)+$/i, "");
-  const cleaned = withoutExt
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/\.{2,}/g, ".")
-    .replace(/-{2,}/g, "-")
-    .replace(/^[^A-Za-z0-9]+/, "")
-    .replace(/[._-]+$/, "")
-    .slice(0, MAX_DIFF_STEM)
-    .replace(/[._-]+$/, "");
-  if (!cleaned || WINDOWS_RESERVED_STEM.test(cleaned)) return "";
-  return cleaned;
+  return sanitizeDownloadStem(raw, {
+    coerceString: false,
+    filterEmptySegments: false,
+    extPattern: /(?:\.diff\.json|\.json)+$/i,
+    maxLength: 36,
+    reservedPrefix: "",
+  });
 }
 
 export function auditDiffDownloadName(nameA, nameB) {
@@ -1647,6 +1638,163 @@ export function auditDiffDownloadName(nameA, nameB) {
   const stemB = sanitizeDiffStem(nameB);
   if (!stemA || !stemB) return "audit-compare.diff.json";
   return `${stemA}-vs-${stemB}.diff.json`;
+}
+
+export function filterAuditDecisions(decisions, { filter = "all", reason = "" } = {}) {
+  if (!Array.isArray(decisions)) return [];
+  return decisions.filter((d) => {
+    if (!d || typeof d !== "object") return false;
+    if (filter === "clamped" && !d.clamped) return false;
+    if (filter === "passed" && d.clamped) return false;
+    if (filter === "escalated") {
+      const isEscalated = Boolean(
+        d.escalated ||
+        d.kill_latched ||
+        (Array.isArray(d.reasons) && d.reasons.some((r) => ESCALATION_REASONS.has(r))),
+      );
+      if (!isEscalated) return false;
+    }
+    if (reason && (!Array.isArray(d.reasons) || !d.reasons.includes(reason))) return false;
+    return true;
+  });
+}
+
+export function filterPolicyGateCases(cases, { status = "all", query = "" } = {}) {
+  if (!Array.isArray(cases)) return [];
+  const needle = String(query ?? "").trim().toLowerCase();
+  return cases.filter((c) => {
+    if (!c || typeof c !== "object") return false;
+    if (status === "passed" && !c.passed) return false;
+    if (status === "failed" && c.passed) return false;
+    if (!needle) return true;
+    if (typeof c.id === "string" && c.id.toLowerCase().includes(needle)) return true;
+    if (isPlainObject(c.reason_counts) && Object.keys(c.reason_counts).some((r) => r.toLowerCase().includes(needle))) {
+      return true;
+    }
+    if (Array.isArray(c.failures) && c.failures.some((f) => typeof f === "string" && f.toLowerCase().includes(needle))) {
+      return true;
+    }
+    return false;
+  });
+}
+
+export function fmtBoundNum(val, digits = 2, suffix = "") {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "—";
+  return `${fixed(val, digits)}${suffix}`;
+}
+
+function fmtBoundsPair(pair, digits = 2, suffix = "") {
+  if (!isPlainObject(pair)) return "—";
+  const minOk = typeof pair.min === "number" && Number.isFinite(pair.min);
+  const maxOk = typeof pair.max === "number" && Number.isFinite(pair.max);
+  if (!minOk && !maxOk) return "—";
+  if (pair.min === pair.max) return fmtBoundNum(pair.min, digits, suffix);
+  return `${fmtBoundNum(pair.min, digits)} .. ${fmtBoundNum(pair.max, digits, suffix)}`;
+}
+
+export function computeAltitudeScale(minAlt, maxAlt) {
+  if (typeof minAlt !== "number" || typeof maxAlt !== "number" || !Number.isFinite(minAlt) || !Number.isFinite(maxAlt)) {
+    return null;
+  }
+  const lo = Math.min(minAlt, maxAlt);
+  const hi = Math.max(minAlt, maxAlt);
+  const halfSpan = hi / 2 - lo / 2;
+  if (!Number.isFinite(halfSpan)) return null;
+  const rawSpan = halfSpan * 2;
+  if (!Number.isFinite(rawSpan)) return null;
+  const baseSpan = Math.max(2, rawSpan);
+  const spanAlt = baseSpan + baseSpan * 0.12;
+  if (!Number.isFinite(spanAlt) || spanAlt <= 0) return null;
+  const ticks = [0, 1, 2].map((i) => lo + (spanAlt / 2) * i);
+  if (!ticks.every(Number.isFinite)) return null;
+  return { baseAlt: lo, spanAlt, ticks };
+}
+
+export function formatTelemetryBoundsSummary(bounds) {
+  if (!isPlainObject(bounds)) return [];
+  const tb = bounds;
+  const entries = [
+    { label: "Altitude (local)", value: fmtBoundsPair(tb.altitude_m, 2, " m") },
+    { label: "Groundspeed", value: fmtBoundsPair(tb.groundspeed_mps, 2, " m/s") },
+    { label: "Airspeed", value: fmtBoundsPair(tb.airspeed_mps, 2, " m/s") },
+    { label: "Battery voltage", value: fmtBoundsPair(tb.battery_voltage_v, 2, " V") },
+    { label: "Battery remaining", value: fmtBoundsPair(tb.battery_remaining_pct, 0, "%") },
+    { label: "Board rail Vcc", value: fmtBoundsPair(tb.board_voltage_v, 2, " V") },
+    { label: "Max vibration", value: fmtBoundNum(tb.max_vibration_mps2, 2, " m/s²") },
+    { label: "Max tilt", value: fmtBoundNum(tb.max_tilt_deg, 1, "°") },
+    { label: "Max EKF variance", value: fmtBoundNum(tb.max_ekf_variance, 3) },
+    { label: "EKF unhealthy samples", value: tb.ekf_unhealthy_samples == null ? "—" : String(tb.ekf_unhealthy_samples) },
+    { label: "Fence breach samples", value: tb.fence_breach_samples == null ? "—" : String(tb.fence_breach_samples) },
+    { label: "Max servo raw PWM", value: tb.max_servo_raw_us == null ? "—" : `${tb.max_servo_raw_us} µs` },
+    { label: "Nav max xtrack error", value: fmtBoundNum(tb.nav_max_xtrack_error_m, 2, " m") },
+    { label: "Min GPS sats", value: tb.min_gps_satellites == null ? "—" : String(tb.min_gps_satellites) },
+    {
+      label: "Max GPS HDOP / h_acc",
+      value: `${fmtBoundNum(tb.max_gps_hdop, 2)} / ${fmtBoundNum(tb.max_gps_h_acc_m, 2, " m")}`,
+    },
+    {
+      label: "Boot-clock rollback",
+      value: tb.system_time_max_rollback_ms == null
+        ? "—"
+        : `${tb.system_time_max_rollback_ms} ms (n=${tb.system_time_rollback_count ?? 0})`,
+    },
+  ];
+  if (Object.hasOwn(tb, "imu_max_accel_g")) {
+    entries.push({ label: "IMU max accel", value: fmtBoundNum(tb.imu_max_accel_g, 2, " g") });
+  }
+  if (Object.hasOwn(tb, "baro_pressure_hpa")) {
+    entries.push({ label: "Baro pressure", value: fmtBoundsPair(tb.baro_pressure_hpa, 1, " hPa") });
+  }
+  if (Object.hasOwn(tb, "ahrs_max_error_rp")) {
+    entries.push({ label: "AHRS max error_rp", value: fmtBoundNum(tb.ahrs_max_error_rp, 3) });
+  }
+  if (Object.hasOwn(tb, "attitude_target_max_thrust")) {
+    entries.push({ label: "Attitude target thrust", value: fmtBoundNum(tb.attitude_target_max_thrust, 2) });
+  }
+  if (Object.hasOwn(tb, "max_attitude_tracking_error_deg")) {
+    entries.push({ label: "Max attitude tracking err", value: fmtBoundNum(tb.max_attitude_tracking_error_deg, 1, "°") });
+  }
+  if (tb.max_imu_disagreement_g !== null && tb.max_imu_disagreement_g !== undefined) {
+    entries.push({ label: "Max IMU1/2 disagreement", value: fmtBoundNum(tb.max_imu_disagreement_g, 3, " g") });
+  }
+  if (tb.max_baro_discrepancy_hpa !== null && tb.max_baro_discrepancy_hpa !== undefined) {
+    entries.push({ label: "Max Baro1/2 discrepancy", value: fmtBoundNum(tb.max_baro_discrepancy_hpa, 2, " hPa") });
+  }
+  if (tb.max_esc_rpm !== null && tb.max_esc_rpm !== undefined) {
+    entries.push({ label: "Max ESC RPM", value: `${tb.max_esc_rpm} RPM` });
+  }
+  if (tb.max_esc_rpm_imbalance_pct !== null && tb.max_esc_rpm_imbalance_pct !== undefined) {
+    entries.push({ label: "Max ESC RPM imbalance", value: fmtBoundNum(tb.max_esc_rpm_imbalance_pct, 1, "%") });
+  }
+  if (tb.max_esc_temp_c !== null && tb.max_esc_temp_c !== undefined) {
+    entries.push({ label: "Max ESC temp", value: `${tb.max_esc_temp_c} °C` });
+  }
+  if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
+    entries.push({
+      label: "RC max stick deflection",
+      value: tb.rc_max_stick_deflection_us == null ? "—" : `${tb.rc_max_stick_deflection_us} µs`,
+    });
+  }
+  if (Object.hasOwn(tb, "sys_status_unhealthy_samples")) {
+    entries.push({
+      label: "SYS_STATUS unhealthy",
+      value: tb.sys_status_unhealthy_samples == null ? "—" : String(tb.sys_status_unhealthy_samples),
+    });
+  }
+  return entries;
+}
+
+export function tallyRetainedReasons(decisions) {
+  const counts = Object.create(null);
+  if (!Array.isArray(decisions)) return counts;
+  for (const d of decisions) {
+    if (!d || !Array.isArray(d.reasons)) continue;
+    for (const r of d.reasons) {
+      if (typeof r !== "string" || !r) continue;
+      counts[r] = (counts[r] || 0) + 1;
+    }
+  }
+  return counts;
 }
 
 export function serializeAuditDiffForExport(diffData) {

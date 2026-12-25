@@ -10,15 +10,22 @@ import {
   initPage,
   makeTooltip,
   svg,
+  triggerBlobDownload,
 } from "./common.js";
 import {
   auditDiffDownloadName,
   auditFileSelection,
   classifyAuditPayload,
   compareAuditSummaries,
+  computeAltitudeScale,
+  filterAuditDecisions,
+  filterPolicyGateCases,
+  fmtBoundNum as fmtNum,
   formatBlackboxDiffCommand,
+  formatTelemetryBoundsSummary,
   parseStrictAuditText,
   serializeAuditDiffForExport,
+  tallyRetainedReasons,
 } from "./audit-files.js";
 
 const EXAMPLES = {
@@ -228,11 +235,6 @@ const TOTAL_LABELS = {
   dropped_decisions: "Dropped",
 };
 
-function fmtNum(val, digits = 2, suffix = "") {
-  if (val === null || val === undefined || !Number.isFinite(val)) return "—";
-  return `${fixed(val, digits)}${suffix}`;
-}
-
 function fmtSignedInt(val) {
   if (val > 0) return `+${val}`;
   if (val < 0) return `−${Math.abs(val)}`;
@@ -242,12 +244,6 @@ function fmtSignedInt(val) {
 function fmtCmd(cmd) {
   if (!cmd) return "—";
   return `${fmtNum(cmd.yaw, 2)} / ${fmtNum(cmd.forward, 2)} / ${fmtNum(cmd.climb, 2)}`;
-}
-
-function fmtBounds(pair, digits = 2, suffix = "") {
-  if (!pair) return "—";
-  if (pair.min === pair.max) return `${fmtNum(pair.min, digits)}${suffix}`;
-  return `${fmtNum(pair.min, digits)} .. ${fmtNum(pair.max, digits)}${suffix}`;
 }
 
 function makeKpiTile(label, value, sub = "", tone = "") {
@@ -481,22 +477,14 @@ function drawAltitudePlot(container, decisions, tooltip) {
     if (valid[i].altitude_m > peakAlt) peakAlt = valid[i].altitude_m;
   }
 
-  const rawSpanAlt = peakAlt - minAlt;
-  if (!Number.isFinite(rawSpanAlt)) {
+  const altScale = computeAltitudeScale(minAlt, peakAlt);
+  if (!altScale) {
     container.appendChild(
       h("p", { class: "small muted" }, "Local altitude values exceed finite plot range; inspect exact values in the decision table below."),
     );
     return;
   }
-  const baseSpanAlt = Math.max(2, rawSpanAlt);
-  const hiAlt = minAlt + baseSpanAlt + baseSpanAlt * 0.12;
-  const spanAlt = hiAlt - minAlt;
-  if (!Number.isFinite(hiAlt) || !Number.isFinite(spanAlt) || spanAlt <= 0) {
-    container.appendChild(
-      h("p", { class: "small muted" }, "Local altitude values exceed finite plot range; inspect exact values in the decision table below."),
-    );
-    return;
-  }
+  const { baseAlt, spanAlt, ticks } = altScale;
 
   const rawSpanX = maxX - minX;
   const linearX = Number.isFinite(rawSpanX) && rawSpanX > 0;
@@ -514,7 +502,7 @@ function drawAltitudePlot(container, decisions, tooltip) {
     }
     return valid.length <= 1 ? pad.left + plotW / 2 : pad.left + (i / (valid.length - 1)) * plotW;
   };
-  const sy = (a) => pad.top + plotH - ((a - minAlt) / spanAlt) * plotH;
+  const sy = (a) => pad.top + plotH - ((a - baseAlt) / spanAlt) * plotH;
 
   const rootSvg = svg("svg", {
     viewBox: `0 0 ${W} ${H}`,
@@ -534,8 +522,7 @@ function drawAltitudePlot(container, decisions, tooltip) {
   }, rootSvg);
 
   // Horizontal grid lines (3 ticks)
-  for (let i = 0; i <= 2; i += 1) {
-    const val = minAlt + (spanAlt / 2) * i;
+  for (const val of ticks) {
     const y = sy(val);
     if (!Number.isFinite(y)) continue;
     svg("line", { x1: pad.left, y1: y, x2: pad.left + plotW, y2: y, stroke: "var(--grid)" }, rootSvg);
@@ -703,6 +690,9 @@ function renderAuditView(root, classified, tooltip) {
   const reasonBarButtons = Object.create(null);
   let onReasonFilterChange = () => {};
 
+  const isTruncated = Boolean(decisions && data.dropped_decisions > 0);
+  const retainedCounts = decisions ? tallyRetainedReasons(decisions) : null;
+
   if (!reasonEntries.length) {
     reasonCard.appendChild(h("p", { class: "small muted" }, "No clamp or escalation reasons recorded."));
   } else {
@@ -710,11 +700,22 @@ function renderAuditView(root, classified, tooltip) {
       reasonCard.appendChild(
         h("p", { class: "small muted" }, "Click a reason bar to filter the decision trail below."),
       );
+      if (isTruncated) {
+        reasonCard.appendChild(
+          h(
+            "p",
+            { class: "small muted" },
+            `Bar totals reflect lifetime counts across ${data.total_decisions} decisions; the decision table holds the ${data.retained_decisions} retained rows (${data.dropped_decisions} earlier rows dropped).`,
+          ),
+        );
+      }
     }
     const maxCount = Math.max(1, reasonEntries[0][1]);
     const list = h("ul", { class: "audit-bar-list" });
     for (const [reason, count] of reasonEntries) {
       const pct = Math.max(4, Math.round((count / maxCount) * 100));
+      const retained = retainedCounts ? (retainedCounts[reason] || 0) : count;
+      const countLabel = isTruncated ? `${retained} retained / ${count} total` : String(count);
       const head = h("span", { class: "audit-bar-head" }, h("code", {}, reason), h("strong", {}, String(count)));
       const track = h(
         "span",
@@ -729,6 +730,7 @@ function renderAuditView(root, classified, tooltip) {
             class: "audit-bar-btn",
             "data-reason": reason,
             "aria-pressed": "false",
+            "aria-label": `Filter decisions by reason ${reason}: ${countLabel}`,
             onclick: () => {
               onReasonFilterChange(activeReason === reason ? "" : reason);
             },
@@ -780,10 +782,10 @@ function renderAuditView(root, classified, tooltip) {
   }
 
   const counts = {
-    all: decisions.length,
-    clamped: decisions.filter((d) => d.clamped).length,
-    passed: decisions.filter((d) => !d.clamped).length,
-    escalated: decisions.filter((d) => d.escalated).length,
+    all: filterAuditDecisions(decisions, { filter: "all" }).length,
+    clamped: filterAuditDecisions(decisions, { filter: "clamped" }).length,
+    passed: filterAuditDecisions(decisions, { filter: "passed" }).length,
+    escalated: filterAuditDecisions(decisions, { filter: "escalated" }).length,
   };
 
   const filterBar = h("div", { class: "audit-filter-bar", role: "group", "aria-label": "Filter decisions" });
@@ -800,6 +802,7 @@ function renderAuditView(root, classified, tooltip) {
         activeFilter = "all";
         activeReason = "";
         pageIdx = 0;
+        filterButtons.all?.focus();
         syncFilterControls();
         renderRows();
       },
@@ -868,7 +871,13 @@ function renderAuditView(root, classified, tooltip) {
         },
       },
       h("option", { value: "" }, "All reasons"),
-      ...reasonEntries.map(([reason, count]) => h("option", { value: reason }, `${reason} (${count})`)),
+      ...reasonEntries.map(([reason, count]) => {
+        const retained = retainedCounts ? (retainedCounts[reason] || 0) : count;
+        const label = isTruncated
+          ? `${reason} (${retained} retained / ${count} total)`
+          : `${reason} (${count})`;
+        return h("option", { value: reason }, label);
+      }),
     );
     filterBar.appendChild(reasonSelect);
   }
@@ -911,21 +920,21 @@ function renderAuditView(root, classified, tooltip) {
   function renderRows() {
     clear(tbody);
     clear(pageBar);
-    const filtered = decisions.filter((d) => {
-      if (activeFilter === "clamped" && !d.clamped) return false;
-      if (activeFilter === "passed" && d.clamped) return false;
-      if (activeFilter === "escalated" && !d.escalated) return false;
-      if (activeReason && !d.reasons.includes(activeReason)) return false;
-      return true;
-    });
+    const filtered = filterAuditDecisions(decisions, { filter: activeFilter, reason: activeReason });
     const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
     if (pageIdx >= totalPages) pageIdx = totalPages - 1;
     const start = pageIdx * PAGE_SIZE;
     const slice = filtered.slice(start, start + PAGE_SIZE);
 
     if (!slice.length) {
+      const lifetimeForReason = activeReason ? (data.reason_counts[activeReason] || 0) : 0;
+      const retainedForReason = activeReason && retainedCounts ? (retainedCounts[activeReason] || 0) : 0;
+      const emptyMessage =
+        isTruncated && activeReason && lifetimeForReason > 0 && retainedForReason === 0
+          ? `All ${lifetimeForReason} occurrence(s) of "${activeReason}" were in the ${data.dropped_decisions} dropped earlier rows (not retained in this ${data.retained_decisions}-row buffer).`
+          : "No decisions match the active filter.";
       tbody.appendChild(
-        h("tr", {}, h("td", { colspan: "8", class: "muted" }, "No decisions match the active filter.")),
+        h("tr", {}, h("td", { colspan: "8", class: "muted" }, emptyMessage)),
       );
     } else {
       for (const d of slice) {
@@ -1065,73 +1074,12 @@ function renderInspectView(root, classified) {
 
   // Telemetry bounds grid
   const boundsCard = h("div", { class: "card" }, h("h2", {}, "Local & health telemetry bounds"));
-  const boundEntries = [
-    ["Altitude (local)", fmtBounds(tb.altitude_m, 2, " m")],
-    ["Groundspeed", fmtBounds(tb.groundspeed_mps, 2, " m/s")],
-    ["Airspeed", fmtBounds(tb.airspeed_mps, 2, " m/s")],
-    ["Battery voltage", fmtBounds(tb.battery_voltage_v, 2, " V")],
-    ["Battery remaining", fmtBounds(tb.battery_remaining_pct, 0, "%")],
-    ["Board rail Vcc", fmtBounds(tb.board_voltage_v, 2, " V")],
-    ["Max vibration", fmtNum(tb.max_vibration_mps2, 2, " m/s²")],
-    ["Max tilt", fmtNum(tb.max_tilt_deg, 1, "°")],
-    ["Max EKF variance", fmtNum(tb.max_ekf_variance, 3)],
-    ["EKF unhealthy samples", String(tb.ekf_unhealthy_samples)],
-    ["Fence breach samples", String(tb.fence_breach_samples)],
-    ["Max servo raw PWM", tb.max_servo_raw_us === null ? "—" : `${tb.max_servo_raw_us} µs`],
-    ["Nav max xtrack error", fmtNum(tb.nav_max_xtrack_error_m, 2, " m")],
-    ["Min GPS sats", tb.min_gps_satellites === null ? "—" : String(tb.min_gps_satellites)],
-    ["Max GPS HDOP / h_acc", `${fmtNum(tb.max_gps_hdop, 2)} / ${fmtNum(tb.max_gps_h_acc_m, 2, " m")}`],
-    [
-      "Boot-clock rollback",
-      tb.system_time_max_rollback_ms === null
-        ? "—"
-        : `${tb.system_time_max_rollback_ms} ms (n=${tb.system_time_rollback_count})`,
-    ],
-  ];
-  if (Object.hasOwn(tb, "imu_max_accel_g")) {
-    boundEntries.push(["IMU max accel", fmtNum(tb.imu_max_accel_g, 2, " g")]);
-  }
-  if (Object.hasOwn(tb, "baro_pressure_hpa")) {
-    boundEntries.push(["Baro pressure", fmtBounds(tb.baro_pressure_hpa, 1, " hPa")]);
-  }
-  if (Object.hasOwn(tb, "ahrs_max_error_rp")) {
-    boundEntries.push(["AHRS max error_rp", fmtNum(tb.ahrs_max_error_rp, 3)]);
-  }
-  if (Object.hasOwn(tb, "attitude_target_max_thrust")) {
-    boundEntries.push(["Attitude target thrust", fmtNum(tb.attitude_target_max_thrust, 2)]);
-  }
-  if (Object.hasOwn(tb, "max_attitude_tracking_error_deg")) {
-    boundEntries.push(["Max attitude tracking err", fmtNum(tb.max_attitude_tracking_error_deg, 1, "°")]);
-  }
-  if (tb.max_imu_disagreement_g !== null && tb.max_imu_disagreement_g !== undefined) {
-    boundEntries.push(["Max IMU1/2 disagreement", fmtNum(tb.max_imu_disagreement_g, 3, " g")]);
-  }
-  if (tb.max_baro_discrepancy_hpa !== null && tb.max_baro_discrepancy_hpa !== undefined) {
-    boundEntries.push(["Max Baro1/2 discrepancy", fmtNum(tb.max_baro_discrepancy_hpa, 2, " hPa")]);
-  }
-  if (tb.max_esc_rpm !== null && tb.max_esc_rpm !== undefined) {
-    boundEntries.push(["Max ESC RPM", `${tb.max_esc_rpm} RPM`]);
-  }
-  if (tb.max_esc_rpm_imbalance_pct !== null && tb.max_esc_rpm_imbalance_pct !== undefined) {
-    boundEntries.push(["Max ESC RPM imbalance", fmtNum(tb.max_esc_rpm_imbalance_pct, 1, "%")]);
-  }
-  if (tb.max_esc_temp_c !== null && tb.max_esc_temp_c !== undefined) {
-    boundEntries.push(["Max ESC temp", `${tb.max_esc_temp_c} °C`]);
-  }
-  if (Object.hasOwn(tb, "rc_max_stick_deflection_us")) {
-    boundEntries.push([
-      "RC max stick deflection",
-      tb.rc_max_stick_deflection_us === null ? "—" : `${tb.rc_max_stick_deflection_us} µs`,
-    ]);
-  }
-  if (Object.hasOwn(tb, "sys_status_unhealthy_samples")) {
-    boundEntries.push(["SYS_STATUS unhealthy", String(tb.sys_status_unhealthy_samples)]);
-  }
+  const boundEntries = formatTelemetryBoundsSummary(tb);
   const boundsGrid = h(
     "div",
     { class: "audit-bounds-grid" },
-    ...boundEntries.map(([label, val]) =>
-      h("div", { class: "audit-bound-item" }, h("span", { class: "small muted" }, label), h("strong", {}, val)),
+    ...boundEntries.map(({ label, value }) =>
+      h("div", { class: "audit-bound-item" }, h("span", { class: "small muted" }, label), h("strong", {}, value)),
     ),
   );
   boundsCard.appendChild(boundsGrid);
@@ -1251,38 +1199,18 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
         type: "button",
         id: "btn-download-compare",
         onclick: () => {
-          let jsonText;
           try {
-            jsonText = serializeAuditDiffForExport(diffData);
+            const jsonText = serializeAuditDiffForExport(diffData);
+            triggerBlobDownload({
+              text: jsonText,
+              filename: exportFilename,
+              mimeType: "application/json",
+              revokeDelayMs: 60_000,
+            });
+            setActionMsg(`Saved ${exportFilename} locally from this tab. Nothing was uploaded.`);
           } catch (err) {
             setActionMsg(`Could not export compare JSON: ${err?.message || err}`, true);
-            return;
           }
-          if (
-            typeof Blob === "undefined" ||
-            typeof URL === "undefined" ||
-            !URL ||
-            typeof URL.createObjectURL !== "function"
-          ) {
-            setActionMsg("Local file download is not available in this browser environment.", true);
-            return;
-          }
-          const blob = new Blob([jsonText], { type: "application/json" });
-          const url = URL.createObjectURL(blob);
-          let link = null;
-          try {
-            link = h("a", { href: url, download: exportFilename, hidden: true });
-            document.body.appendChild(link);
-            link.click();
-          } finally {
-            if (link && link.parentNode) link.remove();
-            setTimeout(() => {
-              if (typeof URL !== "undefined" && URL && typeof URL.revokeObjectURL === "function") {
-                URL.revokeObjectURL(url);
-              }
-            }, 1000);
-          }
-          setActionMsg(`Saved ${exportFilename} locally from this tab. Nothing was uploaded.`);
         },
       },
       "Download compare JSON",
@@ -1490,7 +1418,7 @@ function renderGateView(root, classified) {
   const searchInput = h("input", {
     type: "search",
     class: "audit-search-input",
-    "aria-label": "Filter policy gate cases",
+    "aria-label": "Search policy gate cases",
     placeholder: "Search case ID, reason, or failure…",
     oninput: () => {
       searchQuery = searchInput.value;
@@ -1509,11 +1437,12 @@ function renderGateView(root, classified) {
         activeStatus = "all";
         searchQuery = "";
         searchInput.value = "";
+        gateButtons.all?.focus();
         syncGateControls();
         renderGateRows();
       },
     },
-    "Clear",
+    "Reset filters",
   );
 
   function syncGateControls() {
@@ -1562,16 +1491,7 @@ function renderGateView(root, classified) {
   function renderGateRows() {
     clear(tbody);
     clear(summaryBar);
-    const needle = searchQuery.trim().toLowerCase();
-    const visible = data.cases.filter((c) => {
-      if (activeStatus === "passed" && !c.passed) return false;
-      if (activeStatus === "failed" && c.passed) return false;
-      if (!needle) return true;
-      if (c.id.toLowerCase().includes(needle)) return true;
-      if (Object.keys(c.reason_counts).some((r) => r.toLowerCase().includes(needle))) return true;
-      if (c.failures.some((f) => f.toLowerCase().includes(needle))) return true;
-      return false;
-    });
+    const visible = filterPolicyGateCases(data.cases, { status: activeStatus, query: searchQuery });
 
     if (!visible.length) {
       tbody.appendChild(
@@ -1747,6 +1667,7 @@ function main() {
     tooltip.hide();
     clear(viewEl);
     fileInput.value = "";
+    exButtons.baseline?.focus();
     forgetBtn.hidden = true;
     loadExample("baseline");
   });

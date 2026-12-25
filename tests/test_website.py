@@ -1,17 +1,19 @@
 """The website builds from the repo data, matches the model, and keeps the repo's rules."""
 
 import base64
+import copy
 import hashlib
 import io
 import json
 import re
+import subprocess
 import tarfile
 from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
 
-from follow_me import bom
+from follow_me import blackbox, bom
 from follow_me.replay import trace
 from follow_me.council import Council
 from follow_me.sim import EXAMPLE_NOTE, Camera, example_track, trace_track
@@ -595,6 +597,7 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     for msg_name in expected_msgids:
         assert msg_name in inspect_data["wire_summary"]["known_msgids"], msg_name
     assert len(inspect_data["wire_summary"]["known_msgids"]) == 27
+    assert inspect_data["wire_summary"]["frame_count"] == 529
 
     tb = inspect_data["telemetry_bounds"]
     assert tb["imu_max_accel_g"] is not None and tb["imu_max_accel_g"] > 1.5
@@ -602,7 +605,7 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     assert tb["ahrs_max_error_rp"] is not None and tb["ahrs_max_error_rp"] > 0.0
     assert tb["attitude_target_max_thrust"] is not None and tb["attitude_target_max_thrust"] > 0.7
     assert tb["max_attitude_tracking_error_deg"] is not None and tb["max_attitude_tracking_error_deg"] > 10.0
-    assert tb["max_imu_disagreement_g"] is not None and tb["max_imu_disagreement_g"] >= 0.35
+    assert tb["max_imu_disagreement_g"] == 0.38
     assert tb["max_baro_discrepancy_hpa"] is not None and tb["max_baro_discrepancy_hpa"] >= 4.0
     assert tb["max_esc_rpm"] == 6800
     assert tb["max_esc_rpm_imbalance_pct"] is not None and tb["max_esc_rpm_imbalance_pct"] > 20.0
@@ -683,6 +686,51 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
         src = (site / "assets" / js_name).read_text(encoding="utf-8")
         for forbidden_dom in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
             assert forbidden_dom not in src, f"{forbidden_dom} found in {js_name}"
+
+    # Unconditional Python <-> JS cross-validation of all 4 built examples and diff export parity
+    audit_files_js = site / "assets" / "audit-files.js"
+    modified_audit = copy.deepcopy(baseline_data)
+    modified_audit["decisions"][0]["clamped"] = True
+    modified_audit["decisions"][0]["reasons"] = ["board_voltage_low"]
+    modified_audit["decisions"][0]["safe_command"] = {"yaw": 0.0, "forward": 0.0, "climb": 0.0}
+    modified_audit["clamped_decisions"] += 1
+    modified_audit["passed_decisions"] -= 1
+    modified_audit["reason_counts"]["board_voltage_low"] = 1
+    expected_diff = blackbox.diff_audits(baseline_data, modified_audit)
+
+    node_script = (
+        f"import {{ parseStrictAuditText, classifyAuditPayload, compareAuditSummaries, serializeAuditDiffForExport }} from {json.dumps(audit_files_js.as_uri())};\n"
+        "import { readFileSync } from 'node:fs';\n"
+        "const [inspectP, baselineP, diffP, gateP, aJson, bJson] = process.argv.slice(1);\n"
+        "const expected = [[inspectP, 'inspect'], [baselineP, 'audit'], [diffP, 'diff'], [gateP, 'gate']];\n"
+        "for (const [p, wantKind] of expected) {\n"
+        "  const res = classifyAuditPayload(parseStrictAuditText(readFileSync(p, 'utf8')));\n"
+        "  if (res.kind !== wantKind) throw new Error(`expected ${wantKind} for ${p}, got ${res.kind}`);\n"
+        "}\n"
+        "const a = parseStrictAuditText(aJson);\n"
+        "const b = parseStrictAuditText(bJson);\n"
+        "const exported = serializeAuditDiffForExport(compareAuditSummaries(a, b));\n"
+        "process.stdout.write(exported);\n"
+    )
+    proc = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            node_script,
+            str(site / "data" / "audit-example-inspect.json"),
+            str(site / "data" / "audit-example-baseline.json"),
+            str(site / "data" / "audit-example-diff.json"),
+            str(site / "data" / "audit-example-gate.json"),
+            json.dumps(baseline_data, allow_nan=False),
+            json.dumps(modified_audit, allow_nan=False),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    assert json.loads(proc.stdout) == expected_diff
 
 
 def test_audit_examples_data_works_under_symlinked_tmpdir(tmp_path, monkeypatch):
