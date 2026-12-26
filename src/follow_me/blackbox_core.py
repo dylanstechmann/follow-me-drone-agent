@@ -16,37 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+import follow_me.blackbox_io as blackbox_io
 from follow_me.blackbox_io import (
-    AUDIT_DIFF_SCHEMA,
     BlackboxError,
-    DEFAULT_FLOAT_TOL,
-    DEFAULT_MAX_DIVERGENCES,
-    DEFAULT_SAMPLE_HZ,
-    ENVELOPE_SCHEMA,
-    INSPECT_SCHEMA,
-    MAX_AUDIT_BYTES,
-    MAX_CAPTURE_BYTES,
-    MAX_DIVERGENCES_CAP,
-    MAX_ENVELOPE_BYTES,
-    MAX_EXCLUSION_POLYGONS,
-    MAX_POLYGON_VERTICES,
-    MAX_SAMPLE_HZ,
-    MAX_SCHEDULE_BYTES,
-    MAX_SCHEDULE_STEPS,
-    MAX_STATUSTEXTS,
-    MIN_SAMPLE_HZ,
-    STRIP_SCHEMA,
-    _DEFAULT_HOME_EAST_M,
-    _DEFAULT_HOME_NORTH_M,
-    _DEFAULT_MAX_ALTITUDE_M,
-    _DEFAULT_MAX_RADIUS_M,
-    _DEFAULT_MIN_ALTITUDE_M,
-    _HEX_CHARS,
     _UNSET,
     _check_finite_float,
     _check_int,
     _dumps_bounded_json,
-    _facade_attr,
     _loads_strict_json,
     _normalize_zero,
     _read_bounded_text,
@@ -54,7 +30,6 @@ from follow_me.blackbox_io import (
     _strip_forbidden_geo_keys,
     assert_no_forbidden_geo_keys,
     assert_no_forbidden_privacy_keys,
-    atomic_write_text,
     check_distinct_output_paths,
     validate_output_destination,
 )
@@ -129,6 +104,54 @@ from follow_me.sitl_bridge import (
     iter_wire_packets,
     loads_capture_envelope,
 )
+
+__all__ = (
+    "AUDIT_DIFF_SCHEMA",
+    "DEFAULT_FLOAT_TOL",
+    "DEFAULT_MAX_DIVERGENCES",
+    "DEFAULT_SAMPLE_HZ",
+    "ENVELOPE_SCHEMA",
+    "INSPECT_SCHEMA",
+    "MAX_DIVERGENCES_CAP",
+    "MAX_EXCLUSION_POLYGONS",
+    "MAX_POLYGON_VERTICES",
+    "MAX_SAMPLE_HZ",
+    "MAX_SCHEDULE_STEPS",
+    "MAX_STATUSTEXTS",
+    "MIN_SAMPLE_HZ",
+    "STRIP_SCHEMA",
+    "StripFilterResult",
+    "diff_audit_files",
+    "diff_audits",
+    "evaluate_capture",
+    "filter_capture_frames_for_strip",
+    "inspect_capture",
+    "load_envelope_file",
+    "strip_capture",
+)
+
+INSPECT_SCHEMA: Final[str] = "follow-me-mavlink-inspect/1"
+STRIP_SCHEMA: Final[str] = "follow-me-mavlink-strip/1"
+AUDIT_DIFF_SCHEMA: Final[str] = "follow-me-safety-audit-diff/1"
+ENVELOPE_SCHEMA: Final[str] = "follow-me-safety-envelope/1"
+
+MAX_POLYGON_VERTICES: Final[int] = 256
+MAX_EXCLUSION_POLYGONS: Final[int] = 32
+MAX_STATUSTEXTS: Final[int] = 200
+MAX_SCHEDULE_STEPS: Final[int] = 100_000
+MIN_SAMPLE_HZ: Final[float] = 0.1
+MAX_SAMPLE_HZ: Final[float] = 50.0
+DEFAULT_SAMPLE_HZ: Final[float] = 2.0
+DEFAULT_FLOAT_TOL: Final[float] = 1e-6
+DEFAULT_MAX_DIVERGENCES: Final[int] = 25
+MAX_DIVERGENCES_CAP: Final[int] = 10_000
+
+_DEFAULT_MAX_RADIUS_M: Final[float] = 100.0
+_DEFAULT_MIN_ALTITUDE_M: Final[float] = 1.5
+_DEFAULT_MAX_ALTITUDE_M: Final[float] = 30.0
+_DEFAULT_HOME_EAST_M: Final[float] = 0.0
+_DEFAULT_HOME_NORTH_M: Final[float] = 0.0
+_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
 
 # Fail-closed privacy & secret stripping sets:
 # - Known global-position frames (IDs 24, 33, 242) are counted as global-position strips.
@@ -297,7 +320,7 @@ def _load_capture_file(
     _check_int(max_frames, "--max-frames", minimum=1, maximum=1_000_000)
     text = _read_bounded_text(
         path,
-        max_bytes=_facade_attr("MAX_CAPTURE_BYTES", MAX_CAPTURE_BYTES),
+        max_bytes=blackbox_io.MAX_CAPTURE_BYTES,
         label="capture file",
     )
     try:
@@ -538,8 +561,11 @@ def inspect_capture(
     """Inspect a `follow-me-mavlink-capture/1` file and emit `follow-me-mavlink-inspect/1`.
 
     Cross-sensor pair metrics (`max_imu_disagreement_g`, `max_baro_discrepancy_hpa`,
-    `max_attitude_tracking_error_deg`) are flushed at timestamp boundaries (and end-of-stream)
-    so co-timestamped pairs (`SCALED_IMU`/`SCALED_IMU2`, `SCALED_PRESSURE`/`SCALED_PRESSURE2`,
+    `max_attitude_tracking_error_deg`) flush immediately whenever both sides of a pair
+    decode fresh snapshots within the current `batch_t_s` (preserving multi-epoch bursts at
+    identical `t_s` before a later epoch overwrites them) and at timestamp boundaries /
+    end-of-stream for unpaired single-sided updates, so co-timestamped pairs
+    (`SCALED_IMU`/`SCALED_IMU2`, `SCALED_PRESSURE`/`SCALED_PRESSURE2`,
     `ATTITUDE`/`ATTITUDE_TARGET`) compare completed co-timestamped state rather than
     mid-timestamp ordering transitions, matching `evaluate_capture()`'s co-timestamped semantics.
     """
@@ -607,7 +633,7 @@ def inspect_capture(
     max_esc_temp_c: int | None = None
     rc_max_stick_deflection_us: int | None = None
     sys_status_unhealthy_samples = 0
-    max_statustexts = _facade_attr("MAX_STATUSTEXTS", MAX_STATUSTEXTS)
+    max_statustexts = MAX_STATUSTEXTS
     statustexts: list[dict[str, Any]] = []
     statustexts_truncated = False
 
@@ -615,27 +641,59 @@ def inspect_capture(
     pending_imu_pair = False
     pending_baro_pair = False
     pending_att_pair = False
+    seen_imu1 = False
+    seen_imu2 = False
+    seen_baro1 = False
+    seen_baro2 = False
+    seen_att = False
+    seen_att_target = False
+
+    def _flush_imu_pair(flush_t_s: float) -> None:
+        nonlocal max_imu_disagreement_g, pending_imu_pair, seen_imu1, seen_imu2
+        imu_dis = adapter.imu_disagreement_g(now=flush_t_s)
+        if imu_dis is not None and math.isfinite(imu_dis):
+            max_imu_disagreement_g = _update_max(max_imu_disagreement_g, imu_dis)
+        pending_imu_pair = False
+        seen_imu1 = False
+        seen_imu2 = False
+
+    def _flush_baro_pair(flush_t_s: float) -> None:
+        nonlocal max_baro_discrepancy_hpa, pending_baro_pair, seen_baro1, seen_baro2
+        b_dis = adapter.baro_discrepancy_hpa(now=flush_t_s)
+        if b_dis is not None and math.isfinite(b_dis):
+            max_baro_discrepancy_hpa = _update_max(max_baro_discrepancy_hpa, b_dis)
+        pending_baro_pair = False
+        seen_baro1 = False
+        seen_baro2 = False
+
+    def _flush_att_pair(flush_t_s: float) -> None:
+        nonlocal max_attitude_tracking_error_deg, pending_att_pair, seen_att, seen_att_target
+        trk_err = adapter.attitude_tracking_error_deg(now=flush_t_s)
+        if trk_err is not None and math.isfinite(trk_err):
+            max_attitude_tracking_error_deg = _update_max(
+                max_attitude_tracking_error_deg, trk_err
+            )
+        pending_att_pair = False
+        seen_att = False
+        seen_att_target = False
 
     def _flush_pending_pairs(flush_t_s: float) -> None:
-        nonlocal max_imu_disagreement_g, max_baro_discrepancy_hpa, max_attitude_tracking_error_deg
-        nonlocal pending_imu_pair, pending_baro_pair, pending_att_pair
+        nonlocal seen_imu1, seen_imu2, seen_baro1, seen_baro2, seen_att, seen_att_target
         if pending_imu_pair:
-            imu_dis = adapter.imu_disagreement_g(now=flush_t_s)
-            if imu_dis is not None and math.isfinite(imu_dis):
-                max_imu_disagreement_g = _update_max(max_imu_disagreement_g, imu_dis)
-            pending_imu_pair = False
+            _flush_imu_pair(flush_t_s)
+        else:
+            seen_imu1 = False
+            seen_imu2 = False
         if pending_baro_pair:
-            b_dis = adapter.baro_discrepancy_hpa(now=flush_t_s)
-            if b_dis is not None and math.isfinite(b_dis):
-                max_baro_discrepancy_hpa = _update_max(max_baro_discrepancy_hpa, b_dis)
-            pending_baro_pair = False
+            _flush_baro_pair(flush_t_s)
+        else:
+            seen_baro1 = False
+            seen_baro2 = False
         if pending_att_pair:
-            trk_err = adapter.attitude_tracking_error_deg(now=flush_t_s)
-            if trk_err is not None and math.isfinite(trk_err):
-                max_attitude_tracking_error_deg = _update_max(
-                    max_attitude_tracking_error_deg, trk_err
-                )
-            pending_att_pair = False
+            _flush_att_pair(flush_t_s)
+        else:
+            seen_att = False
+            seen_att_target = False
 
     for frame in inbound_frames:
         if batch_t_s is not None and frame.t_s != batch_t_s:
@@ -762,6 +820,9 @@ def inspect_capture(
                 if math.isfinite(val):
                     max_tilt = _update_max(max_tilt, val)
                 pending_att_pair = True
+                seen_att = True
+                if seen_att and seen_att_target:
+                    _flush_att_pair(batch_t_s)
         elif peek_msgid == MSG_GPS_RAW_INT:
             gps = adapter.gps_raw()
             if gps is not None and gps is not prev_snapshot:
@@ -813,20 +874,32 @@ def inspect_capture(
                 if math.isfinite(imu.accel_norm_g):
                     imu_max_accel_g = _update_max(imu_max_accel_g, imu.accel_norm_g)
                 pending_imu_pair = True
+                seen_imu1 = True
+                if seen_imu1 and seen_imu2:
+                    _flush_imu_pair(batch_t_s)
         elif peek_msgid == MSG_SCALED_IMU2:
             imu2 = adapter.scaled_imu2()
             if imu2 is not None and imu2 is not prev_snapshot:
                 pending_imu_pair = True
+                seen_imu2 = True
+                if seen_imu1 and seen_imu2:
+                    _flush_imu_pair(batch_t_s)
         elif peek_msgid == MSG_SCALED_PRESSURE:
             sp = adapter.scaled_pressure()
             if sp is not None and sp is not prev_snapshot:
                 if math.isfinite(sp.press_abs):
                     baro_min, baro_max = _update_bounds(baro_min, baro_max, sp.press_abs)
                 pending_baro_pair = True
+                seen_baro1 = True
+                if seen_baro1 and seen_baro2:
+                    _flush_baro_pair(batch_t_s)
         elif peek_msgid == MSG_SCALED_PRESSURE2:
             sp2 = adapter.scaled_pressure2()
             if sp2 is not None and sp2 is not prev_snapshot:
                 pending_baro_pair = True
+                seen_baro2 = True
+                if seen_baro1 and seen_baro2:
+                    _flush_baro_pair(batch_t_s)
         elif peek_msgid == MSG_ESC_TELEMETRY_1_TO_4:
             esc = adapter.esc_telemetry_1_to_4()
             if (
@@ -855,6 +928,9 @@ def inspect_capture(
                 if math.isfinite(att_t.thrust):
                     att_target_max_thrust = _update_max(att_target_max_thrust, att_t.thrust)
                 pending_att_pair = True
+                seen_att_target = True
+                if seen_att and seen_att_target:
+                    _flush_att_pair(batch_t_s)
         elif peek_msgid == MSG_RC_CHANNELS:
             rc_ch = adapter.rc_channels()
             if rc_ch is not None and rc_ch is not prev_snapshot:
@@ -1040,7 +1116,7 @@ def strip_capture(
 
     stripped_json = _dumps_bounded_json(
         exported,
-        max_bytes=_facade_attr("MAX_CAPTURE_BYTES", MAX_CAPTURE_BYTES),
+        max_bytes=blackbox_io.MAX_CAPTURE_BYTES,
         label="stripped capture",
     )
     # Round-trip validate via strict parser before touching destination.
@@ -1051,7 +1127,7 @@ def strip_capture(
     if len(reloaded) != exported["frame_count"]:
         raise BlackboxError("stripped capture round-trip frame count mismatch")
 
-    atomic_write_text(output_path, stripped_json, label="stripped capture")
+    blackbox_io.atomic_write_text(output_path, stripped_json, label="stripped capture")
 
     receipt: dict[str, Any] = {
         "schema": STRIP_SCHEMA,
@@ -1091,7 +1167,7 @@ def _load_schedule_file(path: Path | str) -> list[tuple[float, Command, bool]]:
     """Load and validate a command schedule from either `follow-me-safety-audit/1` or step-list JSON."""
     text = _read_bounded_text(
         path,
-        max_bytes=_facade_attr("MAX_SCHEDULE_BYTES", MAX_SCHEDULE_BYTES),
+        max_bytes=blackbox_io.MAX_SCHEDULE_BYTES,
         label="schedule file",
     )
     obj = _loads_strict_json(text, label="schedule")
@@ -1256,7 +1332,7 @@ def load_envelope_file(path: Path | str) -> SafetyEnvelope:
     """Load and strictly validate a local-only `follow-me-safety-envelope/1` JSON file."""
     text = _read_bounded_text(
         path,
-        max_bytes=_facade_attr("MAX_ENVELOPE_BYTES", MAX_ENVELOPE_BYTES),
+        max_bytes=blackbox_io.MAX_ENVELOPE_BYTES,
         label="envelope file",
     )
     obj = _loads_strict_json(text, label="envelope")
@@ -1621,10 +1697,10 @@ def _evaluate_capture_core(
     if output_path is not None:
         audit_text = _dumps_bounded_json(
             audit,
-            max_bytes=_facade_attr("MAX_AUDIT_BYTES", MAX_AUDIT_BYTES),
+            max_bytes=blackbox_io.MAX_AUDIT_BYTES,
             label="safety audit",
         )
-        atomic_write_text(output_path, audit_text, label="safety audit")
+        blackbox_io.atomic_write_text(output_path, audit_text, label="safety audit")
     else:
         assert_no_forbidden_geo_keys(audit)
         assert_no_forbidden_privacy_keys(audit)
@@ -1724,8 +1800,7 @@ def evaluate_capture(
     geofences (mutually exclusive with each other and with flat
     `max_radius_m`/`min_altitude_m`/`max_altitude_m`/`home_*` kwargs).
     """
-    eval_core = _facade_attr("_evaluate_capture_core", _evaluate_capture_core)
-    audit, _diag = eval_core(
+    audit, _diag = _evaluate_capture_core(
         path,
         schedule_path=schedule_path,
         sample_hz=sample_hz,
@@ -2036,7 +2111,7 @@ def diff_audit_files(
     max_divergences: int = DEFAULT_MAX_DIVERGENCES,
 ) -> dict[str, Any]:
     """Load and diff two `follow-me-safety-audit/1` JSON files."""
-    max_audit = _facade_attr("MAX_AUDIT_BYTES", MAX_AUDIT_BYTES)
+    max_audit = blackbox_io.MAX_AUDIT_BYTES
     text_a = _read_bounded_text(path_a, max_bytes=max_audit, label="audit_a file")
     text_b = _read_bounded_text(path_b, max_bytes=max_audit, label="audit_b file")
     obj_a = _loads_strict_json(text_a, label="audit_a")

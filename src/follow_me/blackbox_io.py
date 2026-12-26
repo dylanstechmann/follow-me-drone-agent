@@ -13,49 +13,40 @@ import errno
 import json
 import math
 import os
-import re
 import secrets
 import stat
-import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-INSPECT_SCHEMA: Final[str] = "follow-me-mavlink-inspect/1"
-STRIP_SCHEMA: Final[str] = "follow-me-mavlink-strip/1"
-AUDIT_DIFF_SCHEMA: Final[str] = "follow-me-safety-audit-diff/1"
-ENVELOPE_SCHEMA: Final[str] = "follow-me-safety-envelope/1"
-GATE_SCHEMA: Final[str] = "follow-me-blackbox-gate/1"
-GATE_SUITE_SCHEMA: Final[str] = "follow-me-blackbox-gate-suite/1"
+__all__ = (
+    "BlackboxError",
+    "FORBIDDEN_GEO_KEYS",
+    "FORBIDDEN_PRIVACY_KEYS",
+    "MAX_AUDIT_BYTES",
+    "MAX_CAPTURE_BYTES",
+    "MAX_ENVELOPE_BYTES",
+    "MAX_JSON_DEPTH",
+    "MAX_SCHEDULE_BYTES",
+    "MAX_SIGNING_KEY_FILE_BYTES",
+    "assert_no_forbidden_geo_keys",
+    "assert_no_forbidden_privacy_keys",
+    "atomic_write_pairs",
+    "atomic_write_text",
+    "check_distinct_output_paths",
+    "validate_output_destination",
+)
 
 MAX_CAPTURE_BYTES: Final[int] = 32 * 1024 * 1024
 MAX_AUDIT_BYTES: Final[int] = 16 * 1024 * 1024
 MAX_SCHEDULE_BYTES: Final[int] = 8 * 1024 * 1024
 MAX_ENVELOPE_BYTES: Final[int] = 1 * 1024 * 1024
-MAX_GATE_SUITE_BYTES: Final[int] = 1 * 1024 * 1024
 MAX_SIGNING_KEY_FILE_BYTES: Final[int] = 256
 MAX_JSON_DEPTH: Final[int] = 256
-MAX_POLYGON_VERTICES: Final[int] = 256
-MAX_EXCLUSION_POLYGONS: Final[int] = 32
-MAX_GATE_CASES: Final[int] = 32
-MAX_STATUSTEXTS: Final[int] = 200
-MAX_SCHEDULE_STEPS: Final[int] = 100_000
-MIN_SAMPLE_HZ: Final[float] = 0.1
-MAX_SAMPLE_HZ: Final[float] = 50.0
-DEFAULT_SAMPLE_HZ: Final[float] = 2.0
-DEFAULT_FLOAT_TOL: Final[float] = 1e-6
-DEFAULT_MAX_DIVERGENCES: Final[int] = 25
-MAX_DIVERGENCES_CAP: Final[int] = 10_000
 
-_DEFAULT_MAX_RADIUS_M: Final[float] = 100.0
-_DEFAULT_MIN_ALTITUDE_M: Final[float] = 1.5
-_DEFAULT_MAX_ALTITUDE_M: Final[float] = 30.0
-_DEFAULT_HOME_EAST_M: Final[float] = 0.0
-_DEFAULT_HOME_NORTH_M: Final[float] = 0.0
 _UNSET: Final[object] = object()
-_MISSING: Final[object] = object()
 
 FORBIDDEN_GEO_KEYS: Final[frozenset[str]] = frozenset(
     {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
@@ -63,7 +54,6 @@ FORBIDDEN_GEO_KEYS: Final[frozenset[str]] = frozenset(
 FORBIDDEN_PRIVACY_KEYS: Final[frozenset[str]] = frozenset(
     {"uid", "uid2", "time_unix_usec"}
 )
-_FORBIDDEN_PRIVACY_METADATA_KEYS: Final[frozenset[str]] = FORBIDDEN_PRIVACY_KEYS
 
 _IGNORED_DIR_FSYNC_ERRNOS: Final[frozenset[int]] = frozenset(
     {
@@ -75,9 +65,7 @@ _IGNORED_DIR_FSYNC_ERRNOS: Final[frozenset[int]] = frozenset(
     }
 )
 
-_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
-
-_SUPPORTS_DIR_FD: Final[bool] = (
+_SUPPORTS_DIR_FD: bool = (
     hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
     and os.open in os.supports_dir_fd
@@ -87,21 +75,9 @@ _SUPPORTS_DIR_FD: Final[bool] = (
     and os.stat in os.supports_dir_fd
 )
 
-_GATE_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
-
 
 class BlackboxError(ValueError):
     """Fail-closed validation, I/O, or privacy error raised by `follow_me.blackbox`."""
-
-
-def _facade_attr(name: str, default: Any) -> Any:
-    """Resolve a configurable constant or hook on `follow_me.blackbox` without circular imports."""
-    facade = sys.modules.get("follow_me.blackbox")
-    if facade is not None:
-        val = getattr(facade, name, _MISSING)
-        if val is not _MISSING:
-            return val
-    return default
 
 
 def _normalize_zero(value: float) -> float:
@@ -238,8 +214,38 @@ def _read_bounded_fd(fd: int, *, max_bytes: int, label: str) -> str:
 
 
 def _read_bounded_text(path: Path | str, *, max_bytes: int, label: str) -> str:
-    p = Path(path)
+    raw = str(path)
+    if not raw or "\x00" in raw or _has_surrogates(raw):
+        raise BlackboxError(f"{label} path must be a non-empty valid UTF-8 NUL-free path")
+    p = Path(raw)
     _check_no_symlink_components(p, label=label)
+    if _SUPPORTS_DIR_FD:
+        raw_leaf = raw.rsplit("/", 1)[-1]
+        if os.sep != "/":
+            raw_leaf = raw_leaf.rsplit(os.sep, 1)[-1]
+        if raw_leaf in ("", ".", ".."):
+            raise BlackboxError(f"{label} must be a regular file")
+        prefix: Path | None = None
+        for part in p.parts:
+            if part == "..":
+                if prefix is not None and not os.path.isdir(prefix):
+                    raise BlackboxError(
+                        f"{label} path contains '..' after a non-directory component"
+                    )
+                prefix = Path(part) if prefix is None else prefix / part
+            else:
+                prefix = Path(part) if prefix is None else prefix / part
+        norm = Path(os.path.normpath(raw))
+        if norm.name in ("", ".", ".."):
+            raise BlackboxError(f"{label} must be a regular file")
+        _check_no_symlink_components(norm, label=label)
+        dir_fd, _dir_st = _open_existing_dir_fd(norm.parent, label=f"{label} directory")
+        try:
+            return _read_bounded_text_in_dir_fd(
+                dir_fd, norm.name, max_bytes=max_bytes, label=label
+            )
+        finally:
+            os.close(dir_fd)
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -324,9 +330,6 @@ def validate_output_destination(path: Path | str, *, label: str) -> Path:
     return norm
 
 
-_validate_output_destination = validate_output_destination
-
-
 def check_distinct_output_paths(
     path_a: Path | str,
     path_b: Path | str,
@@ -394,6 +397,15 @@ def _open_existing_dir_fd(norm: Path, *, label: str) -> tuple[int, os.stat_resul
                 if exc.errno == errno.ELOOP:
                     raise BlackboxError(f"refusing symlink in {label} directory") from exc
                 if exc.errno == errno.ENOTDIR:
+                    try:
+                        if stat.S_ISLNK(
+                            os.stat(part, dir_fd=cur_fd, follow_symlinks=False).st_mode
+                        ):
+                            raise BlackboxError(
+                                f"refusing symlink in {label} directory"
+                            ) from exc
+                    except OSError:
+                        pass
                     raise BlackboxError(f"{label} must be a directory") from exc
                 raise BlackboxError(
                     f"cannot open {label}: {exc.strerror or type(exc).__name__}"
@@ -496,19 +508,23 @@ def _validate_existing_dir_path(raw_dir: Path | str, *, label: str) -> Path:
 
 
 def _scan_strict_json_entries(
-    norm_dir: Path, *, dir_fd: int | None, label: str
+    norm_dir: Path,
+    *,
+    dir_fd: int | None,
+    label: str,
+    max_entries: int,
+    validate_stem: Callable[[str], str] | None = None,
 ) -> list[tuple[str, str]]:
-    """Fail-closed scan requiring 1..MAX_GATE_CASES regular lowercase `.json` files with valid stems."""
-    max_cases = _facade_attr("MAX_GATE_CASES", MAX_GATE_CASES)
+    """Fail-closed scan requiring `1..max_entries` regular lowercase `.json` files."""
     raw_names: list[str] = []
     try:
         target: int | Path = dir_fd if dir_fd is not None else norm_dir
         with os.scandir(target) as it:
             for entry in it:
                 raw_names.append(entry.name)
-                if len(raw_names) > max_cases:
+                if len(raw_names) > max_entries:
                     raise BlackboxError(
-                        f"{label} exceeds maximum of {max_cases} entries"
+                        f"{label} exceeds maximum of {max_entries} entries"
                     )
     except BlackboxError:
         raise
@@ -549,24 +565,16 @@ def _scan_strict_json_entries(
             raise BlackboxError(
                 f"refusing non-.json file {_escape_path_segment(name)!r} in {label}"
             )
-        case_id = name[:-5]
-        if (
-            not case_id
-            or case_id in (".", "..")
-            or case_id.startswith(".")
-            or not _GATE_CASE_ID_RE.fullmatch(case_id)
-        ):
-            raise BlackboxError(
-                f"invalid case id stem {_escape_path_segment(case_id)!r} in {label} "
-                "(must match ^[A-Za-z0-9._-]{1,64}$ excluding '.' and '..')"
-            )
-        folded_id = case_id.casefold()
+        stem = name[:-5]
+        if validate_stem is not None:
+            stem = validate_stem(stem)
+        folded_id = stem.casefold()
         if folded_id in seen_ids:
             raise BlackboxError(
-                f"duplicate or case-colliding case id {case_id!r} in {label}"
+                f"duplicate or case-colliding case id {stem!r} in {label}"
             )
         seen_ids.add(folded_id)
-        discovered.append((case_id, name))
+        discovered.append((stem, name))
     return discovered
 
 
@@ -708,7 +716,7 @@ def atomic_write_pairs(items: Sequence[tuple[Path | str, str, str]]) -> None:
                 label_b=validated[j][2],
             )
 
-    if _facade_attr("_SUPPORTS_DIR_FD", _SUPPORTS_DIR_FD):
+    if _SUPPORTS_DIR_FD:
         staged_posix: list[_StagedPosixWrite] = []
         try:
             for norm, text, label in validated:
@@ -862,9 +870,6 @@ def atomic_write_text(path: Path | str, text: str, *, label: str) -> None:
     atomic_write_pairs(((path, text, label),))
 
 
-_atomic_write_text = atomic_write_text
-
-
 def _escape_path_segment(seg: object) -> str:
     text = str(seg)
     out: list[str] = []
@@ -910,7 +915,7 @@ def _assert_no_forbidden_keys(
     """Iteratively enforce zero forbidden keys and bounded depth before emitting JSON."""
     if not isinstance(payload, (Mapping, list, tuple)):
         return
-    max_depth = _facade_attr("MAX_JSON_DEPTH", MAX_JSON_DEPTH)
+    max_depth = MAX_JSON_DEPTH
     stack: list[tuple[object, tuple[Any, str, object], int]] = [
         (payload, (None, "", _path), 0)
     ]
@@ -956,7 +961,6 @@ def assert_no_forbidden_privacy_keys(payload: object, _path: str = "root") -> No
     )
 
 
-_assert_no_forbidden_privacy_keys = assert_no_forbidden_privacy_keys
 _assert_no_forbidden_geo_keys = assert_no_forbidden_geo_keys
 
 
@@ -966,7 +970,7 @@ def _strip_forbidden_geo_keys(payload: object) -> tuple[object, int]:
     Returns `(cleaned, removed_geo_count)` so `redacted_metadata_geo_keys` retains its exact
     geographic-key count semantics while `uid`/`uid2`/`time_unix_usec` are also scrubbed.
     """
-    max_depth = _facade_attr("MAX_JSON_DEPTH", MAX_JSON_DEPTH)
+    max_depth = MAX_JSON_DEPTH
     removed = 0
     root_holder: list[object] = [None]
     stack: list[tuple[Any, Any, object, int]] = [(root_holder, 0, payload, 0)]
@@ -1044,7 +1048,7 @@ def _resolve_signing_key_hex(
     if signing_key_file is not None:
         return _read_bounded_text(
             signing_key_file,
-            max_bytes=_facade_attr("MAX_SIGNING_KEY_FILE_BYTES", MAX_SIGNING_KEY_FILE_BYTES),
+            max_bytes=MAX_SIGNING_KEY_FILE_BYTES,
             label="signing key file",
         ).strip()
     return signing_key_hex

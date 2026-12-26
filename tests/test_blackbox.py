@@ -5440,8 +5440,10 @@ def test_wave21_strip_inspect_evaluate_gate_sweep_39msg_and_redundancy_esc_gates
     assert sw_rep["passed"] is True
 
 
-def test_wave24_blackbox_modular_acyclic_dag_and_reexports() -> None:
-    """Verify 4-module acyclic blackbox DAG (`io -> core -> gate -> facade`) and re-export parity."""
+def test_wave24_blackbox_modular_acyclic_dag_and_reexports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 4-module acyclic blackbox DAG, __all__ parity, isolated imports, bidirectional monkeypatch, and dir_fd read hardening."""
     from follow_me import blackbox_core, blackbox_gate, blackbox_io
 
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "follow_me"
@@ -5456,19 +5458,50 @@ def test_wave24_blackbox_modular_acyclic_dag_and_reexports() -> None:
                         mods.add(alias.name)
             elif isinstance(node, ast.ImportFrom):
                 if node.level > 0:
-                    mods.add(f"follow_me.{node.module}" if node.module else "follow_me")
-                elif node.module and (
-                    node.module == "follow_me" or node.module.startswith("follow_me.")
-                ):
+                    if node.module:
+                        mods.add(f"follow_me.{node.module}")
+                    else:
+                        for alias in node.names:
+                            mods.add(f"follow_me.{alias.name}")
+                elif node.module == "follow_me":
+                    for alias in node.names:
+                        mods.add(f"follow_me.{alias.name}")
+                elif node.module and node.module.startswith("follow_me."):
                     mods.add(node.module)
         return mods
 
-    io_imports = _follow_me_imports(pkg_dir / "blackbox_io.py")
-    core_imports = _follow_me_imports(pkg_dir / "blackbox_core.py")
-    gate_imports = _follow_me_imports(pkg_dir / "blackbox_gate.py")
-    facade_imports = _follow_me_imports(pkg_dir / "blackbox.py")
+    def _top_level_defs(path: Path) -> set[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        return {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
 
-    # Strictly acyclic DAG: io (pure stdlib) -> core -> gate -> facade.
+    def _ast_all(path: Path) -> tuple[str, ...]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        val = ast.literal_eval(node.value)
+                        assert isinstance(val, (tuple, list)) and val
+                        assert all(isinstance(x, str) and not x.startswith("_") for x in val)
+                        assert len(val) == len(set(val))
+                        return tuple(val)
+        raise AssertionError(f"missing literal __all__ in {path.name}")
+
+    io_path = pkg_dir / "blackbox_io.py"
+    core_path = pkg_dir / "blackbox_core.py"
+    gate_path = pkg_dir / "blackbox_gate.py"
+    facade_path = pkg_dir / "blackbox.py"
+
+    io_imports = _follow_me_imports(io_path)
+    core_imports = _follow_me_imports(core_path)
+    gate_imports = _follow_me_imports(gate_path)
+    facade_imports = _follow_me_imports(facade_path)
+
+    # 1. Strictly acyclic downward DAG: io (pure stdlib) -> core -> gate -> facade.
     assert io_imports == set()
     assert core_imports <= {
         "follow_me.blackbox_io",
@@ -5495,90 +5528,324 @@ def test_wave24_blackbox_modular_acyclic_dag_and_reexports() -> None:
         "follow_me.blackbox_gate",
     } <= facade_imports
 
-    # Facade stays thin (retired from 5,477-LOC monolith) and keeps `json` imported.
-    facade_loc = len((pkg_dir / "blackbox.py").read_text(encoding="utf-8").splitlines())
-    assert facade_loc < 1650
+    # Zero upward `sys.modules` / `_facade_attr` / `follow_me.blackbox` code coupling in lower layers.
+    for sub_path in (io_path, core_path, gate_path):
+        sub_tree = ast.parse(sub_path.read_text(encoding="utf-8"))
+        for node in ast.walk(sub_tree):
+            if isinstance(node, ast.Import):
+                assert all(a.name != "sys" for a in node.names), sub_path.name
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "sys", sub_path.name
+            elif isinstance(node, ast.Name):
+                assert node.id != "_facade_attr", sub_path.name
+            elif isinstance(node, ast.Attribute):
+                assert node.attr != "_facade_attr", sub_path.name
+
+    # 2. Structural AST check: facade defines zero engine functions/classes owned by submodules.
+    io_defs = _top_level_defs(io_path)
+    core_defs = _top_level_defs(core_path)
+    gate_defs = _top_level_defs(gate_path)
+    facade_defs = _top_level_defs(facade_path)
+    submodule_defs = io_defs | core_defs | gate_defs
+    assert facade_defs.isdisjoint(submodule_defs)
+    assert facade_defs <= {
+        "_BlackboxFacadeModule",
+        "_CliExit",
+        "_BlackboxParser",
+        "_format_bounds_pair",
+        "_format_inspect_text",
+        "_format_strip_text",
+        "_format_evaluate_text",
+        "_format_diff_text",
+        "_format_gate_text",
+        "_parse_int_mask",
+        "_parse_pilot_stick_channels_arg",
+        "_collect_numeric_flags",
+        "_bind_numeric_option_values",
+        "_add_adapter_args",
+        "_add_signing_args",
+        "_add_evaluation_policy_args",
+        "_extract_evaluation_policy_kwargs",
+        "build_parser",
+        "main",
+    }
     assert blackbox.json is json
 
-    # Submodules import cleanly in isolation without pulling in `follow_me.blackbox`.
+    # 3. AST-discovered __all__ ownership, disjointness, and re-export identity parity.
+    io_all = _ast_all(io_path)
+    core_all = _ast_all(core_path)
+    gate_all = _ast_all(gate_path)
+    facade_all = _ast_all(facade_path)
+    assert blackbox_io.__all__ == io_all
+    assert blackbox_core.__all__ == core_all
+    assert blackbox_gate.__all__ == gate_all
+    assert blackbox.__all__ == facade_all
+    assert set(io_all).isdisjoint(core_all)
+    assert set(io_all).isdisjoint(gate_all)
+    assert set(core_all).isdisjoint(gate_all)
+    assert set(facade_all) == set(io_all) | set(core_all) | set(gate_all) | {"build_parser", "main"}
+
+    for owner_mod, symbols in (
+        (blackbox_io, io_all),
+        (blackbox_core, core_all),
+        (blackbox_gate, gate_all),
+    ):
+        for name in symbols:
+            assert getattr(blackbox, name) is getattr(owner_mod, name), name
+            assert blackbox._OWNER_MODULES[name] is owner_mod, name
+
+    # Verify private re-exports on `blackbox.py` are trimmed strictly to retained CLI/test seams.
+    facade_tree = ast.parse(facade_path.read_text(encoding="utf-8"))
+    private_from_submodules: set[str] = set()
+    for node in facade_tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in {
+            "follow_me.blackbox_io",
+            "follow_me.blackbox_core",
+            "follow_me.blackbox_gate",
+        }:
+            for alias in node.names:
+                if alias.name.startswith("_"):
+                    private_from_submodules.add(alias.name)
+    assert private_from_submodules == {
+        "_SUPPORTS_DIR_FD",
+        "_UNSET",
+        "_assert_no_forbidden_geo_keys",
+        "_dumps_bounded_json",
+        "_dumps_strict_json",
+        "_escape_path_segment",
+        "_strip_forbidden_geo_keys",
+        "_DEFAULT_HOME_EAST_M",
+        "_DEFAULT_HOME_NORTH_M",
+        "_DEFAULT_MAX_ALTITUDE_M",
+        "_DEFAULT_MAX_RADIUS_M",
+        "_DEFAULT_MIN_ALTITUDE_M",
+        "_decision_snapshot",
+        "_evaluate_capture_core",
+        "_normalize_reason_filter",
+        "_read_and_parse_sweep_capture",
+    }
+
+    # 4. Isolated subprocess: import `blackbox_gate` standalone first, exercise engines, assert facade absent.
     env = dict(os.environ)
     src_path = str(pkg_dir.parent)
     env["PYTHONPATH"] = (
         src_path if not env.get("PYTHONPATH") else f"{src_path}{os.pathsep}{env['PYTHONPATH']}"
     )
-    proc = subprocess.run(
+    isolated_code = "\n".join(
         [
-            sys.executable,
-            "-c",
-            (
-                "import sys, follow_me.blackbox_io, follow_me.blackbox_core, follow_me.blackbox_gate; "
-                "assert 'follow_me.blackbox' not in sys.modules"
-            ),
-        ],
+            "import pathlib, sys, tempfile",
+            "import follow_me.blackbox_gate as gate",
+            "assert 'follow_me.blackbox' not in sys.modules",
+            "import follow_me.blackbox_io as io_mod, follow_me.blackbox_core as core",
+            "from follow_me import sitl_bridge",
+            "io_mod.assert_no_forbidden_geo_keys({'ok': 1})",
+            "cap_doc = sitl_bridge.dumps_capture_json(()) + '\\n'",
+            "with tempfile.TemporaryDirectory() as td:",
+            "    cap_p = pathlib.Path(td) / 'empty.json'",
+            "    io_mod.atomic_write_text(cap_p, cap_doc, label='isolated test')",
+            "    insp = core.inspect_capture(cap_p)",
+            "    assert insp['schema'] == core.INSPECT_SCHEMA and insp['flight_ready'] is False",
+            "    audit = core.evaluate_capture(cap_p, sample_hz=2.0)",
+            "    diff = core.diff_audits(audit, audit)",
+            "    assert diff['identical'] is True",
+            "    sw = gate.sweep_capture_dir(td, sample_hz=2.0)",
+            "    assert sw['passed'] is True and sw['total_cases'] == 1",
+            "assert 'follow_me.blackbox' not in sys.modules",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", isolated_code],
         env=env,
         capture_output=True,
         text=True,
         check=False,
+        timeout=15,
     )
     assert proc.returncode == 0, proc.stderr
 
-    # Re-export contract parity: every public symbol on `follow_me.blackbox` matches its owner.
-    io_contract = (
-        "INSPECT_SCHEMA",
-        "STRIP_SCHEMA",
-        "AUDIT_DIFF_SCHEMA",
-        "ENVELOPE_SCHEMA",
-        "GATE_SCHEMA",
-        "GATE_SUITE_SCHEMA",
-        "MAX_CAPTURE_BYTES",
-        "MAX_AUDIT_BYTES",
-        "MAX_SCHEDULE_BYTES",
-        "MAX_ENVELOPE_BYTES",
-        "MAX_GATE_SUITE_BYTES",
-        "MAX_SIGNING_KEY_FILE_BYTES",
-        "MAX_JSON_DEPTH",
-        "MAX_GATE_CASES",
-        "MAX_STATUSTEXTS",
-        "FORBIDDEN_GEO_KEYS",
-        "FORBIDDEN_PRIVACY_KEYS",
-        "BlackboxError",
-        "assert_no_forbidden_geo_keys",
-        "assert_no_forbidden_privacy_keys",
-        "validate_output_destination",
-        "check_distinct_output_paths",
-        "atomic_write_pairs",
-        "atomic_write_text",
-        "_SUPPORTS_DIR_FD",
-        "_facade_attr",
-    )
-    for name in io_contract:
-        assert getattr(blackbox, name) is getattr(blackbox_io, name), name
+    # 5. Bidirectional monkeypatching while `follow_me.blackbox` is loaded:
+    #    BOTH direct submodule patches AND facade patches affect runtime engines identically.
+    dir_fd_calls: list[Path] = []
+    orig_open_or_create = blackbox_io._open_or_create_dir_fd
 
-    core_contract = (
-        "StripFilterResult",
-        "_STRIP_SAFE_MSGIDS",
-        "filter_capture_frames_for_strip",
-        "inspect_capture",
-        "strip_capture",
-        "load_envelope_file",
-        "_evaluate_capture_core",
-        "evaluate_capture",
-        "diff_audits",
-        "diff_audit_files",
-    )
-    for name in core_contract:
-        assert getattr(blackbox, name) is getattr(blackbox_core, name), name
+    def _spy_open_or_create(parent: Path, *, label: str) -> int:
+        dir_fd_calls.append(parent)
+        return orig_open_or_create(parent, label=label)
 
-    gate_contract = (
-        "_read_and_parse_sweep_capture",
-        "sweep_capture_dir",
-        "run_gate_suite",
-    )
-    for name in gate_contract:
-        assert getattr(blackbox, name) is getattr(blackbox_gate, name), name
+    monkeypatch.setattr(blackbox_io, "_open_or_create_dir_fd", _spy_open_or_create)
 
-    for cli_name in ("build_parser", "main"):
-        assert callable(getattr(blackbox, cli_name)), cli_name
+    # 5a. Direct submodule patch on `blackbox_io._SUPPORTS_DIR_FD`
+    monkeypatch.setattr(blackbox_io, "_SUPPORTS_DIR_FD", True)
+    assert blackbox._SUPPORTS_DIR_FD is True
+    dir_fd_calls.clear()
+    blackbox_io.atomic_write_pairs(((tmp_path / "sub_true.txt", "a\n", "sub-true"),))
+    assert len(dir_fd_calls) == 1
+
+    monkeypatch.setattr(blackbox_io, "_SUPPORTS_DIR_FD", False)
+    assert blackbox._SUPPORTS_DIR_FD is False
+    dir_fd_calls.clear()
+    blackbox_io.atomic_write_pairs(((tmp_path / "sub_false.txt", "b\n", "sub-false"),))
+    assert dir_fd_calls == []
+
+    # 5b. Facade patch on `blackbox._SUPPORTS_DIR_FD`
+    monkeypatch.setattr(blackbox, "_SUPPORTS_DIR_FD", True)
+    assert blackbox_io._SUPPORTS_DIR_FD is True
+    dir_fd_calls.clear()
+    blackbox.atomic_write_pairs(((tmp_path / "fac_true.txt", "c\n", "fac-true"),))
+    assert len(dir_fd_calls) == 1
+
+    monkeypatch.setattr(blackbox, "_SUPPORTS_DIR_FD", False)
+    assert blackbox_io._SUPPORTS_DIR_FD is False
+    dir_fd_calls.clear()
+    blackbox.atomic_write_pairs(((tmp_path / "fac_false.txt", "d\n", "fac-false"),))
+    assert dir_fd_calls == []
+
+    # 5c. Direct submodule vs facade patch on `_evaluate_capture_core` and limits
+    cap_for_mp = _write_capture(tmp_path / "mp_cap.json", [])
+    eval_calls: list[str] = []
+    orig_eval_core = blackbox_core._evaluate_capture_core
+
+    def _spy_eval_sub(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], dict[str, int]]:
+        eval_calls.append("sub")
+        return orig_eval_core(*args, **kwargs)
+
+    def _spy_eval_fac(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], dict[str, int]]:
+        eval_calls.append("fac")
+        return orig_eval_core(*args, **kwargs)
+
+    monkeypatch.setattr(blackbox_core, "_evaluate_capture_core", _spy_eval_sub)
+    assert blackbox._evaluate_capture_core is _spy_eval_sub
+    blackbox.evaluate_capture(cap_for_mp, sample_hz=2.0)
+    assert eval_calls == ["sub"]
+
+    monkeypatch.setattr(blackbox, "_evaluate_capture_core", _spy_eval_fac)
+    assert blackbox_core._evaluate_capture_core is _spy_eval_fac
+    blackbox_core.evaluate_capture(cap_for_mp, sample_hz=2.0)
+    assert eval_calls == ["sub", "fac"]
+
+    monkeypatch.setattr(blackbox_io, "MAX_CAPTURE_BYTES", 16)
+    with pytest.raises(blackbox.BlackboxError, match="exceeds maximum size"):
+        blackbox.inspect_capture(cap_for_mp)
+    monkeypatch.setattr(blackbox, "MAX_CAPTURE_BYTES", 32 * 1024 * 1024)
+    assert blackbox_io.MAX_CAPTURE_BYTES == 32 * 1024 * 1024
+
+    # Direct vs facade patch on `MAX_SCHEDULE_STEPS`, `MAX_GATE_SUITE_BYTES`, and `_read_and_parse_sweep_capture`
+    sched_2steps = tmp_path / "sched_2steps.json"
+    sched_2steps.write_text(
+        json.dumps(
+            [
+                {"t_s": 0.0, "yaw": 0.0, "forward": 0.0, "climb": 0.0},
+                {"t_s": 0.5, "yaw": 0.0, "forward": 0.0, "climb": 0.0},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(blackbox_core, "MAX_SCHEDULE_STEPS", 1)
+    assert blackbox.MAX_SCHEDULE_STEPS == 1
+    with pytest.raises(blackbox.BlackboxError, match="exceeds cap 1"):
+        blackbox.evaluate_capture(cap_for_mp, schedule_path=sched_2steps)
+    monkeypatch.setattr(blackbox, "MAX_SCHEDULE_STEPS", 100_000)
+    assert blackbox_core.MAX_SCHEDULE_STEPS == 100_000
+
+    suite_mp = tmp_path / "suite_mp.json"
+    suite_mp.write_text(
+        json.dumps(
+            {
+                "schema": blackbox.GATE_SUITE_SCHEMA,
+                "cases": [{"id": "c1", "capture": cap_for_mp.name}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(blackbox_gate, "MAX_GATE_SUITE_BYTES", 16)
+    assert blackbox.MAX_GATE_SUITE_BYTES == 16
+    with pytest.raises(blackbox.BlackboxError, match="exceeds maximum size"):
+        blackbox.run_gate_suite(suite_mp)
+    monkeypatch.setattr(blackbox, "MAX_GATE_SUITE_BYTES", 1 * 1024 * 1024)
+    assert blackbox_gate.MAX_GATE_SUITE_BYTES == 1 * 1024 * 1024
+
+    sweep_mp_dir = tmp_path / "sweep_mp_dir"
+    sweep_mp_dir.mkdir()
+    _write_capture(sweep_mp_dir / "c1.json", [])
+    read_calls: list[str] = []
+    orig_read_sweep = blackbox_gate._read_and_parse_sweep_capture
+
+    def _spy_read_sub(norm_dir: Path, dir_fd: int | None, *, case_id: str, name: str, max_frames: int) -> Any:
+        read_calls.append(f"sub:{case_id}")
+        return orig_read_sweep(norm_dir, dir_fd, case_id=case_id, name=name, max_frames=max_frames)
+
+    def _spy_read_fac(norm_dir: Path, dir_fd: int | None, *, case_id: str, name: str, max_frames: int) -> Any:
+        read_calls.append(f"fac:{case_id}")
+        return orig_read_sweep(norm_dir, dir_fd, case_id=case_id, name=name, max_frames=max_frames)
+
+    monkeypatch.setattr(blackbox_gate, "_read_and_parse_sweep_capture", _spy_read_sub)
+    assert blackbox._read_and_parse_sweep_capture is _spy_read_sub
+    blackbox.sweep_capture_dir(sweep_mp_dir, sample_hz=2.0)
+    monkeypatch.setattr(blackbox, "_read_and_parse_sweep_capture", _spy_read_fac)
+    assert blackbox_gate._read_and_parse_sweep_capture is _spy_read_fac
+    blackbox_gate.sweep_capture_dir(sweep_mp_dir, sample_hz=2.0)
+    assert read_calls == ["sub:c1", "fac:c1"]
+
+    # 6. `_read_bounded_text` dir_fd hardening (parent-directory symlink TOCTOU closure).
+    monkeypatch.setattr(blackbox_io, "_SUPPORTS_DIR_FD", True)
+    dir_fd_reads: list[str] = []
+    orig_read_in_dir_fd = blackbox_io._read_bounded_text_in_dir_fd
+
+    def _spy_read_in_dir_fd(dir_fd: int, name: str, *, max_bytes: int, label: str) -> str:
+        dir_fd_reads.append(name)
+        return orig_read_in_dir_fd(dir_fd, name, max_bytes=max_bytes, label=label)
+
+    monkeypatch.setattr(blackbox_io, "_read_bounded_text_in_dir_fd", _spy_read_in_dir_fd)
+
+    reg_read = tmp_path / "read_ok.json"
+    reg_read.write_text('{"ok": true}\n', encoding="utf-8")
+    assert blackbox_io._read_bounded_text(reg_read, max_bytes=1024, label="test file") == '{"ok": true}\n'
+    assert dir_fd_reads == ["read_ok.json"]
+
+    # Relative path via CWD
+    monkeypatch.chdir(tmp_path)
+    dir_fd_reads.clear()
+    assert blackbox_io._read_bounded_text("read_ok.json", max_bytes=1024, label="test file") == '{"ok": true}\n'
+    assert dir_fd_reads == ["read_ok.json"]
+
+    # Symlink file, symlinked parent, dir (with/without slash), missing, oversized, FIFO, and '..' after non-dir
+    sym_leaf = tmp_path / "sym_leaf.json"
+    sym_leaf.symlink_to(reg_read)
+    with pytest.raises(blackbox.BlackboxError, match="symlink"):
+        blackbox_io._read_bounded_text(sym_leaf, max_bytes=1024, label="test file")
+
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    (real_parent / "inner.json").write_text("{}", encoding="utf-8")
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent, target_is_directory=True)
+    with pytest.raises(blackbox.BlackboxError, match="symlink"):
+        blackbox_io._read_bounded_text(sym_parent / "inner.json", max_bytes=1024, label="test file")
+
+    # Simulated post-check TOCTOU race where parent becomes a symlink after `_check_no_symlink_components`
+    orig_check_symlinks = blackbox_io._check_no_symlink_components
+    monkeypatch.setattr(blackbox_io, "_check_no_symlink_components", lambda *a, **kw: None)
+    with pytest.raises(blackbox.BlackboxError, match="symlink"):
+        blackbox_io._read_bounded_text(sym_parent / "inner.json", max_bytes=1024, label="test file")
+    with pytest.raises(blackbox.BlackboxError, match="symlink"):
+        blackbox_io._read_bounded_text(sym_leaf, max_bytes=1024, label="test file")
+    monkeypatch.setattr(blackbox_io, "_check_no_symlink_components", orig_check_symlinks)
+
+    with pytest.raises(blackbox.BlackboxError, match="regular file"):
+        blackbox_io._read_bounded_text(real_parent, max_bytes=1024, label="test file")
+    with pytest.raises(blackbox.BlackboxError, match="regular file"):
+        blackbox_io._read_bounded_text(f"{real_parent}/", max_bytes=1024, label="test file")
+    with pytest.raises(blackbox.BlackboxError, match="cannot open"):
+        blackbox_io._read_bounded_text(tmp_path / "no_such_file.json", max_bytes=1024, label="test file")
+    with pytest.raises(blackbox.BlackboxError, match="exceeds maximum size"):
+        blackbox_io._read_bounded_text(reg_read, max_bytes=4, label="test file")
+    with pytest.raises(blackbox.BlackboxError, match="non-directory"):
+        blackbox_io._read_bounded_text(f"{reg_read}/../read_ok.json", max_bytes=1024, label="test file")
+    if hasattr(os, "mkfifo"):
+        fifo_read = tmp_path / "read_pipe.json"
+        os.mkfifo(fifo_read)
+        with pytest.raises(blackbox.BlackboxError, match="regular file"):
+            blackbox_io._read_bounded_text(fifo_read, max_bytes=1024, label="test file")
 
 
 def test_wave24_inspect_co_timestamped_cross_sensor_pair_flushing(tmp_path: Path) -> None:
@@ -5741,4 +6008,88 @@ def test_wave24_inspect_co_timestamped_cross_sensor_pair_flushing(tmp_path: Path
     assert tb_stale["max_imu_disagreement_g"] == pytest.approx(0.0, abs=1e-9)
     assert tb_stale["max_baro_discrepancy_hpa"] == pytest.approx(0.0, abs=1e-9)
     assert tb_stale["max_attitude_tracking_error_deg"] == pytest.approx(0.0, abs=1e-6)
+
+    # E. Partner-only distinct-timestamp step (SCALED_IMU2, SCALED_PRESSURE2, ATTITUDE_TARGET alone).
+    q_roll14 = bridge.euler_to_quaternion(math.radians(14.0), 0.0, 0.0)
+    partner_only_frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=100, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=100, q=q_zero, thrust=0.5)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=600, zacc=-1700)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=600, press_abs=1009.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=600, q=q_roll14, thrust=0.55)),
+    ]
+    partner_only_cap = _write_capture(tmp_path / "partner_only_step.json", partner_only_frames)
+    tb_partner = blackbox.inspect_capture(partner_only_cap)["telemetry_bounds"]
+    assert tb_partner["max_imu_disagreement_g"] == pytest.approx(0.70, abs=1e-4)
+    assert tb_partner["max_baro_discrepancy_hpa"] == pytest.approx(4.0, abs=1e-3)
+    assert tb_partner["max_attitude_tracking_error_deg"] == pytest.approx(14.0, abs=1e-3)
+
+    # F. Multi-epoch same-t_s RecordingTransport.poll() burst: first epoch peak is flushed before
+    #    a subsequent recovery epoch at the exact same t_s overwrites it.
+    q_roll15 = bridge.euler_to_quaternion(math.radians(15.0), 0.0, 0.0)
+    burst_frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=100, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=100, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=100, q=q_zero, thrust=0.5)),
+        # Epoch 1 at t_s = 0.5: genuine peaks (0.5 g, 3.5 hPa, 15.0 deg)
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=500, zacc=-1000)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=500, zacc=-1500)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=500, press_abs=1013.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=500, press_abs=1009.5)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=500, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=500, q=q_roll15, thrust=0.5)),
+        # Epoch 2 at the exact same t_s = 0.5: recovers to 0 disagreement
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=520, zacc=-1000)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=520, zacc=-1000)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=520, press_abs=1013.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=520, press_abs=1013.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=520, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=520, q=q_zero, thrust=0.5)),
+    ]
+    burst_cap = _write_capture(tmp_path / "multi_epoch_same_ts_burst.json", burst_frames)
+    tb_burst = blackbox.inspect_capture(burst_cap)["telemetry_bounds"]
+    assert tb_burst["max_imu_disagreement_g"] == pytest.approx(0.50, abs=1e-4)
+    assert tb_burst["max_baro_discrepancy_hpa"] == pytest.approx(3.5, abs=1e-3)
+    assert tb_burst["max_attitude_tracking_error_deg"] == pytest.approx(15.0, abs=1e-3)
+
+    # G. t_s == 0.0-only EOF capture flushes both paired and trailing single-sided bias at EOF.
+    q_roll12_5 = bridge.euler_to_quaternion(math.radians(12.5), 0.0, 0.0)
+    t0_eof_frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=10, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=10, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=20, zacc=-1420)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure(seq=nxt(), time_boot_ms=10, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=10, press_abs=1013.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_pressure2(seq=nxt(), time_boot_ms=20, press_abs=1009.75)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude(seq=nxt(), time_boot_ms=10, roll=0.0, pitch=0.0, yaw=0.0)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=10, q=q_zero, thrust=0.5)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_attitude_target(seq=nxt(), time_boot_ms=20, q=q_roll12_5, thrust=0.5)),
+    ]
+    t0_eof_cap = _write_capture(tmp_path / "t0_only_eof.json", t0_eof_frames)
+    tb_t0 = blackbox.inspect_capture(t0_eof_cap)["telemetry_bounds"]
+    assert tb_t0["max_imu_disagreement_g"] == pytest.approx(0.42, abs=1e-4)
+    assert tb_t0["max_baro_discrepancy_hpa"] == pytest.approx(3.25, abs=1e-3)
+    assert tb_t0["max_attitude_tracking_error_deg"] == pytest.approx(12.5, abs=1e-3)
+
+    # H. Interleaved malformed frame between SCALED_IMU and SCALED_IMU2 at the same t_s does NOT
+    #    cause a spurious mid-pair flush spike.
+    interleaved_frames = [
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.0, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=100, zacc=-1000)),
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu(seq=nxt(), time_boot_ms=600, zacc=-1920)),
+        bridge.CapturedFrame(0.5, "in", b"\xfd\x05\x00\x00"),  # malformed truncated MAVLink 2 frame
+        bridge.CapturedFrame(0.5, "in", bridge.encode_scaled_imu2(seq=nxt(), time_boot_ms=600, zacc=-1920)),
+    ]
+    interleaved_cap = _write_capture(tmp_path / "interleaved_malformed_co_ts.json", interleaved_frames)
+    insp_interleaved = blackbox.inspect_capture(interleaved_cap)
+    assert insp_interleaved["wire_summary"]["malformed_packets"] == 1
+    assert insp_interleaved["telemetry_bounds"]["max_imu_disagreement_g"] == pytest.approx(0.0, abs=1e-9)
+    assert insp_interleaved["telemetry_bounds"]["imu_max_accel_g"] == pytest.approx(1.92, abs=1e-4)
 

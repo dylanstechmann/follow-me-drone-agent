@@ -26,38 +26,36 @@ from __future__ import annotations
 import argparse
 import json  # Re-exported so `monkeypatch.setattr(blackbox.json, "loads", ...)` stays intact.
 import sys
+import types
 from collections.abc import Mapping
 from typing import Any
 
+import follow_me.blackbox_core as _blackbox_core
+import follow_me.blackbox_gate as _blackbox_gate
+import follow_me.blackbox_io as _blackbox_io
 from follow_me.blackbox_core import (
+    AUDIT_DIFF_SCHEMA,
+    DEFAULT_FLOAT_TOL,
+    DEFAULT_MAX_DIVERGENCES,
+    DEFAULT_SAMPLE_HZ,
+    ENVELOPE_SCHEMA,
+    INSPECT_SCHEMA,
+    MAX_DIVERGENCES_CAP,
+    MAX_EXCLUSION_POLYGONS,
+    MAX_POLYGON_VERTICES,
+    MAX_SAMPLE_HZ,
+    MAX_SCHEDULE_STEPS,
+    MAX_STATUSTEXTS,
+    MIN_SAMPLE_HZ,
+    STRIP_SCHEMA,
     StripFilterResult,
-    _AUDIT_ESCALATION_KEYS,
-    _AUDIT_TOTAL_KEYS,
-    _ENVELOPE_ALLOWED_KEYS,
-    _ESCALATION_REASONS,
-    _SAFE_COMMAND_LONG_IDS,
-    _STEP_SCHEDULE_ALLOWED_KEYS,
-    _STEP_SCHEDULE_REQUIRED_KEYS,
-    _STRIP_GLOBAL_POSITION_MSGIDS,
-    _STRIP_SAFE_MSGIDS,
-    _bounds_dict,
-    _build_probe_schedule,
-    _build_signing,
-    _commands_close,
+    _DEFAULT_HOME_EAST_M,
+    _DEFAULT_HOME_NORTH_M,
+    _DEFAULT_MAX_ALTITUDE_M,
+    _DEFAULT_MAX_RADIUS_M,
+    _DEFAULT_MIN_ALTITUDE_M,
     _decision_snapshot,
     _evaluate_capture_core,
-    _int_bounds_dict,
-    _is_safe_command_long_payload,
-    _load_capture_file,
-    _load_schedule_file,
-    _make_adapter,
-    _parse_polygon_en,
-    _resolve_safety_envelope,
-    _update_bounds,
-    _update_int_bounds,
-    _update_max,
-    _validate_audit_dict,
-    _walk_wire_summary,
     diff_audit_files,
     diff_audits,
     evaluate_capture,
@@ -67,100 +65,32 @@ from follow_me.blackbox_core import (
     strip_capture,
 )
 from follow_me.blackbox_gate import (
-    _GATE_ALLOWED_KWARGS,
-    _GATE_BOOL_KEYS,
-    _GATE_CASE_ALLOWED_KEYS,
-    _GATE_EXPECT_ALLOWED_KEYS,
-    _GATE_FLOAT_KEYS,
-    _GATE_INT_KEYS,
-    _GATE_INT_LIST_KEYS,
-    _GATE_STR_KEYS,
-    _GATE_SUITE_ALLOWED_KEYS,
-    _build_gate_report,
-    _evaluate_gate_case,
+    GATE_SCHEMA,
+    GATE_SUITE_SCHEMA,
+    MAX_GATE_CASES,
+    MAX_GATE_SUITE_BYTES,
     _normalize_reason_filter,
-    _open_and_scan_sweep_dir,
-    _parse_gate_expect,
-    _parse_gate_kwargs,
-    _parse_reason_list,
     _read_and_parse_sweep_capture,
-    _read_and_validate_sweep_baseline,
-    _resolve_suite_relative_path,
     run_gate_suite,
     sweep_capture_dir,
 )
 from follow_me.blackbox_io import (
-    AUDIT_DIFF_SCHEMA,
     BlackboxError,
-    DEFAULT_FLOAT_TOL,
-    DEFAULT_MAX_DIVERGENCES,
-    DEFAULT_SAMPLE_HZ,
-    ENVELOPE_SCHEMA,
     FORBIDDEN_GEO_KEYS,
     FORBIDDEN_PRIVACY_KEYS,
-    GATE_SCHEMA,
-    GATE_SUITE_SCHEMA,
-    INSPECT_SCHEMA,
     MAX_AUDIT_BYTES,
     MAX_CAPTURE_BYTES,
-    MAX_DIVERGENCES_CAP,
     MAX_ENVELOPE_BYTES,
-    MAX_EXCLUSION_POLYGONS,
-    MAX_GATE_CASES,
-    MAX_GATE_SUITE_BYTES,
     MAX_JSON_DEPTH,
-    MAX_POLYGON_VERTICES,
-    MAX_SAMPLE_HZ,
     MAX_SCHEDULE_BYTES,
-    MAX_SCHEDULE_STEPS,
     MAX_SIGNING_KEY_FILE_BYTES,
-    MAX_STATUSTEXTS,
-    MIN_SAMPLE_HZ,
-    STRIP_SCHEMA,
-    _DEFAULT_HOME_EAST_M,
-    _DEFAULT_HOME_NORTH_M,
-    _DEFAULT_MAX_ALTITUDE_M,
-    _DEFAULT_MAX_RADIUS_M,
-    _DEFAULT_MIN_ALTITUDE_M,
-    _FORBIDDEN_PRIVACY_METADATA_KEYS,
-    _GATE_CASE_ID_RE,
-    _HEX_CHARS,
-    _IGNORED_DIR_FSYNC_ERRNOS,
     _SUPPORTS_DIR_FD,
-    _StagedFallbackWrite,
-    _StagedPosixWrite,
     _UNSET,
     _assert_no_forbidden_geo_keys,
-    _assert_no_forbidden_keys,
-    _assert_no_forbidden_privacy_keys,
-    _atomic_write_text,
-    _bounded_temp_prefix,
-    _check_finite_float,
-    _check_int,
-    _check_no_symlink_components,
-    _check_output_not_in_dir,
     _dumps_bounded_json,
     _dumps_strict_json,
     _escape_path_segment,
-    _facade_attr,
-    _format_geo_path,
-    _has_surrogates,
-    _loads_strict_json,
-    _normalize_zero,
-    _open_existing_dir_fd,
-    _open_or_create_dir_fd,
-    _parse_finite_json_float,
-    _read_bounded_fd,
-    _read_bounded_text,
-    _read_bounded_text_in_dir_fd,
-    _reject_duplicate_json_keys,
-    _reject_json_constant,
-    _resolve_signing_key_hex,
-    _scan_strict_json_entries,
     _strip_forbidden_geo_keys,
-    _validate_existing_dir_path,
-    _validate_output_destination,
-    _verify_regular_or_missing_in_dir_fd,
     assert_no_forbidden_geo_keys,
     assert_no_forbidden_privacy_keys,
     atomic_write_pairs,
@@ -178,6 +108,113 @@ from follow_me.sitl_bridge import (
     KILL_THRESHOLD_US,
     MavlinkError,
 )
+
+__all__ = (
+    "AUDIT_DIFF_SCHEMA",
+    "BlackboxError",
+    "DEFAULT_FLOAT_TOL",
+    "DEFAULT_MAX_DIVERGENCES",
+    "DEFAULT_SAMPLE_HZ",
+    "ENVELOPE_SCHEMA",
+    "FORBIDDEN_GEO_KEYS",
+    "FORBIDDEN_PRIVACY_KEYS",
+    "GATE_SCHEMA",
+    "GATE_SUITE_SCHEMA",
+    "INSPECT_SCHEMA",
+    "MAX_AUDIT_BYTES",
+    "MAX_CAPTURE_BYTES",
+    "MAX_DIVERGENCES_CAP",
+    "MAX_ENVELOPE_BYTES",
+    "MAX_EXCLUSION_POLYGONS",
+    "MAX_GATE_CASES",
+    "MAX_GATE_SUITE_BYTES",
+    "MAX_JSON_DEPTH",
+    "MAX_POLYGON_VERTICES",
+    "MAX_SAMPLE_HZ",
+    "MAX_SCHEDULE_BYTES",
+    "MAX_SCHEDULE_STEPS",
+    "MAX_SIGNING_KEY_FILE_BYTES",
+    "MAX_STATUSTEXTS",
+    "MIN_SAMPLE_HZ",
+    "STRIP_SCHEMA",
+    "StripFilterResult",
+    "assert_no_forbidden_geo_keys",
+    "assert_no_forbidden_privacy_keys",
+    "atomic_write_pairs",
+    "atomic_write_text",
+    "build_parser",
+    "check_distinct_output_paths",
+    "diff_audit_files",
+    "diff_audits",
+    "evaluate_capture",
+    "filter_capture_frames_for_strip",
+    "inspect_capture",
+    "load_envelope_file",
+    "main",
+    "run_gate_suite",
+    "strip_capture",
+    "sweep_capture_dir",
+    "validate_output_destination",
+)
+
+_OWNER_MODULES: dict[str, types.ModuleType] = {
+    **{
+        name: _blackbox_io
+        for name in (
+            *_blackbox_io.__all__,
+            "_SUPPORTS_DIR_FD",
+            "_UNSET",
+            "_assert_no_forbidden_geo_keys",
+            "_dumps_bounded_json",
+            "_dumps_strict_json",
+            "_escape_path_segment",
+            "_strip_forbidden_geo_keys",
+        )
+    },
+    **{
+        name: _blackbox_core
+        for name in (
+            *_blackbox_core.__all__,
+            "_DEFAULT_HOME_EAST_M",
+            "_DEFAULT_HOME_NORTH_M",
+            "_DEFAULT_MAX_ALTITUDE_M",
+            "_DEFAULT_MAX_RADIUS_M",
+            "_DEFAULT_MIN_ALTITUDE_M",
+            "_decision_snapshot",
+            "_evaluate_capture_core",
+        )
+    },
+    **{
+        name: _blackbox_gate
+        for name in (
+            *_blackbox_gate.__all__,
+            "_normalize_reason_filter",
+            "_read_and_parse_sweep_capture",
+        )
+    },
+}
+
+
+class _BlackboxFacadeModule(types.ModuleType):
+    """Module subclass propagating re-exported attribute reads, writes, and deletes to owners."""
+
+    def __getattribute__(self, name: str) -> Any:
+        owner = _OWNER_MODULES.get(name)
+        if owner is not None:
+            return getattr(owner, name)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        owner = _OWNER_MODULES.get(name)
+        if owner is not None:
+            setattr(owner, name, value)
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        owner = _OWNER_MODULES.get(name)
+        if owner is not None and hasattr(owner, name):
+            delattr(owner, name)
+        super().__delattr__(name)
 
 
 class _CliExit(Exception):
@@ -1407,7 +1444,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if ns.subcommand == "inspect":
-            report = inspect_capture(
+            report = _blackbox_core.inspect_capture(
                 ns.capture,
                 signing_key_hex=ns.signing_key_hex,
                 signing_key_file=ns.signing_key_file,
@@ -1422,24 +1459,28 @@ def main(argv: list[str] | None = None) -> int:
                 max_frames=ns.max_frames,
             )
             sys.stdout.write(
-                _dumps_strict_json(report) if ns.as_json else _format_inspect_text(report)
+                _blackbox_io._dumps_strict_json(report)
+                if ns.as_json
+                else _format_inspect_text(report)
             )
             return 0
 
         if ns.subcommand == "strip":
-            receipt = strip_capture(
+            receipt = _blackbox_core.strip_capture(
                 ns.capture,
                 ns.output,
                 max_frames=ns.max_frames,
             )
             sys.stdout.write(
-                _dumps_strict_json(receipt) if ns.as_json else _format_strip_text(receipt)
+                _blackbox_io._dumps_strict_json(receipt)
+                if ns.as_json
+                else _format_strip_text(receipt)
             )
             return 0
 
         if ns.subcommand == "evaluate":
             policy_kwargs = _extract_evaluation_policy_kwargs(ns)
-            audit = evaluate_capture(
+            audit = _blackbox_core.evaluate_capture(
                 ns.capture,
                 schedule_path=ns.schedule,
                 include_decisions=ns.include_decisions,
@@ -1448,38 +1489,42 @@ def main(argv: list[str] | None = None) -> int:
                 **policy_kwargs,
             )
             sys.stdout.write(
-                _dumps_strict_json(audit) if ns.as_json else _format_evaluate_text(audit)
+                _blackbox_io._dumps_strict_json(audit)
+                if ns.as_json
+                else _format_evaluate_text(audit)
             )
             return 0
 
         if ns.subcommand == "diff":
-            diff = diff_audit_files(
+            diff = _blackbox_core.diff_audit_files(
                 ns.audit_a,
                 ns.audit_b,
                 float_tol=ns.float_tol,
                 max_divergences=ns.max_divergences,
             )
             sys.stdout.write(
-                _dumps_strict_json(diff) if ns.as_json else _format_diff_text(diff)
+                _blackbox_io._dumps_strict_json(diff) if ns.as_json else _format_diff_text(diff)
             )
             if ns.fail_on_diff and not diff["identical"]:
                 return 1
             return 0
 
         if ns.subcommand == "gate":
-            report = run_gate_suite(
+            report = _blackbox_gate.run_gate_suite(
                 ns.suite,
                 max_frames=ns.max_frames,
                 output_path=ns.output,
             )
             sys.stdout.write(
-                _dumps_strict_json(report) if ns.as_json else _format_gate_text(report)
+                _blackbox_io._dumps_strict_json(report)
+                if ns.as_json
+                else _format_gate_text(report)
             )
             return 0 if report["passed"] else 1
 
         if ns.subcommand == "sweep":
             policy_kwargs = _extract_evaluation_policy_kwargs(ns)
-            report = sweep_capture_dir(
+            report = _blackbox_gate.sweep_capture_dir(
                 ns.capture_dir,
                 max_framing_errors=ns.max_framing_errors,
                 max_signature_errors=ns.max_signature_errors,
@@ -1498,7 +1543,9 @@ def main(argv: list[str] | None = None) -> int:
                 **policy_kwargs,
             )
             sys.stdout.write(
-                _dumps_strict_json(report) if ns.as_json else _format_gate_text(report)
+                _blackbox_io._dumps_strict_json(report)
+                if ns.as_json
+                else _format_gate_text(report)
             )
             if ns.fail_on_fail and not report["passed"]:
                 return 1
@@ -1508,6 +1555,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     return 2
+
+
+_facade_module = sys.modules.get(__name__)
+if _facade_module is not None:
+    _facade_module.__class__ = _BlackboxFacadeModule
 
 
 if __name__ == "__main__":

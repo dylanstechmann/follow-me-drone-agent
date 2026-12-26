@@ -10,33 +10,22 @@ Zero dependency on `follow_me.blackbox`.
 from __future__ import annotations
 
 import os
+import re
 import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+import follow_me.blackbox_core as blackbox_core
+import follow_me.blackbox_io as blackbox_io
 from follow_me.blackbox_core import (
     _build_signing,
-    _evaluate_capture_core,
     _make_adapter,
     _resolve_safety_envelope,
     _validate_audit_dict,
-    diff_audits,
 )
 from follow_me.blackbox_io import (
     BlackboxError,
-    DEFAULT_FLOAT_TOL,
-    DEFAULT_SAMPLE_HZ,
-    GATE_SCHEMA,
-    GATE_SUITE_SCHEMA,
-    MAX_AUDIT_BYTES,
-    MAX_CAPTURE_BYTES,
-    MAX_GATE_CASES,
-    MAX_GATE_SUITE_BYTES,
-    MAX_SAMPLE_HZ,
-    MIN_SAMPLE_HZ,
-    _GATE_CASE_ID_RE,
-    _SUPPORTS_DIR_FD,
     _UNSET,
     _check_finite_float,
     _check_int,
@@ -44,7 +33,6 @@ from follow_me.blackbox_io import (
     _check_output_not_in_dir,
     _dumps_bounded_json,
     _escape_path_segment,
-    _facade_attr,
     _loads_strict_json,
     _open_existing_dir_fd,
     _read_bounded_text,
@@ -54,7 +42,6 @@ from follow_me.blackbox_io import (
     _validate_existing_dir_path,
     assert_no_forbidden_geo_keys,
     assert_no_forbidden_privacy_keys,
-    atomic_write_pairs,
     check_distinct_output_paths,
     validate_output_destination,
 )
@@ -74,6 +61,21 @@ from follow_me.sitl_bridge import (
     ReplayTransport,
     loads_capture_envelope,
 )
+
+__all__ = (
+    "GATE_SCHEMA",
+    "GATE_SUITE_SCHEMA",
+    "MAX_GATE_CASES",
+    "MAX_GATE_SUITE_BYTES",
+    "run_gate_suite",
+    "sweep_capture_dir",
+)
+
+GATE_SCHEMA: Final[str] = "follow-me-blackbox-gate/1"
+GATE_SUITE_SCHEMA: Final[str] = "follow-me-blackbox-gate-suite/1"
+MAX_GATE_SUITE_BYTES: Final[int] = 1 * 1024 * 1024
+MAX_GATE_CASES: Final[int] = 32
+_GATE_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 
 _GATE_SUITE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"schema", "cases", "description"})
 _GATE_CASE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
@@ -181,6 +183,26 @@ _GATE_ALLOWED_KWARGS: Final[frozenset[str]] = (
     | _GATE_STR_KEYS
     | _GATE_INT_LIST_KEYS
 )
+
+
+def _validate_gate_case_id(
+    case_id: object,
+    *,
+    label: str,
+    forbid_leading_dot: bool = False,
+) -> str:
+    """Validate a single gate-suite or sweep case ID against the strict ASCII naming policy."""
+    if (
+        not isinstance(case_id, str)
+        or not case_id
+        or case_id in (".", "..")
+        or (forbid_leading_dot and case_id.startswith("."))
+        or not _GATE_CASE_ID_RE.fullmatch(case_id)
+    ):
+        raise BlackboxError(
+            f"{label} must match ^[A-Za-z0-9._-]{{1,64}}$ (excluding '.' and '..')"
+        )
+    return case_id
 
 
 def _resolve_suite_relative_path(suite_dir: Path, raw_rel: object, *, label: str) -> Path:
@@ -394,7 +416,7 @@ def _parse_gate_expect(
             minimum=0.0,
         )
         if "float_tol" in raw_expect
-        else DEFAULT_FLOAT_TOL
+        else blackbox_core.DEFAULT_FLOAT_TOL
     )
 
     baseline_path: Path | None = None
@@ -407,7 +429,7 @@ def _parse_gate_expect(
         )
         base_text = _read_bounded_text(
             baseline_path,
-            max_bytes=_facade_attr("MAX_AUDIT_BYTES", MAX_AUDIT_BYTES),
+            max_bytes=blackbox_io.MAX_AUDIT_BYTES,
             label=f"case {case_id!r} baseline_audit",
         )
         base_parsed = _loads_strict_json(base_text, label=f"case {case_id!r} baseline_audit")
@@ -510,7 +532,7 @@ def _evaluate_gate_case(
     baseline_obj = expect.get("baseline_obj")
     baseline_identical: bool | None = None
     if baseline_obj is not None:
-        diff = diff_audits(baseline_obj, audit, float_tol=expect["float_tol"])
+        diff = blackbox_core.diff_audits(baseline_obj, audit, float_tol=expect["float_tol"])
         baseline_identical = bool(diff["identical"])
         if not baseline_identical:
             dc = diff["decision_comparison"]
@@ -559,10 +581,10 @@ def _build_gate_report(
     if output_path is not None:
         report_text = _dumps_bounded_json(
             report,
-            max_bytes=_facade_attr("MAX_AUDIT_BYTES", MAX_AUDIT_BYTES),
+            max_bytes=blackbox_io.MAX_AUDIT_BYTES,
             label="gate report",
         )
-        atomic_write_pairs(((output_path, report_text, "gate report"),))
+        blackbox_io.atomic_write_pairs(((output_path, report_text, "gate report"),))
     return report
 
 
@@ -574,10 +596,24 @@ def _open_and_scan_sweep_dir(
     Caller owns the returned `dir_fd` (when not `None`) and MUST close it in a `finally:` block.
     """
     norm_dir = _validate_existing_dir_path(raw_dir, label=label)
-    if _facade_attr("_SUPPORTS_DIR_FD", _SUPPORTS_DIR_FD):
+
+    def _validate_stem(stem: str) -> str:
+        return _validate_gate_case_id(
+            stem,
+            label=f"invalid case id stem {_escape_path_segment(stem)!r} in {label}",
+            forbid_leading_dot=True,
+        )
+
+    if blackbox_io._SUPPORTS_DIR_FD:
         dir_fd, dir_st = _open_existing_dir_fd(norm_dir, label=label)
         try:
-            entries = _scan_strict_json_entries(norm_dir, dir_fd=dir_fd, label=label)
+            entries = _scan_strict_json_entries(
+                norm_dir,
+                dir_fd=dir_fd,
+                label=label,
+                max_entries=MAX_GATE_CASES,
+                validate_stem=_validate_stem,
+            )
         except BaseException:
             os.close(dir_fd)
             raise
@@ -589,7 +625,13 @@ def _open_and_scan_sweep_dir(
         raise BlackboxError(
             f"cannot inspect {label}: {exc.strerror or type(exc).__name__}"
         ) from exc
-    entries = _scan_strict_json_entries(norm_dir, dir_fd=None, label=label)
+    entries = _scan_strict_json_entries(
+        norm_dir,
+        dir_fd=None,
+        label=label,
+        max_entries=MAX_GATE_CASES,
+        validate_stem=_validate_stem,
+    )
     return norm_dir, None, dir_st_fb, entries
 
 
@@ -602,7 +644,7 @@ def _read_and_parse_sweep_capture(
     max_frames: int,
 ) -> CaptureEnvelope:
     """Read and parse a single capture file via open `dir_fd` (or bounded fallback path)."""
-    max_capture = _facade_attr("MAX_CAPTURE_BYTES", MAX_CAPTURE_BYTES)
+    max_capture = blackbox_io.MAX_CAPTURE_BYTES
     if dir_fd is not None:
         text = _read_bounded_text_in_dir_fd(
             dir_fd, name, max_bytes=max_capture, label=f"capture {case_id!r}"
@@ -625,7 +667,7 @@ def _read_and_validate_sweep_baseline(
     name: str,
 ) -> dict[str, Any]:
     """Read and validate a single baseline safety audit via open `dir_fd` (or bounded fallback path)."""
-    max_audit = _facade_attr("MAX_AUDIT_BYTES", MAX_AUDIT_BYTES)
+    max_audit = blackbox_io.MAX_AUDIT_BYTES
     if dir_fd is not None:
         text = _read_bounded_text_in_dir_fd(
             dir_fd, name, max_bytes=max_audit, label=f"baseline {case_id!r}"
@@ -742,7 +784,7 @@ def sweep_capture_dir(
     max_escalations: int | None = None,
     require_no_escalation: bool = False,
     baseline_dir: Path | str | None = None,
-    float_tol: float = DEFAULT_FLOAT_TOL,
+    float_tol: float = blackbox_core.DEFAULT_FLOAT_TOL,
     max_frames: int = DEFAULT_MAX_CAPTURED_FRAMES,
     output_path: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -814,10 +856,10 @@ def sweep_capture_dir(
     # Fail closed upfront on malformed probe, signing, supervisor, or adapter parameters
     # before opening or reading any capture/baseline file body.
     _check_finite_float(
-        DEFAULT_SAMPLE_HZ if sample_hz is None else sample_hz,
+        blackbox_core.DEFAULT_SAMPLE_HZ if sample_hz is None else sample_hz,
         "--sample-hz",
-        minimum=MIN_SAMPLE_HZ,
-        maximum=MAX_SAMPLE_HZ,
+        minimum=blackbox_core.MIN_SAMPLE_HZ,
+        maximum=blackbox_core.MAX_SAMPLE_HZ,
     )
     _check_finite_float(
         0.0 if probe_yaw is None else probe_yaw, "--probe-yaw", minimum=-1.0, maximum=1.0
@@ -906,9 +948,6 @@ def sweep_capture_dir(
         signing=probe_signing,
     )
 
-    read_capture = _facade_attr("_read_and_parse_sweep_capture", _read_and_parse_sweep_capture)
-    eval_core = _facade_attr("_evaluate_capture_core", _evaluate_capture_core)
-
     cap_fd: int | None = None
     base_fd: int | None = None
     try:
@@ -969,7 +1008,7 @@ def sweep_capture_dir(
 
         case_results: list[dict[str, Any]] = []
         for case_id, fname in cap_entries:
-            capture_env = read_capture(
+            capture_env = _read_and_parse_sweep_capture(
                 cap_dir_norm, cap_fd, case_id=case_id, name=fname, max_frames=max_frames
             )
             baseline_obj: dict[str, Any] | None = None
@@ -979,7 +1018,7 @@ def sweep_capture_dir(
                 )
             include_decisions = baseline_obj is not None and "decisions" in baseline_obj
 
-            audit, wire_diag = eval_core(
+            audit, wire_diag = blackbox_core._evaluate_capture_core(
                 None,
                 schedule_path=None,
                 sample_hz=sample_hz,
@@ -1107,7 +1146,7 @@ def run_gate_suite(
         )
     text = _read_bounded_text(
         suite_p,
-        max_bytes=_facade_attr("MAX_GATE_SUITE_BYTES", MAX_GATE_SUITE_BYTES),
+        max_bytes=MAX_GATE_SUITE_BYTES,
         label="gate suite",
     )
     obj = _loads_strict_json(text, label="gate suite")
@@ -1125,7 +1164,7 @@ def run_gate_suite(
         raise BlackboxError("gate suite description must be a string")
 
     raw_cases = obj.get("cases")
-    max_cases = _facade_attr("MAX_GATE_CASES", MAX_GATE_CASES)
+    max_cases = MAX_GATE_CASES
     if not isinstance(raw_cases, list) or not (1 <= len(raw_cases) <= max_cases):
         raise BlackboxError(
             f"gate suite 'cases' must be a list of 1..{max_cases} case objects"
@@ -1143,15 +1182,9 @@ def run_gate_suite(
         extra_case = sorted(set(raw_case.keys()) - _GATE_CASE_ALLOWED_KEYS)
         if extra_case:
             raise BlackboxError(f"gate suite cases[{idx}] has unexpected keys: {extra_case}")
-        case_id = raw_case.get("id")
-        if (
-            not isinstance(case_id, str)
-            or case_id in (".", "..")
-            or not _GATE_CASE_ID_RE.fullmatch(case_id)
-        ):
-            raise BlackboxError(
-                f"gate suite cases[{idx}].id must match ^[A-Za-z0-9._-]{{1,64}}$ (excluding '.' and '..')"
-            )
+        case_id = _validate_gate_case_id(
+            raw_case.get("id"), label=f"gate suite cases[{idx}].id"
+        )
         if case_id in seen_ids:
             raise BlackboxError(f"duplicate gate suite case id {case_id!r}")
         seen_ids.add(case_id)
@@ -1215,7 +1248,6 @@ def run_gate_suite(
                         output_path, input_path, label_a="gate report", label_b=input_label
                     )
 
-    eval_core = _facade_attr("_evaluate_capture_core", _evaluate_capture_core)
     case_results: list[dict[str, Any]] = []
     for spec in parsed_cases:
         case_id = spec["id"]
@@ -1223,7 +1255,7 @@ def run_gate_suite(
         baseline_obj = expect["baseline_obj"]
         include_decisions = baseline_obj is not None and "decisions" in baseline_obj
 
-        audit, wire_diag = eval_core(
+        audit, wire_diag = blackbox_core._evaluate_capture_core(
             spec["capture_path"],
             schedule_path=spec["schedule_path"],
             envelope_file=spec["envelope_file"],
