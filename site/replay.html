@@ -11,6 +11,7 @@
   <script type="module" src="assets/replay.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="site-header">
     <div class="bar">
       <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">Follow-me drone</a>
@@ -28,7 +29,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content">
     <section>
       <h1>Replay viewer</h1>
       <p class="lede">The council combines several imperfect guesses of where the rider is. Step through a log to see what each source said, how far the council trusted it, which readings its outlier gate kept, and the mode and command that came out.</p>
@@ -79,7 +80,7 @@
         <svg id="plot" role="img" aria-label="Top-down plot of the readings and the fused estimate for the current tick"></svg>
         <ul class="legend" id="plot-legend"></ul>
       </figure>
-      <div class="card" id="tick-panel" aria-live="polite"></div>
+      <div class="card" id="tick-panel"></div>
     </section>
 
     <section class="card">
@@ -105,7 +106,7 @@
       <ul class="legend" id="mode-legend"></ul>
       <details>
         <summary>Table view: every tick</summary>
-        <div class="table-wrap"><table id="tick-table"></table></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Replay ticks table"><table id="tick-table"></table></div>
       </details>
     </section>
 

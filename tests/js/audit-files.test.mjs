@@ -15,7 +15,11 @@ import {
   compareAuditSummaries,
   computeAltitudeScale,
   filterAuditDecisions,
+  filterDecisionDivergences,
+  filterInspectParameters,
+  filterInspectStatustexts,
   filterPolicyGateCases,
+  filterReasonCountDeltas,
   fmtBoundNum,
   formatBlackboxDiffCommand,
   formatTelemetryBoundsSummary,
@@ -1348,4 +1352,133 @@ test("Wave 23 pure helpers: filterAuditDecisions, filterPolicyGateCases, formatT
   assert.equal(sanitizeDownloadStem("CON.txt", { extPattern: /\.txt$/i, reservedPrefix: "" }), "");
   assert.equal(sanitizeDownloadStem("CON.txt", { extPattern: /\.txt$/i, reservedPrefix: "trace-" }), "trace-CON");
   assert.equal(sanitizeDownloadStem("a".repeat(100), { maxLength: 16 }), "a".repeat(16));
+});
+
+test("Inspect and Diff filter helpers handle invalid inputs, boundary severities, null sides, and case-insensitive queries", () => {
+  // 1. filterInspectParameters
+  for (const badParams of [null, undefined, [], "bad", 42]) {
+    assert.deepEqual(filterInspectParameters(badParams), []);
+  }
+  const params = {
+    Z_PARAM: { value: 12.5, type: 9, index: 2, count: 3 },
+    A_FENCE_ENABLE: { value: 1, type: 9, index: 0, count: 3 },
+    B_NULL_VAL: { value: null, type: 9, index: 1, count: 3 },
+    BAD_ENTRY: "not-an-object",
+  };
+  const allParams = filterInspectParameters(params, "  ");
+  assert.deepEqual(allParams.map((p) => p.name), ["A_FENCE_ENABLE", "B_NULL_VAL", "Z_PARAM"]);
+  assert.deepEqual(allParams[0], { name: "A_FENCE_ENABLE", value: 1, type: 9, index: 0, count: 3 });
+  assert.deepEqual(filterInspectParameters(params, "fence").map((p) => p.name), ["A_FENCE_ENABLE"]);
+  assert.deepEqual(filterInspectParameters(params, "12.5").map((p) => p.name), ["Z_PARAM"]);
+  assert.deepEqual(filterInspectParameters(params, "NULL").map((p) => p.name), ["B_NULL_VAL"]);
+
+  // 2. filterInspectStatustexts
+  for (const badSt of [null, undefined, {}, "bad", 123]) {
+    assert.deepEqual(filterInspectStatustexts(badSt), []);
+  }
+  const statustexts = [
+    { t_s: 0.1, severity: 2, text: "CRIT: Battery cell fail", chunk_count: 1 },
+    { t_s: 0.2, severity: 3, text: "ERR: EKF variance high", chunk_count: 1 },
+    { t_s: 0.3, severity: 4, text: "WARN: Compass interference", chunk_count: 1 },
+    { t_s: 0.4, severity: 6, text: "INFO: Guided ready", chunk_count: 1 },
+    { t_s: 0.5, severity: 7, text: "DEBUG: Heartbeat tick", chunk_count: 1 },
+    { t_s: 0.6, severity: "invalid", text: "ignored", chunk_count: 1 },
+    null,
+    [],
+  ];
+  assert.deepEqual(filterInspectStatustexts(statustexts).map((s) => s.severity), [2, 3, 4, 6, 7]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 4 }).map((s) => s.severity), [2, 3, 4]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 3 }).map((s) => s.severity), [2, 3]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 2 }).map((s) => s.severity), [2]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 1 }), []);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: null }).map((s) => s.severity), [2, 3, 4, 6, 7, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: "" }).map((s) => s.severity), [2, 3, 4, 6, 7, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 4, query: "  ekf " }).map((s) => s.severity), [3]);
+  // Explicit boolean & non-finite maxSeverity rejection
+  for (const badSev of [true, false, NaN, Infinity, -Infinity, "4"]) {
+    assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: badSev }), []);
+  }
+
+  // 3. filterReasonCountDeltas
+  for (const badDeltas of [null, undefined, [], "bad", 42]) {
+    assert.deepEqual(filterReasonCountDeltas(badDeltas), []);
+  }
+  const deltas = {
+    z_unchanged: { before: 2, after: 2, delta: 0 },
+    b_changed: { before: 1, after: 3, delta: 2 },
+    a_added: { before: 0, after: 1, delta: 1 },
+    c_removed: { before: 2, after: 0, delta: -2 },
+    bad_row: null,
+  };
+  const allDeltas = filterReasonCountDeltas(deltas, ["a_added"], ["c_removed"]);
+  assert.deepEqual(allDeltas, [
+    { reason: "a_added", before: 0, after: 1, delta: 1, change: "Added" },
+    { reason: "b_changed", before: 1, after: 3, delta: 2, change: "Changed" },
+    { reason: "c_removed", before: 2, after: 0, delta: -2, change: "Removed" },
+    { reason: "z_unchanged", before: 2, after: 2, delta: 0, change: "Unchanged" },
+  ]);
+  assert.deepEqual(
+    filterReasonCountDeltas(deltas, ["a_added"], ["c_removed"], { changedOnly: true }).map((r) => r.reason),
+    ["a_added", "b_changed", "c_removed"],
+  );
+  assert.deepEqual(
+    filterReasonCountDeltas(deltas, ["a_added"], ["c_removed"], { query: "ADDED" }).map((r) => r.reason),
+    ["a_added"],
+  );
+  assert.deepEqual(
+    filterReasonCountDeltas(deltas, ["a_added"], ["c_removed"], { changedOnly: true, query: "unchanged" }),
+    [],
+  );
+
+  // 4. filterDecisionDivergences (including null before/after sides on length_mismatch)
+  for (const badDiv of [null, undefined, {}, "bad", 42]) {
+    assert.deepEqual(filterDecisionDivergences(badDiv), []);
+  }
+  const divergences = [
+    {
+      index: 0,
+      kind: "mismatch",
+      fields: ["clamped", "reasons"],
+      before: { seq: 10, reasons: ["autopilot_non_guided"] },
+      after: { seq: 10, reasons: ["board_voltage_low"] },
+    },
+    {
+      index: 4,
+      kind: "length_mismatch",
+      fields: ["decision_count"],
+      before: null,
+      after: { seq: 42, reasons: ["esc_rpm_imbalance_high"] },
+    },
+    {
+      index: 5,
+      kind: "length_mismatch",
+      fields: ["decision_count"],
+      before: { seq: 55, reasons: ["geofence_radius"] },
+      after: null,
+    },
+    null,
+    [],
+  ];
+  assert.equal(filterDecisionDivergences(divergences).length, 3);
+  assert.deepEqual(filterDecisionDivergences(divergences, { field: 123 }), []);
+  assert.deepEqual(
+    filterDecisionDivergences(divergences, { field: "decision_count" }).map((d) => d.index),
+    [4, 5],
+  );
+  assert.deepEqual(
+    filterDecisionDivergences(divergences, { query: "42" }).map((d) => d.index),
+    [4],
+  );
+  assert.deepEqual(
+    filterDecisionDivergences(divergences, { query: "GEOFENCE" }).map((d) => d.index),
+    [5],
+  );
+  assert.deepEqual(
+    filterDecisionDivergences(divergences, { query: "length_mismatch" }).map((d) => d.index),
+    [4, 5],
+  );
+  assert.deepEqual(
+    filterDecisionDivergences(divergences, { field: "reasons", query: "BOARD_VOLTAGE" }).map((d) => d.index),
+    [0],
+  );
 });

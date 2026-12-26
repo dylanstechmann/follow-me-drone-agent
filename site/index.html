@@ -11,6 +11,7 @@
   <script type="module" src="assets/index.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="site-header">
     <div class="bar">
       <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">Follow-me drone</a>
@@ -28,7 +29,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content">
     <section>
       <p class="eyebrow">Personal hobby and learning project</p>
       <h1>A drone that follows a skater, worked out one part at a time</h1>
@@ -115,7 +116,7 @@
       <h2>SITL safety gate matrix</h2>
       <div class="card">
         <p class="muted small">Read-only summary of the opt-in synthetic scenarios verified across two pinned ArduPilot release lines — <code>Copter-4.6.3</code> (default) and <code>Copter-4.5.7</code> — under <code>pymavlink==2.4.50</code> (loopback only; explicit profile capability flags account for upstream 4.5.x vs 4.6.x fence <code>STATUSTEXT</code> wording without weakening safety checks) alongside open PX4, real hardware, real radio/bench kill, flight, and human-review gaps. Full evidence and non-claims live in <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/sitl-bridge.md">docs/sitl-bridge.md</a> and <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/safety.md">docs/safety.md</a>. Nothing has flown and nothing here is flight-ready.</p>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="SITL safety gate matrix">
           <table class="compact">
             <thead>
               <tr>

@@ -324,6 +324,10 @@ function selectPass(id) {
   $("pass-select").value = state.pass.id;
   history.replaceState(null, "", `#${state.pass.id}`);
   render();
+  const status = $("pass-status");
+  if (status) {
+    status.textContent = `Selected ${passName(state.pass)}: ${usdRange(state.pass.core)} per drone, ${state.pass.budget_status}.`;
+  }
 }
 
 async function main() {

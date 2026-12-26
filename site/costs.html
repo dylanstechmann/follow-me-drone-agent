@@ -11,6 +11,7 @@
   <script type="module" src="assets/costs.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="site-header">
     <div class="bar">
       <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">Follow-me drone</a>
@@ -28,7 +29,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content">
     <section>
       <h1>Cost explorer</h1>
       <p class="lede">What the repo's cost model says the drone costs. Each pass is one way of getting the parts, from buying everything at retail to designing boards and having a factory assemble them.</p>
@@ -54,11 +55,12 @@
         <div class="pass-chart" id="pass-chart"></div>
         <details>
           <summary>Table view: every pass</summary>
-          <div class="table-wrap"><table id="pass-table"></table></div>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Cost summary for every pass"><table id="pass-table"></table></div>
         </details>
       </div>
-      <div class="card" id="pass-detail" aria-live="polite"></div>
+      <div class="card" id="pass-detail"></div>
     </section>
+    <p id="pass-status" class="visually-hidden" role="status"></p>
 
     <section class="card">
       <p class="chart-title" id="drone-title">Cost per drone as the number of drones grows</p>
@@ -68,7 +70,7 @@
       <p class="small muted">It assumes one order per design for the whole batch and the same unit prices at every count, so real volume discounts would lower it. The PCB assembly setup and loading fees are paid once per order; the import-duty allowance stays per drone.</p>
       <details>
         <summary>Table view: the selected pass at each count</summary>
-        <div class="table-wrap"><table id="drone-table"></table></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Selected pass cost by drone count"><table id="drone-table"></table></div>
       </details>
     </section>
 
@@ -83,7 +85,7 @@
           <label>Status <select id="price-status"></select></label>
           <label>Freshness <select id="price-fresh"></select></label>
         </div>
-        <div class="table-wrap" style="margin-top: 8px; max-height: 420px; overflow-y: auto"><table id="price-table"></table></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Price freshness and status table" style="margin-top: 8px; max-height: 420px; overflow-y: auto"><table id="price-table"></table></div>
       </div>
       <div class="card">
         <p class="chart-title">Bought from one place</p>
