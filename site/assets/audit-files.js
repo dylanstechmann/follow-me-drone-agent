@@ -1678,6 +1678,121 @@ export function filterPolicyGateCases(cases, { status = "all", query = "" } = {}
   });
 }
 
+export function filterInspectParameters(parameters, query = "") {
+  if (!isPlainObject(parameters)) return [];
+  const needle = String(query ?? "").trim().toLowerCase();
+  const out = [];
+  for (const name of Object.keys(parameters).sort()) {
+    const p = parameters[name];
+    if (!isPlainObject(p)) continue;
+    const entry = {
+      name,
+      value: p.value,
+      type: p.type,
+      index: p.index,
+      count: p.count,
+    };
+    if (!needle) {
+      out.push(entry);
+      continue;
+    }
+    const valStr = p.value === null || p.value === undefined ? "" : String(p.value);
+    if (name.toLowerCase().includes(needle) || valStr.toLowerCase().includes(needle)) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+export function filterInspectStatustexts(statustexts, options = {}) {
+  if (!Array.isArray(statustexts)) return [];
+  const opts = isPlainObject(options) ? options : {};
+  const maxSeverity = Object.hasOwn(opts, "maxSeverity") ? opts.maxSeverity : 7;
+  const query = Object.hasOwn(opts, "query") ? opts.query : "";
+  let sevCap = null;
+  if (maxSeverity !== null && maxSeverity !== undefined && maxSeverity !== "") {
+    if (typeof maxSeverity === "boolean" || typeof maxSeverity !== "number" || !Number.isFinite(maxSeverity)) {
+      return [];
+    }
+    sevCap = maxSeverity;
+  }
+  const needle = String(query ?? "").trim().toLowerCase();
+  return statustexts.filter((s) => {
+    if (!s || typeof s !== "object" || Array.isArray(s)) return false;
+    if (sevCap !== null && (typeof s.severity !== "number" || !Number.isFinite(s.severity) || s.severity > sevCap)) {
+      return false;
+    }
+    if (!needle) return true;
+    return String(s.text ?? "").toLowerCase().includes(needle);
+  });
+}
+
+export function filterReasonCountDeltas(deltas, added = [], removed = [], options = {}) {
+  if (!isPlainObject(deltas)) return [];
+  const opts = isPlainObject(options) ? options : {};
+  const changedOnly = Boolean(opts.changedOnly);
+  const needle = String((Object.hasOwn(opts, "query") ? opts.query : "") ?? "").trim().toLowerCase();
+  const addedSet = new Set(Array.isArray(added) ? added : []);
+  const removedSet = new Set(Array.isArray(removed) ? removed : []);
+  const out = [];
+  for (const reason of Object.keys(deltas).sort()) {
+    const row = deltas[reason];
+    if (!isPlainObject(row)) continue;
+    const change = addedSet.has(reason)
+      ? "Added"
+      : removedSet.has(reason)
+        ? "Removed"
+        : row.delta !== 0
+          ? "Changed"
+          : "Unchanged";
+    if (changedOnly && change === "Unchanged") continue;
+    if (needle && !reason.toLowerCase().includes(needle) && !change.toLowerCase().includes(needle)) {
+      continue;
+    }
+    out.push({
+      reason,
+      before: row.before,
+      after: row.after,
+      delta: row.delta,
+      change,
+    });
+  }
+  return out;
+}
+
+export function filterDecisionDivergences(divergences, options = {}) {
+  if (!Array.isArray(divergences)) return [];
+  const opts = isPlainObject(options) ? options : {};
+  const field = Object.hasOwn(opts, "field") ? opts.field : "";
+  if (field !== "" && field !== null && field !== undefined && typeof field !== "string") {
+    return [];
+  }
+  const fieldFilter = typeof field === "string" ? field : "";
+  const needle = String((Object.hasOwn(opts, "query") ? opts.query : "") ?? "").trim().toLowerCase();
+  return divergences.filter((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    if (fieldFilter && (!Array.isArray(item.fields) || !item.fields.includes(fieldFilter))) {
+      return false;
+    }
+    if (!needle) return true;
+    const indexStr = item.index === null || item.index === undefined ? "" : String(item.index);
+    if (indexStr.toLowerCase().includes(needle)) return true;
+    if (String(item.kind ?? "").toLowerCase().includes(needle)) return true;
+    const fieldsStr = Array.isArray(item.fields) ? item.fields.join(" ") : "";
+    if (fieldsStr.toLowerCase().includes(needle)) return true;
+    for (const side of [item.before, item.after]) {
+      if (!side || typeof side !== "object") continue;
+      if (side.seq !== null && side.seq !== undefined && String(side.seq).toLowerCase().includes(needle)) {
+        return true;
+      }
+      if (Array.isArray(side.reasons) && side.reasons.some((r) => typeof r === "string" && r.toLowerCase().includes(needle))) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
 export function fmtBoundNum(val, digits = 2, suffix = "") {
   if (val === null || val === undefined || !Number.isFinite(val)) return "—";
   return `${fixed(val, digits)}${suffix}`;

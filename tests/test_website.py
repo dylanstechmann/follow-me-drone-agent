@@ -746,3 +746,88 @@ def test_audit_examples_data_works_under_symlinked_tmpdir(tmp_path, monkeypatch)
     assert examples["diff"]["schema"] == "follow-me-safety-audit-diff/1"
     assert examples["gate"]["schema"] == "follow-me-blackbox-gate/1"
     assert examples["gate"]["passed"] is True
+
+
+def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
+    # 1. Skip-link as first child of <body> and <main id="main-content"> across all 7 pages
+    for page in PAGES:
+        html = (site / page).read_text(encoding="utf-8")
+        assert re.search(
+            r'<body\b[^>]*>\s*<a\s+class="skip-link"\s+href="#main-content">Skip to main content</a>',
+            html,
+        ), f"missing skip-link as first child of <body> in {page}"
+        assert '<main id="main-content">' in html, f"missing <main id=\"main-content\"> in {page}"
+
+    # 2. Live-region hygiene: multi-card panels drop aria-live; concise status elements retain it
+    for page, elem_id in (
+        ("camera.html", "panel"),
+        ("replay.html", "tick-panel"),
+        ("parts.html", "part-card"),
+        ("costs.html", "pass-detail"),
+    ):
+        html = (site / page).read_text(encoding="utf-8")
+        tag = re.search(rf'<[^>]*\bid="{elem_id}"[^>]*>', html)
+        assert tag is not None, f"missing #{elem_id} in {page}"
+        assert "aria-live" not in tag.group(0), f"#{elem_id} in {page} must not have aria-live"
+
+    for page, elem_id in (
+        ("parts.html", "geometry-live-status"),
+        ("parts.html", "rec-hole-suggestions-preview"),
+        ("camera.html", "status"),
+        ("scenario.html", "mission-announcement"),
+    ):
+        html = (site / page).read_text(encoding="utf-8")
+        tag = re.search(rf'<[^>]*\bid="{elem_id}"[^>]*>', html)
+        assert tag is not None, f"missing #{elem_id} in {page}"
+        assert 'aria-live="polite"' in tag.group(0), f"#{elem_id} in {page} must retain aria-live='polite'"
+
+    costs_html = (site / "costs.html").read_text(encoding="utf-8")
+    pass_status = re.search(r'<p\b[^>]*\bid="pass-status"[^>]*>', costs_html)
+    assert pass_status is not None
+    assert 'class="visually-hidden"' in pass_status.group(0)
+    assert 'role="status"' in pass_status.group(0)
+    costs_js = (site / "assets" / "costs.js").read_text(encoding="utf-8")
+    assert '$("pass-status")' in costs_js
+
+    # 3. All 6 static .table-wrap containers expose tabindex="0" role="region" aria-label="..."
+    expected_table_regions = {
+        "index.html": ["SITL safety gate matrix"],
+        "costs.html": [
+            "Cost summary for every pass",
+            "Selected pass cost by drone count",
+            "Price freshness and status table",
+        ],
+        "replay.html": ["Replay ticks table"],
+        "scenario.html": ["Scenario events table"],
+    }
+    for page, expected_labels in expected_table_regions.items():
+        html = (site / page).read_text(encoding="utf-8")
+        wraps = re.findall(r'<div\b[^>]*class="[^"]*\btable-wrap\b[^"]*"[^>]*>', html)
+        assert len(wraps) == len(expected_labels), f"{page}: expected {len(expected_labels)} .table-wrap, got {len(wraps)}"
+        for wrap, label in zip(wraps, expected_labels):
+            assert 'tabindex="0"' in wrap, f"{page}: missing tabindex='0' on {wrap}"
+            assert 'role="region"' in wrap, f"{page}: missing role='region' on {wrap}"
+            assert f'aria-label="{label}"' in wrap, f"{page}: missing aria-label='{label}' on {wrap}"
+
+    # 4. CSS tokens & contrast/focus rules in style.css and scenario.css
+    style_css = (site / "assets" / "style.css").read_text(encoding="utf-8")
+    for token in ("--link:", "--btn-primary-bg:", "--btn-primary-bg-hover:", "--btn-primary-ink:"):
+        assert style_css.count(token) >= 3, f"expected {token} in light, prefers-color-scheme: dark, and [data-theme=dark]"
+    assert "--link: #1f64ba;" in style_css
+    assert "--btn-primary-bg: #1f64ba;" in style_css
+    assert "--btn-primary-bg-hover: #19549e;" in style_css
+    assert "--btn-primary-ink: #ffffff;" in style_css
+    assert "--link: #5ea3f5;" in style_css
+    assert "--btn-primary-bg: #5ea3f5;" in style_css
+    assert "--btn-primary-bg-hover: #7bb5f7;" in style_css
+    assert "--btn-primary-ink: #0d0d0d;" in style_css
+    assert "opacity: 0.92" not in style_css
+    assert ".skip-link:focus-visible" in style_css
+    assert ".file-btn:focus-within" in style_css
+    assert ".table-wrap:focus-visible" in style_css
+
+    scenario_css = (site / "assets" / "scenario.css").read_text(encoding="utf-8")
+    assert "filter: brightness(1.08)" not in scenario_css
+    assert "var(--link)" in scenario_css
+    assert "var(--btn-primary-bg)" in scenario_css
+    assert "var(--btn-primary-ink)" in scenario_css

@@ -12,6 +12,7 @@
   <script type="module" src="assets/parts.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="site-header">
     <div class="bar">
       <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">Follow-me drone</a>
@@ -29,7 +30,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content">
     <section>
       <h1>Printable parts</h1>
       <p class="lede">Adjustable models for the bench stage, written in OpenSCAD, for any desktop FDM printer. Move the sliders to fit your hardware, check bed fit and overhangs in 3D, and download the STL for the slicer.</p>
@@ -63,7 +64,7 @@
           <button class="btn" type="button" id="reset-view">Reset view</button>
         </div>
       </div>
-      <div class="card" id="part-card" aria-live="polite"></div>
+      <div class="card" id="part-card"></div>
     </section>
 
     <section class="card" aria-labelledby="adjust-heading">
