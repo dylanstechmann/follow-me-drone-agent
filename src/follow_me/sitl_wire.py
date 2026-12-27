@@ -25,16 +25,10 @@ __all__ = (
     "BATTERY_TEMP_INVALID_CDEG",
     "BATTERY_VOLTAGES_EXT_LEN",
     "BATTERY_VOLTAGES_LEN",
-    "CAPTURE_SCHEMA",
     "CHECKSUM_LEN",
     "COMMAND_LONG_EXACT_INT_MAX",
     "CORE_SENSOR_HEALTH_MASK",
     "CRC_EXTRA",
-    "DEFAULT_CLIMB_SPEED_MPS",
-    "DEFAULT_HOVER_SPEED_MPS",
-    "DEFAULT_MAX_CAPTURED_FRAMES",
-    "DEFAULT_STALE_AFTER_S",
-    "DEFAULT_YAW_RATE_DPS",
     "EKF_ATTITUDE",
     "EKF_CONST_POS_MODE",
     "EKF_GPS_GLITCHING",
@@ -60,7 +54,6 @@ __all__ = (
     "GPS_FIX_TYPE_NO_FIX",
     "GPS_FIX_TYPE_NO_GPS",
     "HEADER_LEN",
-    "KILL_THRESHOLD_US",
     "MAVLINK_IFLAG_SIGNED",
     "MAVLINK_V1_HEADER_LEN",
     "MAVLINK_V1_STX",
@@ -142,7 +135,6 @@ __all__ = (
     "MAX_PAYLOAD_LEN",
     "MESSAGE_LENGTHS",
     "MESSAGE_NAMES",
-    "MIN_HEADING_SPEED_MPS",
     "MSG_AHRS",
     "MSG_ALTITUDE",
     "MSG_ATTITUDE",
@@ -199,7 +191,6 @@ __all__ = (
     "SYNTHETIC_PRE_SITL",
     "SYS_STATUS_VOLTAGE_INVALID_MV",
     "SignatureError",
-    "StaleStateError",
     "TYPE_MASK_VELOCITY_YAW_RATE",
     "UINT16_UNKNOWN",
     "UnknownMessageError",
@@ -344,8 +335,6 @@ MAV_POWER_STATUS_PERIPH_OVERCURRENT: Final[int] = 8
 MAV_POWER_STATUS_PERIPH_HIPOWER_OVERCURRENT: Final[int] = 16
 MAV_POWER_STATUS_CHANGED: Final[int] = 32
 
-CAPTURE_SCHEMA: Final[str] = "follow-me-mavlink-capture/1"
-DEFAULT_MAX_CAPTURED_FRAMES: Final[int] = 50_000
 _GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
     {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
 )
@@ -440,12 +429,6 @@ COMMAND_LONG_EXACT_INT_MAX: Final[int] = 1 << 24
 # Position, acceleration and yaw are ignored; velocity and yaw rate are used.
 TYPE_MASK_VELOCITY_YAW_RATE: Final[int] = 0x05C7
 
-DEFAULT_HOVER_SPEED_MPS: Final[float] = 2.0
-DEFAULT_CLIMB_SPEED_MPS: Final[float] = 1.0
-DEFAULT_YAW_RATE_DPS: Final[float] = 60.0
-DEFAULT_STALE_AFTER_S: Final[float] = 2.0
-KILL_THRESHOLD_US: Final[int] = 1500
-MIN_HEADING_SPEED_MPS: Final[float] = 0.3
 RC_INVALID_RAW: Final[int] = 0xFFFF
 
 
@@ -500,10 +483,6 @@ class UnknownMessageError(MavlinkError):
     @property
     def signed(self) -> bool:
         return self._signed
-
-
-class StaleStateError(MavlinkError):
-    """Telemetry needed by a caller is stale (sending itself stays allowed)."""
 
 
 @dataclass(frozen=True)
@@ -1195,6 +1174,22 @@ def _check_int(value: object, name: str, minimum: int, maximum: int) -> int:
     return value
 
 
+def _finite_positive(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be finite and positive")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite and positive") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    return out
+
+
+def _error_text(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _check_finite_float32(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise FrameError(f"{name} must be a finite number")
@@ -1876,8 +1871,32 @@ def _datagram_has_global_position(data: bytes) -> bool:
 
     Walks all concatenated frames in a datagram (including signed MAVLink 2 frames) via
     `iter_wire_packets()` so even truncated global-position frames are detected fail-closed.
+    If malformed bytes are encountered, scans the malformed tail for embedded MAVLink 1/2
+    global-position headers so garbage-prefixed global-position packets cannot slip through.
     """
-    return any(pkt.msgid in _GLOBAL_POSITION_MSGIDS for pkt in iter_wire_packets(data))
+    offset = 0
+    for pkt in iter_wire_packets(data):
+        if pkt.msgid in _GLOBAL_POSITION_MSGIDS:
+            return True
+        if pkt.malformed:
+            raw = bytes(data)
+            n = len(raw)
+            for pos in range(offset, n):
+                stx = raw[pos]
+                if stx == MAVLINK_V2_STX and pos + HEADER_LEN <= n:
+                    if int.from_bytes(raw[pos + 7 : pos + 10], "little") in _GLOBAL_POSITION_MSGIDS:
+                        return True
+                elif stx == MAVLINK_V1_STX and pos + MAVLINK_V1_HEADER_LEN <= n:
+                    if raw[pos + 5] in _GLOBAL_POSITION_MSGIDS:
+                        return True
+            return False
+        if pkt.version == 2:
+            offset += HEADER_LEN + pkt.payload_len + CHECKSUM_LEN + (
+                SIGNATURE_LEN if pkt.signed else 0
+            )
+        elif pkt.version == 1:
+            offset += MAVLINK_V1_HEADER_LEN + pkt.payload_len + CHECKSUM_LEN
+    return False
 
 
 def encode_heartbeat(

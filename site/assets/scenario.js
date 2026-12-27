@@ -491,7 +491,14 @@ function wire() {
   document.addEventListener("keydown", (event) => {
     const target = event.target;
     const tag = target?.tagName || "";
-    if (["INPUT", "SELECT", "TEXTAREA", "BUTTON", "A"].includes(tag) || target?.isContentEditable || !state.trace || state.dirty || state.busy) return;
+    if (
+      ["INPUT", "SELECT", "TEXTAREA", "BUTTON", "A", "SUMMARY"].includes(tag) ||
+      target?.isContentEditable ||
+      target?.closest?.(".table-wrap, [role='region'][tabindex='0']") ||
+      !state.trace ||
+      state.dirty ||
+      state.busy
+    ) return;
     if (event.key === " ") { play(); event.preventDefault(); }
     else if (event.key === "ArrowRight") { seek(state.timeline.index + 1); event.preventDefault(); }
     else if (event.key === "ArrowLeft") { seek(state.timeline.index - 1); event.preventDefault(); }

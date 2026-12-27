@@ -613,7 +613,6 @@ body.dragging .drop-hint { border-color: var(--accent); }
 
 .record-form { display: grid; gap: 16px; min-width: 0; }
 .record-form > * { min-width: 0; }
-.record-form [hidden] { display: none !important; }
 .record-form pre { max-width: 100%; overflow-x: auto; }
 .record-fieldset {
   border: 1px solid var(--grid);

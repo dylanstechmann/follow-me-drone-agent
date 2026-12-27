@@ -788,40 +788,78 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
     assert 'role="status"' in pass_status.group(0)
     costs_js = (site / "assets" / "costs.js").read_text(encoding="utf-8")
     assert '$("pass-status")' in costs_js
+    assert '"Items in this pass"' in costs_js
 
-    # 3. All 6 static .table-wrap containers expose tabindex="0" role="region" aria-label="..."
+    replay_html = (site / "replay.html").read_text(encoding="utf-8")
+    tick_status = re.search(r'<p\b[^>]*\bid="tick-status"[^>]*>', replay_html)
+    assert tick_status is not None
+    assert 'class="visually-hidden"' in tick_status.group(0)
+    assert 'role="status"' in tick_status.group(0)
+    replay_js = (site / "assets" / "replay.js").read_text(encoding="utf-8")
+    assert '$("tick-status")' in replay_js
+    assert '"Current tick sources table"' in replay_js
+
+    # 3. All 8 static .table-wrap containers across all 7 pages expose tabindex="0" role="region" + accessible name
     expected_table_regions = {
-        "index.html": ["SITL safety gate matrix"],
+        "index.html": [('aria-label', "SITL safety gate matrix")],
         "costs.html": [
-            "Cost summary for every pass",
-            "Selected pass cost by drone count",
-            "Price freshness and status table",
+            ('aria-label', "Cost summary for every pass"),
+            ('aria-label', "Selected pass cost by drone count"),
+            ('aria-label', "Price freshness and status table"),
         ],
-        "replay.html": ["Replay ticks table"],
-        "scenario.html": ["Scenario events table"],
+        "parts.html": [
+            ('aria-labelledby', "spc-regimes-caption"),
+            ('aria-labelledby', "lip-trade-caption"),
+        ],
+        "replay.html": [('aria-label', "Replay ticks table")],
+        "scenario.html": [('aria-label', "Scenario events table")],
     }
-    for page, expected_labels in expected_table_regions.items():
+    total_static_table_wraps = 0
+    for page, expected_specs in expected_table_regions.items():
         html = (site / page).read_text(encoding="utf-8")
         wraps = re.findall(r'<div\b[^>]*class="[^"]*\btable-wrap\b[^"]*"[^>]*>', html)
-        assert len(wraps) == len(expected_labels), f"{page}: expected {len(expected_labels)} .table-wrap, got {len(wraps)}"
-        for wrap, label in zip(wraps, expected_labels):
+        assert len(wraps) == len(expected_specs), f"{page}: expected {len(expected_specs)} .table-wrap, got {len(wraps)}"
+        total_static_table_wraps += len(wraps)
+        for wrap, (attr_name, expected_val) in zip(wraps, expected_specs):
             assert 'tabindex="0"' in wrap, f"{page}: missing tabindex='0' on {wrap}"
             assert 'role="region"' in wrap, f"{page}: missing role='region' on {wrap}"
-            assert f'aria-label="{label}"' in wrap, f"{page}: missing aria-label='{label}' on {wrap}"
+            assert f'{attr_name}="{expected_val}"' in wrap, f"{page}: missing {attr_name}='{expected_val}' on {wrap}"
+    assert total_static_table_wraps == 8
 
-    # 4. CSS tokens & contrast/focus rules in style.css and scenario.css
+    # 4. CSS tokens & contrast/focus rules in style.css and scenario.css (exact parity across dark blocks)
     style_css = (site / "assets" / "style.css").read_text(encoding="utf-8")
-    for token in ("--link:", "--btn-primary-bg:", "--btn-primary-bg-hover:", "--btn-primary-ink:"):
-        assert style_css.count(token) >= 3, f"expected {token} in light, prefers-color-scheme: dark, and [data-theme=dark]"
-    assert "--link: #1f64ba;" in style_css
-    assert "--btn-primary-bg: #1f64ba;" in style_css
-    assert "--btn-primary-bg-hover: #19549e;" in style_css
-    assert "--btn-primary-ink: #ffffff;" in style_css
-    assert "--link: #5ea3f5;" in style_css
-    assert "--btn-primary-bg: #5ea3f5;" in style_css
-    assert "--btn-primary-bg-hover: #7bb5f7;" in style_css
-    assert "--btn-primary-ink: #0d0d0d;" in style_css
+
+    def _parse_css_vars(block_body: str) -> dict[str, str]:
+        return {m.group(1): m.group(2).strip() for m in re.finditer(r"(--[a-z0-9-]+)\s*:\s*([^;]+);", block_body)}
+
+    light_match = re.search(r"(?:^|\n):root\s*\{([^}]+)\}", style_css)
+    media_dark_match = re.search(
+        r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme=\"light\"\]\)\s*\{([^}]+)\}",
+        style_css,
+        re.S,
+    )
+    attr_dark_match = re.search(r':root\[data-theme="dark"\]\s*\{([^}]+)\}', style_css)
+    assert light_match is not None, "missing :root light token block in style.css"
+    assert media_dark_match is not None, "missing @media (prefers-color-scheme: dark) token block in style.css"
+    assert attr_dark_match is not None, "missing :root[data-theme='dark'] token block in style.css"
+
+    light_vars = _parse_css_vars(light_match.group(1))
+    media_dark_vars = _parse_css_vars(media_dark_match.group(1))
+    attr_dark_vars = _parse_css_vars(attr_dark_match.group(1))
+    assert media_dark_vars == attr_dark_vars, "prefers-color-scheme: dark and [data-theme='dark'] tokens drifted"
+
+    assert light_vars["--link"] == "#1f64ba"
+    assert light_vars["--btn-primary-bg"] == "#1f64ba"
+    assert light_vars["--btn-primary-bg-hover"] == "#19549e"
+    assert light_vars["--btn-primary-ink"] == "#ffffff"
+    for dark_vars in (media_dark_vars, attr_dark_vars):
+        assert dark_vars["--link"] == "#5ea3f5"
+        assert dark_vars["--btn-primary-bg"] == "#5ea3f5"
+        assert dark_vars["--btn-primary-bg-hover"] == "#7bb5f7"
+        assert dark_vars["--btn-primary-ink"] == "#0d0d0d"
+
     assert "opacity: 0.92" not in style_css
+    assert ".record-form [hidden]" not in style_css
     assert ".skip-link:focus-visible" in style_css
     assert ".file-btn:focus-within" in style_css
     assert ".table-wrap:focus-visible" in style_css

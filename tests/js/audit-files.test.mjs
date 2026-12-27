@@ -1360,17 +1360,33 @@ test("Inspect and Diff filter helpers handle invalid inputs, boundary severities
     assert.deepEqual(filterInspectParameters(badParams), []);
   }
   const params = {
-    Z_PARAM: { value: 12.5, type: 9, index: 2, count: 3 },
-    A_FENCE_ENABLE: { value: 1, type: 9, index: 0, count: 3 },
-    B_NULL_VAL: { value: null, type: 9, index: 1, count: 3 },
+    Z_PARAM: { value: 12.5, type: 9, index: 2, count: 6 },
+    A_FENCE_ENABLE: { value: 1, type: 9, index: 0, count: 6 },
+    B_NULL_VAL: { value: null, type: 9, index: 1, count: 6 },
+    B_MISSING_VAL: { value: null, type: 9, index: 3, count: 6 },
+    FLOAT_ROUND: { value: 14.399999618530273, type: 9, index: 4, count: 6 },
+    INT_EXACT: { value: 30, type: 9, index: 5, count: 6 },
     BAD_ENTRY: "not-an-object",
   };
   const allParams = filterInspectParameters(params, "  ");
-  assert.deepEqual(allParams.map((p) => p.name), ["A_FENCE_ENABLE", "B_NULL_VAL", "Z_PARAM"]);
-  assert.deepEqual(allParams[0], { name: "A_FENCE_ENABLE", value: 1, type: 9, index: 0, count: 3 });
+  assert.deepEqual(allParams.map((p) => p.name), [
+    "A_FENCE_ENABLE",
+    "B_MISSING_VAL",
+    "B_NULL_VAL",
+    "FLOAT_ROUND",
+    "INT_EXACT",
+    "Z_PARAM",
+  ]);
+  assert.deepEqual(allParams[0], { name: "A_FENCE_ENABLE", value: 1, type: 9, index: 0, count: 6 });
   assert.deepEqual(filterInspectParameters(params, "fence").map((p) => p.name), ["A_FENCE_ENABLE"]);
   assert.deepEqual(filterInspectParameters(params, "12.5").map((p) => p.name), ["Z_PARAM"]);
+  // Searching "NULL" matches only B_NULL_VAL by name and excludes null-valued B_MISSING_VAL
   assert.deepEqual(filterInspectParameters(params, "NULL").map((p) => p.name), ["B_NULL_VAL"]);
+  // Formatted 3-decimal numeric display matches rounded floats & exact integers
+  assert.deepEqual(filterInspectParameters(params, "14.4").map((p) => p.name), ["FLOAT_ROUND"]);
+  assert.deepEqual(filterInspectParameters(params, "14.400").map((p) => p.name), ["FLOAT_ROUND"]);
+  assert.deepEqual(filterInspectParameters(params, "30.0").map((p) => p.name), ["INT_EXACT"]);
+  assert.deepEqual(filterInspectParameters(params, "30.000").map((p) => p.name), ["INT_EXACT"]);
 
   // 2. filterInspectStatustexts
   for (const badSt of [null, undefined, {}, "bad", 123]) {
@@ -1382,17 +1398,19 @@ test("Inspect and Diff filter helpers handle invalid inputs, boundary severities
     { t_s: 0.3, severity: 4, text: "WARN: Compass interference", chunk_count: 1 },
     { t_s: 0.4, severity: 6, text: "INFO: Guided ready", chunk_count: 1 },
     { t_s: 0.5, severity: 7, text: "DEBUG: Heartbeat tick", chunk_count: 1 },
+    { t_s: 0.55, severity: 12, text: "CUSTOM: Vendor uint8 severity", chunk_count: 1 },
     { t_s: 0.6, severity: "invalid", text: "ignored", chunk_count: 1 },
     null,
     [],
   ];
-  assert.deepEqual(filterInspectStatustexts(statustexts).map((s) => s.severity), [2, 3, 4, 6, 7]);
+  assert.deepEqual(filterInspectStatustexts(statustexts).map((s) => s.severity), [2, 3, 4, 6, 7, 12, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 7 }).map((s) => s.severity), [2, 3, 4, 6, 7]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 4 }).map((s) => s.severity), [2, 3, 4]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 3 }).map((s) => s.severity), [2, 3]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 2 }).map((s) => s.severity), [2]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 1 }), []);
-  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: null }).map((s) => s.severity), [2, 3, 4, 6, 7, "invalid"]);
-  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: "" }).map((s) => s.severity), [2, 3, 4, 6, 7, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: null }).map((s) => s.severity), [2, 3, 4, 6, 7, 12, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: "" }).map((s) => s.severity), [2, 3, 4, 6, 7, 12, "invalid"]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 4, query: "  ekf " }).map((s) => s.severity), [3]);
   // Explicit boolean & non-finite maxSeverity rejection
   for (const badSev of [true, false, NaN, Infinity, -Infinity, "4"]) {

@@ -1,18 +1,30 @@
-"""MAVLink 2 byte layer and adapter for the synthetic SITL path.
+"""MAVLink 2 byte layer and adapter facade for the synthetic SITL path.
 
 SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 The bridge has run against two pinned ArduPilot Copter SITL builds through an opt-in
 harness, but every run is synthetic, no hardware or real autopilot was attached, and
-nothing has flown. The module is a hand-rolled, pure-stdlib MAVLink 2 subset (no pymavlink,
-no MAVSDK): a CRC-16/MCRF4XX implementation, strict encoding and decoding for thirty-nine
-messages (thirty-six `common`-dialect messages plus three `ardupilotmega`-dialect messages,
-`AHRS` 163, `EKF_STATUS_REPORT` 193, and `ESC_TELEMETRY_1_TO_4` 11030, added because
-ArduCopter 4.5.7 and 4.6.3 emit IDs 163, 193, and 11030 and do not emit PX4-only
-`ESTIMATOR_STATUS` 230), opt-in MAVLink 2 SHA-256-48 packet signing,
-a loopback-only UDP transport, deterministic test/SITL transport wrappers
-(`AltitudeRefreshTransport`, `LinkImpairmentTransport`, `RecordingTransport`,
-`ReplayTransport`) with black-box JSON wire capture/replay, and a `MavlinkAdapter`
-implementing `safety_supervisor.AutopilotAdapter`.
+nothing has flown. The implementation is split into an acyclic 4-module pure-stdlib
+stack (`sitl_wire` -> `sitl_telemetry` & `sitl_transports` -> `sitl_bridge`):
+
+- `follow_me.sitl_wire` (leaf): CRC-16/MCRF4XX, strict encoding and decoding for
+  thirty-nine messages (thirty-six `common`-dialect messages plus three
+  `ardupilotmega`-dialect messages, `AHRS` 163, `EKF_STATUS_REPORT` 193, and
+  `ESC_TELEMETRY_1_TO_4` 11030, added because ArduCopter 4.5.7 and 4.6.3 emit IDs
+  163, 193, and 11030 and do not emit PX4-only `ESTIMATOR_STATUS` 230), and opt-in
+  MAVLink 2 SHA-256-48 packet signing.
+- `follow_me.sitl_telemetry`: immutable telemetry dataclasses and quaternion/IMU/baro
+  math helpers.
+- `follow_me.sitl_transports`: loopback-only `UdpTransport`, deterministic test/SITL
+  transport wrappers (`AltitudeRefreshTransport`, `LinkImpairmentTransport`,
+  `RecordingTransport`, `ReplayTransport`), and strict black-box JSON wire
+  capture/replay helpers.
+- `follow_me.sitl_bridge` (this facade): `MavlinkAdapter` implementing
+  `safety_supervisor.AutopilotAdapter`, adapter defaults/`StaleStateError`, and the
+  282-symbol `__all__` re-export surface. `_SitlBridgeFacadeModule` propagates
+  attribute reads, writes, and deletes bidirectionally to each symbol's owning module
+  via `_OWNER_MODULES` (including `json` on `sitl_transports` and the 3 retained
+  private test seams `_MESSAGES`, `_datagram_has_global_position`, and
+  `_normalize_heading_deg`).
 
 The wire definitions were transcribed from the MAVLink common and ardupilotmega message
 sets; the CRC_EXTRA seeds come from the generated dialects and are covered by reference
@@ -32,14 +44,14 @@ counted. Only genuinely older frames (modular delta above 128) are dropped.
 
 from __future__ import annotations
 
-import json  # Re-exported so `monkeypatch.setattr(sitl_bridge.json, "loads", ...)` stays intact.
+import json  # Forwarded to `_sitl_transports` via `_OWNER_MODULES` for bidirectional patching.
 import math
 import sys
 import threading
 import time
 import types
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -58,16 +70,10 @@ from follow_me.sitl_wire import (
     BATTERY_TEMP_INVALID_CDEG,
     BATTERY_VOLTAGES_EXT_LEN,
     BATTERY_VOLTAGES_LEN,
-    CAPTURE_SCHEMA,
     CHECKSUM_LEN,
     COMMAND_LONG_EXACT_INT_MAX,
     CORE_SENSOR_HEALTH_MASK,
     CRC_EXTRA,
-    DEFAULT_CLIMB_SPEED_MPS,
-    DEFAULT_HOVER_SPEED_MPS,
-    DEFAULT_MAX_CAPTURED_FRAMES,
-    DEFAULT_STALE_AFTER_S,
-    DEFAULT_YAW_RATE_DPS,
     EKF_ATTITUDE,
     EKF_CONST_POS_MODE,
     EKF_GPS_GLITCHING,
@@ -93,7 +99,6 @@ from follow_me.sitl_wire import (
     GPS_FIX_TYPE_NO_FIX,
     GPS_FIX_TYPE_NO_GPS,
     HEADER_LEN,
-    KILL_THRESHOLD_US,
     MAVLINK_IFLAG_SIGNED,
     MAVLINK_V1_HEADER_LEN,
     MAVLINK_V1_STX,
@@ -175,7 +180,6 @@ from follow_me.sitl_wire import (
     MAX_PAYLOAD_LEN,
     MESSAGE_LENGTHS,
     MESSAGE_NAMES,
-    MIN_HEADING_SPEED_MPS,
     MSG_AHRS,
     MSG_ALTITUDE,
     MSG_ATTITUDE,
@@ -232,7 +236,6 @@ from follow_me.sitl_wire import (
     SYNTHETIC_PRE_SITL,
     SYS_STATUS_VOLTAGE_INVALID_MV,
     SignatureError,
-    StaleStateError,
     TYPE_MASK_VELOCITY_YAW_RATE,
     UINT16_UNKNOWN,
     UnknownMessageError,
@@ -327,8 +330,10 @@ from follow_me.sitl_telemetry import (
 
 from follow_me.sitl_transports import (
     AltitudeRefreshTransport,
+    CAPTURE_SCHEMA,
     CaptureEnvelope,
     CapturedFrame,
+    DEFAULT_MAX_CAPTURED_FRAMES,
     LOCAL_HOST,
     LinkImpairmentTransport,
     MavlinkTransport,
@@ -342,6 +347,17 @@ from follow_me.sitl_transports import (
     loads_capture_envelope,
     loads_capture_json,
 )
+
+DEFAULT_HOVER_SPEED_MPS: Final[float] = 2.0
+DEFAULT_CLIMB_SPEED_MPS: Final[float] = 1.0
+DEFAULT_YAW_RATE_DPS: Final[float] = 60.0
+DEFAULT_STALE_AFTER_S: Final[float] = 2.0
+KILL_THRESHOLD_US: Final[int] = 1500
+MIN_HEADING_SPEED_MPS: Final[float] = 0.3
+
+
+class StaleStateError(MavlinkError):
+    """Telemetry needed by a caller is stale (sending itself stays allowed)."""
 
 
 __all__ = (
@@ -632,30 +648,58 @@ __all__ = (
 _OWNER_MODULES: dict[str, types.ModuleType] = {
     **{name: _sitl_wire for name in (*_sitl_wire.__all__, "_MESSAGES", "_datagram_has_global_position")},
     **{name: _sitl_telemetry for name in (*_sitl_telemetry.__all__, "_normalize_heading_deg")},
-    **{name: _sitl_transports for name in _sitl_transports.__all__},
+    **{name: _sitl_transports for name in (*_sitl_transports.__all__, "json")},
 }
 
 
 class _SitlBridgeFacadeModule(types.ModuleType):
     """Module subclass propagating re-exported attribute reads, writes, and deletes to owners."""
 
-    def __getattribute__(self, name: str) -> Any:
-        owner = _OWNER_MODULES.get(name)
+    _owner_get = _OWNER_MODULES.get
+    _mod_getattribute = types.ModuleType.__getattribute__
+    _mod_setattr = types.ModuleType.__setattr__
+    _mod_delattr = types.ModuleType.__delattr__
+    _obj_getattribute = object.__getattribute__
+
+    def __getattribute__(
+        self,
+        name: str,
+        *,
+        _owner_get: Any = _owner_get,
+        _mod_getattribute: Any = _mod_getattribute,
+    ) -> Any:
+        owner = _owner_get(name)
         if owner is not None:
             return getattr(owner, name)
-        return super().__getattribute__(name)
+        return _mod_getattribute(self, name)
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        owner = _OWNER_MODULES.get(name)
+    def __setattr__(
+        self,
+        name: str,
+        value: Any,
+        *,
+        _owner_get: Any = _owner_get,
+        _mod_setattr: Any = _mod_setattr,
+    ) -> None:
+        owner = _owner_get(name)
         if owner is not None:
             setattr(owner, name, value)
-        super().__setattr__(name, value)
+        _mod_setattr(self, name, value)
 
-    def __delattr__(self, name: str) -> None:
-        owner = _OWNER_MODULES.get(name)
-        if owner is not None and hasattr(owner, name):
+    def __delattr__(
+        self,
+        name: str,
+        *,
+        _owner_get: Any = _owner_get,
+        _mod_delattr: Any = _mod_delattr,
+        _obj_getattribute: Any = _obj_getattribute,
+    ) -> None:
+        owner = _owner_get(name)
+        if owner is not None:
             delattr(owner, name)
-        super().__delattr__(name)
+            _obj_getattribute(self, "__dict__").pop(name, None)
+            return
+        _mod_delattr(self, name)
 
 
 _MAX_PARAM_VALUES: Final[int] = 4096
@@ -749,10 +793,10 @@ class MavlinkAdapter:
             _sitl_wire._check_int(accept_component_id, "accept_component_id", 0, 255)
         self._accept_system_id = accept_system_id
         self._accept_component_id = accept_component_id
-        self.hover_speed_mps = _sitl_transports._finite_positive(hover_speed_mps, "hover_speed_mps")
-        self.climb_speed_mps = _sitl_transports._finite_positive(climb_speed_mps, "climb_speed_mps")
-        self.yaw_rate_dps = _sitl_transports._finite_positive(yaw_rate_dps, "yaw_rate_dps")
-        self.stale_after_s = _sitl_transports._finite_positive(stale_after_s, "stale_after_s")
+        self.hover_speed_mps = _sitl_wire._finite_positive(hover_speed_mps, "hover_speed_mps")
+        self.climb_speed_mps = _sitl_wire._finite_positive(climb_speed_mps, "climb_speed_mps")
+        self.yaw_rate_dps = _sitl_wire._finite_positive(yaw_rate_dps, "yaw_rate_dps")
+        self.stale_after_s = _sitl_wire._finite_positive(stale_after_s, "stale_after_s")
         if heartbeat_interval_s is not None:
             if (
                 isinstance(heartbeat_interval_s, bool)
@@ -897,7 +941,7 @@ class MavlinkAdapter:
 
     def _record_transport_error(self, exc: BaseException) -> None:
         self.transport_error_count += 1
-        self.last_transport_error = _sitl_transports._error_text(exc)
+        self.last_transport_error = _sitl_wire._error_text(exc)
         # If the transport counted the same failure itself, absorb that count so
         # a later successful poll does not count it again. Applies to send,
         # automatic heartbeat and poll failures alike.
@@ -1128,6 +1172,7 @@ class MavlinkAdapter:
         if self._closed:
             return 0
         current = self._now(now)
+        self._prune_pending_statustexts(current)
         interval = self.heartbeat_interval_s
         if interval is not None and interval > 0.0:
             due = (
@@ -1137,9 +1182,13 @@ class MavlinkAdapter:
             if due:
                 try:
                     self.send_heartbeat(now=current)
+                except _sitl_wire.SignatureError as exc:
+                    self.signature_error_count += 1
+                    self.last_signature_error = _sitl_wire._error_text(exc)
                 except _sitl_wire.MavlinkError:
                     # No peer yet on a fresh UDP transport; retry on the next poll.
-                    pass
+                    if self.link_state != "no_peer":
+                        raise
         try:
             datagrams = self._poll_transport(max_datagrams)
         except OSError as exc:
@@ -1155,7 +1204,7 @@ class MavlinkAdapter:
                 frame = _sitl_wire.decode_frame(datagram, signing=self._signing)
             except _sitl_wire.UnknownMessageError as exc:
                 self.unknown_msgid_count += 1
-                self.last_decode_error = _sitl_transports._error_text(exc)
+                self.last_decode_error = _sitl_wire._error_text(exc)
                 if (
                     exc.sysid is not None
                     and exc.compid is not None
@@ -1177,12 +1226,12 @@ class MavlinkAdapter:
                 continue
             except _sitl_wire.SignatureError as exc:
                 self.signature_error_count += 1
-                self.last_signature_error = _sitl_transports._error_text(exc)
+                self.last_signature_error = _sitl_wire._error_text(exc)
                 self.last_decode_error = self.last_signature_error
                 continue
             except _sitl_wire.MavlinkError as exc:
                 self.framing_error_count += 1
-                self.last_decode_error = _sitl_transports._error_text(exc)
+                self.last_decode_error = _sitl_wire._error_text(exc)
                 continue
             if (
                 self._accept_system_id is not None
@@ -1274,7 +1323,7 @@ class MavlinkAdapter:
             elif (
                 math.isfinite(vx)
                 and math.isfinite(vy)
-                and math.hypot(vx, vy) >= _sitl_wire.MIN_HEADING_SPEED_MPS
+                and math.hypot(vx, vy) >= MIN_HEADING_SPEED_MPS
             ):
                 heading_deg = _sitl_telemetry._normalize_heading_deg(math.atan2(vy, vx))
             else:
@@ -2179,7 +2228,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2201,7 +2250,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2223,7 +2272,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2257,7 +2306,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2279,7 +2328,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2301,7 +2350,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2331,7 +2380,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2358,7 +2407,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2380,7 +2429,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2402,7 +2451,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2424,7 +2473,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2441,7 +2490,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2468,7 +2517,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2490,7 +2539,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2507,7 +2556,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2534,7 +2583,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2556,7 +2605,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2578,7 +2627,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2600,7 +2649,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2622,7 +2671,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2639,7 +2688,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2671,7 +2720,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:
@@ -2693,7 +2742,7 @@ class MavlinkAdapter:
         limit = (
             self.stale_after_s
             if max_age_s is None
-            else _sitl_transports._finite_positive(max_age_s, "max_age_s")
+            else _sitl_wire._finite_positive(max_age_s, "max_age_s")
         )
         current = self._now(now)
         with self._lock:

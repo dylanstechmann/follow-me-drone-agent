@@ -142,6 +142,10 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#forget-audit").isHidden(), true);
     assert.equal(await page.locator("#audit-view").getAttribute("aria-live"), null);
 
+    // Baseline audit (<= 100 rows): summary bar stays visible while Prev/Next buttons stay hidden
+    assert.equal(await page.locator("#audit-view .audit-page-bar").isHidden(), false);
+    assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), true);
+
     // Filter decision table: Clamped -> Passed -> Escalated -> All
     const initialRows = await page.locator("#audit-view tbody tr").count();
     assert.ok(initialRows >= 10, `expected >= 10 rows in baseline example, got ${initialRows}`);
@@ -255,6 +259,9 @@ const server = createServer(async (req, res) => {
     });
     assert.equal(await page.locator("#btn-ex-inspect").getAttribute("aria-pressed"), "true");
 
+    // Inspect Wire & Sig Errors subtitle includes Malformed count
+    assert.match(await page.locator("#audit-view").textContent(), /Malformed:\s*\d+/);
+
     // Inspect STATUSTEXT severity/search + Reset filters focus retention
     const stInitialRows = await page.locator('div[aria-label="STATUSTEXT log"] tbody tr').count();
     assert.equal(stInitialRows, 7, `expected 7 STATUSTEXT rows in prebuilt inspect, got ${stInitialRows}`);
@@ -273,7 +280,7 @@ const server = createServer(async (req, res) => {
       true,
       "Inspect STATUSTEXT Reset filters must move focus to severity select before hiding",
     );
-    assert.equal(await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').inputValue(), "7");
+    assert.equal(await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').inputValue(), "");
     assert.equal(await page.locator('#audit-view input[aria-label="Search STATUSTEXT messages"]').inputValue(), "");
     assert.equal(await page.locator("#audit-view button.audit-statustext-reset").isHidden(), true);
     assert.equal(await page.locator('div[aria-label="STATUSTEXT log"] tbody tr').count(), stInitialRows);
@@ -713,9 +720,93 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       'All 5 occurrence(s) of "dropped_only_reason" were in the 50 dropped earlier rows (not retained in this 900-row buffer).',
     );
+    assert.equal(await page.locator("#audit-view .audit-page-bar").isHidden(), false);
+    assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), true);
 
-    // 9c. Stress test paginated inspect parameter table (150 params -> 100 rows on page 1)
+    // Reset filter on big-clamped.json and verify renderAuditView() pagination (9 pages, persistent nodes, boundary focus shift, scrollTop reset)
+    await page.locator("#audit-view button.audit-reset-btn").click();
+    assert.equal(await page.locator('div[aria-label="Safety supervisor decisions table"] tbody tr').count(), 100);
+    assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), false);
+    const auditPageSetup = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Safety supervisor decisions table"]');
+      const card = wrap.closest(".card");
+      const btns = Array.from(card.querySelectorAll(".audit-page-btns button"));
+      const summary = card.querySelector(".audit-page-bar [role='status']");
+      window.__w25AuditPrev = btns[0];
+      window.__w25AuditNext = btns[1];
+      wrap.scrollTop = 120;
+      return {
+        prevAria: btns[0].getAttribute("aria-label"),
+        nextAria: btns[1].getAttribute("aria-label"),
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        hasLiveStatus: Boolean(summary),
+      };
+    });
+    assert.deepEqual(auditPageSetup, {
+      prevAria: "Previous page of Safety supervisor decisions table",
+      nextAria: "Next page of Safety supervisor decisions table",
+      prevDisabled: true,
+      nextDisabled: false,
+      hasLiveStatus: true,
+    });
+    const auditNextBtn = page.locator('button[aria-label="Next page of Safety supervisor decisions table"]');
+    const auditPrevBtn = page.locator('button[aria-label="Previous page of Safety supervisor decisions table"]');
+    await auditNextBtn.focus();
+    for (let step = 0; step < 8; step += 1) {
+      await auditNextBtn.click();
+    }
+    const auditAtEnd = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Safety supervisor decisions table"]');
+      const btns = Array.from(wrap.closest(".card").querySelectorAll(".audit-page-btns button"));
+      return {
+        samePrevNode: btns[0] === window.__w25AuditPrev,
+        sameNextNode: btns[1] === window.__w25AuditNext,
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        focusedPrev: document.activeElement === btns[0],
+        scrollTop: wrap.scrollTop,
+        summaryText: wrap.closest(".card").querySelector(".audit-page-bar [role='status']").textContent,
+      };
+    });
+    assert.equal(auditAtEnd.samePrevNode, true);
+    assert.equal(auditAtEnd.sameNextNode, true);
+    assert.equal(auditAtEnd.prevDisabled, false);
+    assert.equal(auditAtEnd.nextDisabled, true);
+    assert.equal(auditAtEnd.focusedPrev, true, "renderAuditView() pagination must shift focus from disabled Next to Prev");
+    assert.equal(auditAtEnd.scrollTop, 0);
+    assert.match(auditAtEnd.summaryText, /page 9\/9/);
+
+    for (let step = 0; step < 8; step += 1) {
+      await auditPrevBtn.click();
+    }
+    const auditAtStart = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Safety supervisor decisions table"]');
+      const btns = Array.from(wrap.closest(".card").querySelectorAll(".audit-page-btns button"));
+      const res = {
+        samePrevNode: btns[0] === window.__w25AuditPrev,
+        sameNextNode: btns[1] === window.__w25AuditNext,
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        focusedNext: document.activeElement === btns[1],
+        scrollTop: wrap.scrollTop,
+      };
+      delete window.__w25AuditPrev;
+      delete window.__w25AuditNext;
+      return res;
+    });
+    assert.deepEqual(auditAtStart, {
+      samePrevNode: true,
+      sameNextNode: true,
+      prevDisabled: true,
+      nextDisabled: false,
+      focusedNext: true,
+      scrollTop: 0,
+    });
+
+    // 9c. Stress test paginated inspect parameter table (150 params -> 100 rows on page 1) + incomplete STATUSTEXT notice
     const manyParamsInspect = JSON.parse(JSON.stringify(inspectObj));
+    manyParamsInspect.adapter_diagnostics.statustext_incomplete_dropped = 2;
     manyParamsInspect.parameters = {};
     for (let i = 0; i < 150; i += 1) {
       manyParamsInspect.parameters[`PARAM_${String(i).padStart(3, "0")}`] = {
@@ -729,6 +820,10 @@ const server = createServer(async (req, res) => {
     await page.waitForFunction(() =>
       document.querySelector("#audit-status")?.textContent?.includes("Loaded local file many-params.json") &&
       document.querySelector('div[aria-label="Parameter readback table"] tbody tr') !== null,
+    );
+    assert.match(
+      await page.locator("#audit-view").textContent(),
+      /2 incomplete multi-chunk STATUSTEXT entries dropped before completion\./,
     );
     const paramRowsPage1 = await page.locator('div[aria-label="Parameter readback table"] tbody tr').count();
     assert.equal(paramRowsPage1, 100, `expected 100 paginated parameter rows on page 1, got ${paramRowsPage1}`);
@@ -795,10 +890,16 @@ const server = createServer(async (req, res) => {
       focusedNext: true,
     });
 
-    // Inspect parameter search + Reset filters focus retention
+    // Inspect parameter search + Reset filters focus retention & .audit-page-btns / .audit-page-bar [hidden] visibility
+    const paramPageBar = page.locator('div[aria-label="Parameter readback table"] + .audit-page-bar');
+    const paramPageBtns = page.locator('div[aria-label="Parameter readback table"] + .audit-page-bar .audit-page-btns');
+    assert.equal(await paramPageBar.isHidden(), false);
+    assert.equal(await paramPageBtns.isHidden(), false);
     assert.equal(await page.locator("#audit-view button.audit-param-reset").isHidden(), true);
     await page.locator('#audit-view input[aria-label="Search parameters"]').fill("PARAM_14");
     assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 10);
+    assert.equal(await paramPageBar.isHidden(), false, "filtered <=100-row parameter table must keep summary bar visible");
+    assert.equal(await paramPageBtns.isHidden(), true, "filtered <=100-row parameter table must hide Prev/Next buttons");
     assert.equal(await page.locator("#audit-view button.audit-param-reset").isHidden(), false);
     await page.locator("#audit-view button.audit-param-reset").click();
     assert.equal(
@@ -811,6 +912,8 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator('#audit-view input[aria-label="Search parameters"]').inputValue(), "");
     assert.equal(await page.locator("#audit-view button.audit-param-reset").isHidden(), true);
     assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 100);
+    assert.equal(await paramPageBar.isHidden(), false);
+    assert.equal(await paramPageBtns.isHidden(), false, "resetting back to 150 params must show Prev/Next buttons again");
 
     // Re-load local audit with marker so we verify #forget-audit synchronously wipes DOM
     await uploadFiles([{ name: "local-audit-final.json", body: localAudit }]);
@@ -865,6 +968,18 @@ const server = createServer(async (req, res) => {
         await page.waitForFunction(() => document.querySelectorAll("#audit-view svg.audit-svg").length === 2);
       } else if (pageName === "scenario.html") {
         await page.waitForFunction(() => document.querySelectorAll("#event-table tbody tr").length > 0);
+      } else if (pageName === "costs.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#pass-chart .pass-row").length > 0);
+      } else if (pageName === "replay.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#tick-table tbody tr").length > 0);
+      }
+
+      if (pageName === "costs.html") {
+        // #pass-status must start empty on initial load (no unsolicited screen-reader announcement)
+        assert.equal(await page.locator("#pass-status").textContent(), "");
+      } else if (pageName === "replay.html") {
+        // #tick-status must start empty on initial load
+        assert.equal(await page.locator("#tick-status").textContent(), "");
       }
 
       // Skip-link focus visibility and activation moving focus/scroll to #main-content
@@ -879,6 +994,7 @@ const server = createServer(async (req, res) => {
         `${pageName}: focused skip-link must be visible in viewport, got ${JSON.stringify(skipBox)}`,
       );
       await skipLoc.press("Enter");
+      await page.waitForFunction(() => window.location.hash === "#main-content");
       const afterSkip = await page.evaluate(() => {
         const main = document.querySelector("#main-content");
         const rect = main ? main.getBoundingClientRect() : null;
@@ -900,14 +1016,23 @@ const server = createServer(async (req, res) => {
         await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
         const pageContrast = await page.evaluate((selectors) => {
           function parseRgba(cssColor) {
-            const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(cssColor || "");
-            if (!m) return null;
-            return {
-              r: Number(m[1]),
-              g: Number(m[2]),
-              b: Number(m[3]),
-              a: m[4] === undefined ? 1 : Number(m[4]),
-            };
+            if (!cssColor || cssColor === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
+            const m = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(cssColor);
+            if (m) {
+              const alpha = m[4] === undefined ? 1 : m[4].endsWith("%") ? Number(m[4].slice(0, -1)) / 100 : Number(m[4]);
+              return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: alpha };
+            }
+            const srgb = /^color\(\s*srgb\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)(?:\s*\/\s*([\d.+-]+%?))?\s*\)$/i.exec(cssColor);
+            if (srgb) {
+              const alpha = srgb[4] === undefined ? 1 : srgb[4].endsWith("%") ? Number(srgb[4].slice(0, -1)) / 100 : Number(srgb[4]);
+              return {
+                r: Math.max(0, Math.min(255, Number(srgb[1]) * 255)),
+                g: Math.max(0, Math.min(255, Number(srgb[2]) * 255)),
+                b: Math.max(0, Math.min(255, Number(srgb[3]) * 255)),
+                a: alpha,
+              };
+            }
+            return null;
           }
           function compositeOver(fg, bg) {
             const a = fg.a + bg.a * (1 - fg.a);
@@ -937,8 +1062,12 @@ const server = createServer(async (req, res) => {
             const layers = [];
             let cur = el;
             while (cur && cur.nodeType === 1) {
-              const bg = parseRgba(getComputedStyle(cur).backgroundColor);
-              if (bg && bg.a > 0) layers.push(bg);
+              const rawBg = getComputedStyle(cur).backgroundColor;
+              const bg = parseRgba(rawBg);
+              if (!bg) {
+                throw new Error(`Unparsed non-transparent backgroundColor: ${rawBg}`);
+              }
+              if (bg.a > 0) layers.push(bg);
               cur = cur.parentElement;
             }
             const base = document.documentElement.dataset.theme === "dark"
@@ -959,7 +1088,9 @@ const server = createServer(async (req, res) => {
               const rect = el.getBoundingClientRect();
               if (rect.width === 0 || rect.height === 0) continue;
               const fgRaw = parseRgba(cs.color);
-              if (!fgRaw) continue;
+              if (!fgRaw) {
+                throw new Error(`Unparsed foreground color for "${sel}": ${cs.color}`);
+              }
               const bg = effectiveBackground(el);
               const fg = fgRaw.a < 1 ? compositeOver(fgRaw, bg) : fgRaw;
               const ratio = contrastRatio(fg, bg);
@@ -997,6 +1128,80 @@ const server = createServer(async (req, res) => {
             `Horizontal overflow (${metrics.overflowPx}px) on ${pageName} at ${vp.width}x${vp.height} (${theme})`,
           );
         }
+      }
+
+      // Page-specific keyboard scrolling, focus restoration & live-region checks (Findings #1, #9)
+      if (pageName === "costs.html") {
+        await page.setViewportSize({ width: 1280, height: 900 });
+        const passOptions = await page.evaluate(() =>
+          Array.from(document.querySelectorAll("#pass-select option")).map((o) => ({
+            value: o.value,
+            label: o.textContent,
+          })),
+        );
+        const currentVal = await page.locator("#pass-select").inputValue();
+        const otherOpt = passOptions.find((o) => o.value !== currentVal);
+        assert.ok(otherOpt, "costs.html must expose at least two pass options");
+        await page.locator("#pass-select").selectOption(otherOpt.value);
+        const statusText = await page.locator("#pass-status").textContent();
+        assert.ok(statusText.includes(otherOpt.label), `expected #pass-status to include pass name, got: ${statusText}`);
+        assert.match(statusText, /\$[\d,]+/, `expected #pass-status to include price range, got: ${statusText}`);
+        assert.match(statusText, /budget/i, `expected #pass-status to include budget status, got: ${statusText}`);
+        assert.equal(statusText.includes("undefined"), false, `#pass-status must never contain "undefined": ${statusText}`);
+
+        const firstRowBtn = page.locator("#pass-chart button.pass-row").first();
+        const firstPassId = await firstRowBtn.getAttribute("data-pass-id");
+        await firstRowBtn.click();
+        assert.equal(
+          await page.evaluate((id) =>
+            document.activeElement?.matches("button.pass-row") && document.activeElement?.dataset.passId === id,
+          firstPassId),
+          true,
+          "costs.html .pass-row selection must restore focus to the matching rebuilt .pass-row button",
+        );
+
+        const passWithBase = passOptions.find((o) => o.value !== firstPassId);
+        if (passWithBase) {
+          await page.locator("#pass-select").selectOption(passWithBase.value);
+          const baseLink = page.locator("#pass-detail a").first();
+          if ((await baseLink.count()) > 0) {
+            await baseLink.click();
+            assert.equal(
+              await page.evaluate(() => document.activeElement === document.querySelector("#pass-detail")),
+              true,
+              "costs.html 'Changes Pass N' link must focus #pass-detail after re-rendering",
+            );
+          }
+        }
+      } else if (pageName === "replay.html") {
+        await page.setViewportSize({ width: 1280, height: 900 });
+        const startCount = await page.locator("#tick-count").textContent();
+        const tickDetails = page.locator("details:has(#tick-table)");
+        const tickSummary = tickDetails.locator("summary");
+        await tickSummary.focus();
+        await tickSummary.press(" ");
+        assert.equal(await tickDetails.evaluate((el) => el.open), true, "Space on <summary> must open <details>");
+        assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false");
+
+        const tableWrap = tickDetails.locator(".table-wrap");
+        await tableWrap.focus();
+        await page.keyboard.press("ArrowRight");
+        await page.keyboard.press(" ");
+        assert.equal(await page.locator("#tick-count").textContent(), startCount, "ArrowRight inside .table-wrap must not scrub replay timeline");
+        assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false", "Space inside .table-wrap must not toggle replay playback");
+
+        await page.locator("#btn-next").click();
+        assert.notEqual(await page.locator("#tick-count").textContent(), startCount);
+        assert.match(await page.locator("#tick-status").textContent(), /^Tick \d+ of \d+, t = /);
+      } else if (pageName === "scenario.html") {
+        await page.setViewportSize({ width: 1280, height: 900 });
+        const beforeFrame = await page.locator("#timeline").inputValue();
+        const eventWrap = page.locator(".event-table-wrap");
+        await eventWrap.focus();
+        await page.keyboard.press("ArrowRight");
+        await page.keyboard.press(" ");
+        assert.equal(await page.locator("#timeline").inputValue(), beforeFrame, "ArrowRight inside .table-wrap must not scrub scenario timeline");
+        assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false", "Space inside .table-wrap must not toggle scenario playback");
       }
     }
     for (const reqSel of CONTRAST_SELECTORS) {

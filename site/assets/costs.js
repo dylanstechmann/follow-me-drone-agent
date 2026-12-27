@@ -82,9 +82,9 @@ function renderPassChart() {
       track.appendChild(h("span", { class: "pass-value", style }, usdRange(pass.core)));
     }
     const row = h("button", {
-      type: "button", class: "pass-row", "aria-pressed": selected ? "true" : "false",
+      type: "button", class: "pass-row", "data-pass-id": pass.id, "aria-pressed": selected ? "true" : "false",
       "aria-label": `${passName(pass)}: ${usdRange(pass.core)} per drone`,
-      onclick: () => selectPass(pass.id),
+      onclick: () => selectPass(pass.id, { restoreFocus: true }),
     }, h("div", { class: "pass-label" }, h("b", {}, passNumber(pass) === null ? "" : `${passNumber(pass)} `), h("span", {}, shortTitle(pass))), track);
     row.addEventListener("pointermove", (e) => tip.show(passName(pass), [
       { value: usdRange(pass.core), label: "per drone" },
@@ -147,14 +147,18 @@ function renderDetail() {
     h("p", { class: "eyebrow" }, passNumber(pass) === null ? pass.id : `Pass ${passNumber(pass)}`),
     h("h2", {}, pass.title),
     base
-      ? h("p", { class: "small muted" }, "Changes ", h("a", { href: "#", onclick: (e) => { e.preventDefault(); selectPass(base.id); } }, passName(base)), ".")
+      ? h("p", { class: "small muted" }, "Changes ", h("a", { href: "#", onclick: (e) => { e.preventDefault(); selectPass(base.id, { restoreFocus: "detail" }); } }, passName(base)), ".")
       : h("p", { class: "small muted" }, "The starting point for every other pass."),
     h("dl", { class: "facts" }, facts.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
     h("p", { class: "small" }, pass.note),
     ...changes,
     h("details", {}, h("summary", {}, `Every item in this pass (${pass.items.length})`),
-      h("div", { class: "table-wrap" }, h("table", {},
-        h("thead", {}, h("tr", {}, h("th", {}, "Item"), h("th", {}, "How it is obtained"), h("th", { class: "num" }, "Qty"), h("th", { class: "num" }, "Each"))),
+      h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "Items in this pass" }, h("table", {},
+        h("thead", {}, h("tr", {},
+          h("th", { scope: "col" }, "Item"),
+          h("th", { scope: "col" }, "How it is obtained"),
+          h("th", { scope: "col", class: "num" }, "Qty"),
+          h("th", { scope: "col", class: "num" }, "Each"))),
         h("tbody", {}, rows)))),
   );
 }
@@ -319,13 +323,25 @@ function safeHashId() {
   }
 }
 
-function selectPass(id) {
+function selectPass(id, { announce = true, restoreFocus = false } = {}) {
+  const chartHadFocus = $("pass-chart")?.contains(document.activeElement) ?? false;
   state.pass = state.data.passes.find((p) => p.id === id) || state.data.passes[0];
   $("pass-select").value = state.pass.id;
   history.replaceState(null, "", `#${state.pass.id}`);
   render();
+  if (restoreFocus === "detail") {
+    const detail = $("pass-detail");
+    if (detail) {
+      detail.setAttribute("tabindex", "-1");
+      detail.focus();
+    }
+  } else if (restoreFocus || chartHadFocus) {
+    const activeBtn = Array.from($("pass-chart")?.querySelectorAll("button.pass-row") || [])
+      .find((btn) => btn.dataset.passId === state.pass.id);
+    activeBtn?.focus();
+  }
   const status = $("pass-status");
-  if (status) {
+  if (announce && status) {
     status.textContent = `Selected ${passName(state.pass)}: ${usdRange(state.pass.core)} per drone, ${state.pass.budget_status}.`;
   }
 }
@@ -355,7 +371,7 @@ async function main() {
   const fromHash = safeHashId();
   const flying = data.passes.filter((p) => p.flying);
   const cheapest = flying.reduce((best, p) => (!best || p.core[0] < best.core[0] ? p : best), null);
-  selectPass(data.passes.some((p) => p.id === fromHash) ? fromHash : (cheapest || data.passes[0]).id);
+  selectPass(data.passes.some((p) => p.id === fromHash) ? fromHash : (cheapest || data.passes[0]).id, { announce: false });
   window.addEventListener("hashchange", () => {
     const id = safeHashId();
     if (data.passes.some((p) => p.id === id) && id !== state.pass.id) selectPass(id);

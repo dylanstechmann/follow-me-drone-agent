@@ -716,10 +716,10 @@ function renderPanel(tick) {
     h("div", { class: "panel-block" },
       h("h3", {}, "Sources"),
       tick.readings.length
-        ? h("div", { class: "table-wrap" }, h("table", { class: "compact" },
+        ? h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "Current tick sources table" }, h("table", { class: "compact" },
             h("thead", {}, h("tr", {},
-              h("th", {}, "Source"), h("th", { class: "num" }, "x, y ± σ (m)"),
-              h("th", { class: "num" }, "Attention"), h("th", { class: "num" }, "Trust"), h("th", {}, "Gate"))),
+              h("th", { scope: "col" }, "Source"), h("th", { scope: "col", class: "num" }, "x, y ± σ (m)"),
+              h("th", { scope: "col", class: "num" }, "Attention"), h("th", { scope: "col", class: "num" }, "Trust"), h("th", { scope: "col" }, "Gate"))),
             h("tbody", {}, rows)))
         : h("p", { class: "small muted" }, "No readings this tick."),
     ),
@@ -1023,7 +1023,7 @@ function indexFromHash() {
   return Math.min(Number(match[1]) - 1, state.trace.ticks.length - 1);
 }
 
-function seek(i) {
+function seek(i, { announce = false } = {}) {
   const ticks = state.trace.ticks;
   state.index = Math.max(0, Math.min(ticks.length - 1, i));
   const tick = ticks[state.index];
@@ -1032,6 +1032,13 @@ function seek(i) {
   seekFollow(tick);
   els.scrub.value = String(state.index);
   els.count.textContent = `Tick ${state.index + 1} of ${ticks.length}`;
+  if (announce) {
+    const status = $("tick-status");
+    if (status) {
+      const info = modeInfo(tick.mode);
+      status.textContent = `Tick ${state.index + 1} of ${ticks.length}, t = ${fixed(tick.t, 1)} s, ${info.label}.`;
+    }
+  }
   state.playhead.style.left = `${((state.index + 0.5) / ticks.length) * 100}%`;
   if (els.select.value === "example") history.replaceState(null, "", `#tick=${state.index + 1}`);
 }
@@ -1066,10 +1073,10 @@ function play() {
 }
 
 function wire() {
-  $("btn-start").addEventListener("click", () => { stop(); seek(0); });
-  $("btn-prev").addEventListener("click", () => { stop(); seek(state.index - 1); });
-  $("btn-next").addEventListener("click", () => { stop(); seek(state.index + 1); });
-  $("btn-end").addEventListener("click", () => { stop(); seek(state.trace.ticks.length - 1); });
+  $("btn-start").addEventListener("click", () => { stop(); seek(0, { announce: true }); });
+  $("btn-prev").addEventListener("click", () => { stop(); seek(state.index - 1, { announce: true }); });
+  $("btn-next").addEventListener("click", () => { stop(); seek(state.index + 1, { announce: true }); });
+  $("btn-end").addEventListener("click", () => { stop(); seek(state.trace.ticks.length - 1, { announce: true }); });
   els.play.addEventListener("click", play);
   els.scrub.addEventListener("input", () => { stop(); seek(Number(els.scrub.value)); });
 
@@ -1105,12 +1112,18 @@ function wire() {
   }
 
   document.addEventListener("keydown", (e) => {
-    const tag = (e.target && e.target.tagName) || "";
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(tag) || !state.trace) return;
-    if (e.key === "ArrowRight") { stop(); seek(state.index + 1); e.preventDefault(); }
-    if (e.key === "ArrowLeft") { stop(); seek(state.index - 1); e.preventDefault(); }
-    // Space on a focused button already clicks it.
-    if (e.key === " " && tag !== "BUTTON") { play(); e.preventDefault(); }
+    const target = e.target;
+    const tag = (target && target.tagName) || "";
+    if (
+      ["INPUT", "SELECT", "TEXTAREA"].includes(tag) ||
+      target?.isContentEditable ||
+      target?.closest?.(".table-wrap, [role='region'][tabindex='0']") ||
+      !state.trace
+    ) return;
+    if (e.key === "ArrowRight") { stop(); seek(state.index + 1, { announce: true }); e.preventDefault(); }
+    if (e.key === "ArrowLeft") { stop(); seek(state.index - 1, { announce: true }); e.preventDefault(); }
+    // Space on a focused button, summary, or link already activates/scrolls natively.
+    if (e.key === " " && !["BUTTON", "SUMMARY", "A"].includes(tag)) { play(); e.preventDefault(); }
   });
 
   // Let the local worker finish, but invalidate its callback before restoring built-ins.

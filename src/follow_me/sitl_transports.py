@@ -11,6 +11,7 @@ import json
 import math
 import random
 import socket
+import struct
 import threading
 import time
 from collections import deque
@@ -22,8 +23,10 @@ import follow_me.sitl_wire as sitl_wire
 
 __all__ = (
     "AltitudeRefreshTransport",
+    "CAPTURE_SCHEMA",
     "CaptureEnvelope",
     "CapturedFrame",
+    "DEFAULT_MAX_CAPTURED_FRAMES",
     "LOCAL_HOST",
     "LinkImpairmentTransport",
     "MavlinkTransport",
@@ -38,6 +41,12 @@ __all__ = (
     "loads_capture_json",
 )
 
+LOCAL_HOST: Final[str] = "127.0.0.1"
+SYNTHETIC_ALTITUDE_COMPID: Final[int] = 190
+SYNTHETIC_ALTITUDE_INTERVAL_S: Final[float] = 0.1
+CAPTURE_SCHEMA: Final[str] = "follow-me-mavlink-capture/1"
+DEFAULT_MAX_CAPTURED_FRAMES: Final[int] = 50_000
+_UNSET: Final[object] = object()
 _MAX_CAPTURE_JSON_DEPTH: Final[int] = 256
 
 
@@ -76,15 +85,21 @@ class MavlinkTransport(Protocol):
     def poll(self, max_datagrams: int = 64) -> list[bytes]: ...
 
 
-def _error_text(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"
-
-
 class UdpTransport:
     """Loopback-only non-blocking UDP transport (127.0.0.1, no external network)."""
 
     def __init__(self, local_port: int = 0, peer: tuple[str, int] | None = None) -> None:
         sitl_wire._check_int(local_port, "local_port", 0, 65535)
+        if peer is not None:
+            if not isinstance(peer, tuple) or len(peer) != 2:
+                raise sitl_wire.MavlinkError("peer must be a (host, port) tuple or None")
+            peer_host, peer_port = peer
+            if not isinstance(peer_host, str) or peer_host != LOCAL_HOST:
+                raise sitl_wire.MavlinkError(
+                    f"peer host must be loopback {LOCAL_HOST!r} (no external network)"
+                )
+            sitl_wire._check_int(peer_port, "peer port", 1, 65535)
+            peer = (LOCAL_HOST, peer_port)
         self._peer = peer
         self._closed = False
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -120,7 +135,12 @@ class UdpTransport:
             raise sitl_wire.MavlinkError("transport is closed")
         if self._peer is None:
             raise sitl_wire.MavlinkError("no peer yet; poll a datagram or pass peer to the constructor")
-        self._socket.sendto(datagram, self._peer)
+        try:
+            self._socket.sendto(datagram, self._peer)
+        except OSError as exc:
+            self.transport_errors += 1
+            self.last_error = sitl_wire._error_text(exc)
+            raise
 
     def poll(self, max_datagrams: int = 64) -> list[bytes]:
         if self._closed:
@@ -135,8 +155,11 @@ class UdpTransport:
             except OSError as exc:
                 # Keep the error inspectable instead of raising out of every poll.
                 self.transport_errors += 1
-                self.last_error = _error_text(exc)
+                self.last_error = sitl_wire._error_text(exc)
                 break
+            if not isinstance(address, tuple) or len(address) != 2 or address[0] != LOCAL_HOST:
+                self.source_rejected += 1
+                continue
             if self._peer is not None and address != self._peer:
                 self.source_rejected += 1
                 continue
@@ -154,11 +177,6 @@ class UdpTransport:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
-
-
-LOCAL_HOST: Final[str] = "127.0.0.1"
-SYNTHETIC_ALTITUDE_COMPID: Final[int] = 190
-SYNTHETIC_ALTITUDE_INTERVAL_S: Final[float] = 0.1
 
 
 class AltitudeRefreshTransport:
@@ -197,7 +215,7 @@ class AltitudeRefreshTransport:
         if signing is not None and not isinstance(signing, sitl_wire.MavlinkSigning):
             raise sitl_wire.MavlinkError("signing must be a MavlinkSigning instance or None")
         self._transport = transport
-        self._min_interval_s = _finite_positive(min_interval_s, "min_interval_s")
+        self._min_interval_s = sitl_wire._finite_positive(min_interval_s, "min_interval_s")
         self._synthetic_compid = sitl_wire._check_int(synthetic_compid, "synthetic_compid", 1, 255)
         self._clock = clock
         self._lock = lock if lock is not None else threading.RLock()
@@ -284,15 +302,19 @@ class AltitudeRefreshTransport:
         msgid = None
         if len(datagram) >= sitl_wire.HEADER_LEN and datagram[0] == sitl_wire.MAVLINK_V2_STX:
             msgid = int.from_bytes(datagram[7:10], "little")
-        if msgid is None or msgid not in sitl_wire._MESSAGES:
+        if msgid is None or msgid not in sitl_wire.MESSAGE_NAMES:
             # Short/non-MAVLink2 fragments and unsupported IDs are not known frames.
             self.unknown_frames += 1
             return
         self.known_decode_failures += 1
-        self.last_known_decode_error = _error_text(exc)
+        self.last_known_decode_error = sitl_wire._error_text(exc)
         if len(self.known_decode_error_samples) < 20:
             self.known_decode_error_samples.append(
-                (self._clock(), self.last_known_decode_error, bytes(datagram[:16]).hex())
+                (
+                    self._clock(),
+                    self.last_known_decode_error,
+                    bytes(datagram[: sitl_wire.HEADER_LEN]).hex(),
+                )
             )
 
     def send(self, datagram: bytes) -> None:
@@ -304,7 +326,7 @@ class AltitudeRefreshTransport:
                 frame = sitl_wire.decode_frame(datagram, signing=self._signing, commit_signature=False)
             except sitl_wire.MavlinkError as exc:
                 self.outbound_decode_failures += 1
-                self.last_outbound_decode_error = _error_text(exc)
+                self.last_outbound_decode_error = sitl_wire._error_text(exc)
             else:
                 decoded_msgid = frame.msgid
             self._transport.send(datagram)
@@ -350,7 +372,7 @@ class AltitudeRefreshTransport:
                     frame = sitl_wire.decode_frame(datagram, signing=self._signing, commit_signature=False)
                 except sitl_wire.SignatureError as exc:
                     self.signature_failures += 1
-                    self.last_signature_error = _error_text(exc)
+                    self.last_signature_error = sitl_wire._error_text(exc)
                 except sitl_wire.MavlinkError as exc:
                     self._classify_failure(datagram, exc)
                 else:
@@ -364,7 +386,7 @@ class AltitudeRefreshTransport:
                         last_ts = self._inbound_stream_timestamps.get(stream_key)
                         if last_ts is not None and frame.signature_timestamp <= last_ts:
                             self.signature_failures += 1
-                            self.last_signature_error = _error_text(
+                            self.last_signature_error = sitl_wire._error_text(
                                 sitl_wire.SignatureError(
                                     f"replayed or out-of-order signature timestamp "
                                     f"{frame.signature_timestamp} <= {last_ts}"
@@ -422,7 +444,6 @@ class AltitudeRefreshTransport:
             signing=self._signing,
         )
         self._synthetic_seq = (self._synthetic_seq + 1) % 256
-        self._count(self.outbound_msg_counts, sitl_wire.MSG_ALTITUDE)
         return datagram
 
     def close(self) -> None:
@@ -439,18 +460,6 @@ class AltitudeRefreshTransport:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
-
-
-def _finite_positive(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be finite and positive")
-    try:
-        out = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{name} must be finite and positive") from exc
-    if not math.isfinite(out) or out <= 0.0:
-        raise ValueError(f"{name} must be finite and positive")
-    return out
 
 
 def _check_probability(value: float, name: str) -> float:
@@ -578,7 +587,7 @@ class LinkImpairmentTransport:
 
     def start_blackout(self, duration_s: float, *, drop_outbound: bool = True) -> float:
         """Drop all inbound (and optionally outbound) traffic for `duration_s` seconds."""
-        dur = _finite_positive(duration_s, "duration_s")
+        dur = sitl_wire._finite_positive(duration_s, "duration_s")
         if not isinstance(drop_outbound, bool):
             raise ValueError("drop_outbound must be a bool")
         with self._lock:
@@ -860,12 +869,12 @@ class RecordingTransport:
         self,
         transport: MavlinkTransport,
         *,
-        max_frames: int | None = None,
+        max_frames: int | object = _UNSET,
         clock: Callable[[], float] = time.monotonic,
         lock: "threading.RLock | None" = None,
     ) -> None:
         resolved_max_frames = (
-            sitl_wire.DEFAULT_MAX_CAPTURED_FRAMES if max_frames is None else max_frames
+            DEFAULT_MAX_CAPTURED_FRAMES if max_frames is _UNSET else max_frames
         )
         sitl_wire._check_int(resolved_max_frames, "max_frames", 1, 1_000_000)
         if not callable(clock):
@@ -1023,6 +1032,110 @@ class RecordingTransport:
         self.close()
 
 
+_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
+    {
+        sitl_wire.MSG_HEARTBEAT,
+        sitl_wire.MSG_SYS_STATUS,
+        sitl_wire.MSG_PARAM_REQUEST_READ,
+        sitl_wire.MSG_PARAM_VALUE,
+        sitl_wire.MSG_SCALED_IMU,
+        sitl_wire.MSG_SCALED_IMU2,
+        sitl_wire.MSG_SCALED_PRESSURE,
+        sitl_wire.MSG_SCALED_PRESSURE2,
+        sitl_wire.MSG_ATTITUDE,
+        sitl_wire.MSG_ATTITUDE_QUATERNION,
+        sitl_wire.MSG_LOCAL_POSITION_NED,
+        sitl_wire.MSG_SERVO_OUTPUT_RAW,
+        sitl_wire.MSG_MISSION_CURRENT,
+        sitl_wire.MSG_NAV_CONTROLLER_OUTPUT,
+        sitl_wire.MSG_RC_CHANNELS,
+        sitl_wire.MSG_VFR_HUD,
+        sitl_wire.MSG_COMMAND_ACK,
+        sitl_wire.MSG_ATTITUDE_TARGET,
+        sitl_wire.MSG_SET_POSITION_TARGET_LOCAL_NED,
+        sitl_wire.MSG_POSITION_TARGET_LOCAL_NED,
+        sitl_wire.MSG_POWER_STATUS,
+        sitl_wire.MSG_DISTANCE_SENSOR,
+        sitl_wire.MSG_ALTITUDE,
+        sitl_wire.MSG_BATTERY_STATUS,
+        sitl_wire.MSG_FENCE_STATUS,
+        sitl_wire.MSG_AHRS,
+        sitl_wire.MSG_EKF_STATUS_REPORT,
+        sitl_wire.MSG_VIBRATION,
+        sitl_wire.MSG_EXTENDED_SYS_STATE,
+        sitl_wire.MSG_STATUSTEXT,
+        sitl_wire.MSG_OBSTACLE_DISTANCE,
+        sitl_wire.MSG_ESC_TELEMETRY_1_TO_4,
+    }
+)
+_SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
+    {
+        sitl_wire.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        sitl_wire.MAV_CMD_NAV_LAND,
+        sitl_wire.MAV_CMD_DO_SET_MODE,
+        sitl_wire.MAV_CMD_SET_MESSAGE_INTERVAL,
+        sitl_wire.MAV_CMD_REQUEST_MESSAGE,
+    }
+)
+_FORBIDDEN_STRIP_META_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "lat",
+        "lon",
+        "latitude",
+        "longitude",
+        "lat_deg",
+        "lon_deg",
+        "uid",
+        "uid2",
+        "time_unix_usec",
+    }
+)
+
+
+def _is_safe_command_long_payload(payload: bytes) -> bool:
+    """Return True only for audited non-geo COMMAND_LONG commands with zeroed param5/param6."""
+    max_len = sitl_wire.MESSAGE_LENGTHS[sitl_wire.MSG_COMMAND_LONG]
+    if len(payload) > max_len:
+        return False
+    padded = payload + b"\x00" * (max_len - len(payload))
+    _p1, _p2, _p3, _p4, p5, p6, _p7, command = struct.unpack_from("<7fH", padded, 0)
+    if command not in _SAFE_COMMAND_LONG_IDS:
+        return False
+    return math.isfinite(p5) and math.isfinite(p6) and p5 == 0.0 and p6 == 0.0
+
+
+def _datagram_is_strip_safe(data: bytes) -> bool:
+    """Fail-closed allowlist check matching `blackbox_core.filter_capture_frames_for_strip()`."""
+    packets = 0
+    for pkt in sitl_wire.iter_wire_packets(data):
+        if pkt.malformed:
+            return False
+        packets += 1
+        if pkt.msgid == sitl_wire.MSG_COMMAND_LONG:
+            if not _is_safe_command_long_payload(pkt.payload):
+                return False
+        elif pkt.msgid in _STRIP_SAFE_MSGIDS:
+            assert pkt.msgid is not None
+            if pkt.payload_len > sitl_wire.MESSAGE_LENGTHS[pkt.msgid]:
+                return False
+        else:
+            return False
+    return packets > 0
+
+
+def _strip_forbidden_meta_keys(value: object) -> object:
+    """Recursively drop forbidden geographic/privacy keys from validated JSON-safe metadata."""
+    if isinstance(value, dict):
+        return {
+            k: _strip_forbidden_meta_keys(v)
+            for k, v in value.items()
+            if k.lower() not in _FORBIDDEN_STRIP_META_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_forbidden_meta_keys(item) for item in value]
+    return value
+
+
 def export_capture_dict(
     frames: Iterable[CapturedFrame],
     *,
@@ -1033,8 +1146,12 @@ def export_capture_dict(
     """Build a strict JSON-serializable black-box capture dict (`follow-me-mavlink-capture/1`).
 
     Detects global-position MAVLink 2 (`0xFD`) and MAVLink 1 (`0xFE`) frames
-    (`GPS_RAW_INT` 24, `GLOBAL_POSITION_INT` 33, `HOME_POSITION` 242) across single or
-    concatenated datagrams, and optionally strips them for privacy before export.
+    (`GPS_RAW_INT` 24, `GLOBAL_POSITION_INT` 33, `HOME_POSITION` 242) across single,
+    concatenated, or malformed-prefixed datagrams. When `strip_global_position_frames=True`,
+    fails closed by retaining only audited non-geo, non-secret frames (dropping global
+    position, `SETUP_SIGNING` 256, `AUTOPILOT_VERSION` 148, `SYSTEM_TIME` 2, ArduPilot
+    dialect geo IDs 49/164/178, geo `COMMAND_LONG`, unknown msgids, and malformed datagrams)
+    and scrubbing forbidden geographic/privacy keys from `metadata`.
     """
     if not isinstance(synthetic, bool):
         raise ValueError("synthetic must be a bool")
@@ -1045,6 +1162,8 @@ def export_capture_dict(
         if not isinstance(metadata, Mapping):
             raise ValueError("metadata must be a mapping or None")
         clean_meta = _check_json_safe(metadata, "metadata", _depth=1)  # type: ignore[assignment]
+        if strip_global_position_frames:
+            clean_meta = _strip_forbidden_meta_keys(clean_meta)  # type: ignore[assignment]
     exported: list[dict[str, object]] = []
     inbound_count = 0
     outbound_count = 0
@@ -1058,10 +1177,13 @@ def export_capture_dict(
             raise ValueError("captured frame timestamps must be monotonic non-decreasing")
         prev_t_s = frame.t_s
         is_global = sitl_wire._datagram_has_global_position(frame.data)
-        if is_global and strip_global_position_frames:
-            stripped_count += 1
-            continue
-        if is_global:
+        if strip_global_position_frames:
+            if is_global:
+                stripped_count += 1
+                continue
+            if not _datagram_is_strip_safe(frame.data):
+                continue
+        elif is_global:
             contains_global = True
         if frame.direction == "in":
             inbound_count += 1
@@ -1075,7 +1197,7 @@ def export_capture_dict(
             }
         )
     return {
-        "schema": sitl_wire.CAPTURE_SCHEMA,
+        "schema": CAPTURE_SCHEMA,
         "synthetic": synthetic,
         "flight_ready": False,
         "frame_count": len(exported),
@@ -1120,14 +1242,14 @@ class CaptureEnvelope:
 def loads_capture_envelope(
     text: str,
     *,
-    max_frames: int | None = None,
+    max_frames: int | object = _UNSET,
     strict_monotonic: bool = True,
 ) -> CaptureEnvelope:
     """Strictly parse and validate a `follow-me-mavlink-capture/1` JSON string in a single pass."""
     if not isinstance(text, str):
         raise ValueError("capture JSON must be a string")
     resolved_max_frames = (
-        sitl_wire.DEFAULT_MAX_CAPTURED_FRAMES if max_frames is None else max_frames
+        DEFAULT_MAX_CAPTURED_FRAMES if max_frames is _UNSET else max_frames
     )
     sitl_wire._check_int(resolved_max_frames, "max_frames", 1, 1_000_000)
     if not isinstance(strict_monotonic, bool):
@@ -1153,7 +1275,7 @@ def loads_capture_envelope(
         raise ValueError(f"capture JSON missing keys: {sorted(missing)}")
     if extra:
         raise ValueError(f"capture JSON has unexpected keys: {sorted(extra)}")
-    if payload["schema"] != sitl_wire.CAPTURE_SCHEMA:
+    if payload["schema"] != CAPTURE_SCHEMA:
         raise ValueError(f"unsupported capture schema: {payload['schema']!r}")
     if not isinstance(payload["synthetic"], bool):
         raise ValueError("capture synthetic flag must be a bool")
@@ -1216,6 +1338,12 @@ def loads_capture_envelope(
             outbound_count += 1
         if sitl_wire._datagram_has_global_position(raw):
             contains_global = True
+        if payload["stripped_global_position_frames"] > 0 and any(
+            pkt.malformed for pkt in sitl_wire.iter_wire_packets(raw)
+        ):
+            raise ValueError(
+                "capture stripped_global_position_frames > 0 cannot contain malformed datagrams"
+            )
         out.append(frame)
 
     if payload["inbound_count"] != inbound_count:
@@ -1245,7 +1373,7 @@ def loads_capture_envelope(
 def loads_capture_json(
     text: str,
     *,
-    max_frames: int | None = None,
+    max_frames: int | object = _UNSET,
     strict_monotonic: bool = True,
 ) -> tuple[CapturedFrame, ...]:
     """Strictly parse and validate a `follow-me-mavlink-capture/1` JSON string."""
