@@ -1678,6 +1678,55 @@ export function filterPolicyGateCases(cases, { status = "all", query = "" } = {}
   });
 }
 
+function parameterSearchFields(name, value) {
+  return {
+    nameLower: name.toLowerCase(),
+    valLower: value === null || value === undefined ? "" : String(value).toLowerCase(),
+    fmtVal: typeof value === "number" && Number.isFinite(value) ? fixed(value, 3) : "",
+  };
+}
+
+function matchesParameterNeedle(fields, needle) {
+  return (
+    fields.nameLower.includes(needle) ||
+    fields.valLower.includes(needle) ||
+    fields.fmtVal.includes(needle)
+  );
+}
+
+export function createInspectParameterFilter(parameters) {
+  if (!isPlainObject(parameters)) {
+    return { all: [], filter: () => [] };
+  }
+  const all = [];
+  const indexed = [];
+  for (const name of Object.keys(parameters).sort()) {
+    const p = parameters[name];
+    if (!isPlainObject(p)) continue;
+    const entry = {
+      name,
+      value: p.value,
+      type: p.type,
+      index: p.index,
+      count: p.count,
+    };
+    all.push(entry);
+    indexed.push({ entry, fields: parameterSearchFields(name, p.value) });
+  }
+  return {
+    all,
+    filter(query = "") {
+      const needle = String(query ?? "").trim().toLowerCase();
+      if (!needle) return all;
+      const out = [];
+      for (const row of indexed) {
+        if (matchesParameterNeedle(row.fields, needle)) out.push(row.entry);
+      }
+      return out;
+    },
+  };
+}
+
 export function filterInspectParameters(parameters, query = "") {
   if (!isPlainObject(parameters)) return [];
   const needle = String(query ?? "").trim().toLowerCase();
@@ -1685,17 +1734,8 @@ export function filterInspectParameters(parameters, query = "") {
   for (const name of Object.keys(parameters).sort()) {
     const p = parameters[name];
     if (!isPlainObject(p)) continue;
-    if (needle) {
-      const valStr = p.value === null || p.value === undefined ? "" : String(p.value);
-      const fmtValStr =
-        typeof p.value === "number" && Number.isFinite(p.value) ? fixed(p.value, 3) : "";
-      if (
-        !name.toLowerCase().includes(needle) &&
-        !valStr.toLowerCase().includes(needle) &&
-        !fmtValStr.includes(needle)
-      ) {
-        continue;
-      }
+    if (needle && !matchesParameterNeedle(parameterSearchFields(name, p.value), needle)) {
+      continue;
     }
     out.push({
       name,
@@ -1731,6 +1771,68 @@ export function filterInspectStatustexts(statustexts, options = {}) {
   });
 }
 
+function classifyReasonDelta(reason, row, addedSet, removedSet) {
+  return addedSet.has(reason)
+    ? "Added"
+    : removedSet.has(reason)
+      ? "Removed"
+      : row.delta !== 0
+        ? "Changed"
+        : "Unchanged";
+}
+
+function matchesReasonDelta(reasonLower, changeLower, change, changedOnly, needle) {
+  if (changedOnly && change === "Unchanged") return false;
+  if (needle && !reasonLower.includes(needle) && !changeLower.includes(needle)) {
+    return false;
+  }
+  return true;
+}
+
+export function createReasonDeltaFilter(deltas, added = [], removed = []) {
+  if (!isPlainObject(deltas)) {
+    return { all: [], filter: () => [] };
+  }
+  const addedSet = new Set(Array.isArray(added) ? added : []);
+  const removedSet = new Set(Array.isArray(removed) ? removed : []);
+  const all = [];
+  const indexed = [];
+  for (const reason of Object.keys(deltas).sort()) {
+    const row = deltas[reason];
+    if (!isPlainObject(row)) continue;
+    const change = classifyReasonDelta(reason, row, addedSet, removedSet);
+    const entry = {
+      reason,
+      before: row.before,
+      after: row.after,
+      delta: row.delta,
+      change,
+    };
+    all.push(entry);
+    indexed.push({
+      entry,
+      reasonLower: reason.toLowerCase(),
+      changeLower: change.toLowerCase(),
+    });
+  }
+  return {
+    all,
+    filter(options = {}) {
+      const opts = isPlainObject(options) ? options : {};
+      const changedOnly = Boolean(opts.changedOnly);
+      const needle = String((Object.hasOwn(opts, "query") ? opts.query : "") ?? "").trim().toLowerCase();
+      if (!changedOnly && !needle) return all;
+      const out = [];
+      for (const item of indexed) {
+        if (matchesReasonDelta(item.reasonLower, item.changeLower, item.entry.change, changedOnly, needle)) {
+          out.push(item.entry);
+        }
+      }
+      return out;
+    },
+  };
+}
+
 export function filterReasonCountDeltas(deltas, added = [], removed = [], options = {}) {
   if (!isPlainObject(deltas)) return [];
   const opts = isPlainObject(options) ? options : {};
@@ -1742,15 +1844,8 @@ export function filterReasonCountDeltas(deltas, added = [], removed = [], option
   for (const reason of Object.keys(deltas).sort()) {
     const row = deltas[reason];
     if (!isPlainObject(row)) continue;
-    const change = addedSet.has(reason)
-      ? "Added"
-      : removedSet.has(reason)
-        ? "Removed"
-        : row.delta !== 0
-          ? "Changed"
-          : "Unchanged";
-    if (changedOnly && change === "Unchanged") continue;
-    if (needle && !reason.toLowerCase().includes(needle) && !change.toLowerCase().includes(needle)) {
+    const change = classifyReasonDelta(reason, row, addedSet, removedSet);
+    if (!matchesReasonDelta(reason.toLowerCase(), change.toLowerCase(), change, changedOnly, needle)) {
       continue;
     }
     out.push({

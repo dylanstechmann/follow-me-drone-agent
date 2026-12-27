@@ -11,7 +11,6 @@ import json
 import math
 import random
 import socket
-import struct
 import threading
 import time
 from collections import deque
@@ -1032,51 +1031,6 @@ class RecordingTransport:
         self.close()
 
 
-_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
-    {
-        sitl_wire.MSG_HEARTBEAT,
-        sitl_wire.MSG_SYS_STATUS,
-        sitl_wire.MSG_PARAM_REQUEST_READ,
-        sitl_wire.MSG_PARAM_VALUE,
-        sitl_wire.MSG_SCALED_IMU,
-        sitl_wire.MSG_SCALED_IMU2,
-        sitl_wire.MSG_SCALED_PRESSURE,
-        sitl_wire.MSG_SCALED_PRESSURE2,
-        sitl_wire.MSG_ATTITUDE,
-        sitl_wire.MSG_ATTITUDE_QUATERNION,
-        sitl_wire.MSG_LOCAL_POSITION_NED,
-        sitl_wire.MSG_SERVO_OUTPUT_RAW,
-        sitl_wire.MSG_MISSION_CURRENT,
-        sitl_wire.MSG_NAV_CONTROLLER_OUTPUT,
-        sitl_wire.MSG_RC_CHANNELS,
-        sitl_wire.MSG_VFR_HUD,
-        sitl_wire.MSG_COMMAND_ACK,
-        sitl_wire.MSG_ATTITUDE_TARGET,
-        sitl_wire.MSG_SET_POSITION_TARGET_LOCAL_NED,
-        sitl_wire.MSG_POSITION_TARGET_LOCAL_NED,
-        sitl_wire.MSG_POWER_STATUS,
-        sitl_wire.MSG_DISTANCE_SENSOR,
-        sitl_wire.MSG_ALTITUDE,
-        sitl_wire.MSG_BATTERY_STATUS,
-        sitl_wire.MSG_FENCE_STATUS,
-        sitl_wire.MSG_AHRS,
-        sitl_wire.MSG_EKF_STATUS_REPORT,
-        sitl_wire.MSG_VIBRATION,
-        sitl_wire.MSG_EXTENDED_SYS_STATE,
-        sitl_wire.MSG_STATUSTEXT,
-        sitl_wire.MSG_OBSTACLE_DISTANCE,
-        sitl_wire.MSG_ESC_TELEMETRY_1_TO_4,
-    }
-)
-_SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
-    {
-        sitl_wire.MAV_CMD_NAV_RETURN_TO_LAUNCH,
-        sitl_wire.MAV_CMD_NAV_LAND,
-        sitl_wire.MAV_CMD_DO_SET_MODE,
-        sitl_wire.MAV_CMD_SET_MESSAGE_INTERVAL,
-        sitl_wire.MAV_CMD_REQUEST_MESSAGE,
-    }
-)
 _FORBIDDEN_STRIP_META_KEYS: Final[frozenset[str]] = frozenset(
     {
         "lat",
@@ -1092,35 +1046,24 @@ _FORBIDDEN_STRIP_META_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _is_safe_command_long_payload(payload: bytes) -> bool:
-    """Return True only for audited non-geo COMMAND_LONG commands with zeroed param5/param6."""
-    max_len = sitl_wire.MESSAGE_LENGTHS[sitl_wire.MSG_COMMAND_LONG]
-    if len(payload) > max_len:
+def _has_forbidden_strip_meta_keys(value: object) -> bool:
+    """Iteratively check whether any dict key at any nesting depth is a forbidden privacy key."""
+    if not isinstance(value, (Mapping, list, tuple)):
         return False
-    padded = payload + b"\x00" * (max_len - len(payload))
-    _p1, _p2, _p3, _p4, p5, p6, _p7, command = struct.unpack_from("<7fH", padded, 0)
-    if command not in _SAFE_COMMAND_LONG_IDS:
-        return False
-    return math.isfinite(p5) and math.isfinite(p6) and p5 == 0.0 and p6 == 0.0
-
-
-def _datagram_is_strip_safe(data: bytes) -> bool:
-    """Fail-closed allowlist check matching `blackbox_core.filter_capture_frames_for_strip()`."""
-    packets = 0
-    for pkt in sitl_wire.iter_wire_packets(data):
-        if pkt.malformed:
-            return False
-        packets += 1
-        if pkt.msgid == sitl_wire.MSG_COMMAND_LONG:
-            if not _is_safe_command_long_payload(pkt.payload):
-                return False
-        elif pkt.msgid in _STRIP_SAFE_MSGIDS:
-            assert pkt.msgid is not None
-            if pkt.payload_len > sitl_wire.MESSAGE_LENGTHS[pkt.msgid]:
-                return False
-        else:
-            return False
-    return packets > 0
+    stack: list[object] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            for k, v in cur.items():
+                if isinstance(k, str) and k.lower() in _FORBIDDEN_STRIP_META_KEYS:
+                    return True
+                if isinstance(v, (Mapping, list, tuple)):
+                    stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            for item in cur:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append(item)
+    return False
 
 
 def _strip_forbidden_meta_keys(value: object) -> object:
@@ -1181,7 +1124,7 @@ def export_capture_dict(
             if is_global:
                 stripped_count += 1
                 continue
-            if not _datagram_is_strip_safe(frame.data):
+            if not sitl_wire._datagram_is_strip_safe(frame.data):
                 continue
         elif is_global:
             contains_global = True
@@ -1338,12 +1281,6 @@ def loads_capture_envelope(
             outbound_count += 1
         if sitl_wire._datagram_has_global_position(raw):
             contains_global = True
-        if payload["stripped_global_position_frames"] > 0 and any(
-            pkt.malformed for pkt in sitl_wire.iter_wire_packets(raw)
-        ):
-            raise ValueError(
-                "capture stripped_global_position_frames > 0 cannot contain malformed datagrams"
-            )
         out.append(frame)
 
     if payload["inbound_count"] != inbound_count:
@@ -1354,13 +1291,24 @@ def loads_capture_envelope(
         raise ValueError(
             "capture contains_global_position_frames does not match parsed MAVLink frames"
         )
-    if (
-        payload["stripped_global_position_frames"] > 0
-        and payload["contains_global_position_frames"]
-    ):
-        raise ValueError(
-            "capture stripped_global_position_frames > 0 contradicts contains_global_position_frames=true"
-        )
+    if payload["stripped_global_position_frames"] > 0:
+        if payload["contains_global_position_frames"]:
+            raise ValueError(
+                "capture stripped_global_position_frames > 0 contradicts contains_global_position_frames=true"
+            )
+        for frame in out:
+            if any(pkt.malformed for pkt in sitl_wire.iter_wire_packets(frame.data)):
+                raise ValueError(
+                    "capture stripped_global_position_frames > 0 cannot contain malformed datagrams"
+                )
+            if not sitl_wire._datagram_is_strip_safe(frame.data):
+                raise ValueError(
+                    "capture stripped_global_position_frames > 0 cannot contain unallowlisted datagrams"
+                )
+        if _has_forbidden_strip_meta_keys(payload["metadata"]):
+            raise ValueError(
+                "capture stripped_global_position_frames > 0 cannot contain forbidden privacy metadata keys"
+            )
     return CaptureEnvelope(
         frames=tuple(out),
         synthetic=payload["synthetic"],

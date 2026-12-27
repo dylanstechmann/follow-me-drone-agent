@@ -799,7 +799,8 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
     assert '$("tick-status")' in replay_js
     assert '"Current tick sources table"' in replay_js
 
-    # 3. All 8 static .table-wrap containers across all 7 pages expose tabindex="0" role="region" + accessible name
+    # 3. Check ALL static HTML files built into the site (incl. audit.html & camera.html)
+    #    so no static .table-wrap ever ships without tabindex="0" role="region" + accessible name
     expected_table_regions = {
         "index.html": [('aria-label', "SITL safety gate matrix")],
         "costs.html": [
@@ -813,9 +814,14 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
         ],
         "replay.html": [('aria-label', "Replay ticks table")],
         "scenario.html": [('aria-label', "Scenario events table")],
+        "audit.html": [],
+        "camera.html": [],
     }
+    built_html_pages = sorted(p.name for p in site.glob("*.html"))
+    assert set(built_html_pages) == set(PAGES) == set(expected_table_regions)
     total_static_table_wraps = 0
-    for page, expected_specs in expected_table_regions.items():
+    for page in built_html_pages:
+        expected_specs = expected_table_regions[page]
         html = (site / page).read_text(encoding="utf-8")
         wraps = re.findall(r'<div\b[^>]*class="[^"]*\btable-wrap\b[^"]*"[^>]*>', html)
         assert len(wraps) == len(expected_specs), f"{page}: expected {len(expected_specs)} .table-wrap, got {len(wraps)}"

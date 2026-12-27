@@ -492,6 +492,9 @@ function wire() {
     const target = event.target;
     const tag = target?.tagName || "";
     if (
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
       ["INPUT", "SELECT", "TEXTAREA", "BUTTON", "A", "SUMMARY"].includes(tag) ||
       target?.isContentEditable ||
       target?.closest?.(".table-wrap, [role='region'][tabindex='0']") ||
@@ -499,7 +502,7 @@ function wire() {
       state.dirty ||
       state.busy
     ) return;
-    if (event.key === " ") { play(); event.preventDefault(); }
+    if (event.key === " " && !event.shiftKey) { play(); event.preventDefault(); }
     else if (event.key === "ArrowRight") { seek(state.timeline.index + 1); event.preventDefault(); }
     else if (event.key === "ArrowLeft") { seek(state.timeline.index - 1); event.preventDefault(); }
   });

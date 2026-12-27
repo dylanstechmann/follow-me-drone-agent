@@ -1899,6 +1899,84 @@ def _datagram_has_global_position(data: bytes) -> bool:
     return False
 
 
+_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
+    {
+        MSG_HEARTBEAT,
+        MSG_SYS_STATUS,
+        MSG_PARAM_REQUEST_READ,
+        MSG_PARAM_VALUE,
+        MSG_SCALED_IMU,
+        MSG_SCALED_IMU2,
+        MSG_SCALED_PRESSURE,
+        MSG_SCALED_PRESSURE2,
+        MSG_ATTITUDE,
+        MSG_ATTITUDE_QUATERNION,
+        MSG_LOCAL_POSITION_NED,
+        MSG_SERVO_OUTPUT_RAW,
+        MSG_MISSION_CURRENT,
+        MSG_NAV_CONTROLLER_OUTPUT,
+        MSG_RC_CHANNELS,
+        MSG_VFR_HUD,
+        MSG_COMMAND_ACK,
+        MSG_ATTITUDE_TARGET,
+        MSG_SET_POSITION_TARGET_LOCAL_NED,
+        MSG_POSITION_TARGET_LOCAL_NED,
+        MSG_POWER_STATUS,
+        MSG_DISTANCE_SENSOR,
+        MSG_ALTITUDE,
+        MSG_BATTERY_STATUS,
+        MSG_FENCE_STATUS,
+        MSG_AHRS,
+        MSG_EKF_STATUS_REPORT,
+        MSG_VIBRATION,
+        MSG_EXTENDED_SYS_STATE,
+        MSG_STATUSTEXT,
+        MSG_OBSTACLE_DISTANCE,
+        MSG_ESC_TELEMETRY_1_TO_4,
+    }
+)
+_SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
+    {
+        MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        MAV_CMD_NAV_LAND,
+        MAV_CMD_DO_SET_MODE,
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        MAV_CMD_REQUEST_MESSAGE,
+    }
+)
+
+
+def _is_safe_command_long_payload(payload: bytes) -> bool:
+    """Return True only for audited non-geo COMMAND_LONG commands with zeroed param5/param6."""
+    max_len = MESSAGE_LENGTHS[MSG_COMMAND_LONG]
+    if len(payload) > max_len:
+        return False
+    padded = payload + b"\x00" * (max_len - len(payload))
+    _p1, _p2, _p3, _p4, p5, p6, _p7, command = struct.unpack_from("<7fH", padded, 0)
+    if command not in _SAFE_COMMAND_LONG_IDS:
+        return False
+    return math.isfinite(p5) and math.isfinite(p6) and p5 == 0.0 and p6 == 0.0
+
+
+def _datagram_is_strip_safe(data: bytes) -> bool:
+    """Fail-closed wire allowlist check matching `blackbox_core.filter_capture_frames_for_strip()`."""
+    packets = 0
+    for pkt in iter_wire_packets(data):
+        if pkt.malformed:
+            return False
+        packets += 1
+        if pkt.msgid == MSG_COMMAND_LONG:
+            if not _is_safe_command_long_payload(pkt.payload):
+                return False
+        elif pkt.msgid in _STRIP_SAFE_MSGIDS:
+            assert pkt.msgid is not None
+            if pkt.payload_len > MESSAGE_LENGTHS[pkt.msgid]:
+                return False
+        else:
+            return False
+    return packets > 0
+
+
 def encode_heartbeat(
     *,
     seq: int,

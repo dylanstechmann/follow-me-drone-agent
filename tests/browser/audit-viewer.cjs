@@ -529,7 +529,34 @@ const server = createServer(async (req, res) => {
       document.querySelector("#audit-view")?.textContent?.includes("ci_case_alpha") &&
       document.querySelector("#audit-view")?.textContent?.includes("ci_case_beta"),
     );
+    const gateStatusMeta = await page.evaluate(() => {
+      const bar = document.querySelector("#audit-view .audit-page-bar");
+      const wrap = document.querySelector('div[aria-label="Policy-suite case results"]');
+      wrap.style.maxHeight = "48px";
+      wrap.style.overflowY = "auto";
+      wrap.scrollTop = 40;
+      return {
+        role: bar?.getAttribute("role"),
+        ariaLive: bar?.getAttribute("aria-live"),
+        ariaAtomic: bar?.getAttribute("aria-atomic"),
+        scrollable: wrap.scrollHeight > wrap.clientHeight,
+        preScrollTop: wrap.scrollTop,
+      };
+    });
+    assert.equal(gateStatusMeta.role, "status");
+    assert.equal(gateStatusMeta.ariaLive, "polite");
+    assert.equal(gateStatusMeta.ariaAtomic, "true");
+    assert.equal(gateStatusMeta.scrollable, true, "Policy Gate table wrap must be scrollable for non-vacuous scrollTop check");
+    assert.ok(gateStatusMeta.preScrollTop > 0, `expected preScrollTop > 0, got ${gateStatusMeta.preScrollTop}`);
     await page.locator('#audit-view button[data-gate-filter="failed"]').click();
+    const gatePostScrollTop = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Policy-suite case results"]');
+      const top = wrap.scrollTop;
+      wrap.style.maxHeight = "";
+      wrap.style.overflowY = "";
+      return top;
+    });
+    assert.equal(gatePostScrollTop, 0, "Policy Gate filtering must reset wrap.scrollTop to 0");
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 2 cases\./);
     assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "ci_case_beta");
     await page.locator('#audit-view button[data-gate-filter="all"]').click();
@@ -734,6 +761,8 @@ const server = createServer(async (req, res) => {
       const summary = card.querySelector(".audit-page-bar [role='status']");
       window.__w25AuditPrev = btns[0];
       window.__w25AuditNext = btns[1];
+      wrap.style.maxHeight = "180px";
+      wrap.style.overflowY = "auto";
       wrap.scrollTop = 120;
       return {
         prevAria: btns[0].getAttribute("aria-label"),
@@ -741,31 +770,51 @@ const server = createServer(async (req, res) => {
         prevDisabled: btns[0].disabled,
         nextDisabled: btns[1].disabled,
         hasLiveStatus: Boolean(summary),
+        scrollable: wrap.scrollHeight > wrap.clientHeight,
+        preScrollTop: wrap.scrollTop,
       };
     });
-    assert.deepEqual(auditPageSetup, {
-      prevAria: "Previous page of Safety supervisor decisions table",
-      nextAria: "Next page of Safety supervisor decisions table",
-      prevDisabled: true,
-      nextDisabled: false,
-      hasLiveStatus: true,
-    });
+    assert.equal(auditPageSetup.scrollable, true, "Paginated decisions table wrap must be scrollable before Next");
+    assert.ok(auditPageSetup.preScrollTop > 0, `expected pre-Next scrollTop > 0, got ${auditPageSetup.preScrollTop}`);
+    assert.deepEqual(
+      {
+        prevAria: auditPageSetup.prevAria,
+        nextAria: auditPageSetup.nextAria,
+        prevDisabled: auditPageSetup.prevDisabled,
+        nextDisabled: auditPageSetup.nextDisabled,
+        hasLiveStatus: auditPageSetup.hasLiveStatus,
+      },
+      {
+        prevAria: "Previous page of Safety supervisor decisions table",
+        nextAria: "Next page of Safety supervisor decisions table",
+        prevDisabled: true,
+        nextDisabled: false,
+        hasLiveStatus: true,
+      },
+    );
     const auditNextBtn = page.locator('button[aria-label="Next page of Safety supervisor decisions table"]');
     const auditPrevBtn = page.locator('button[aria-label="Previous page of Safety supervisor decisions table"]');
     await auditNextBtn.focus();
-    for (let step = 0; step < 8; step += 1) {
+    await auditNextBtn.click();
+    assert.equal(
+      await page.evaluate(() => document.querySelector('div[aria-label="Safety supervisor decisions table"]').scrollTop),
+      0,
+      "Clicking Next must reset scrollTop to 0",
+    );
+    for (let step = 1; step < 8; step += 1) {
       await auditNextBtn.click();
     }
     const auditAtEnd = await page.evaluate(() => {
       const wrap = document.querySelector('div[aria-label="Safety supervisor decisions table"]');
       const btns = Array.from(wrap.closest(".card").querySelectorAll(".audit-page-btns button"));
+      wrap.scrollTop = 120;
       return {
         samePrevNode: btns[0] === window.__w25AuditPrev,
         sameNextNode: btns[1] === window.__w25AuditNext,
         prevDisabled: btns[0].disabled,
         nextDisabled: btns[1].disabled,
         focusedPrev: document.activeElement === btns[0],
-        scrollTop: wrap.scrollTop,
+        prePrevScrollTop: wrap.scrollTop,
         summaryText: wrap.closest(".card").querySelector(".audit-page-bar [role='status']").textContent,
       };
     });
@@ -774,10 +823,16 @@ const server = createServer(async (req, res) => {
     assert.equal(auditAtEnd.prevDisabled, false);
     assert.equal(auditAtEnd.nextDisabled, true);
     assert.equal(auditAtEnd.focusedPrev, true, "renderAuditView() pagination must shift focus from disabled Next to Prev");
-    assert.equal(auditAtEnd.scrollTop, 0);
+    assert.ok(auditAtEnd.prePrevScrollTop > 0, `expected pre-Prev scrollTop > 0, got ${auditAtEnd.prePrevScrollTop}`);
     assert.match(auditAtEnd.summaryText, /page 9\/9/);
 
-    for (let step = 0; step < 8; step += 1) {
+    await auditPrevBtn.click();
+    assert.equal(
+      await page.evaluate(() => document.querySelector('div[aria-label="Safety supervisor decisions table"]').scrollTop),
+      0,
+      "Clicking Prev must reset scrollTop to 0",
+    );
+    for (let step = 1; step < 8; step += 1) {
       await auditPrevBtn.click();
     }
     const auditAtStart = await page.evaluate(() => {
@@ -791,6 +846,8 @@ const server = createServer(async (req, res) => {
         focusedNext: document.activeElement === btns[1],
         scrollTop: wrap.scrollTop,
       };
+      wrap.style.maxHeight = "";
+      wrap.style.overflowY = "";
       delete window.__w25AuditPrev;
       delete window.__w25AuditNext;
       return res;
@@ -807,10 +864,14 @@ const server = createServer(async (req, res) => {
     // 9c. Stress test paginated inspect parameter table (150 params -> 100 rows on page 1) + incomplete STATUSTEXT notice
     const manyParamsInspect = JSON.parse(JSON.stringify(inspectObj));
     manyParamsInspect.adapter_diagnostics.statustext_incomplete_dropped = 2;
+    manyParamsInspect.statustexts = [
+      ...manyParamsInspect.statustexts,
+      { t_s: 12.5, severity: 12, text: "VENDOR_SEV12_CUSTOM", chunk_count: 1 },
+    ];
     manyParamsInspect.parameters = {};
     for (let i = 0; i < 150; i += 1) {
       manyParamsInspect.parameters[`PARAM_${String(i).padStart(3, "0")}`] = {
-        value: i * 0.5,
+        value: i === 1 ? 14.399999618530273 : i * 0.5,
         type: 9,
         index: i,
         count: 150,
@@ -827,6 +888,38 @@ const server = createServer(async (req, res) => {
     );
     const paramRowsPage1 = await page.locator('div[aria-label="Parameter readback table"] tbody tr').count();
     assert.equal(paramRowsPage1, 100, `expected 100 paginated parameter rows on page 1, got ${paramRowsPage1}`);
+
+    // Formatted 3-decimal parameter value search ("14.400" matches PARAM_001 = 14.399999618530273)
+    await page.locator('#audit-view input[aria-label="Search parameters"]').fill("14.400");
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 1);
+    assert.match(await page.locator('div[aria-label="Parameter readback table"] tbody tr').textContent(), /PARAM_001/);
+    assert.match(await page.locator('div[aria-label="Parameter readback table"] tbody tr').textContent(), /14\.400/);
+    await page.locator("#audit-view button.audit-param-reset").click();
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 100);
+
+    // STATUSTEXT "All severities" (value="") shows uint8 severity 12 (and pure helper keeps severity: null & 12),
+    // while numeric severity cap ("4") filters them out.
+    const stTableLoc = page.locator('div[aria-label="STATUSTEXT log"] tbody');
+    assert.equal(await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').inputValue(), "");
+    assert.match(await stTableLoc.textContent(), /VENDOR_SEV12_CUSTOM/);
+    assert.match(await stTableLoc.textContent(), /SEV 12/);
+    await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').selectOption("4");
+    assert.doesNotMatch(await stTableLoc.textContent(), /VENDOR_SEV12_CUSTOM/);
+    await page.locator("#audit-view button.audit-statustext-reset").click();
+    assert.match(await stTableLoc.textContent(), /VENDOR_SEV12_CUSTOM/);
+    const browserStHelperCheck = await page.evaluate(async () => {
+      const { filterInspectStatustexts } = await import("/assets/audit-files.js");
+      const sample = [
+        { t_s: 1.0, severity: 3, text: "ERR_ROW", chunk_count: 1 },
+        { t_s: 2.0, severity: 12, text: "SEV12_ROW", chunk_count: 1 },
+        { t_s: 3.0, severity: null, text: "NULL_SEV_ROW", chunk_count: 1 },
+      ];
+      return {
+        allCount: filterInspectStatustexts(sample, { maxSeverity: null }).length,
+        cap4Count: filterInspectStatustexts(sample, { maxSeverity: 4 }).length,
+      };
+    });
+    assert.deepEqual(browserStHelperCheck, { allCount: 3, cap4Count: 1 });
 
     // Persistent Prev/Next pagination button focus retention (forward to page 2 -> Prev, backward to page 1 -> Next)
     const paramPageCheck = await page.evaluate(() => {
@@ -972,6 +1065,8 @@ const server = createServer(async (req, res) => {
         await page.waitForFunction(() => document.querySelectorAll("#pass-chart .pass-row").length > 0);
       } else if (pageName === "replay.html") {
         await page.waitForFunction(() => document.querySelectorAll("#tick-table tbody tr").length > 0);
+      } else if (pageName === "parts.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#part-tabs .part-tab-btn").length > 0);
       }
 
       if (pageName === "costs.html") {
@@ -1130,9 +1225,25 @@ const server = createServer(async (req, res) => {
         }
       }
 
-      // Page-specific keyboard scrolling, focus restoration & live-region checks (Findings #1, #9)
+      // Page-specific keyboard scrolling, focus restoration, dynamic table regions & live-region checks
       if (pageName === "costs.html") {
         await page.setViewportSize({ width: 1280, height: 900 });
+        const passDetailWrap = await page.evaluate(() => {
+          const wrap = document.querySelector("#pass-detail .table-wrap");
+          return {
+            exists: Boolean(wrap),
+            tabindex: wrap?.getAttribute("tabindex"),
+            role: wrap?.getAttribute("role"),
+            ariaLabel: wrap?.getAttribute("aria-label"),
+          };
+        });
+        assert.deepEqual(passDetailWrap, {
+          exists: true,
+          tabindex: "0",
+          role: "region",
+          ariaLabel: "Items in this pass",
+        });
+
         const passOptions = await page.evaluate(() =>
           Array.from(document.querySelectorAll("#pass-select option")).map((o) => ({
             value: o.value,
@@ -1149,32 +1260,64 @@ const server = createServer(async (req, res) => {
         assert.match(statusText, /budget/i, `expected #pass-status to include budget status, got: ${statusText}`);
         assert.equal(statusText.includes("undefined"), false, `#pass-status must never contain "undefined": ${statusText}`);
 
-        const firstRowBtn = page.locator("#pass-chart button.pass-row").first();
-        const firstPassId = await firstRowBtn.getAttribute("data-pass-id");
-        await firstRowBtn.click();
+        // Deterministically click a DIFFERENT .pass-row than the currently selected pass
+        const beforeRowVal = await page.locator("#pass-select").inputValue();
+        const diffRowBtn = page.locator(`#pass-chart button.pass-row:not([data-pass-id="${beforeRowVal}"])`).first();
+        const diffPassId = await diffRowBtn.getAttribute("data-pass-id");
+        assert.ok(diffPassId && diffPassId !== beforeRowVal, "expected a distinct .pass-row button");
+        await diffRowBtn.click();
         assert.equal(
           await page.evaluate((id) =>
             document.activeElement?.matches("button.pass-row") && document.activeElement?.dataset.passId === id,
-          firstPassId),
+          diffPassId),
           true,
           "costs.html .pass-row selection must restore focus to the matching rebuilt .pass-row button",
         );
+        const clickedLabel = passOptions.find((o) => o.value === diffPassId)?.label || "";
+        assert.ok(
+          (await page.locator("#pass-status").textContent()).includes(clickedLabel),
+          "clicking a distinct .pass-row must update #pass-status",
+        );
 
-        const passWithBase = passOptions.find((o) => o.value !== firstPassId);
-        if (passWithBase) {
-          await page.locator("#pass-select").selectOption(passWithBase.value);
-          const baseLink = page.locator("#pass-detail a").first();
-          if ((await baseLink.count()) > 0) {
-            await baseLink.click();
-            assert.equal(
-              await page.evaluate(() => document.activeElement === document.querySelector("#pass-detail")),
-              true,
-              "costs.html 'Changes Pass N' link must focus #pass-detail after re-rendering",
-            );
-          }
-        }
+        // Deterministically select a pass with a base pass (non-baseline pass) and verify 'Changes Pass N' link focus + landmark
+        const passWithBase = passOptions.find((o) => o.value !== passOptions[0].value);
+        assert.ok(passWithBase, "costs.html must include at least one pass derived from a base pass");
+        await page.locator("#pass-select").selectOption(passWithBase.value);
+        const baseLink = page.locator("#pass-detail a").first();
+        assert.equal(await baseLink.count(), 1, `expected 'Changes Pass N' link for ${passWithBase.value}`);
+        await baseLink.click();
+        const detailFocusInfo = await page.evaluate(() => {
+          const detail = document.querySelector("#pass-detail");
+          const heading = document.querySelector("#pass-detail-title");
+          return {
+            focusedDetail: document.activeElement === detail,
+            role: detail?.getAttribute("role"),
+            ariaLabelledby: detail?.getAttribute("aria-labelledby"),
+            headingText: heading?.textContent?.trim() || "",
+          };
+        });
+        assert.equal(detailFocusInfo.focusedDetail, true, "costs.html 'Changes Pass N' link must focus #pass-detail");
+        assert.equal(detailFocusInfo.role, "region");
+        assert.equal(detailFocusInfo.ariaLabelledby, "pass-detail-title");
+        assert.ok(detailFocusInfo.headingText.length > 0, "#pass-detail-title must have non-empty text");
       } else if (pageName === "replay.html") {
         await page.setViewportSize({ width: 1280, height: 900 });
+        const replayDynWrap = await page.evaluate(() => {
+          const wrap = document.querySelector("#tick-panel .table-wrap");
+          return {
+            exists: Boolean(wrap),
+            tabindex: wrap?.getAttribute("tabindex"),
+            role: wrap?.getAttribute("role"),
+            ariaLabel: wrap?.getAttribute("aria-label"),
+          };
+        });
+        assert.deepEqual(replayDynWrap, {
+          exists: true,
+          tabindex: "0",
+          role: "region",
+          ariaLabel: "Current tick sources table",
+        });
+
         const startCount = await page.locator("#tick-count").textContent();
         const tickDetails = page.locator("details:has(#tick-table)");
         const tickSummary = tickDetails.locator("summary");
@@ -1190,6 +1333,23 @@ const server = createServer(async (req, res) => {
         assert.equal(await page.locator("#tick-count").textContent(), startCount, "ArrowRight inside .table-wrap must not scrub replay timeline");
         assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false", "Space inside .table-wrap must not toggle replay playback");
 
+        // Positive global ArrowRight shortcut + Alt+ArrowRight non-hijack + #tick-status clear on non-announced seek
+        await page.evaluate(() => document.activeElement?.blur());
+        await page.keyboard.press("Alt+ArrowRight");
+        assert.equal(await page.locator("#tick-count").textContent(), startCount, "Alt+ArrowRight must not advance replay timeline");
+        await page.keyboard.press("ArrowRight");
+        const afterArrowCount = await page.locator("#tick-count").textContent();
+        assert.notEqual(afterArrowCount, startCount, "Global ArrowRight must advance replay timeline");
+        assert.match(await page.locator("#tick-status").textContent(), /^Tick \d+ of \d+, t = /);
+
+        // Non-announced scrub clears stale #tick-status announcement
+        await page.evaluate(() => {
+          const scrub = document.querySelector("#scrub");
+          scrub.value = "0";
+          scrub.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        assert.equal(await page.locator("#tick-status").textContent(), "", "Non-announced scrub must clear stale #tick-status");
+
         await page.locator("#btn-next").click();
         assert.notEqual(await page.locator("#tick-count").textContent(), startCount);
         assert.match(await page.locator("#tick-status").textContent(), /^Tick \d+ of \d+, t = /);
@@ -1202,6 +1362,13 @@ const server = createServer(async (req, res) => {
         await page.keyboard.press(" ");
         assert.equal(await page.locator("#timeline").inputValue(), beforeFrame, "ArrowRight inside .table-wrap must not scrub scenario timeline");
         assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false", "Space inside .table-wrap must not toggle scenario playback");
+
+        // Positive global ArrowRight shortcut + Alt+ArrowRight non-hijack on scenario.html
+        await page.evaluate(() => document.activeElement?.blur());
+        await page.keyboard.press("Alt+ArrowRight");
+        assert.equal(await page.locator("#timeline").inputValue(), beforeFrame, "Alt+ArrowRight must not advance scenario timeline");
+        await page.keyboard.press("ArrowRight");
+        assert.notEqual(await page.locator("#timeline").inputValue(), beforeFrame, "Global ArrowRight must advance scenario timeline");
       }
     }
     for (const reqSel of CONTRAST_SELECTORS) {

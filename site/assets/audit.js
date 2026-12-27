@@ -18,12 +18,12 @@ import {
   classifyAuditPayload,
   compareAuditSummaries,
   computeAltitudeScale,
+  createInspectParameterFilter,
+  createReasonDeltaFilter,
   filterAuditDecisions,
   filterDecisionDivergences,
-  filterInspectParameters,
   filterInspectStatustexts,
   filterPolicyGateCases,
-  filterReasonCountDeltas,
   fmtBoundNum as fmtNum,
   formatBlackboxDiffCommand,
   formatTelemetryBoundsSummary,
@@ -1122,16 +1122,10 @@ function renderInspectView(root, classified) {
   });
 
   const paramCard = h("div", { class: "card" }, h("h2", {}, "Parameter readback"));
-  const allParams = filterInspectParameters(data.parameters, "");
-  if (!allParams.length) {
+  const paramFilter = createInspectParameterFilter(data.parameters);
+  if (!paramFilter.all.length) {
     paramCard.appendChild(h("p", { class: "small muted" }, "No PARAM_VALUE messages in capture."));
   } else {
-    const indexedParams = allParams.map((entry) => ({
-      entry,
-      nameLower: entry.name.toLowerCase(),
-      valLower: entry.value === null || entry.value === undefined ? "" : String(entry.value).toLowerCase(),
-      fmtVal: typeof entry.value === "number" && Number.isFinite(entry.value) ? fixed(entry.value, 3) : "",
-    }));
     const paramSearch = h("input", {
       type: "search",
       class: "audit-search-input",
@@ -1163,26 +1157,15 @@ function renderInspectView(root, classified) {
         { label: "Value", num: true },
         { label: "Slot", num: true },
       ],
-      items: allParams,
+      items: paramFilter.all,
       emptyText: "No parameters match the active filter.",
       renderRow: (p) =>
         h("tr", {}, h("td", {}, h("code", {}, p.name)), h("td", { class: "num" }, fmtNum(p.value, 3)), h("td", { class: "num" }, `${p.index}/${p.count}`)),
     });
     const applyParamFilter = () => {
       const q = paramSearch.value;
-      const needle = q.trim().toLowerCase();
       paramResetBtn.hidden = q === "";
-      const filtered = !needle
-        ? allParams
-        : indexedParams
-            .filter(
-              (row) =>
-                row.nameLower.includes(needle) ||
-                row.valLower.includes(needle) ||
-                row.fmtVal.includes(needle),
-            )
-            .map((row) => row.entry);
-      paramTable.updateItems(filtered);
+      paramTable.updateItems(paramFilter.filter(q));
     };
     paramSearch.addEventListener("input", applyParamFilter);
     paramResetBtn.addEventListener("click", () => {
@@ -1402,20 +1385,14 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
 
   // Reason deltas + Escalation changes
   const reasonCard = h("div", { class: "card" }, h("h2", {}, "Reason-count deltas"));
-  const allDeltas = filterReasonCountDeltas(
+  const deltaFilter = createReasonDeltaFilter(
     diffData.reason_count_deltas,
     diffData.added_reasons,
     diffData.removed_reasons,
-    { changedOnly: false, query: "" },
   );
-  if (!allDeltas.length) {
+  if (!deltaFilter.all.length) {
     reasonCard.appendChild(h("p", { class: "small muted" }, "No clamp or escalation reasons in either audit."));
   } else {
-    const indexedDeltas = allDeltas.map((row) => ({
-      row,
-      reasonLower: row.reason.toLowerCase(),
-      changeLower: row.change.toLowerCase(),
-    }));
     let changedOnly = false;
     const changedBtn = h(
       "button",
@@ -1461,7 +1438,7 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
         { label: "Delta", num: true },
         { label: "Change" },
       ],
-      items: allDeltas,
+      items: deltaFilter.all,
       emptyText: "No reason deltas match the active filter.",
       renderRow: (row) => {
         const tag = row.change === "Added"
@@ -1484,19 +1461,9 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
     });
     const applyDeltaFilter = () => {
       const q = deltaSearch.value;
-      const needle = q.trim().toLowerCase();
       changedBtn.setAttribute("aria-pressed", changedOnly ? "true" : "false");
       deltaResetBtn.hidden = !changedOnly && q === "";
-      const filtered = !changedOnly && !needle
-        ? allDeltas
-        : indexedDeltas
-            .filter(
-              (item) =>
-                (!changedOnly || item.row.change !== "Unchanged") &&
-                (!needle || item.reasonLower.includes(needle) || item.changeLower.includes(needle)),
-            )
-            .map((item) => item.row);
-      deltaTable.updateItems(filtered);
+      deltaTable.updateItems(deltaFilter.filter({ changedOnly, query: q }));
     };
     changedBtn.addEventListener("click", () => {
       changedOnly = !changedOnly;
@@ -1731,11 +1698,17 @@ function renderGateView(root, classified) {
     "aria-label": "Policy-suite case results",
   });
   const tbody = h("tbody");
-  const summaryBar = h("div", { class: "audit-page-bar small muted" });
+  const summaryBar = h("div", {
+    class: "audit-page-bar small muted",
+    role: "status",
+    "aria-live": "polite",
+    "aria-atomic": "true",
+  });
 
   function renderGateRows() {
     clear(tbody);
     clear(summaryBar);
+    wrap.scrollTop = 0;
     const visible = filterPolicyGateCases(data.cases, { status: activeStatus, query: searchQuery });
 
     if (!visible.length) {

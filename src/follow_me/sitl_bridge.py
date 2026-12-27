@@ -920,7 +920,7 @@ class MavlinkAdapter:
         if self._closed:
             return "closed"
         state = getattr(self._transport, "link_state", None)
-        if isinstance(state, str):
+        if isinstance(state, str) and state != "unknown":
             return state
         return "peer_seen" if self._peer_seen else "no_peer"
 
@@ -1183,8 +1183,10 @@ class MavlinkAdapter:
                 try:
                     self.send_heartbeat(now=current)
                 except _sitl_wire.SignatureError as exc:
+                    self._last_heartbeat_sent_s = current
                     self.signature_error_count += 1
                     self.last_signature_error = _sitl_wire._error_text(exc)
+                    self.last_decode_error = self.last_signature_error
                 except _sitl_wire.MavlinkError:
                     # No peer yet on a fresh UDP transport; retry on the next poll.
                     if self.link_state != "no_peer":

@@ -1032,11 +1032,13 @@ function seek(i, { announce = false } = {}) {
   seekFollow(tick);
   els.scrub.value = String(state.index);
   els.count.textContent = `Tick ${state.index + 1} of ${ticks.length}`;
-  if (announce) {
-    const status = $("tick-status");
-    if (status) {
+  const status = $("tick-status");
+  if (status) {
+    if (announce) {
       const info = modeInfo(tick.mode);
       status.textContent = `Tick ${state.index + 1} of ${ticks.length}, t = ${fixed(tick.t, 1)} s, ${info.label}.`;
+    } else if (status.textContent) {
+      status.textContent = "";
     }
   }
   state.playhead.style.left = `${((state.index + 0.5) / ticks.length) * 100}%`;
@@ -1115,6 +1117,9 @@ function wire() {
     const target = e.target;
     const tag = (target && target.tagName) || "";
     if (
+      e.altKey ||
+      e.ctrlKey ||
+      e.metaKey ||
       ["INPUT", "SELECT", "TEXTAREA"].includes(tag) ||
       target?.isContentEditable ||
       target?.closest?.(".table-wrap, [role='region'][tabindex='0']") ||
@@ -1122,8 +1127,8 @@ function wire() {
     ) return;
     if (e.key === "ArrowRight") { stop(); seek(state.index + 1, { announce: true }); e.preventDefault(); }
     if (e.key === "ArrowLeft") { stop(); seek(state.index - 1, { announce: true }); e.preventDefault(); }
-    // Space on a focused button, summary, or link already activates/scrolls natively.
-    if (e.key === " " && !["BUTTON", "SUMMARY", "A"].includes(tag)) { play(); e.preventDefault(); }
+    // Space on a focused button, summary, or link already activates/scrolls natively; Shift+Space scrolls up.
+    if (e.key === " " && !e.shiftKey && !["BUTTON", "SUMMARY", "A"].includes(tag)) { play(); e.preventDefault(); }
   });
 
   // Let the local worker finish, but invalidate its callback before restoring built-ins.

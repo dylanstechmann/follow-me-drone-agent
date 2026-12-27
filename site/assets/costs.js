@@ -143,9 +143,12 @@ function renderDetail() {
       h("td", { class: "num" }, String(item.qty)),
       h("td", { class: "num" }, usdRange(item.unit)));
   });
-  clear($("pass-detail")).append(
+  const detail = clear($("pass-detail"));
+  detail.setAttribute("role", "region");
+  detail.setAttribute("aria-labelledby", "pass-detail-title");
+  detail.append(
     h("p", { class: "eyebrow" }, passNumber(pass) === null ? pass.id : `Pass ${passNumber(pass)}`),
-    h("h2", {}, pass.title),
+    h("h2", { id: "pass-detail-title" }, pass.title),
     base
       ? h("p", { class: "small muted" }, "Changes ", h("a", { href: "#", onclick: (e) => { e.preventDefault(); selectPass(base.id, { restoreFocus: "detail" }); } }, passName(base)), ".")
       : h("p", { class: "small muted" }, "The starting point for every other pass."),

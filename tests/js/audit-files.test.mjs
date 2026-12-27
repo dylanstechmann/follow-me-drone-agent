@@ -14,6 +14,8 @@ import {
   classifyAuditPayload,
   compareAuditSummaries,
   computeAltitudeScale,
+  createInspectParameterFilter,
+  createReasonDeltaFilter,
   filterAuditDecisions,
   filterDecisionDivergences,
   filterInspectParameters,
@@ -1388,6 +1390,20 @@ test("Inspect and Diff filter helpers handle invalid inputs, boundary severities
   assert.deepEqual(filterInspectParameters(params, "30.0").map((p) => p.name), ["INT_EXACT"]);
   assert.deepEqual(filterInspectParameters(params, "30.000").map((p) => p.name), ["INT_EXACT"]);
 
+  // 1b. createInspectParameterFilter pre-indexed helper parity
+  for (const badParams of [null, undefined, [], "bad", 42]) {
+    const emptyFilter = createInspectParameterFilter(badParams);
+    assert.deepEqual(emptyFilter.all, []);
+    assert.deepEqual(emptyFilter.filter("anything"), []);
+  }
+  const paramFilter = createInspectParameterFilter(params);
+  assert.deepEqual(paramFilter.all, allParams);
+  assert.equal(paramFilter.filter(""), paramFilter.all);
+  assert.equal(paramFilter.filter("   "), paramFilter.all);
+  for (const q of ["fence", "12.5", "NULL", "14.4", "14.400", "30.0", "30.000", "no-match"]) {
+    assert.deepEqual(paramFilter.filter(q), filterInspectParameters(params, q));
+  }
+
   // 2. filterInspectStatustexts
   for (const badSt of [null, undefined, {}, "bad", 123]) {
     assert.deepEqual(filterInspectStatustexts(badSt), []);
@@ -1399,18 +1415,19 @@ test("Inspect and Diff filter helpers handle invalid inputs, boundary severities
     { t_s: 0.4, severity: 6, text: "INFO: Guided ready", chunk_count: 1 },
     { t_s: 0.5, severity: 7, text: "DEBUG: Heartbeat tick", chunk_count: 1 },
     { t_s: 0.55, severity: 12, text: "CUSTOM: Vendor uint8 severity", chunk_count: 1 },
+    { t_s: 0.58, severity: null, text: "NULL_SEV: Unspecified severity", chunk_count: 1 },
     { t_s: 0.6, severity: "invalid", text: "ignored", chunk_count: 1 },
     null,
     [],
   ];
-  assert.deepEqual(filterInspectStatustexts(statustexts).map((s) => s.severity), [2, 3, 4, 6, 7, 12, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts).map((s) => s.severity), [2, 3, 4, 6, 7, 12, null, "invalid"]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 7 }).map((s) => s.severity), [2, 3, 4, 6, 7]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 4 }).map((s) => s.severity), [2, 3, 4]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 3 }).map((s) => s.severity), [2, 3]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 2 }).map((s) => s.severity), [2]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 1 }), []);
-  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: null }).map((s) => s.severity), [2, 3, 4, 6, 7, 12, "invalid"]);
-  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: "" }).map((s) => s.severity), [2, 3, 4, 6, 7, 12, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: null }).map((s) => s.severity), [2, 3, 4, 6, 7, 12, null, "invalid"]);
+  assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: "" }).map((s) => s.severity), [2, 3, 4, 6, 7, 12, null, "invalid"]);
   assert.deepEqual(filterInspectStatustexts(statustexts, { maxSeverity: 4, query: "  ekf " }).map((s) => s.severity), [3]);
   // Explicit boolean & non-finite maxSeverity rejection
   for (const badSev of [true, false, NaN, Infinity, -Infinity, "4"]) {
@@ -1447,6 +1464,29 @@ test("Inspect and Diff filter helpers handle invalid inputs, boundary severities
     filterReasonCountDeltas(deltas, ["a_added"], ["c_removed"], { changedOnly: true, query: "unchanged" }),
     [],
   );
+
+  // 3b. createReasonDeltaFilter pre-indexed helper parity
+  for (const badDeltas of [null, undefined, [], "bad", 42]) {
+    const emptyDeltaFilter = createReasonDeltaFilter(badDeltas);
+    assert.deepEqual(emptyDeltaFilter.all, []);
+    assert.deepEqual(emptyDeltaFilter.filter({ changedOnly: true, query: "x" }), []);
+  }
+  const deltaFilter = createReasonDeltaFilter(deltas, ["a_added"], ["c_removed"]);
+  assert.deepEqual(deltaFilter.all, allDeltas);
+  assert.equal(deltaFilter.filter(), deltaFilter.all);
+  assert.equal(deltaFilter.filter({ changedOnly: false, query: "  " }), deltaFilter.all);
+  for (const opts of [
+    { changedOnly: true },
+    { query: "ADDED" },
+    { query: "removed" },
+    { changedOnly: true, query: "unchanged" },
+    { changedOnly: true, query: "changed" },
+  ]) {
+    assert.deepEqual(
+      deltaFilter.filter(opts),
+      filterReasonCountDeltas(deltas, ["a_added"], ["c_removed"], opts),
+    );
+  }
 
   // 4. filterDecisionDivergences (including null before/after sides on length_mismatch)
   for (const badDiv of [null, undefined, {}, "bad", 42]) {
