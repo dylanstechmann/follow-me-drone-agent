@@ -276,6 +276,8 @@ class AltitudeRefreshTransport:
 
     @property
     def link_state(self) -> str:
+        if self._closed:
+            return "closed"
         state = getattr(self._transport, "link_state", None)
         return state if isinstance(state, str) else "unknown"
 

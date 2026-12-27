@@ -12327,6 +12327,12 @@ def test_wave25_r2_poll_statustext_pruning_heartbeat_sig_error_and_udp_hardening
         ad_wrap = bridge.MavlinkAdapter(wrapped, clock=Clock(10.0), heartbeat_interval_s=1.0)
         assert ad_wrap.link_state == "no_peer"
         assert ad_wrap.poll(now=10.0) == 0
+        # Closing the wrapped transport directly must report "closed" and propagate MavlinkError on poll().
+        wrapped.close()
+        assert wrapped.link_state == "closed"
+        assert ad_wrap.link_state == "closed"
+        with pytest.raises(sitl_wire.MavlinkError, match="closed"):
+            ad_wrap.poll(now=12.0)
 
     # Non-no_peer MavlinkError during automatic heartbeat is NOT silently suppressed.
     class _BrokenPeerSeenTransport:
