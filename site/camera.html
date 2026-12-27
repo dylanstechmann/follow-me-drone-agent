@@ -14,6 +14,7 @@
   <script type="module" src="assets/camera.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="site-header">
     <div class="bar">
       <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">Follow-me drone</a>
@@ -31,7 +32,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content">
     <section>
       <h1>Camera</h1>
       <p class="lede">See what the drone's camera would make of you. A small person detector runs in this tab. The page follows only the person holding the printed marker, blurs everything else, and the repo's follow logic says what the drone would do.</p>
@@ -56,7 +57,7 @@
         <canvas id="view" role="img" aria-label="The camera picture, blurred except for the person holding the marker"></canvas>
         <figcaption class="small muted" id="caption">The picture appears here, blurred except for the person holding the marker.</figcaption>
       </figure>
-      <div class="card" id="panel" aria-live="polite">
+      <div class="card" id="panel">
         <p class="small muted">What the drone would do appears here once the camera or a photo is running.</p>
       </div>
     </section>

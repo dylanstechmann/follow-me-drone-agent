@@ -27,9 +27,9 @@
   font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
   text-transform: uppercase; letter-spacing: .09em;
 }
-.console-kicker { color: var(--accent); font-size: .7rem; font-weight: 700; margin: 0 0 5px; }
+.console-kicker { color: var(--link); font-size: .7rem; font-weight: 700; margin: 0 0 5px; }
 .console-tag, .view-badge { color: var(--ink-2); border: 1px solid var(--console-line); padding: 4px 7px; font-size: .65rem; white-space: nowrap; }
-.view-badge { color: var(--accent); }
+.view-badge { color: var(--link); }
 .scenario-select-row { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 12px; align-items: center; margin-bottom: 14px; }
 .scenario-select-row label, .sandbox-grid > label { font-size: .83rem; font-weight: 600; color: var(--ink-2); }
 .scenario-page select, .scenario-page input[type="number"] {
@@ -43,8 +43,8 @@
 .waterproof-control span { flex-basis: 100%; padding-left: 24px; font-weight: 400; }
 .scenario-actions { display: flex; flex-wrap: wrap; gap: 7px; grid-column: 1 / -1; justify-content: flex-end; }
 .scenario-page .btn { border-radius: 5px; font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }
-.scenario-page .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.scenario-page .btn.primary:hover { filter: brightness(1.08); }
+.scenario-page .btn.primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-bg); color: var(--btn-primary-ink); }
+.scenario-page .btn.primary:hover { background: var(--btn-primary-bg-hover); border-color: var(--btn-primary-bg-hover); }
 .scenario-page .btn:disabled, .scenario-page select:disabled, .scenario-page input:disabled { opacity: .5; cursor: not-allowed; }
 .scenario-setup-note { color: var(--ink-2); font-size: .85rem; margin: 10px 0 0; }
 #scenario-error { border-left: 3px solid var(--critical); padding-left: 10px; }
@@ -90,7 +90,7 @@
 #event-table { font-size: .82rem; }
 #event-table tr[data-current="true"] { background: var(--accent-wash); }
 #event-table .event-time { white-space: nowrap; font: inherit; font-size: .78rem; padding: 3px 7px; }
-#event-table .event-kind { font-family: ui-monospace, Consolas, monospace; color: var(--accent); }
+#event-table .event-kind { font-family: ui-monospace, Consolas, monospace; color: var(--link); }
 .limitations-list { padding-left: 1.15rem; color: var(--ink-2); font-size: .88rem; }
 .limitations-list li { margin-bottom: .65em; }
 

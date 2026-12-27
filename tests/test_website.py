@@ -746,3 +746,132 @@ def test_audit_examples_data_works_under_symlinked_tmpdir(tmp_path, monkeypatch)
     assert examples["diff"]["schema"] == "follow-me-safety-audit-diff/1"
     assert examples["gate"]["schema"] == "follow-me-blackbox-gate/1"
     assert examples["gate"]["passed"] is True
+
+
+def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
+    # 1. Skip-link as first child of <body> and <main id="main-content"> across all 7 pages
+    for page in PAGES:
+        html = (site / page).read_text(encoding="utf-8")
+        assert re.search(
+            r'<body\b[^>]*>\s*<a\s+class="skip-link"\s+href="#main-content">Skip to main content</a>',
+            html,
+        ), f"missing skip-link as first child of <body> in {page}"
+        assert '<main id="main-content">' in html, f"missing <main id=\"main-content\"> in {page}"
+
+    # 2. Live-region hygiene: multi-card panels drop aria-live; concise status elements retain it
+    for page, elem_id in (
+        ("camera.html", "panel"),
+        ("replay.html", "tick-panel"),
+        ("parts.html", "part-card"),
+        ("costs.html", "pass-detail"),
+    ):
+        html = (site / page).read_text(encoding="utf-8")
+        tag = re.search(rf'<[^>]*\bid="{elem_id}"[^>]*>', html)
+        assert tag is not None, f"missing #{elem_id} in {page}"
+        assert "aria-live" not in tag.group(0), f"#{elem_id} in {page} must not have aria-live"
+
+    for page, elem_id in (
+        ("parts.html", "geometry-live-status"),
+        ("parts.html", "rec-hole-suggestions-preview"),
+        ("camera.html", "status"),
+        ("scenario.html", "mission-announcement"),
+    ):
+        html = (site / page).read_text(encoding="utf-8")
+        tag = re.search(rf'<[^>]*\bid="{elem_id}"[^>]*>', html)
+        assert tag is not None, f"missing #{elem_id} in {page}"
+        assert 'aria-live="polite"' in tag.group(0), f"#{elem_id} in {page} must retain aria-live='polite'"
+
+    costs_html = (site / "costs.html").read_text(encoding="utf-8")
+    pass_status = re.search(r'<p\b[^>]*\bid="pass-status"[^>]*>', costs_html)
+    assert pass_status is not None
+    assert 'class="visually-hidden"' in pass_status.group(0)
+    assert 'role="status"' in pass_status.group(0)
+    costs_js = (site / "assets" / "costs.js").read_text(encoding="utf-8")
+    assert '$("pass-status")' in costs_js
+    assert '"Items in this pass"' in costs_js
+
+    replay_html = (site / "replay.html").read_text(encoding="utf-8")
+    tick_status = re.search(r'<p\b[^>]*\bid="tick-status"[^>]*>', replay_html)
+    assert tick_status is not None
+    assert 'class="visually-hidden"' in tick_status.group(0)
+    assert 'role="status"' in tick_status.group(0)
+    replay_js = (site / "assets" / "replay.js").read_text(encoding="utf-8")
+    assert '$("tick-status")' in replay_js
+    assert '"Current tick sources table"' in replay_js
+
+    # 3. Check ALL static HTML files built into the site (incl. audit.html & camera.html)
+    #    so no static .table-wrap ever ships without tabindex="0" role="region" + accessible name
+    expected_table_regions = {
+        "index.html": [('aria-label', "SITL safety gate matrix")],
+        "costs.html": [
+            ('aria-label', "Cost summary for every pass"),
+            ('aria-label', "Selected pass cost by drone count"),
+            ('aria-label', "Price freshness and status table"),
+        ],
+        "parts.html": [
+            ('aria-labelledby', "spc-regimes-caption"),
+            ('aria-labelledby', "lip-trade-caption"),
+        ],
+        "replay.html": [('aria-label', "Replay ticks table")],
+        "scenario.html": [('aria-label', "Scenario events table")],
+        "audit.html": [],
+        "camera.html": [],
+    }
+    built_html_pages = sorted(p.name for p in site.glob("*.html"))
+    assert set(built_html_pages) == set(PAGES) == set(expected_table_regions)
+    total_static_table_wraps = 0
+    for page in built_html_pages:
+        expected_specs = expected_table_regions[page]
+        html = (site / page).read_text(encoding="utf-8")
+        wraps = re.findall(r'<div\b[^>]*class="[^"]*\btable-wrap\b[^"]*"[^>]*>', html)
+        assert len(wraps) == len(expected_specs), f"{page}: expected {len(expected_specs)} .table-wrap, got {len(wraps)}"
+        total_static_table_wraps += len(wraps)
+        for wrap, (attr_name, expected_val) in zip(wraps, expected_specs):
+            assert 'tabindex="0"' in wrap, f"{page}: missing tabindex='0' on {wrap}"
+            assert 'role="region"' in wrap, f"{page}: missing role='region' on {wrap}"
+            assert f'{attr_name}="{expected_val}"' in wrap, f"{page}: missing {attr_name}='{expected_val}' on {wrap}"
+    assert total_static_table_wraps == 8
+
+    # 4. CSS tokens & contrast/focus rules in style.css and scenario.css (exact parity across dark blocks)
+    style_css = (site / "assets" / "style.css").read_text(encoding="utf-8")
+
+    def _parse_css_vars(block_body: str) -> dict[str, str]:
+        return {m.group(1): m.group(2).strip() for m in re.finditer(r"(--[a-z0-9-]+)\s*:\s*([^;]+);", block_body)}
+
+    light_match = re.search(r"(?:^|\n):root\s*\{([^}]+)\}", style_css)
+    media_dark_match = re.search(
+        r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme=\"light\"\]\)\s*\{([^}]+)\}",
+        style_css,
+        re.S,
+    )
+    attr_dark_match = re.search(r':root\[data-theme="dark"\]\s*\{([^}]+)\}', style_css)
+    assert light_match is not None, "missing :root light token block in style.css"
+    assert media_dark_match is not None, "missing @media (prefers-color-scheme: dark) token block in style.css"
+    assert attr_dark_match is not None, "missing :root[data-theme='dark'] token block in style.css"
+
+    light_vars = _parse_css_vars(light_match.group(1))
+    media_dark_vars = _parse_css_vars(media_dark_match.group(1))
+    attr_dark_vars = _parse_css_vars(attr_dark_match.group(1))
+    assert media_dark_vars == attr_dark_vars, "prefers-color-scheme: dark and [data-theme='dark'] tokens drifted"
+
+    assert light_vars["--link"] == "#1f64ba"
+    assert light_vars["--btn-primary-bg"] == "#1f64ba"
+    assert light_vars["--btn-primary-bg-hover"] == "#19549e"
+    assert light_vars["--btn-primary-ink"] == "#ffffff"
+    for dark_vars in (media_dark_vars, attr_dark_vars):
+        assert dark_vars["--link"] == "#5ea3f5"
+        assert dark_vars["--btn-primary-bg"] == "#5ea3f5"
+        assert dark_vars["--btn-primary-bg-hover"] == "#7bb5f7"
+        assert dark_vars["--btn-primary-ink"] == "#0d0d0d"
+
+    assert "opacity: 0.92" not in style_css
+    assert ".record-form [hidden]" not in style_css
+    assert ".skip-link:focus-visible" in style_css
+    assert ".file-btn:focus-within" in style_css
+    assert ".table-wrap:focus-visible" in style_css
+
+    scenario_css = (site / "assets" / "scenario.css").read_text(encoding="utf-8")
+    assert "filter: brightness(1.08)" not in scenario_css
+    assert "var(--link)" in scenario_css
+    assert "var(--btn-primary-bg)" in scenario_css
+    assert "var(--btn-primary-ink)" in scenario_css

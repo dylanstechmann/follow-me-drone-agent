@@ -18,7 +18,11 @@ import {
   classifyAuditPayload,
   compareAuditSummaries,
   computeAltitudeScale,
+  createInspectParameterFilter,
+  createReasonDeltaFilter,
   filterAuditDecisions,
+  filterDecisionDivergences,
+  filterInspectStatustexts,
   filterPolicyGateCases,
   fmtBoundNum as fmtNum,
   formatBlackboxDiffCommand,
@@ -142,7 +146,20 @@ function selectBoundedPlotIndices(valid, maxCircles = MAX_PLOT_CIRCLES) {
   return Array.from(chosen).sort((a, b) => a - b);
 }
 
-function mountPaginatedTable(card, { ariaLabel, headers, items, renderRow, emptyText, pageSize = PAGE_SIZE }) {
+function mountPaginatedTable(
+  card,
+  {
+    ariaLabel,
+    headers,
+    items,
+    renderRow,
+    emptyText,
+    getEmptyText = null,
+    alwaysShowSummary = false,
+    formatSummary = null,
+    pageSize = PAGE_SIZE,
+  },
+) {
   const wrap = h("div", {
     class: "table-wrap audit-table-wrap",
     tabindex: "0",
@@ -163,56 +180,117 @@ function mountPaginatedTable(card, { ariaLabel, headers, items, renderRow, empty
   );
   card.appendChild(wrap);
 
-  const pageBar = items.length > pageSize ? h("div", { class: "audit-page-bar small muted" }) : null;
-  if (pageBar) card.appendChild(pageBar);
+  const summarySpan = h("span", { role: "status", "aria-live": "off" });
+  const prevBtn = h(
+    "button",
+    { class: "btn", type: "button", "aria-label": `Previous page of ${ariaLabel}` },
+    "Prev",
+  );
+  const nextBtn = h(
+    "button",
+    { class: "btn", type: "button", "aria-label": `Next page of ${ariaLabel}` },
+    "Next",
+  );
+  const btnWrap = h("div", { class: "audit-page-btns", hidden: true }, prevBtn, nextBtn);
+  const pageBar = h(
+    "div",
+    { class: "audit-page-bar small muted", hidden: !alwaysShowSummary },
+    summarySpan,
+    btnWrap,
+  );
+  card.appendChild(pageBar);
 
+  let currentItems = Array.isArray(items) ? items : [];
   let pageIdx = 0;
-  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
 
-  function renderPage() {
+  prevBtn.addEventListener("click", () => {
+    if (pageIdx <= 0) return;
+    const wasActive = document.activeElement === prevBtn;
+    pageIdx -= 1;
+    wrap.scrollTop = 0;
+    renderPage(true);
+    if (wasActive && prevBtn.disabled && !nextBtn.disabled) {
+      nextBtn.focus();
+    }
+  });
+
+  nextBtn.addEventListener("click", () => {
+    const totalPages = Math.max(1, Math.ceil(currentItems.length / pageSize));
+    if (pageIdx >= totalPages - 1) return;
+    const wasActive = document.activeElement === nextBtn;
+    pageIdx += 1;
+    wrap.scrollTop = 0;
+    renderPage(true);
+    if (wasActive && nextBtn.disabled && !prevBtn.disabled) {
+      prevBtn.focus();
+    }
+  });
+
+  function renderPage(announce = false) {
     clear(tbody);
-    if (!items.length) {
-      tbody.appendChild(h("tr", {}, h("td", { colspan: String(headers.length), class: "muted" }, emptyText)));
+    const totalPages = Math.max(1, Math.ceil(currentItems.length / pageSize));
+    if (pageIdx >= totalPages) pageIdx = totalPages - 1;
+    if (pageIdx < 0) pageIdx = 0;
+
+    if (announce) {
+      summarySpan.setAttribute("aria-live", "polite");
+    }
+
+    if (!currentItems.length) {
+      const msg = typeof getEmptyText === "function" ? getEmptyText() : emptyText;
+      tbody.appendChild(h("tr", {}, h("td", { colspan: String(headers.length), class: "muted" }, msg)));
+      btnWrap.hidden = true;
+      pageBar.hidden = !alwaysShowSummary;
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      summarySpan.textContent = typeof formatSummary === "function"
+        ? formatSummary({ start: 0, shown: 0, total: 0, page: 1, totalPages: 1, showBtns: false })
+        : "Showing 0 matching rows.";
       return;
     }
+
     const start = pageIdx * pageSize;
-    const slice = items.slice(start, start + pageSize);
+    const slice = currentItems.slice(start, start + pageSize);
     for (const item of slice) {
       tbody.appendChild(renderRow(item));
     }
-    if (pageBar) {
-      clear(pageBar);
-      pageBar.appendChild(
-        h("span", {}, `Showing ${start + 1}–${start + slice.length} of ${items.length} rows (page ${pageIdx + 1}/${totalPages})`),
-      );
-      pageBar.appendChild(
-        h(
-          "div",
-          { class: "audit-page-btns" },
-          h("button", {
-            class: "btn",
-            type: "button",
-            disabled: pageIdx === 0,
-            onclick: () => {
-              pageIdx -= 1;
-              renderPage();
-            },
-          }, "Prev"),
-          h("button", {
-            class: "btn",
-            type: "button",
-            disabled: pageIdx >= totalPages - 1,
-            onclick: () => {
-              pageIdx += 1;
-              renderPage();
-            },
-          }, "Next"),
-        ),
-      );
-    }
+
+    const showBtns = currentItems.length > pageSize;
+    btnWrap.hidden = !showBtns;
+    pageBar.hidden = !alwaysShowSummary && !showBtns;
+    summarySpan.textContent = typeof formatSummary === "function"
+      ? formatSummary({
+          start,
+          shown: slice.length,
+          total: currentItems.length,
+          page: pageIdx + 1,
+          totalPages,
+          showBtns,
+        })
+      : showBtns
+        ? `Showing ${start + 1}–${start + slice.length} of ${currentItems.length} rows (page ${pageIdx + 1}/${totalPages})`
+        : `Showing all ${currentItems.length} matching rows.`;
+    prevBtn.disabled = pageIdx === 0;
+    nextBtn.disabled = pageIdx >= totalPages - 1;
   }
 
-  renderPage();
+  renderPage(false);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      if (summarySpan.isConnected) {
+        summarySpan.setAttribute("aria-live", "polite");
+      }
+    });
+  }
+
+  return {
+    updateItems(nextItems, { announce = true } = {}) {
+      currentItems = Array.isArray(nextItems) ? nextItems : [];
+      pageIdx = 0;
+      wrap.scrollTop = 0;
+      renderPage(announce);
+    },
+  };
 }
 
 const SEVERITY_LABELS = {
@@ -686,7 +764,6 @@ function renderAuditView(root, classified, tooltip) {
 
   let activeFilter = "all";
   let activeReason = "";
-  let pageIdx = 0;
   const reasonBarButtons = Object.create(null);
   let onReasonFilterChange = () => {};
 
@@ -801,10 +878,8 @@ function renderAuditView(root, classified, tooltip) {
       onclick: () => {
         activeFilter = "all";
         activeReason = "";
-        pageIdx = 0;
         filterButtons.all?.focus();
-        syncFilterControls();
-        renderRows();
+        applyDecisionFilter();
       },
     },
     "Reset filters",
@@ -821,14 +896,18 @@ function renderAuditView(root, classified, tooltip) {
     resetBtn.hidden = activeFilter === "all" && activeReason === "";
   }
 
+  let decisionTable = null;
+  function applyDecisionFilter() {
+    syncFilterControls();
+    decisionTable?.updateItems(filterAuditDecisions(decisions, { filter: activeFilter, reason: activeReason }));
+  }
+
   onReasonFilterChange = (reason) => {
     activeReason = reason;
     if (activeReason && activeFilter === "passed") {
       activeFilter = "all";
     }
-    pageIdx = 0;
-    syncFilterControls();
-    renderRows();
+    applyDecisionFilter();
   };
 
   for (const [id, label] of [
@@ -849,9 +928,7 @@ function renderAuditView(root, classified, tooltip) {
           if (id === "passed" && activeReason) {
             activeReason = "";
           }
-          pageIdx = 0;
-          syncFilterControls();
-          renderRows();
+          applyDecisionFilter();
         },
       },
       label,
@@ -884,113 +961,51 @@ function renderAuditView(root, classified, tooltip) {
   filterBar.appendChild(resetBtn);
   tableCard.appendChild(filterBar);
 
-  const pageBar = h("div", { class: "audit-page-bar small muted" });
-  const tableWrap = h("div", {
-    class: "table-wrap audit-table-wrap",
-    tabindex: "0",
-    role: "region",
-    "aria-label": "Safety supervisor decisions table",
-  });
-  const tbody = h("tbody");
-  const table = h(
-    "table",
-    { class: "compact audit-table" },
-    h(
-      "thead",
-      {},
-      h(
-        "tr",
-        {},
-        h("th", { scope: "col", class: "num" }, "Seq"),
-        h("th", { scope: "col", class: "num" }, "t (s)"),
-        h("th", { scope: "col" }, "Local E / N (m)"),
-        h("th", { scope: "col", class: "num" }, "Alt (m)"),
-        h("th", { scope: "col" }, "Raw (Y/F/C)"),
-        h("th", { scope: "col" }, "Safe (Y/F/C)"),
-        h("th", { scope: "col" }, "Status"),
-        h("th", { scope: "col" }, "Reasons"),
-      ),
-    ),
-    tbody,
-  );
-  tableWrap.appendChild(table);
-  tableCard.appendChild(tableWrap);
-  tableCard.appendChild(pageBar);
-
-  function renderRows() {
-    clear(tbody);
-    clear(pageBar);
-    const filtered = filterAuditDecisions(decisions, { filter: activeFilter, reason: activeReason });
-    const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-    if (pageIdx >= totalPages) pageIdx = totalPages - 1;
-    const start = pageIdx * PAGE_SIZE;
-    const slice = filtered.slice(start, start + PAGE_SIZE);
-
-    if (!slice.length) {
+  decisionTable = mountPaginatedTable(tableCard, {
+    ariaLabel: "Safety supervisor decisions table",
+    alwaysShowSummary: true,
+    headers: [
+      { label: "Seq", num: true },
+      { label: "t (s)", num: true },
+      { label: "Local E / N (m)" },
+      { label: "Alt (m)", num: true },
+      { label: "Raw (Y/F/C)" },
+      { label: "Safe (Y/F/C)" },
+      { label: "Status" },
+      { label: "Reasons" },
+    ],
+    items: filterAuditDecisions(decisions, { filter: activeFilter, reason: activeReason }),
+    getEmptyText: () => {
       const lifetimeForReason = activeReason ? (data.reason_counts[activeReason] || 0) : 0;
       const retainedForReason = activeReason && retainedCounts ? (retainedCounts[activeReason] || 0) : 0;
-      const emptyMessage =
-        isTruncated && activeReason && lifetimeForReason > 0 && retainedForReason === 0
-          ? `All ${lifetimeForReason} occurrence(s) of "${activeReason}" were in the ${data.dropped_decisions} dropped earlier rows (not retained in this ${data.retained_decisions}-row buffer).`
-          : "No decisions match the active filter.";
-      tbody.appendChild(
-        h("tr", {}, h("td", { colspan: "8", class: "muted" }, emptyMessage)),
-      );
-    } else {
-      for (const d of slice) {
-        const color = decisionColor(d);
-        tbody.appendChild(
-          h(
-            "tr",
-            {},
-            h("td", { class: "num" }, String(d.seq)),
-            h("td", { class: "num" }, fmtNum(d.timestamp_s, 2)),
-            h("td", {}, `${fmtNum(d.pose_en_m.east_m, 2)}, ${fmtNum(d.pose_en_m.north_m, 2)}`),
-            h("td", { class: "num" }, fmtNum(d.altitude_m, 2)),
-            h("td", {}, h("code", {}, fmtCmd(d.raw_command))),
-            h("td", {}, h("code", {}, fmtCmd(d.safe_command))),
-            h("td", {}, makeChip(decisionLabel(d), color)),
-            h("td", {}, d.reasons.length ? h("code", { class: "audit-wrap-code" }, d.reasons.join(", ")) : "—"),
-          ),
-        );
+      return isTruncated && activeReason && lifetimeForReason > 0 && retainedForReason === 0
+        ? `All ${lifetimeForReason} occurrence(s) of "${activeReason}" were in the ${data.dropped_decisions} dropped earlier rows (not retained in this ${data.retained_decisions}-row buffer).`
+        : "No decisions match the active filter.";
+    },
+    formatSummary: ({ start, shown, total, page, totalPages, showBtns }) => {
+      const reasonNote = activeReason ? ` · reason: ${activeReason}` : "";
+      if (showBtns) {
+        return `Showing ${start + 1}–${start + shown} of ${total} matching rows${reasonNote} (page ${page}/${totalPages})`;
       }
-    }
-
-    const reasonNote = activeReason ? ` · reason: ${activeReason}` : "";
-    if (filtered.length > PAGE_SIZE) {
-      pageBar.appendChild(
-        h("span", {}, `Showing ${start + 1}–${start + slice.length} of ${filtered.length} matching rows${reasonNote} (page ${pageIdx + 1}/${totalPages})`),
+      return `Showing all ${total} matching rows${reasonNote}.`;
+    },
+    renderRow: (d) => {
+      const color = decisionColor(d);
+      return h(
+        "tr",
+        {},
+        h("td", { class: "num" }, String(d.seq)),
+        h("td", { class: "num" }, fmtNum(d.timestamp_s, 2)),
+        h("td", {}, `${fmtNum(d.pose_en_m.east_m, 2)}, ${fmtNum(d.pose_en_m.north_m, 2)}`),
+        h("td", { class: "num" }, fmtNum(d.altitude_m, 2)),
+        h("td", {}, h("code", {}, fmtCmd(d.raw_command))),
+        h("td", {}, h("code", {}, fmtCmd(d.safe_command))),
+        h("td", {}, makeChip(decisionLabel(d), color)),
+        h("td", {}, d.reasons.length ? h("code", { class: "audit-wrap-code" }, d.reasons.join(", ")) : "—"),
       );
-      pageBar.appendChild(
-        h(
-          "div",
-          { class: "audit-page-btns" },
-          h("button", {
-            class: "btn",
-            type: "button",
-            disabled: pageIdx === 0,
-            onclick: () => {
-              pageIdx -= 1;
-              renderRows();
-            },
-          }, "Prev"),
-          h("button", {
-            class: "btn",
-            type: "button",
-            disabled: pageIdx >= totalPages - 1,
-            onclick: () => {
-              pageIdx += 1;
-              renderRows();
-            },
-          }, "Next"),
-        ),
-      );
-    } else {
-      pageBar.appendChild(h("span", {}, `Showing all ${filtered.length} matching rows${reasonNote}.`));
-    }
-  }
+    },
+  });
 
-  renderRows();
   root.appendChild(tableCard);
 }
 
@@ -1023,7 +1038,7 @@ function renderInspectView(root, classified) {
       makeKpiTile(
         "Wire & Sig Errors",
         `${diag.framing_error_count} / ${diag.signature_error_count}`,
-        `Unknown msgids: ${diag.unknown_msgid_count} · Seq gaps: ${diag.wire_seq_gap_count}`,
+        `Malformed: ${ws.malformed_packets} · Unknown msgids: ${diag.unknown_msgid_count} · Seq gaps: ${diag.wire_seq_gap_count}`,
         totalErr > 0 ? "crit" : "good",
       ),
       makeKpiTile(
@@ -1107,45 +1122,123 @@ function renderInspectView(root, classified) {
   });
 
   const paramCard = h("div", { class: "card" }, h("h2", {}, "Parameter readback"));
-  const paramKeys = Object.keys(data.parameters).sort();
-  if (!paramKeys.length) {
+  const paramFilter = createInspectParameterFilter(data.parameters);
+  if (!paramFilter.all.length) {
     paramCard.appendChild(h("p", { class: "small muted" }, "No PARAM_VALUE messages in capture."));
   } else {
-    mountPaginatedTable(paramCard, {
+    const paramSearch = h("input", {
+      type: "search",
+      class: "audit-search-input",
+      "aria-label": "Search parameters",
+      placeholder: "Search parameter name or value…",
+    });
+    const paramResetBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "btn audit-param-reset",
+        hidden: true,
+      },
+      "Reset filters",
+    );
+    paramCard.appendChild(
+      h(
+        "div",
+        { class: "audit-filter-bar", role: "group", "aria-label": "Filter parameters" },
+        paramSearch,
+        paramResetBtn,
+      ),
+    );
+    const paramTable = mountPaginatedTable(paramCard, {
       ariaLabel: "Parameter readback table",
+      alwaysShowSummary: true,
       headers: [
         { label: "Param" },
         { label: "Value", num: true },
         { label: "Slot", num: true },
       ],
-      items: paramKeys,
-      emptyText: "No PARAM_VALUE messages in capture.",
-      renderRow: (name) => {
-        const p = data.parameters[name];
-        return h("tr", {}, h("td", {}, h("code", {}, name)), h("td", { class: "num" }, fmtNum(p.value, 3)), h("td", { class: "num" }, `${p.index}/${p.count}`));
-      },
+      items: paramFilter.all,
+      emptyText: "No parameters match the active filter.",
+      renderRow: (p) =>
+        h("tr", {}, h("td", {}, h("code", {}, p.name)), h("td", { class: "num" }, fmtNum(p.value, 3)), h("td", { class: "num" }, `${p.index}/${p.count}`)),
+    });
+    const applyParamFilter = () => {
+      const q = paramSearch.value;
+      paramResetBtn.hidden = q === "";
+      paramTable.updateItems(paramFilter.filter(q));
+    };
+    paramSearch.addEventListener("input", applyParamFilter);
+    paramResetBtn.addEventListener("click", () => {
+      paramSearch.value = "";
+      paramSearch.focus();
+      applyParamFilter();
     });
   }
   root.appendChild(h("div", { class: "grid-2" }, msgCard, paramCard));
 
   // STATUSTEXT log table
   const stCard = h("div", { class: "card" }, h("h2", {}, "Reassembled STATUSTEXT log"));
+  if (diag.statustext_incomplete_dropped > 0) {
+    stCard.appendChild(
+      h(
+        "p",
+        { class: "small muted" },
+        `${diag.statustext_incomplete_dropped} incomplete multi-chunk STATUSTEXT ${diag.statustext_incomplete_dropped === 1 ? "entry" : "entries"} dropped before completion.`,
+      ),
+    );
+  }
   if (!data.statustexts.length) {
     stCard.appendChild(h("p", { class: "small muted" }, "No STATUSTEXT messages recorded."));
   } else {
     if (data.statustexts_truncated) {
       stCard.appendChild(h("p", { class: "small muted" }, "Truncated at 200 STATUSTEXT entries."));
     }
-    mountPaginatedTable(stCard, {
+    const stSevSelect = h(
+      "select",
+      {
+        class: "audit-reason-select",
+        "aria-label": "Filter STATUSTEXT by severity",
+      },
+      h("option", { value: "" }, "All severities"),
+      h("option", { value: "4" }, "WARN & worse <= 4"),
+      h("option", { value: "3" }, "ERR & worse <= 3"),
+      h("option", { value: "2" }, "CRIT & worse <= 2"),
+    );
+    const stSearch = h("input", {
+      type: "search",
+      class: "audit-search-input",
+      "aria-label": "Search STATUSTEXT messages",
+      placeholder: "Search STATUSTEXT message…",
+    });
+    const stResetBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "btn audit-statustext-reset",
+        hidden: true,
+      },
+      "Reset filters",
+    );
+    stCard.appendChild(
+      h(
+        "div",
+        { class: "audit-filter-bar", role: "group", "aria-label": "Filter STATUSTEXT log" },
+        stSevSelect,
+        stSearch,
+        stResetBtn,
+      ),
+    );
+    const stTable = mountPaginatedTable(stCard, {
       ariaLabel: "STATUSTEXT log",
+      alwaysShowSummary: true,
       headers: [
         { label: "t (s)", num: true },
         { label: "Severity" },
         { label: "Chunks", num: true },
         { label: "Message" },
       ],
-      items: data.statustexts,
-      emptyText: "No STATUSTEXT messages recorded.",
+      items: filterInspectStatustexts(data.statustexts, { maxSeverity: null, query: "" }),
+      emptyText: "No STATUSTEXT messages match the active filter.",
       renderRow: (s) => {
         const sev = SEVERITY_LABELS[s.severity] || `SEV ${s.severity}`;
         const sevColor = s.severity <= 3 ? "var(--critical)" : s.severity === 4 ? "var(--warning)" : "var(--accent)";
@@ -1158,6 +1251,20 @@ function renderInspectView(root, classified) {
           h("td", {}, s.text),
         );
       },
+    });
+    const applyStFilter = () => {
+      const maxSeverity = stSevSelect.value === "" ? null : Number(stSevSelect.value);
+      const query = stSearch.value;
+      stResetBtn.hidden = stSevSelect.value === "" && query === "";
+      stTable.updateItems(filterInspectStatustexts(data.statustexts, { maxSeverity, query }));
+    };
+    stSevSelect.addEventListener("change", applyStFilter);
+    stSearch.addEventListener("input", applyStFilter);
+    stResetBtn.addEventListener("click", () => {
+      stSevSelect.value = "";
+      stSearch.value = "";
+      stSevSelect.focus();
+      applyStFilter();
     });
   }
   root.appendChild(stCard);
@@ -1278,14 +1385,52 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
 
   // Reason deltas + Escalation changes
   const reasonCard = h("div", { class: "card" }, h("h2", {}, "Reason-count deltas"));
-  const addedSet = new Set(diffData.added_reasons);
-  const removedSet = new Set(diffData.removed_reasons);
-  const rKeys = Object.keys(diffData.reason_count_deltas).sort();
-  if (!rKeys.length) {
+  const deltaFilter = createReasonDeltaFilter(
+    diffData.reason_count_deltas,
+    diffData.added_reasons,
+    diffData.removed_reasons,
+  );
+  if (!deltaFilter.all.length) {
     reasonCard.appendChild(h("p", { class: "small muted" }, "No clamp or escalation reasons in either audit."));
   } else {
-    mountPaginatedTable(reasonCard, {
+    let changedOnly = false;
+    const changedBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        "data-diff-changed-only": true,
+        "aria-pressed": "false",
+      },
+      "Changed only",
+    );
+    const deltaSearch = h("input", {
+      type: "search",
+      class: "audit-search-input",
+      "aria-label": "Search reason deltas",
+      placeholder: "Search reason or change…",
+    });
+    const deltaResetBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "btn audit-delta-reset",
+        hidden: true,
+      },
+      "Reset filters",
+    );
+    reasonCard.appendChild(
+      h(
+        "div",
+        { class: "audit-filter-bar", role: "group", "aria-label": "Filter reason-count deltas" },
+        changedBtn,
+        deltaSearch,
+        deltaResetBtn,
+      ),
+    );
+    const deltaTable = mountPaginatedTable(reasonCard, {
       ariaLabel: "Reason-count deltas",
+      alwaysShowSummary: true,
       headers: [
         { label: "Reason" },
         { label: "Before", num: true },
@@ -1293,27 +1438,43 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
         { label: "Delta", num: true },
         { label: "Change" },
       ],
-      items: rKeys,
-      emptyText: "No clamp or escalation reasons in either audit.",
-      renderRow: (k) => {
-        const row = diffData.reason_count_deltas[k];
-        const tag = addedSet.has(k)
+      items: deltaFilter.all,
+      emptyText: "No reason deltas match the active filter.",
+      renderRow: (row) => {
+        const tag = row.change === "Added"
           ? makeChip("Added", "var(--warning)")
-          : removedSet.has(k)
+          : row.change === "Removed"
             ? makeChip("Removed", "var(--good)")
-            : row.delta !== 0
+            : row.change === "Changed"
               ? makeChip("Changed", "var(--accent)")
               : makeChip("Unchanged", "var(--muted)");
         return h(
           "tr",
           {},
-          h("td", {}, h("code", { class: "audit-wrap-code" }, k)),
+          h("td", {}, h("code", { class: "audit-wrap-code" }, row.reason)),
           h("td", { class: "num" }, String(row.before)),
           h("td", { class: "num" }, String(row.after)),
           h("td", { class: "num" }, fmtSignedInt(row.delta)),
           h("td", {}, tag),
         );
       },
+    });
+    const applyDeltaFilter = () => {
+      const q = deltaSearch.value;
+      changedBtn.setAttribute("aria-pressed", changedOnly ? "true" : "false");
+      deltaResetBtn.hidden = !changedOnly && q === "";
+      deltaTable.updateItems(deltaFilter.filter({ changedOnly, query: q }));
+    };
+    changedBtn.addEventListener("click", () => {
+      changedOnly = !changedOnly;
+      applyDeltaFilter();
+    });
+    deltaSearch.addEventListener("input", applyDeltaFilter);
+    deltaResetBtn.addEventListener("click", () => {
+      changedOnly = false;
+      deltaSearch.value = "";
+      changedBtn.focus();
+      applyDeltaFilter();
     });
   }
 
@@ -1353,21 +1514,58 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
     if (dc.divergences_truncated) {
       divCard.appendChild(h("p", { class: "small muted" }, `Showing first ${dc.divergences.length} divergences (truncated).`));
     }
+    const divFields = Array.from(
+      new Set(dc.divergences.flatMap((d) => (Array.isArray(d.fields) ? d.fields : []))),
+    ).sort();
+    const divFieldSelect = h(
+      "select",
+      {
+        class: "audit-reason-select",
+        "aria-label": "Filter divergences by changed field",
+      },
+      h("option", { value: "" }, "All fields"),
+      ...divFields.map((f) => h("option", { value: f }, f)),
+    );
+    const divSearch = h("input", {
+      type: "search",
+      class: "audit-search-input",
+      "aria-label": "Search decision divergences",
+      placeholder: "Search step, field, or reason…",
+    });
+    const divResetBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "btn audit-div-reset",
+        hidden: true,
+      },
+      "Reset filters",
+    );
+    divCard.appendChild(
+      h(
+        "div",
+        { class: "audit-filter-bar", role: "group", "aria-label": "Filter decision divergences" },
+        divFieldSelect,
+        divSearch,
+        divResetBtn,
+      ),
+    );
     const describe = (snap) => {
       if (!snap) return "—";
       const reasons = snap.reasons.length ? snap.reasons.join(", ") : "nominal";
       return `seq=${snap.seq} ${snap.clamped ? "clamped" : "pass"} [${reasons}] cmd=(${fmtCmd(snap.safe_command)})`;
     };
-    mountPaginatedTable(divCard, {
+    const divTable = mountPaginatedTable(divCard, {
       ariaLabel: "Step-by-step decision divergences",
+      alwaysShowSummary: true,
       headers: [
         { label: "Step", num: true },
         { label: "Changed fields" },
         { label: "Before" },
         { label: "After" },
       ],
-      items: dc.divergences,
-      emptyText: "Zero step-level divergences.",
+      items: filterDecisionDivergences(dc.divergences, { field: "", query: "" }),
+      emptyText: "No divergences match the active filter.",
       renderRow: (item) =>
         h(
           "tr",
@@ -1377,6 +1575,20 @@ function renderDiffView(root, diffData, compareNames = null, onStatus = null) {
           h("td", {}, h("code", { class: "audit-wrap-code" }, describe(item.before))),
           h("td", {}, h("code", { class: "audit-wrap-code" }, describe(item.after))),
         ),
+    });
+    const applyDivFilter = () => {
+      divResetBtn.hidden = divFieldSelect.value === "" && divSearch.value === "";
+      divTable.updateItems(
+        filterDecisionDivergences(dc.divergences, { field: divFieldSelect.value, query: divSearch.value }),
+      );
+    };
+    divFieldSelect.addEventListener("change", applyDivFilter);
+    divSearch.addEventListener("input", applyDivFilter);
+    divResetBtn.addEventListener("click", () => {
+      divFieldSelect.value = "";
+      divSearch.value = "";
+      divFieldSelect.focus();
+      applyDivFilter();
     });
   }
   root.appendChild(divCard);
@@ -1486,11 +1698,17 @@ function renderGateView(root, classified) {
     "aria-label": "Policy-suite case results",
   });
   const tbody = h("tbody");
-  const summaryBar = h("div", { class: "audit-page-bar small muted" });
+  const summaryBar = h("div", {
+    class: "audit-page-bar small muted",
+    role: "status",
+    "aria-live": "polite",
+    "aria-atomic": "true",
+  });
 
   function renderGateRows() {
     clear(tbody);
     clear(summaryBar);
+    wrap.scrollTop = 0;
     const visible = filterPolicyGateCases(data.cases, { status: activeStatus, query: searchQuery });
 
     if (!visible.length) {

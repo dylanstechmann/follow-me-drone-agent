@@ -142,6 +142,10 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#forget-audit").isHidden(), true);
     assert.equal(await page.locator("#audit-view").getAttribute("aria-live"), null);
 
+    // Baseline audit (<= 100 rows): summary bar stays visible while Prev/Next buttons stay hidden
+    assert.equal(await page.locator("#audit-view .audit-page-bar").isHidden(), false);
+    assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), true);
+
     // Filter decision table: Clamped -> Passed -> Escalated -> All
     const initialRows = await page.locator("#audit-view tbody tr").count();
     assert.ok(initialRows >= 10, `expected >= 10 rows in baseline example, got ${initialRows}`);
@@ -255,6 +259,32 @@ const server = createServer(async (req, res) => {
     });
     assert.equal(await page.locator("#btn-ex-inspect").getAttribute("aria-pressed"), "true");
 
+    // Inspect Wire & Sig Errors subtitle includes Malformed count
+    assert.match(await page.locator("#audit-view").textContent(), /Malformed:\s*\d+/);
+
+    // Inspect STATUSTEXT severity/search + Reset filters focus retention
+    const stInitialRows = await page.locator('div[aria-label="STATUSTEXT log"] tbody tr').count();
+    assert.equal(stInitialRows, 7, `expected 7 STATUSTEXT rows in prebuilt inspect, got ${stInitialRows}`);
+    assert.equal(await page.locator("#audit-view button.audit-statustext-reset").isHidden(), true);
+    await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').selectOption("4");
+    const stWarnRows = await page.locator('div[aria-label="STATUSTEXT log"] tbody tr').count();
+    assert.ok(stWarnRows > 0 && stWarnRows < stInitialRows, `expected severity<=4 to narrow rows, got ${stWarnRows}/${stInitialRows}`);
+    assert.equal(await page.locator("#audit-view button.audit-statustext-reset").isHidden(), false);
+    await page.locator('#audit-view input[aria-label="Search STATUSTEXT messages"]').fill("baro");
+    assert.equal(await page.locator('div[aria-label="STATUSTEXT log"] tbody tr').count(), 1);
+    await page.locator("#audit-view button.audit-statustext-reset").click();
+    assert.equal(
+      await page.evaluate(() =>
+        document.activeElement === document.querySelector('#audit-view select[aria-label="Filter STATUSTEXT by severity"]'),
+      ),
+      true,
+      "Inspect STATUSTEXT Reset filters must move focus to severity select before hiding",
+    );
+    assert.equal(await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').inputValue(), "");
+    assert.equal(await page.locator('#audit-view input[aria-label="Search STATUSTEXT messages"]').inputValue(), "");
+    assert.equal(await page.locator("#audit-view button.audit-statustext-reset").isHidden(), true);
+    assert.equal(await page.locator('div[aria-label="STATUSTEXT log"] tbody tr').count(), stInitialRows);
+
     // 3. Switch to prebuilt Counterfactual Diff
     await page.locator("#btn-ex-diff").click();
     await page.waitForFunction(() =>
@@ -263,6 +293,50 @@ const server = createServer(async (req, res) => {
       document.querySelector("#audit-view")?.textContent?.includes("board_voltage_low"),
     );
     assert.equal(await page.locator("#btn-ex-diff").getAttribute("aria-pressed"), "true");
+
+    // Diff reason-count deltas changed-only/search + Reset filters focus retention
+    const deltaInitialRows = await page.locator('div[aria-label="Reason-count deltas"] tbody tr').count();
+    assert.equal(deltaInitialRows, 3, `expected 3 reason-count delta rows, got ${deltaInitialRows}`);
+    assert.equal(await page.locator("#audit-view button.audit-delta-reset").isHidden(), true);
+    await page.locator("#audit-view button[data-diff-changed-only]").click();
+    assert.equal(await page.locator("#audit-view button[data-diff-changed-only]").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('div[aria-label="Reason-count deltas"] tbody tr').count(), 2);
+    assert.equal(await page.locator("#audit-view button.audit-delta-reset").isHidden(), false);
+    await page.locator('#audit-view input[aria-label="Search reason deltas"]').fill("board");
+    assert.equal(await page.locator('div[aria-label="Reason-count deltas"] tbody tr').count(), 1);
+    await page.locator("#audit-view button.audit-delta-reset").click();
+    assert.equal(
+      await page.evaluate(() =>
+        document.activeElement === document.querySelector("#audit-view button[data-diff-changed-only]"),
+      ),
+      true,
+      "Diff reason-delta Reset filters must move focus to Changed-only button before hiding",
+    );
+    assert.equal(await page.locator("#audit-view button[data-diff-changed-only]").getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator('#audit-view input[aria-label="Search reason deltas"]').inputValue(), "");
+    assert.equal(await page.locator("#audit-view button.audit-delta-reset").isHidden(), true);
+    assert.equal(await page.locator('div[aria-label="Reason-count deltas"] tbody tr').count(), deltaInitialRows);
+
+    // Diff step-by-step decision divergences field/search + Reset filters focus retention
+    const divInitialRows = await page.locator('div[aria-label="Step-by-step decision divergences"] tbody tr').count();
+    assert.equal(divInitialRows, 6, `expected 6 divergence rows, got ${divInitialRows}`);
+    assert.equal(await page.locator("#audit-view button.audit-div-reset").isHidden(), true);
+    await page.locator('#audit-view select[aria-label="Filter divergences by changed field"]').selectOption("reasons");
+    assert.equal(await page.locator("#audit-view button.audit-div-reset").isHidden(), false);
+    await page.locator('#audit-view input[aria-label="Search decision divergences"]').fill("12");
+    assert.equal(await page.locator('div[aria-label="Step-by-step decision divergences"] tbody tr').count(), 1);
+    await page.locator("#audit-view button.audit-div-reset").click();
+    assert.equal(
+      await page.evaluate(() =>
+        document.activeElement === document.querySelector('#audit-view select[aria-label="Filter divergences by changed field"]'),
+      ),
+      true,
+      "Diff divergence Reset filters must move focus to changed-field select before hiding",
+    );
+    assert.equal(await page.locator('#audit-view select[aria-label="Filter divergences by changed field"]').inputValue(), "");
+    assert.equal(await page.locator('#audit-view input[aria-label="Search decision divergences"]').inputValue(), "");
+    assert.equal(await page.locator("#audit-view button.audit-div-reset").isHidden(), true);
+    assert.equal(await page.locator('div[aria-label="Step-by-step decision divergences"] tbody tr').count(), divInitialRows);
 
     // 3b. Switch to 4th prebuilt Policy Gate example (4 cases including redundancy_esc_gate)
     await page.locator("#btn-ex-gate").click();
@@ -455,7 +529,34 @@ const server = createServer(async (req, res) => {
       document.querySelector("#audit-view")?.textContent?.includes("ci_case_alpha") &&
       document.querySelector("#audit-view")?.textContent?.includes("ci_case_beta"),
     );
+    const gateStatusMeta = await page.evaluate(() => {
+      const bar = document.querySelector("#audit-view .audit-page-bar");
+      const wrap = document.querySelector('div[aria-label="Policy-suite case results"]');
+      wrap.style.maxHeight = "48px";
+      wrap.style.overflowY = "auto";
+      wrap.scrollTop = 40;
+      return {
+        role: bar?.getAttribute("role"),
+        ariaLive: bar?.getAttribute("aria-live"),
+        ariaAtomic: bar?.getAttribute("aria-atomic"),
+        scrollable: wrap.scrollHeight > wrap.clientHeight,
+        preScrollTop: wrap.scrollTop,
+      };
+    });
+    assert.equal(gateStatusMeta.role, "status");
+    assert.equal(gateStatusMeta.ariaLive, "polite");
+    assert.equal(gateStatusMeta.ariaAtomic, "true");
+    assert.equal(gateStatusMeta.scrollable, true, "Policy Gate table wrap must be scrollable for non-vacuous scrollTop check");
+    assert.ok(gateStatusMeta.preScrollTop > 0, `expected preScrollTop > 0, got ${gateStatusMeta.preScrollTop}`);
     await page.locator('#audit-view button[data-gate-filter="failed"]').click();
+    const gatePostScrollTop = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Policy-suite case results"]');
+      const top = wrap.scrollTop;
+      wrap.style.maxHeight = "";
+      wrap.style.overflowY = "";
+      return top;
+    });
+    assert.equal(gatePostScrollTop, 0, "Policy Gate filtering must reset wrap.scrollTop to 0");
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 2 cases\./);
     assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "ci_case_beta");
     await page.locator('#audit-view button[data-gate-filter="all"]').click();
@@ -646,13 +747,131 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       'All 5 occurrence(s) of "dropped_only_reason" were in the 50 dropped earlier rows (not retained in this 900-row buffer).',
     );
+    assert.equal(await page.locator("#audit-view .audit-page-bar").isHidden(), false);
+    assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), true);
 
-    // 9c. Stress test paginated inspect parameter table (150 params -> 100 rows on page 1)
+    // Reset filter on big-clamped.json and verify renderAuditView() pagination (9 pages, persistent nodes, boundary focus shift, scrollTop reset)
+    await page.locator("#audit-view button.audit-reset-btn").click();
+    assert.equal(await page.locator('div[aria-label="Safety supervisor decisions table"] tbody tr').count(), 100);
+    assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), false);
+    const auditPageSetup = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Safety supervisor decisions table"]');
+      const card = wrap.closest(".card");
+      const btns = Array.from(card.querySelectorAll(".audit-page-btns button"));
+      const summary = card.querySelector(".audit-page-bar [role='status']");
+      window.__w25AuditPrev = btns[0];
+      window.__w25AuditNext = btns[1];
+      wrap.style.maxHeight = "180px";
+      wrap.style.overflowY = "auto";
+      wrap.scrollTop = 120;
+      return {
+        prevAria: btns[0].getAttribute("aria-label"),
+        nextAria: btns[1].getAttribute("aria-label"),
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        hasLiveStatus: Boolean(summary),
+        scrollable: wrap.scrollHeight > wrap.clientHeight,
+        preScrollTop: wrap.scrollTop,
+      };
+    });
+    assert.equal(auditPageSetup.scrollable, true, "Paginated decisions table wrap must be scrollable before Next");
+    assert.ok(auditPageSetup.preScrollTop > 0, `expected pre-Next scrollTop > 0, got ${auditPageSetup.preScrollTop}`);
+    assert.deepEqual(
+      {
+        prevAria: auditPageSetup.prevAria,
+        nextAria: auditPageSetup.nextAria,
+        prevDisabled: auditPageSetup.prevDisabled,
+        nextDisabled: auditPageSetup.nextDisabled,
+        hasLiveStatus: auditPageSetup.hasLiveStatus,
+      },
+      {
+        prevAria: "Previous page of Safety supervisor decisions table",
+        nextAria: "Next page of Safety supervisor decisions table",
+        prevDisabled: true,
+        nextDisabled: false,
+        hasLiveStatus: true,
+      },
+    );
+    const auditNextBtn = page.locator('button[aria-label="Next page of Safety supervisor decisions table"]');
+    const auditPrevBtn = page.locator('button[aria-label="Previous page of Safety supervisor decisions table"]');
+    await auditNextBtn.focus();
+    await auditNextBtn.click();
+    assert.equal(
+      await page.evaluate(() => document.querySelector('div[aria-label="Safety supervisor decisions table"]').scrollTop),
+      0,
+      "Clicking Next must reset scrollTop to 0",
+    );
+    for (let step = 1; step < 8; step += 1) {
+      await auditNextBtn.click();
+    }
+    const auditAtEnd = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Safety supervisor decisions table"]');
+      const btns = Array.from(wrap.closest(".card").querySelectorAll(".audit-page-btns button"));
+      wrap.scrollTop = 120;
+      return {
+        samePrevNode: btns[0] === window.__w25AuditPrev,
+        sameNextNode: btns[1] === window.__w25AuditNext,
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        focusedPrev: document.activeElement === btns[0],
+        prePrevScrollTop: wrap.scrollTop,
+        summaryText: wrap.closest(".card").querySelector(".audit-page-bar [role='status']").textContent,
+      };
+    });
+    assert.equal(auditAtEnd.samePrevNode, true);
+    assert.equal(auditAtEnd.sameNextNode, true);
+    assert.equal(auditAtEnd.prevDisabled, false);
+    assert.equal(auditAtEnd.nextDisabled, true);
+    assert.equal(auditAtEnd.focusedPrev, true, "renderAuditView() pagination must shift focus from disabled Next to Prev");
+    assert.ok(auditAtEnd.prePrevScrollTop > 0, `expected pre-Prev scrollTop > 0, got ${auditAtEnd.prePrevScrollTop}`);
+    assert.match(auditAtEnd.summaryText, /page 9\/9/);
+
+    await auditPrevBtn.click();
+    assert.equal(
+      await page.evaluate(() => document.querySelector('div[aria-label="Safety supervisor decisions table"]').scrollTop),
+      0,
+      "Clicking Prev must reset scrollTop to 0",
+    );
+    for (let step = 1; step < 8; step += 1) {
+      await auditPrevBtn.click();
+    }
+    const auditAtStart = await page.evaluate(() => {
+      const wrap = document.querySelector('div[aria-label="Safety supervisor decisions table"]');
+      const btns = Array.from(wrap.closest(".card").querySelectorAll(".audit-page-btns button"));
+      const res = {
+        samePrevNode: btns[0] === window.__w25AuditPrev,
+        sameNextNode: btns[1] === window.__w25AuditNext,
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        focusedNext: document.activeElement === btns[1],
+        scrollTop: wrap.scrollTop,
+      };
+      wrap.style.maxHeight = "";
+      wrap.style.overflowY = "";
+      delete window.__w25AuditPrev;
+      delete window.__w25AuditNext;
+      return res;
+    });
+    assert.deepEqual(auditAtStart, {
+      samePrevNode: true,
+      sameNextNode: true,
+      prevDisabled: true,
+      nextDisabled: false,
+      focusedNext: true,
+      scrollTop: 0,
+    });
+
+    // 9c. Stress test paginated inspect parameter table (150 params -> 100 rows on page 1) + incomplete STATUSTEXT notice
     const manyParamsInspect = JSON.parse(JSON.stringify(inspectObj));
+    manyParamsInspect.adapter_diagnostics.statustext_incomplete_dropped = 2;
+    manyParamsInspect.statustexts = [
+      ...manyParamsInspect.statustexts,
+      { t_s: 12.5, severity: 12, text: "VENDOR_SEV12_CUSTOM", chunk_count: 1 },
+    ];
     manyParamsInspect.parameters = {};
     for (let i = 0; i < 150; i += 1) {
       manyParamsInspect.parameters[`PARAM_${String(i).padStart(3, "0")}`] = {
-        value: i * 0.5,
+        value: i === 1 ? 14.399999618530273 : i * 0.5,
         type: 9,
         index: i,
         count: 150,
@@ -663,8 +882,131 @@ const server = createServer(async (req, res) => {
       document.querySelector("#audit-status")?.textContent?.includes("Loaded local file many-params.json") &&
       document.querySelector('div[aria-label="Parameter readback table"] tbody tr') !== null,
     );
+    assert.match(
+      await page.locator("#audit-view").textContent(),
+      /2 incomplete multi-chunk STATUSTEXT entries dropped before completion\./,
+    );
     const paramRowsPage1 = await page.locator('div[aria-label="Parameter readback table"] tbody tr').count();
     assert.equal(paramRowsPage1, 100, `expected 100 paginated parameter rows on page 1, got ${paramRowsPage1}`);
+
+    // Formatted 3-decimal parameter value search ("14.400" matches PARAM_001 = 14.399999618530273)
+    await page.locator('#audit-view input[aria-label="Search parameters"]').fill("14.400");
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 1);
+    assert.match(await page.locator('div[aria-label="Parameter readback table"] tbody tr').textContent(), /PARAM_001/);
+    assert.match(await page.locator('div[aria-label="Parameter readback table"] tbody tr').textContent(), /14\.400/);
+    await page.locator("#audit-view button.audit-param-reset").click();
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 100);
+
+    // STATUSTEXT "All severities" (value="") shows uint8 severity 12 (and pure helper keeps severity: null & 12),
+    // while numeric severity cap ("4") filters them out.
+    const stTableLoc = page.locator('div[aria-label="STATUSTEXT log"] tbody');
+    assert.equal(await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').inputValue(), "");
+    assert.match(await stTableLoc.textContent(), /VENDOR_SEV12_CUSTOM/);
+    assert.match(await stTableLoc.textContent(), /SEV 12/);
+    await page.locator('#audit-view select[aria-label="Filter STATUSTEXT by severity"]').selectOption("4");
+    assert.doesNotMatch(await stTableLoc.textContent(), /VENDOR_SEV12_CUSTOM/);
+    await page.locator("#audit-view button.audit-statustext-reset").click();
+    assert.match(await stTableLoc.textContent(), /VENDOR_SEV12_CUSTOM/);
+    const browserStHelperCheck = await page.evaluate(async () => {
+      const { filterInspectStatustexts } = await import("/assets/audit-files.js");
+      const sample = [
+        { t_s: 1.0, severity: 3, text: "ERR_ROW", chunk_count: 1 },
+        { t_s: 2.0, severity: 12, text: "SEV12_ROW", chunk_count: 1 },
+        { t_s: 3.0, severity: null, text: "NULL_SEV_ROW", chunk_count: 1 },
+      ];
+      return {
+        allCount: filterInspectStatustexts(sample, { maxSeverity: null }).length,
+        cap4Count: filterInspectStatustexts(sample, { maxSeverity: 4 }).length,
+      };
+    });
+    assert.deepEqual(browserStHelperCheck, { allCount: 3, cap4Count: 1 });
+
+    // Persistent Prev/Next pagination button focus retention (forward to page 2 -> Prev, backward to page 1 -> Next)
+    const paramPageCheck = await page.evaluate(() => {
+      const card = document.querySelector('div[aria-label="Parameter readback table"]')?.closest(".card");
+      const btns = Array.from(card.querySelectorAll(".audit-page-btns button"));
+      window.__w25ParamPrev = btns[0];
+      window.__w25ParamNext = btns[1];
+      return {
+        count: btns.length,
+        prevDisabled: btns[0]?.disabled,
+        nextDisabled: btns[1]?.disabled,
+      };
+    });
+    assert.equal(paramPageCheck.count, 2);
+    assert.equal(paramPageCheck.prevDisabled, true);
+    assert.equal(paramPageCheck.nextDisabled, false);
+
+    await page.evaluate(() => window.__w25ParamNext.focus());
+    await page.locator('div[aria-label="Parameter readback table"] + .audit-page-bar .audit-page-btns button:nth-child(2)').click();
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 50);
+    const afterNext = await page.evaluate(() => {
+      const card = document.querySelector('div[aria-label="Parameter readback table"]')?.closest(".card");
+      const btns = Array.from(card.querySelectorAll(".audit-page-btns button"));
+      return {
+        samePrevNode: btns[0] === window.__w25ParamPrev,
+        sameNextNode: btns[1] === window.__w25ParamNext,
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        focusedPrev: document.activeElement === btns[0],
+      };
+    });
+    assert.deepEqual(afterNext, {
+      samePrevNode: true,
+      sameNextNode: true,
+      prevDisabled: false,
+      nextDisabled: true,
+      focusedPrev: true,
+    });
+
+    await page.locator('div[aria-label="Parameter readback table"] + .audit-page-bar .audit-page-btns button:nth-child(1)').click();
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 100);
+    const afterPrev = await page.evaluate(() => {
+      const card = document.querySelector('div[aria-label="Parameter readback table"]')?.closest(".card");
+      const btns = Array.from(card.querySelectorAll(".audit-page-btns button"));
+      const res = {
+        samePrevNode: btns[0] === window.__w25ParamPrev,
+        sameNextNode: btns[1] === window.__w25ParamNext,
+        prevDisabled: btns[0].disabled,
+        nextDisabled: btns[1].disabled,
+        focusedNext: document.activeElement === btns[1],
+      };
+      delete window.__w25ParamPrev;
+      delete window.__w25ParamNext;
+      return res;
+    });
+    assert.deepEqual(afterPrev, {
+      samePrevNode: true,
+      sameNextNode: true,
+      prevDisabled: true,
+      nextDisabled: false,
+      focusedNext: true,
+    });
+
+    // Inspect parameter search + Reset filters focus retention & .audit-page-btns / .audit-page-bar [hidden] visibility
+    const paramPageBar = page.locator('div[aria-label="Parameter readback table"] + .audit-page-bar');
+    const paramPageBtns = page.locator('div[aria-label="Parameter readback table"] + .audit-page-bar .audit-page-btns');
+    assert.equal(await paramPageBar.isHidden(), false);
+    assert.equal(await paramPageBtns.isHidden(), false);
+    assert.equal(await page.locator("#audit-view button.audit-param-reset").isHidden(), true);
+    await page.locator('#audit-view input[aria-label="Search parameters"]').fill("PARAM_14");
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 10);
+    assert.equal(await paramPageBar.isHidden(), false, "filtered <=100-row parameter table must keep summary bar visible");
+    assert.equal(await paramPageBtns.isHidden(), true, "filtered <=100-row parameter table must hide Prev/Next buttons");
+    assert.equal(await page.locator("#audit-view button.audit-param-reset").isHidden(), false);
+    await page.locator("#audit-view button.audit-param-reset").click();
+    assert.equal(
+      await page.evaluate(() =>
+        document.activeElement === document.querySelector('#audit-view input[aria-label="Search parameters"]'),
+      ),
+      true,
+      "Inspect parameter Reset filters must move focus to search input before hiding",
+    );
+    assert.equal(await page.locator('#audit-view input[aria-label="Search parameters"]').inputValue(), "");
+    assert.equal(await page.locator("#audit-view button.audit-param-reset").isHidden(), true);
+    assert.equal(await page.locator('div[aria-label="Parameter readback table"] tbody tr').count(), 100);
+    assert.equal(await paramPageBar.isHidden(), false);
+    assert.equal(await paramPageBtns.isHidden(), false, "resetting back to 150 params must show Prev/Next buttons again");
 
     // Re-load local audit with marker so we verify #forget-audit synchronously wipes DOM
     await uploadFiles([{ name: "local-audit-final.json", body: localAudit }]);
@@ -699,14 +1041,172 @@ const server = createServer(async (req, res) => {
       `audit.html must not load vendored libraries: ${JSON.stringify(auditRequests)}`,
     );
 
-    // 11. 0px horizontal overflow check across ALL 7 pages x 3 viewports x 2 themes!
+    // 11. 0px horizontal overflow, computed WCAG 2.1 AA contrast (>= 4.5:1), & skip-link checks across ALL 7 pages x light & dark!
     trackingAuditOnly = false;
     const overflowChecks = [];
+    const contrastChecks = [];
+    const skipLinkChecks = [];
+    const CONTRAST_SELECTORS = [
+      "a:not(.skip-link)",
+      ".explore .card h3",
+      ".btn-primary",
+      ".scenario-page .btn.primary",
+      ".console-kicker",
+      ".view-badge",
+      "#event-table .event-kind",
+    ];
     for (const pageName of ALL_PAGES) {
       await page.goto(`${base}/${pageName}`, { waitUntil: "networkidle" });
       if (pageName === "audit.html") {
         await page.waitForFunction(() => document.querySelectorAll("#audit-view svg.audit-svg").length === 2);
+      } else if (pageName === "scenario.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#event-table tbody tr").length > 0);
+      } else if (pageName === "costs.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#pass-chart .pass-row").length > 0);
+      } else if (pageName === "replay.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#tick-table tbody tr").length > 0);
+      } else if (pageName === "parts.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#part-tabs .part-tab-btn").length > 0);
       }
+
+      if (pageName === "costs.html") {
+        // #pass-status must start empty on initial load (no unsolicited screen-reader announcement)
+        assert.equal(await page.locator("#pass-status").textContent(), "");
+      } else if (pageName === "replay.html") {
+        // #tick-status must start empty on initial load
+        assert.equal(await page.locator("#tick-status").textContent(), "");
+      }
+
+      // Skip-link focus visibility and activation moving focus/scroll to #main-content
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.evaluate(() => document.documentElement.dataset.theme = "light");
+      const skipLoc = page.locator("a.skip-link");
+      assert.equal(await skipLoc.getAttribute("href"), "#main-content", `${pageName}: skip-link href`);
+      await skipLoc.focus();
+      const skipBox = await skipLoc.boundingBox();
+      assert.ok(
+        skipBox && skipBox.width >= 40 && skipBox.height >= 20 && skipBox.x >= 0 && skipBox.y >= 0,
+        `${pageName}: focused skip-link must be visible in viewport, got ${JSON.stringify(skipBox)}`,
+      );
+      await skipLoc.press("Enter");
+      await page.waitForFunction(() => window.location.hash === "#main-content");
+      const afterSkip = await page.evaluate(() => {
+        const main = document.querySelector("#main-content");
+        const rect = main ? main.getBoundingClientRect() : null;
+        return {
+          hash: window.location.hash,
+          hasMain: Boolean(main),
+          mainInView: Boolean(rect && rect.top >= -4 && rect.top < window.innerHeight),
+          mainMatchesTarget: Boolean(main && main.matches(":target")),
+        };
+      });
+      assert.equal(afterSkip.hash, "#main-content", `${pageName}: skip-link activation must target #main-content`);
+      assert.equal(afterSkip.hasMain, true, `${pageName}: missing #main-content`);
+      assert.equal(afterSkip.mainInView, true, `${pageName}: #main-content must be scrolled into view`);
+      assert.equal(afterSkip.mainMatchesTarget, true, `${pageName}: #main-content must match :target`);
+      skipLinkChecks.push(pageName);
+
+      // Computed WCAG 2.1 AA contrast (>= 4.5:1) in BOTH light & dark themes at desktop viewport
+      for (const theme of THEMES) {
+        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+        const pageContrast = await page.evaluate((selectors) => {
+          function parseRgba(cssColor) {
+            if (!cssColor || cssColor === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
+            const m = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(cssColor);
+            if (m) {
+              const alpha = m[4] === undefined ? 1 : m[4].endsWith("%") ? Number(m[4].slice(0, -1)) / 100 : Number(m[4]);
+              return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: alpha };
+            }
+            const srgb = /^color\(\s*srgb\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)(?:\s*\/\s*([\d.+-]+%?))?\s*\)$/i.exec(cssColor);
+            if (srgb) {
+              const alpha = srgb[4] === undefined ? 1 : srgb[4].endsWith("%") ? Number(srgb[4].slice(0, -1)) / 100 : Number(srgb[4]);
+              return {
+                r: Math.max(0, Math.min(255, Number(srgb[1]) * 255)),
+                g: Math.max(0, Math.min(255, Number(srgb[2]) * 255)),
+                b: Math.max(0, Math.min(255, Number(srgb[3]) * 255)),
+                a: alpha,
+              };
+            }
+            return null;
+          }
+          function compositeOver(fg, bg) {
+            const a = fg.a + bg.a * (1 - fg.a);
+            if (a === 0) return { r: 0, g: 0, b: 0, a: 0 };
+            return {
+              r: (fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a,
+              g: (fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a,
+              b: (fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a,
+              a,
+            };
+          }
+          function relLum(rgb) {
+            const lin = [rgb.r, rgb.g, rgb.b].map((c) => {
+              const s = c / 255;
+              return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            });
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+          }
+          function contrastRatio(c1, c2) {
+            const l1 = relLum(c1);
+            const l2 = relLum(c2);
+            const hi = Math.max(l1, l2);
+            const lo = Math.min(l1, l2);
+            return (hi + 0.05) / (lo + 0.05);
+          }
+          function effectiveBackground(el) {
+            const layers = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const rawBg = getComputedStyle(cur).backgroundColor;
+              const bg = parseRgba(rawBg);
+              if (!bg) {
+                throw new Error(`Unparsed non-transparent backgroundColor: ${rawBg}`);
+              }
+              if (bg.a > 0) layers.push(bg);
+              cur = cur.parentElement;
+            }
+            const base = document.documentElement.dataset.theme === "dark"
+              ? { r: 13, g: 13, b: 13, a: 1 }
+              : { r: 249, g: 249, b: 247, a: 1 };
+            let out = base;
+            for (let i = layers.length - 1; i >= 0; i -= 1) {
+              out = compositeOver(layers[i], out);
+            }
+            return out;
+          }
+          const results = [];
+          for (const sel of selectors) {
+            const els = Array.from(document.querySelectorAll(sel));
+            for (const el of els) {
+              const cs = getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden") continue;
+              const rect = el.getBoundingClientRect();
+              if (rect.width === 0 || rect.height === 0) continue;
+              const fgRaw = parseRgba(cs.color);
+              if (!fgRaw) {
+                throw new Error(`Unparsed foreground color for "${sel}": ${cs.color}`);
+              }
+              const bg = effectiveBackground(el);
+              const fg = fgRaw.a < 1 ? compositeOver(fgRaw, bg) : fgRaw;
+              const ratio = contrastRatio(fg, bg);
+              results.push({
+                selector: sel,
+                text: (el.textContent || "").trim().slice(0, 40),
+                ratio: Number(ratio.toFixed(2)),
+              });
+            }
+          }
+          return results;
+        }, CONTRAST_SELECTORS);
+        for (const item of pageContrast) {
+          assert.ok(
+            item.ratio >= 4.5,
+            `WCAG AA contrast failure (${item.ratio}:1 < 4.5:1) for "${item.selector}" (${item.text}) on ${pageName} (${theme})`,
+          );
+          contrastChecks.push({ page: pageName, theme, ...item });
+        }
+      }
+
       for (const vp of VIEWPORTS) {
         await page.setViewportSize({ width: vp.width, height: vp.height });
         for (const theme of THEMES) {
@@ -724,6 +1224,158 @@ const server = createServer(async (req, res) => {
           );
         }
       }
+
+      // Page-specific keyboard scrolling, focus restoration, dynamic table regions & live-region checks
+      if (pageName === "costs.html") {
+        await page.setViewportSize({ width: 1280, height: 900 });
+        const passDetailWrap = await page.evaluate(() => {
+          const wrap = document.querySelector("#pass-detail .table-wrap");
+          return {
+            exists: Boolean(wrap),
+            tabindex: wrap?.getAttribute("tabindex"),
+            role: wrap?.getAttribute("role"),
+            ariaLabel: wrap?.getAttribute("aria-label"),
+          };
+        });
+        assert.deepEqual(passDetailWrap, {
+          exists: true,
+          tabindex: "0",
+          role: "region",
+          ariaLabel: "Items in this pass",
+        });
+
+        const passOptions = await page.evaluate(() =>
+          Array.from(document.querySelectorAll("#pass-select option")).map((o) => ({
+            value: o.value,
+            label: o.textContent,
+          })),
+        );
+        const currentVal = await page.locator("#pass-select").inputValue();
+        const otherOpt = passOptions.find((o) => o.value !== currentVal);
+        assert.ok(otherOpt, "costs.html must expose at least two pass options");
+        await page.locator("#pass-select").selectOption(otherOpt.value);
+        const statusText = await page.locator("#pass-status").textContent();
+        assert.ok(statusText.includes(otherOpt.label), `expected #pass-status to include pass name, got: ${statusText}`);
+        assert.match(statusText, /\$[\d,]+/, `expected #pass-status to include price range, got: ${statusText}`);
+        assert.match(statusText, /budget/i, `expected #pass-status to include budget status, got: ${statusText}`);
+        assert.equal(statusText.includes("undefined"), false, `#pass-status must never contain "undefined": ${statusText}`);
+
+        // Deterministically click a DIFFERENT .pass-row than the currently selected pass
+        const beforeRowVal = await page.locator("#pass-select").inputValue();
+        const diffRowBtn = page.locator(`#pass-chart button.pass-row:not([data-pass-id="${beforeRowVal}"])`).first();
+        const diffPassId = await diffRowBtn.getAttribute("data-pass-id");
+        assert.ok(diffPassId && diffPassId !== beforeRowVal, "expected a distinct .pass-row button");
+        await diffRowBtn.click();
+        assert.equal(
+          await page.evaluate((id) =>
+            document.activeElement?.matches("button.pass-row") && document.activeElement?.dataset.passId === id,
+          diffPassId),
+          true,
+          "costs.html .pass-row selection must restore focus to the matching rebuilt .pass-row button",
+        );
+        const clickedLabel = passOptions.find((o) => o.value === diffPassId)?.label || "";
+        assert.ok(
+          (await page.locator("#pass-status").textContent()).includes(clickedLabel),
+          "clicking a distinct .pass-row must update #pass-status",
+        );
+
+        // Deterministically select a pass with a base pass (non-baseline pass) and verify 'Changes Pass N' link focus + landmark
+        const passWithBase = passOptions.find((o) => o.value !== passOptions[0].value);
+        assert.ok(passWithBase, "costs.html must include at least one pass derived from a base pass");
+        await page.locator("#pass-select").selectOption(passWithBase.value);
+        const baseLink = page.locator("#pass-detail a").first();
+        assert.equal(await baseLink.count(), 1, `expected 'Changes Pass N' link for ${passWithBase.value}`);
+        await baseLink.click();
+        const detailFocusInfo = await page.evaluate(() => {
+          const detail = document.querySelector("#pass-detail");
+          const heading = document.querySelector("#pass-detail-title");
+          return {
+            focusedDetail: document.activeElement === detail,
+            role: detail?.getAttribute("role"),
+            ariaLabelledby: detail?.getAttribute("aria-labelledby"),
+            headingText: heading?.textContent?.trim() || "",
+          };
+        });
+        assert.equal(detailFocusInfo.focusedDetail, true, "costs.html 'Changes Pass N' link must focus #pass-detail");
+        assert.equal(detailFocusInfo.role, "region");
+        assert.equal(detailFocusInfo.ariaLabelledby, "pass-detail-title");
+        assert.ok(detailFocusInfo.headingText.length > 0, "#pass-detail-title must have non-empty text");
+      } else if (pageName === "replay.html") {
+        await page.setViewportSize({ width: 1280, height: 900 });
+        const replayDynWrap = await page.evaluate(() => {
+          const wrap = document.querySelector("#tick-panel .table-wrap");
+          return {
+            exists: Boolean(wrap),
+            tabindex: wrap?.getAttribute("tabindex"),
+            role: wrap?.getAttribute("role"),
+            ariaLabel: wrap?.getAttribute("aria-label"),
+          };
+        });
+        assert.deepEqual(replayDynWrap, {
+          exists: true,
+          tabindex: "0",
+          role: "region",
+          ariaLabel: "Current tick sources table",
+        });
+
+        const startCount = await page.locator("#tick-count").textContent();
+        const tickDetails = page.locator("details:has(#tick-table)");
+        const tickSummary = tickDetails.locator("summary");
+        await tickSummary.focus();
+        await tickSummary.press(" ");
+        assert.equal(await tickDetails.evaluate((el) => el.open), true, "Space on <summary> must open <details>");
+        assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false");
+
+        const tableWrap = tickDetails.locator(".table-wrap");
+        await tableWrap.focus();
+        await page.keyboard.press("ArrowRight");
+        await page.keyboard.press(" ");
+        assert.equal(await page.locator("#tick-count").textContent(), startCount, "ArrowRight inside .table-wrap must not scrub replay timeline");
+        assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false", "Space inside .table-wrap must not toggle replay playback");
+
+        // Positive global ArrowRight shortcut + Alt+ArrowRight non-hijack + #tick-status clear on non-announced seek
+        await page.evaluate(() => document.activeElement?.blur());
+        await page.keyboard.press("Alt+ArrowRight");
+        assert.equal(await page.locator("#tick-count").textContent(), startCount, "Alt+ArrowRight must not advance replay timeline");
+        await page.keyboard.press("ArrowRight");
+        const afterArrowCount = await page.locator("#tick-count").textContent();
+        assert.notEqual(afterArrowCount, startCount, "Global ArrowRight must advance replay timeline");
+        assert.match(await page.locator("#tick-status").textContent(), /^Tick \d+ of \d+, t = /);
+
+        // Non-announced scrub clears stale #tick-status announcement
+        await page.evaluate(() => {
+          const scrub = document.querySelector("#scrub");
+          scrub.value = "0";
+          scrub.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        assert.equal(await page.locator("#tick-status").textContent(), "", "Non-announced scrub must clear stale #tick-status");
+
+        await page.locator("#btn-next").click();
+        assert.notEqual(await page.locator("#tick-count").textContent(), startCount);
+        assert.match(await page.locator("#tick-status").textContent(), /^Tick \d+ of \d+, t = /);
+      } else if (pageName === "scenario.html") {
+        await page.setViewportSize({ width: 1280, height: 900 });
+        const beforeFrame = await page.locator("#timeline").inputValue();
+        const eventWrap = page.locator(".event-table-wrap");
+        await eventWrap.focus();
+        await page.keyboard.press("ArrowRight");
+        await page.keyboard.press(" ");
+        assert.equal(await page.locator("#timeline").inputValue(), beforeFrame, "ArrowRight inside .table-wrap must not scrub scenario timeline");
+        assert.equal(await page.locator("#btn-play").getAttribute("aria-pressed"), "false", "Space inside .table-wrap must not toggle scenario playback");
+
+        // Positive global ArrowRight shortcut + Alt+ArrowRight non-hijack on scenario.html
+        await page.evaluate(() => document.activeElement?.blur());
+        await page.keyboard.press("Alt+ArrowRight");
+        assert.equal(await page.locator("#timeline").inputValue(), beforeFrame, "Alt+ArrowRight must not advance scenario timeline");
+        await page.keyboard.press("ArrowRight");
+        assert.notEqual(await page.locator("#timeline").inputValue(), beforeFrame, "Global ArrowRight must advance scenario timeline");
+      }
+    }
+    for (const reqSel of CONTRAST_SELECTORS) {
+      assert.ok(
+        contrastChecks.some((c) => c.selector === reqSel),
+        `Contrast selector "${reqSel}" matched zero visible elements across all pages`,
+      );
     }
 
     // Also verify tablet (600x900) & mobile (390x844) light & dark overflow on audit.html Inspect, Diff, Policy Gate, and 2-file compare views!
@@ -770,6 +1422,9 @@ const server = createServer(async (req, res) => {
         {
           browser: browser.version(),
           pagesChecked: ALL_PAGES.length,
+          skipLinkPagesChecked: skipLinkChecks.length,
+          contrastChecksPassed: contrastChecks.length,
+          minContrastRatio: Math.min(...contrastChecks.map((c) => c.ratio)),
           layoutChecksPassed: overflowChecks.length + extraLayoutChecks,
           desktopCaseIdsSingleLine: gateCaseLineCounts.length,
           maxOverflowPx: 0,

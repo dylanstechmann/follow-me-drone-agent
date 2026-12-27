@@ -1,5 +1,6 @@
 """Offline MAVLink 2 bridge tests: synthetic fixtures only; the live SITL gate is separate and opt-in."""
 
+import ast
 import contextlib
 import copy
 import functools
@@ -16,6 +17,7 @@ import threading
 import time
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -11657,3 +11659,753 @@ def test_wave21_adapter_redundancy_esc_getters_freshness_and_helpers() -> None:
     assert bridge.baro_discrepancy_hpa(sp2, bad_baro) is None
     bad_imu = bridge.ScaledImu(0, True, 0, -1000, 0, 0, 0, 0, 0, 0, 0, 1.0)  # type: ignore[arg-type]
     assert bridge.imu_disagreement_g(imu2, bad_imu) is None
+
+
+def test_sitl_bridge_modular_acyclic_dag_and_reexports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 4-module acyclic sitl_bridge DAG, __all__ parity, isolated imports, and bidirectional monkeypatch parity."""
+    from follow_me import sitl_telemetry, sitl_transports, sitl_wire
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "follow_me"
+
+    def _follow_me_imports(path: Path) -> set[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "follow_me" or alias.name.startswith("follow_me."):
+                        mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    if node.module:
+                        mods.add(f"follow_me.{node.module}")
+                    else:
+                        for alias in node.names:
+                            mods.add(f"follow_me.{alias.name}")
+                elif node.module == "follow_me":
+                    for alias in node.names:
+                        mods.add(f"follow_me.{alias.name}")
+                elif node.module and node.module.startswith("follow_me."):
+                    mods.add(node.module)
+        return mods
+
+    def _top_level_defs(path: Path) -> set[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        return {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+
+    def _ast_all(path: Path) -> tuple[str, ...]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        val = ast.literal_eval(node.value)
+                        assert isinstance(val, (tuple, list)) and val
+                        assert all(isinstance(x, str) and not x.startswith("_") for x in val)
+                        assert len(val) == len(set(val))
+                        return tuple(val)
+        raise AssertionError(f"missing literal __all__ in {path.name}")
+
+    wire_path = pkg_dir / "sitl_wire.py"
+    telemetry_path = pkg_dir / "sitl_telemetry.py"
+    transports_path = pkg_dir / "sitl_transports.py"
+    facade_path = pkg_dir / "sitl_bridge.py"
+
+    wire_imports = _follow_me_imports(wire_path)
+    telemetry_imports = _follow_me_imports(telemetry_path)
+    transports_imports = _follow_me_imports(transports_path)
+    facade_imports = _follow_me_imports(facade_path)
+
+    # 1. Strictly acyclic downward DAG: sitl_wire (leaf) -> sitl_telemetry / sitl_transports -> sitl_bridge.
+    assert wire_imports == set()
+    assert telemetry_imports == {"follow_me.sitl_wire"}
+    assert transports_imports == {"follow_me.sitl_wire"}
+    assert facade_imports == {
+        "follow_me.sitl_wire",
+        "follow_me.sitl_telemetry",
+        "follow_me.sitl_transports",
+        "follow_me.companion",
+        "follow_me.controller",
+        "follow_me.motion",
+    }
+
+    # Zero `sys` imports or upward facade coupling in lower layers; zero `struct` import in sitl_transports.
+    for sub_path in (wire_path, telemetry_path, transports_path):
+        sub_tree = ast.parse(sub_path.read_text(encoding="utf-8"))
+        for node in ast.walk(sub_tree):
+            if isinstance(node, ast.Import):
+                assert all(a.name != "sys" for a in node.names), sub_path.name
+                if sub_path is transports_path:
+                    assert all(a.name != "struct" for a in node.names), sub_path.name
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "sys", sub_path.name
+                if sub_path is transports_path:
+                    assert node.module != "struct", sub_path.name
+            elif isinstance(node, ast.Name):
+                assert node.id != "_facade_attr", sub_path.name
+            elif isinstance(node, ast.Attribute):
+                assert node.attr != "_facade_attr", sub_path.name
+
+    # 2. Disjoint top-level defs & __all__ ownership parity.
+    wire_defs = _top_level_defs(wire_path)
+    telemetry_defs = _top_level_defs(telemetry_path)
+    transports_defs = _top_level_defs(transports_path)
+    facade_defs = _top_level_defs(facade_path)
+    assert wire_defs.isdisjoint(telemetry_defs)
+    assert wire_defs.isdisjoint(transports_defs)
+    assert telemetry_defs.isdisjoint(transports_defs)
+    assert facade_defs.isdisjoint(wire_defs | telemetry_defs | transports_defs)
+    assert facade_defs <= {
+        "_PendingStatusText",
+        "_SitlBridgeFacadeModule",
+        "MavlinkAdapter",
+        "StaleStateError",
+    }
+    assert bridge.json is json
+    assert bridge._OWNER_MODULES["json"] is sitl_transports
+
+    wire_all = _ast_all(wire_path)
+    telemetry_all = _ast_all(telemetry_path)
+    transports_all = _ast_all(transports_path)
+    facade_all = _ast_all(facade_path)
+    assert sitl_wire.__all__ == wire_all
+    assert sitl_telemetry.__all__ == telemetry_all
+    assert sitl_transports.__all__ == transports_all
+    assert bridge.__all__ == facade_all
+    assert len(wire_all) == 220
+    assert len(telemetry_all) == 37
+    assert len(transports_all) == 17
+    assert len(facade_all) == 282
+    assert set(wire_all).isdisjoint(telemetry_all)
+    assert set(wire_all).isdisjoint(transports_all)
+    assert set(telemetry_all).isdisjoint(transports_all)
+    facade_own = {
+        "DEFAULT_CLIMB_SPEED_MPS",
+        "DEFAULT_HOVER_SPEED_MPS",
+        "DEFAULT_STALE_AFTER_S",
+        "DEFAULT_YAW_RATE_DPS",
+        "KILL_THRESHOLD_US",
+        "MIN_HEADING_SPEED_MPS",
+        "MavlinkAdapter",
+        "StaleStateError",
+    }
+    assert set(facade_all) == set(wire_all) | set(telemetry_all) | set(transports_all) | facade_own
+    for own_name in facade_own:
+        assert own_name not in bridge._OWNER_MODULES
+
+    for owner_mod, symbols in (
+        (sitl_wire, wire_all),
+        (sitl_telemetry, telemetry_all),
+        (sitl_transports, transports_all),
+    ):
+        for name in symbols:
+            assert getattr(bridge, name) is getattr(owner_mod, name), name
+            assert bridge._OWNER_MODULES[name] is owner_mod, name
+
+    # Private `from follow_me.sitl_*` imports in sitl_bridge.py restricted strictly to 3 external test seams.
+    facade_tree = ast.parse(facade_path.read_text(encoding="utf-8"))
+    private_from_submodules: set[str] = set()
+    for node in facade_tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in {
+            "follow_me.sitl_wire",
+            "follow_me.sitl_telemetry",
+            "follow_me.sitl_transports",
+        }:
+            for alias in node.names:
+                if alias.name.startswith("_"):
+                    private_from_submodules.add(alias.name)
+    assert private_from_submodules == {
+        "_MESSAGES",
+        "_datagram_has_global_position",
+        "_normalize_heading_deg",
+    }
+
+    # 3. Isolated subprocess: import sitl_transports & sitl_telemetry directly without loading sitl_bridge.
+    env = dict(os.environ)
+    src_path = str(pkg_dir.parent)
+    env["PYTHONPATH"] = (
+        src_path if not env.get("PYTHONPATH") else f"{src_path}{os.pathsep}{env['PYTHONPATH']}"
+    )
+    isolated_code = "\n".join(
+        [
+            "import sys",
+            "import follow_me.sitl_transports as transports",
+            "import follow_me.sitl_telemetry as telemetry",
+            "import follow_me.sitl_wire as wire",
+            "assert 'follow_me.sitl_bridge' not in sys.modules",
+            "hb = wire.encode_heartbeat(seq=1)",
+            "frame = wire.decode_frame(hb)",
+            "assert frame.msgid == wire.MSG_HEARTBEAT",
+            "cap = [transports.CapturedFrame(t_s=0.1, direction='in', data=hb)]",
+            "doc = transports.dumps_capture_json(cap)",
+            "loaded = transports.loads_capture_json(doc)",
+            "assert len(loaded) == 1 and loaded[0].data == hb",
+            "replay = transports.ReplayTransport(loaded)",
+            "assert replay.poll() == []",
+            "replay.advance_to(0.1)",
+            "assert replay.poll() == [hb]",
+            "q = telemetry.euler_to_quaternion(0.0, 0.0, 0.0)",
+            "assert len(q) == 4 and abs(q[0] - 1.0) < 1e-9",
+            "imu1 = telemetry.ScaledImu(0, 0, 0, -1000, 0, 0, 0, 0, 0, 0, 0, 1.0)",
+            "imu2 = telemetry.ScaledImu(0, 300, 400, -1000, 0, 0, 0, 0, 0, 0, 0, 1.0)",
+            "assert abs(telemetry.imu_disagreement_g(imu1, imu2) - 0.5) < 1e-6",
+            "assert abs(telemetry.baro_discrepancy_hpa(telemetry.ScaledPressure(0, 1013.0, 0.0, 0, 0, 1.0), telemetry.ScaledPressure(0, 1010.5, 0.0, 0, 0, 1.0)) - 2.5) < 1e-6",
+            "assert 'follow_me.sitl_bridge' not in sys.modules",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", isolated_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # 4. Bidirectional monkeypatching while `follow_me.sitl_bridge` is loaded:
+    # 4a. `decode_frame` patched via sitl_wire OR sitl_bridge intercepts both MavlinkAdapter.poll & AltitudeRefreshTransport.poll.
+    decode_calls: list[str] = []
+    orig_decode = sitl_wire.decode_frame
+
+    def _spy_decode_wire(datagram: bytes, *, signing: Any = None, commit_signature: bool = True) -> Any:
+        decode_calls.append("wire")
+        return orig_decode(datagram, signing=signing, commit_signature=commit_signature)
+
+    def _spy_decode_facade(datagram: bytes, *, signing: Any = None, commit_signature: bool = True) -> Any:
+        decode_calls.append("facade")
+        return orig_decode(datagram, signing=signing, commit_signature=commit_signature)
+
+    hb_frame = sitl_wire.encode_heartbeat(seq=0)
+    clock = Clock(10.0)
+
+    monkeypatch.setattr(sitl_wire, "decode_frame", _spy_decode_wire)
+    assert bridge.decode_frame is _spy_decode_wire
+    t_adapter = FakeTransport()
+    t_adapter.inbox.append(hb_frame)
+    adapter = bridge.MavlinkAdapter(t_adapter, clock=clock)
+    adapter.poll()
+    t_alt = FakeTransport()
+    t_alt.inbox.append(hb_frame)
+    alt_transport = sitl_transports.AltitudeRefreshTransport(t_alt, clock=clock)
+    alt_transport.poll()
+    assert decode_calls == ["wire", "wire"]
+
+    decode_calls.clear()
+    monkeypatch.setattr(bridge, "decode_frame", _spy_decode_facade)
+    assert sitl_wire.decode_frame is _spy_decode_facade
+    t_adapter.inbox.append(hb_frame)
+    adapter.poll()
+    t_alt.inbox.append(hb_frame)
+    alt_transport.poll()
+    assert decode_calls == ["facade", "facade"]
+
+    # 4b. `DEFAULT_MAX_CAPTURED_FRAMES` patched via sitl_transports OR sitl_bridge affects RecordingTransport & loads_capture_json.
+    two_frames = [
+        sitl_transports.CapturedFrame(t_s=0.1, direction="in", data=hb_frame),
+        sitl_transports.CapturedFrame(t_s=0.2, direction="in", data=hb_frame),
+    ]
+    two_frames_doc = sitl_transports.dumps_capture_json(two_frames)
+
+    monkeypatch.setattr(sitl_transports, "DEFAULT_MAX_CAPTURED_FRAMES", 1)
+    assert bridge.DEFAULT_MAX_CAPTURED_FRAMES == 1
+    rec_sub = sitl_transports.RecordingTransport(FakeTransport(), clock=clock)
+    assert rec_sub._frames.maxlen == 1
+    with pytest.raises(ValueError, match="exceeds max_frames 1"):
+        sitl_transports.loads_capture_json(two_frames_doc)
+
+    monkeypatch.setattr(bridge, "DEFAULT_MAX_CAPTURED_FRAMES", 2)
+    assert sitl_transports.DEFAULT_MAX_CAPTURED_FRAMES == 2
+    rec_fac = bridge.RecordingTransport(FakeTransport(), clock=clock)
+    assert rec_fac._frames.maxlen == 2
+    assert len(bridge.loads_capture_json(two_frames_doc)) == 2
+
+    # 4c. `imu_disagreement_g` patched via sitl_telemetry OR sitl_bridge intercepts MavlinkAdapter.imu_disagreement_g().
+    imu_calls: list[str] = []
+    orig_imu_diff = sitl_telemetry.imu_disagreement_g
+
+    def _spy_imu_sub(imu1: Any, imu2: Any) -> float | None:
+        imu_calls.append("telemetry")
+        return orig_imu_diff(imu1, imu2)
+
+    def _spy_imu_fac(imu1: Any, imu2: Any) -> float | None:
+        imu_calls.append("facade")
+        return orig_imu_diff(imu1, imu2)
+
+    t_adapter.inbox.extend([
+        sitl_wire.encode_scaled_imu(seq=1, xacc=0, yacc=0, zacc=-1000),
+        sitl_wire.encode_scaled_imu2(seq=2, xacc=300, yacc=400, zacc=-1000),
+    ])
+    adapter.poll()
+
+    monkeypatch.setattr(sitl_telemetry, "imu_disagreement_g", _spy_imu_sub)
+    assert bridge.imu_disagreement_g is _spy_imu_sub
+    assert adapter.imu_disagreement_g() == pytest.approx(0.5, abs=1e-6)
+    assert imu_calls == ["telemetry"]
+
+    imu_calls.clear()
+    monkeypatch.setattr(bridge, "imu_disagreement_g", _spy_imu_fac)
+    assert sitl_telemetry.imu_disagreement_g is _spy_imu_fac
+    assert adapter.imu_disagreement_g() == pytest.approx(0.5, abs=1e-6)
+    assert imu_calls == ["facade"]
+
+    # 4d. `export_capture_dict` patched via sitl_transports OR sitl_bridge intercepts dumps_capture_json.
+    export_calls: list[str] = []
+    orig_export = sitl_transports.export_capture_dict
+
+    def _spy_export_sub(*args: Any, **kwargs: Any) -> dict[str, object]:
+        export_calls.append("transports")
+        return orig_export(*args, **kwargs)
+
+    def _spy_export_fac(*args: Any, **kwargs: Any) -> dict[str, object]:
+        export_calls.append("facade")
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(sitl_transports, "export_capture_dict", _spy_export_sub)
+    assert bridge.export_capture_dict is _spy_export_sub
+    assert bridge.dumps_capture_json(two_frames) == two_frames_doc
+    assert export_calls == ["transports"]
+
+    export_calls.clear()
+    monkeypatch.setattr(bridge, "export_capture_dict", _spy_export_fac)
+    assert sitl_transports.export_capture_dict is _spy_export_fac
+    assert sitl_transports.dumps_capture_json(two_frames) == two_frames_doc
+    assert export_calls == ["facade"]
+
+    # 4e. `sitl_bridge.json` bidirectional replacement and `sitl_bridge.json.loads` parity.
+    json_calls: list[int] = []
+    orig_json_loads = json.loads
+
+    def _spy_json_loads(s: str, *args: Any, **kwargs: Any) -> Any:
+        json_calls.append(len(s))
+        return orig_json_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(bridge.json, "loads", _spy_json_loads)
+    env_loaded = sitl_transports.loads_capture_envelope(two_frames_doc)
+    assert len(env_loaded.frames) == 2
+    assert len(json_calls) == 1
+
+    fake_json_calls: list[str] = []
+
+    class _FakeJsonModule:
+        def loads(self, s: str, *args: Any, **kwargs: Any) -> Any:
+            fake_json_calls.append("loads")
+            return orig_json_loads(s, *args, **kwargs)
+
+        def dumps(self, obj: Any, *args: Any, **kwargs: Any) -> str:
+            fake_json_calls.append("dumps")
+            return json.dumps(obj, *args, **kwargs)
+
+    fake_json = _FakeJsonModule()
+    monkeypatch.setattr(bridge, "json", fake_json)
+    assert sitl_transports.json is fake_json
+    assert bridge.json is fake_json
+    assert len(sitl_transports.loads_capture_envelope(two_frames_doc).frames) == 2
+    assert fake_json_calls == ["loads"]
+
+    fake_json_calls.clear()
+    fake_json_2 = _FakeJsonModule()
+    monkeypatch.setattr(sitl_transports, "json", fake_json_2)
+    assert bridge.json is fake_json_2
+    assert bridge.dumps_capture_json(two_frames) == two_frames_doc
+    assert fake_json_calls == ["dumps"]
+
+    # 4f. `_SitlBridgeFacadeModule.__delattr__` is authoritative on owning submodule.
+    orig_export_attr = sitl_transports.export_capture_dict
+    try:
+        # Delete via submodule, then delete via facade -> must raise AttributeError.
+        delattr(sitl_transports, "export_capture_dict")
+        with pytest.raises(AttributeError):
+            delattr(bridge, "export_capture_dict")
+
+        # Restore via submodule, delete via facade -> succeeds; restore via submodule,
+        # delete via facade again (with no cached facade shadow) -> still succeeds atomically.
+        setattr(sitl_transports, "export_capture_dict", orig_export_attr)
+        delattr(bridge, "export_capture_dict")
+        assert not hasattr(sitl_transports, "export_capture_dict")
+        assert "export_capture_dict" not in object.__getattribute__(bridge, "__dict__")
+
+        setattr(sitl_transports, "export_capture_dict", orig_export_attr)
+        assert "export_capture_dict" not in object.__getattribute__(bridge, "__dict__")
+        delattr(bridge, "export_capture_dict")
+        assert not hasattr(sitl_transports, "export_capture_dict")
+    finally:
+        setattr(sitl_transports, "export_capture_dict", orig_export_attr)
+        setattr(bridge, "export_capture_dict", orig_export_attr)
+
+    # 4g. Class-bound lookups on `_SitlBridgeFacadeModule` survive module global clearing at shutdown.
+    cls = bridge._SitlBridgeFacadeModule
+    for attr in ("_owner_get", "_mod_getattribute", "_mod_setattr", "_mod_delattr", "_obj_getattribute"):
+        assert hasattr(cls, attr), attr
+    bridge_dict = object.__getattribute__(bridge, "__dict__")
+    orig_owner_map = bridge_dict["_OWNER_MODULES"]
+    orig_types_mod = bridge_dict["types"]
+    orig_export_shutdown = sitl_transports.export_capture_dict
+    sentinel_shutdown = object()
+    try:
+        bridge_dict["_OWNER_MODULES"] = None
+        bridge_dict["types"] = None
+        assert bridge.decode_frame is sitl_wire.decode_frame
+        assert bridge.__name__ == "follow_me.sitl_bridge"
+        # __setattr__ & __delattr__ both work on owned and non-owned attrs while globals are cleared.
+        setattr(bridge, "export_capture_dict", sentinel_shutdown)
+        assert sitl_transports.export_capture_dict is sentinel_shutdown
+        assert bridge.export_capture_dict is sentinel_shutdown
+        delattr(bridge, "export_capture_dict")
+        assert not hasattr(sitl_transports, "export_capture_dict")
+        setattr(bridge, "export_capture_dict", orig_export_shutdown)
+        setattr(bridge, "_tmp_shutdown_attr", 123)
+        assert bridge._tmp_shutdown_attr == 123
+        delattr(bridge, "_tmp_shutdown_attr")
+        assert not hasattr(bridge, "_tmp_shutdown_attr")
+    finally:
+        bridge_dict["_OWNER_MODULES"] = orig_owner_map
+        bridge_dict["types"] = orig_types_mod
+        setattr(sitl_transports, "export_capture_dict", orig_export_shutdown)
+        setattr(bridge, "export_capture_dict", orig_export_shutdown)
+        bridge_dict.pop("_tmp_shutdown_attr", None)
+
+
+def test_wave25_r2_max_frames_none_header_only_samples_and_strip_fail_closed() -> None:
+    import follow_me.blackbox_core as blackbox_core
+    import follow_me.blackbox_io as blackbox_io
+    import follow_me.sitl_transports as sitl_transports
+    import follow_me.sitl_wire as sitl_wire
+
+    # Exact set-equality parity between sitl_wire/sitl_transports and canonical blackbox allowlists/denylists.
+    assert sitl_wire._STRIP_SAFE_MSGIDS == blackbox_core._STRIP_SAFE_MSGIDS
+    assert sitl_wire._SAFE_COMMAND_LONG_IDS == blackbox_core._SAFE_COMMAND_LONG_IDS
+    assert sitl_transports._FORBIDDEN_STRIP_META_KEYS == (
+        blackbox_io.FORBIDDEN_GEO_KEYS | blackbox_io.FORBIDDEN_PRIVACY_KEYS
+    )
+
+    hb = sitl_wire.encode_heartbeat(seq=0)
+    doc = sitl_transports.dumps_capture_json([sitl_transports.CapturedFrame(0.0, "in", hb)])
+
+    # #7: explicit max_frames=None raises ValueError (FrameError) in all 3 capture APIs.
+    with pytest.raises(ValueError, match="max_frames must be an integer"):
+        sitl_transports.RecordingTransport(FakeTransport(), max_frames=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_frames must be an integer"):
+        sitl_transports.loads_capture_envelope(doc, max_frames=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_frames must be an integer"):
+        sitl_transports.loads_capture_json(doc, max_frames=None)  # type: ignore[arg-type]
+
+    # #14: AltitudeRefreshTransport.known_decode_error_samples stores header-only (<= 10 bytes = 20 hex chars).
+    bad_gps = bytearray(
+        sitl_wire.encode_gps_raw_int(
+            seq=1, fix_type=3, lat=374219980, lon=-1220840000, satellites_visible=10
+        )
+    )
+    bad_gps[-1] ^= 0xFF  # Corrupt CRC so known_decode_failures triggers on 52B GPS_RAW_INT
+    inner = FakeTransport()
+    inner.inbox.append(bytes(bad_gps))
+    alt = sitl_transports.AltitudeRefreshTransport(inner, clock=Clock(5.0))
+    alt.poll()
+    assert alt.known_decode_failures == 1
+    assert len(alt.known_decode_error_samples) == 1
+    _ts, _err, sample_hex = alt.known_decode_error_samples[0]
+    assert len(sample_hex) == sitl_wire.HEADER_LEN * 2 == 20
+    assert sample_hex == bytes(bad_gps[: sitl_wire.HEADER_LEN]).hex()
+
+    # #15: fail-closed strip_global_position_frames=True drops malformed-prefixed geo, secret/privacy,
+    # ArduPilot dialect geo (49/164/178), unsafe/disallowed COMMAND_LONG, concatenated risky frames,
+    # unknown/malformed frames, and geo/privacy metadata.
+    secret_key = b"\x77" * 32
+    signing = sitl_wire.MavlinkSigning(secret_key, link_id=1, initial_timestamp=1000)
+    signed_hb = sitl_wire.encode_heartbeat(seq=0, signing=signing)
+    signed_gps = sitl_wire.encode_gps_raw_int(
+        seq=1, fix_type=3, lat=263700000, lon=-801000000, signing=signing
+    )
+    gps = sitl_wire.encode_gps_raw_int(seq=1, fix_type=3, lat=263700000, lon=-801000000)
+    gpi = sitl_wire.encode_global_position_int(seq=1, time_boot_ms=100, lat=263700000, lon=-801000000)
+    home = sitl_wire.encode_home_position(seq=1, latitude=263700000, longitude=-801000000)
+    malformed_prefixed_gps = b"\x00\x01" + gps
+    setup_sig = sitl_wire.encode_setup_signing(seq=2, secret_key=secret_key, initial_timestamp=1234)
+    av = sitl_wire.encode_autopilot_version(seq=3, uid=0x1122334455667788, uid2=b"\xBB" * 18)
+    sys_time = sitl_wire.encode_system_time(seq=4, time_unix_usec=1700000000123456, time_boot_ms=500)
+    ahrs2 = bytes((sitl_wire.MAVLINK_V2_STX, 4, 0, 0, 5, 1, 1, 178, 0, 0)) + b"\x01\x02\x03\x04\x00\x00"
+    simstate = bytes((sitl_wire.MAVLINK_V2_STX, 4, 0, 0, 6, 1, 1, 164, 0, 0)) + b"\x01\x02\x03\x04\x00\x00"
+    gps_origin = bytes((sitl_wire.MAVLINK_V2_STX, 4, 0, 0, 7, 1, 1, 49, 0, 0)) + b"\x01\x02\x03\x04\x00\x00"
+    unknown_msg = bytes((sitl_wire.MAVLINK_V2_STX, 4, 0, 0, 8, 1, 1, 0xE7, 0x03, 0)) + b"\x01\x02\x03\x04\x00\x00"
+    oversized_hb = bytes((sitl_wire.MAVLINK_V2_STX, 15, 0, 0, 9, 1, 1, 0, 0, 0)) + (b"\x00" * 15) + b"\x00\x00"
+    garbage_only = b"\xde\xad\xbe\xef"
+    safe_cmd = sitl_wire.encode_command_long(seq=8, command=sitl_wire.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+    geo_cmd = sitl_wire.encode_command_long(
+        seq=9, command=sitl_wire.MAV_CMD_NAV_LAND, param5=26.37, param6=-80.10
+    )
+    disallowed_zero_cmd = sitl_wire.encode_command_long(
+        seq=10, command=179, param5=0.0, param6=0.0  # MAV_CMD_DO_SET_HOME
+    )
+
+    # _datagram_has_global_position across signed MAVLink 2 and MAVLink 1 offsets
+    assert sitl_wire._datagram_has_global_position(malformed_prefixed_gps) is True
+    assert sitl_wire._datagram_has_global_position(hb + b"\x00" + gps) is True
+    assert sitl_wire._datagram_has_global_position(signed_gps) is True
+    assert sitl_wire._datagram_has_global_position(signed_hb + b"\x00" + gps) is True
+    assert sitl_wire._datagram_has_global_position(signed_hb + signed_gps) is True
+    assert sitl_wire._datagram_has_global_position(signed_hb + b"\x00\x01\x02") is False
+    v1_hb = _mavlink_v1_frame(0, b"\x00" * 9)
+    assert sitl_wire._datagram_has_global_position(b"\x00" + _mavlink_v1_frame(24, b"\x00" * 30)) is True
+    assert sitl_wire._datagram_has_global_position(v1_hb + b"\x00" + _mavlink_v1_frame(33, b"\x00" * 28)) is True
+    assert sitl_wire._datagram_has_global_position(v1_hb + _mavlink_v1_frame(242, b"\x00" * 52)) is True
+    assert sitl_wire._datagram_has_global_position(v1_hb + b"\x00\x01") is False
+
+    risky_frames = (
+        sitl_transports.CapturedFrame(0.0, "in", hb),
+        sitl_transports.CapturedFrame(0.1, "in", malformed_prefixed_gps),
+        sitl_transports.CapturedFrame(0.2, "out", setup_sig),
+        sitl_transports.CapturedFrame(0.25, "out", hb + setup_sig),
+        sitl_transports.CapturedFrame(0.3, "in", av),
+        sitl_transports.CapturedFrame(0.4, "in", sys_time),
+        sitl_transports.CapturedFrame(0.5, "in", ahrs2),
+        sitl_transports.CapturedFrame(0.6, "in", simstate),
+        sitl_transports.CapturedFrame(0.7, "in", gps_origin),
+        sitl_transports.CapturedFrame(0.8, "in", garbage_only),
+        sitl_transports.CapturedFrame(0.9, "out", safe_cmd),
+        sitl_transports.CapturedFrame(1.0, "out", geo_cmd),
+        sitl_transports.CapturedFrame(1.1, "out", disallowed_zero_cmd),
+    )
+    stripped = sitl_transports.export_capture_dict(
+        risky_frames,
+        strip_global_position_frames=True,
+        metadata={
+            "scenario": "strip_hardening",
+            "lat": 26.37,
+            "LON": -80.10,
+            "uid": 12345,
+            "nested": [{"uid2": "cafe", "time_unix_usec": 999, "keep": "ok"}],
+        },
+    )
+    assert stripped["contains_global_position_frames"] is False
+    assert stripped["stripped_global_position_frames"] == 1
+    assert stripped["frame_count"] == 2
+    assert [f["hex"] for f in stripped["frames"]] == [hb.hex(), safe_cmd.hex()]  # type: ignore[index]
+    assert stripped["metadata"] == {"scenario": "strip_hardening", "nested": [{"keep": "ok"}]}
+    stripped_json = json.dumps(stripped)
+    assert secret_key.hex() not in stripped_json.lower()
+    assert (b"\xBB" * 18).hex() not in stripped_json.lower()
+    reloaded = sitl_transports.loads_capture_envelope(stripped_json)
+    assert len(reloaded.frames) == 2
+
+    # loads_capture_envelope preserves "contradicts" error for IDs 24, 33, and 242 first.
+    for geo_raw in (gps, gpi, home):
+        raw_geo_doc = sitl_transports.export_capture_dict(
+            (sitl_transports.CapturedFrame(0.0, "in", geo_raw),),
+            strip_global_position_frames=False,
+        )
+        raw_geo_doc["stripped_global_position_frames"] = 1
+        with pytest.raises(ValueError, match="contradicts"):
+            sitl_transports.loads_capture_envelope(json.dumps(raw_geo_doc))
+
+    # loads_capture_envelope rejects malformed-prefixed GPS lying contains_global_position_frames=False.
+    raw_malformed_gps = sitl_transports.export_capture_dict(
+        (sitl_transports.CapturedFrame(0.0, "in", malformed_prefixed_gps),),
+        strip_global_position_frames=False,
+    )
+    assert raw_malformed_gps["contains_global_position_frames"] is True
+    lied = dict(raw_malformed_gps, contains_global_position_frames=False)
+    with pytest.raises(ValueError, match="contains_global_position_frames"):
+        sitl_transports.loads_capture_envelope(json.dumps(lied))
+
+    # loads_capture_envelope rejects malformed datagrams in a capture claiming stripped_global_position_frames > 0.
+    bad_stripped = sitl_transports.export_capture_dict(
+        (sitl_transports.CapturedFrame(0.0, "in", garbage_only),),
+        strip_global_position_frames=False,
+    )
+    bad_stripped["stripped_global_position_frames"] = 1
+    with pytest.raises(ValueError, match="malformed"):
+        sitl_transports.loads_capture_envelope(json.dumps(bad_stripped))
+
+    # loads_capture_envelope rejects unallowlisted datagrams when stripped_global_position_frames > 0.
+    for unallowlisted_raw in (
+        setup_sig,
+        hb + setup_sig,
+        av,
+        sys_time,
+        ahrs2,
+        simstate,
+        gps_origin,
+        unknown_msg,
+        oversized_hb,
+        geo_cmd,
+        disallowed_zero_cmd,
+    ):
+        bad_unallow = sitl_transports.export_capture_dict(
+            (sitl_transports.CapturedFrame(0.0, "in", unallowlisted_raw),),
+            strip_global_position_frames=False,
+        )
+        bad_unallow["stripped_global_position_frames"] = 1
+        with pytest.raises(ValueError, match="unallowlisted"):
+            sitl_transports.loads_capture_envelope(json.dumps(bad_unallow))
+
+    # loads_capture_envelope rejects forbidden privacy metadata keys (top-level & nested, mixed-case) when stripped > 0.
+    for bad_meta in (
+        {"lat": 26.37},
+        {"LON": -80.10},
+        {"nested": [{"Uid2": "cafe"}]},
+        {"deep": {"list": [{"Time_Unix_Usec": 123456}]}},
+    ):
+        bad_meta_doc = sitl_transports.export_capture_dict(
+            (sitl_transports.CapturedFrame(0.0, "in", hb),),
+            strip_global_position_frames=False,
+            metadata=bad_meta,
+        )
+        bad_meta_doc["stripped_global_position_frames"] = 1
+        with pytest.raises(ValueError, match="forbidden privacy metadata keys"):
+            sitl_transports.loads_capture_envelope(json.dumps(bad_meta_doc))
+
+
+def test_wave25_r2_poll_statustext_pruning_heartbeat_sig_error_and_udp_hardening() -> None:
+    import follow_me.sitl_transports as sitl_transports
+    import follow_me.sitl_wire as sitl_wire
+
+    # #16a: MavlinkAdapter.poll() prunes expired pending multi-chunk STATUSTEXT even without new STATUSTEXT frames.
+    t_st = FakeTransport()
+    clk = Clock(10.0)
+    ad_st = bridge.MavlinkAdapter(t_st, clock=clk, stale_after_s=2.0, heartbeat_interval_s=None)
+    # Chunk 0 without NUL terminator -> stays pending waiting for final chunk.
+    t_st.inbox.append(
+        sitl_wire.encode_statustext(
+            seq=0, severity=4, text="A" * sitl_wire.STATUSTEXT_MAX_LEN, id=42, chunk_seq=0
+        )
+    )
+    ad_st.poll()
+    assert ad_st.statustext_incomplete_dropped == 0
+    assert len(ad_st._pending_statustexts) == 1
+    # Advance past expiry_s = max(stale_after_s * 4, 10.0) = 10.0 s and poll with empty inbox.
+    clk.t = 21.0
+    ad_st.poll()
+    assert ad_st.statustext_incomplete_dropped == 1
+    assert len(ad_st._pending_statustexts) == 0
+
+    # #16b: MavlinkAdapter.poll() automatic heartbeat records SignatureError, sets last_decode_error,
+    # and paces retries by heartbeat_interval_s.
+    t_sig = FakeTransport()
+    exhausted_signing = sitl_wire.MavlinkSigning(
+        b"\x11" * 32, link_id=1, initial_timestamp=sitl_wire.SIGNATURE_TIMESTAMP_MAX
+    )
+    ad_sig = bridge.MavlinkAdapter(
+        t_sig, clock=Clock(10.0), heartbeat_interval_s=1.0, signing=exhausted_signing
+    )
+    # First poll sends heartbeat using SIGNATURE_TIMESTAMP_MAX -> succeeds; timestamp advances past max.
+    ad_sig.poll(now=10.0)
+    assert ad_sig.signature_error_count == 0
+    # Next due heartbeat hits SignatureError (exhausted 48-bit timestamp) -> recorded, not silently ignored.
+    ad_sig.poll(now=11.5)
+    assert ad_sig.signature_error_count == 1
+    assert ad_sig.last_signature_error is not None
+    assert "SignatureError" in ad_sig.last_signature_error
+    assert ad_sig.last_decode_error == ad_sig.last_signature_error
+    # Follow-up poll before heartbeat_interval_s elapses does NOT re-increment signature_error_count.
+    ad_sig.poll(now=12.0)
+    assert ad_sig.signature_error_count == 1
+    # Once heartbeat_interval_s has elapsed, automatic heartbeat retries and increments again.
+    ad_sig.poll(now=12.6)
+    assert ad_sig.signature_error_count == 2
+
+    # Wrapped peerless custom transport (no link_state attr -> wrapper returns "unknown") falls back to "no_peer"
+    # and suppresses MavlinkError during automatic heartbeat without raising.
+    class _PeerlessCustomTransport:
+        def send(self, datagram: bytes) -> None:
+            raise sitl_wire.MavlinkError("no peer yet")
+
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            return []
+
+    for wrapped in (
+        sitl_transports.RecordingTransport(_PeerlessCustomTransport(), clock=Clock(10.0)),
+        sitl_transports.AltitudeRefreshTransport(_PeerlessCustomTransport(), clock=Clock(10.0)),
+        sitl_transports.LinkImpairmentTransport(_PeerlessCustomTransport(), clock=Clock(10.0)),
+    ):
+        assert wrapped.link_state == "unknown"
+        ad_wrap = bridge.MavlinkAdapter(wrapped, clock=Clock(10.0), heartbeat_interval_s=1.0)
+        assert ad_wrap.link_state == "no_peer"
+        assert ad_wrap.poll(now=10.0) == 0
+        # Closing the wrapped transport directly must report "closed" and propagate MavlinkError on poll().
+        wrapped.close()
+        assert wrapped.link_state == "closed"
+        assert ad_wrap.link_state == "closed"
+        with pytest.raises(sitl_wire.MavlinkError, match="closed"):
+            ad_wrap.poll(now=12.0)
+
+    # Non-no_peer MavlinkError during automatic heartbeat is NOT silently suppressed.
+    class _BrokenPeerSeenTransport:
+        link_state = "peer_seen"
+
+        def send(self, datagram: bytes) -> None:
+            raise sitl_wire.MavlinkError("unexpected peer_seen error")
+
+        def poll(self, max_datagrams: int = 64) -> list[bytes]:
+            return []
+
+    ad_err = bridge.MavlinkAdapter(_BrokenPeerSeenTransport(), clock=Clock(10.0), heartbeat_interval_s=1.0)
+    with pytest.raises(sitl_wire.MavlinkError, match="unexpected peer_seen error"):
+        ad_err.poll(now=10.0)
+
+    # #24a: UdpTransport rejects non-loopback peer and invalid peer tuples/ports.
+    for bad_peer in (
+        ("8.8.8.8", 14550),
+        ("0.0.0.0", 14550),
+        ("localhost", 14550),
+        ("127.0.0.1", 0),
+        ("127.0.0.1", 70000),
+        ("127.0.0.1", True),
+        ("127.0.0.1",),
+        "127.0.0.1:14550",
+    ):
+        with pytest.raises(sitl_wire.MavlinkError):
+            sitl_transports.UdpTransport(peer=bad_peer)  # type: ignore[arg-type]
+
+    # #24b: UdpTransport.poll() rejects non-loopback source addresses and send() tracks OSError.
+    class _FakeUdpSocket:
+        def __init__(self) -> None:
+            self._queue: list[tuple[bytes, tuple[str, int]]] = [
+                (sitl_wire.encode_heartbeat(seq=0), ("192.168.1.50", 14550)),
+                (sitl_wire.encode_heartbeat(seq=1), ("127.0.0.1", 14550)),
+            ]
+
+        def recvfrom(self, _bufsize: int) -> tuple[bytes, tuple[str, int]]:
+            if not self._queue:
+                raise BlockingIOError()
+            return self._queue.pop(0)
+
+        def sendto(self, _data: bytes, _addr: tuple[str, int]) -> int:
+            raise OSError("simulated sendto failure")
+
+        def close(self) -> None:
+            pass
+
+    with sitl_transports.UdpTransport() as udp:
+        real_sock = udp._socket
+        udp._socket = _FakeUdpSocket()  # type: ignore[assignment]
+        try:
+            polled = udp.poll()
+            assert len(polled) == 1
+            assert udp.source_rejected == 1
+            assert udp.peer == ("127.0.0.1", 14550)
+            with pytest.raises(OSError, match="simulated sendto failure"):
+                udp.send(sitl_wire.encode_heartbeat(seq=2))
+            assert udp.transport_errors == 1
+            assert udp.last_error is not None and "simulated sendto failure" in udp.last_error
+        finally:
+            udp._socket = real_sock
+
+    # #24c: AltitudeRefreshTransport does NOT count synthetic MSG_ALTITUDE in outbound_msg_counts.
+    alt_inner = WrapperTransport()
+    alt_t = sitl_transports.AltitudeRefreshTransport(alt_inner, clock=Clock(50.0))
+    alt_inner.inbox.append(
+        sitl_wire.encode_local_position_ned(
+            seq=1, time_boot_ms=0, x=0.0, y=0.0, z=-4.0, vx=0.0, vy=0.0, vz=0.0
+        )
+    )
+    out_frames = alt_t.poll()
+    assert len(out_frames) == 2
+    assert alt_t.synthetic_altitudes == 1
+    assert sitl_wire.MSG_ALTITUDE not in alt_t.outbound_msg_counts
+    assert alt_t.outbound_msg_counts == {}
