@@ -1,134 +1,151 @@
-"""Safety Supervisor, Autopilot Adapter contract, and 3D wind harness.
+"""Safety Supervisor, Autopilot Adapter contract, and compatibility facade.
 
 SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 Nothing here talks to real hardware or flies. The module is exercised in the pinned
-ArduPilot SITL harness, but not on a vehicle. It defines a pure-stdlib software
-contract for the autopilot adapter, enforces software geofence (radius + polygon), altitude
-ceiling/floor, and a latching manual-kill override (in addition to, never instead
-of, an independent hardware RC kill switch per docs/safety.md), and provides an
-isolated 3D climb + constant/gust wind kinematic verification harness without
-altering sim.py's 2D defaults.
+ArduPilot SITL harness, but not on a vehicle. The implementation is split into an
+acyclic 4-module pure-stdlib stack (`safety_geometry` -> `safety_audit` & `safety_wind`
+-> `safety_supervisor`):
+
+- `follow_me.safety_geometry` (leaf): `SafetyEnvelope`, 2D polygon/circle ray-split
+  geofence math, altitude bounds clamping, and finite-number helpers.
+- `follow_me.safety_audit`: `follow-me-safety-audit/1` constants, `SafeCommand`,
+  `SafetyDecisionRecord`, and iterative-depth `validate_safety_audit()`.
+- `follow_me.safety_wind`: isolated 3D climb + constant/gust wind kinematic harness
+  (`WindProfile`, `Limits3D`, `DroneState3D`, `Sim3DTick`, `simulate_3d_wind()`),
+  leaving `sim.py`'s 2D defaults untouched.
+- `follow_me.safety_supervisor` (this facade): `AutopilotAdapter` protocol,
+  `SafetySupervisor` command filter & adapter stepper (importing directly from
+  `sitl_wire` and `sitl_telemetry` with zero `sitl_bridge`/`sitl_transports` coupling),
+  and the 18-symbol `__all__` re-export surface backed by `_SafetySupervisorFacadeModule`.
 """
+
+from __future__ import annotations
 
 import inspect
 import math
+import sys
+import types
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Any, Protocol
 
-from follow_me.companion import offset_estimate
-from follow_me.context import Conditions
-from follow_me.controller import Command, Detection
-from follow_me.council import Council
-from follow_me.fusion import Reading
+from follow_me.controller import Command
 from follow_me.mode import Mode
 from follow_me.motion import Pose
-from follow_me.sim import RiderFix
-from follow_me.sitl_bridge import (
+import follow_me.safety_audit as _safety_audit
+import follow_me.safety_geometry as _safety_geometry
+import follow_me.safety_wind as _safety_wind
+from follow_me.safety_audit import (
+    DEFAULT_MAX_DECISION_LOG,
+    FLIGHT_READY,
+    SAFETY_AUDIT_SCHEMA,
+    SYNTHETIC_PRE_SITL,
+    SafeCommand,
+    SafetyDecisionRecord,
+    validate_safety_audit,
+)
+from follow_me.safety_geometry import (
+    SafetyEnvelope,
+    point_in_polygon,
+    segment_in_polygon,
+    segment_outside_polygon,
+)
+from follow_me.safety_wind import (
+    DroneState3D,
+    Limits3D,
+    Sim3DTick,
+    WindProfile,
+    simulate_3d_wind,
+)
+from follow_me.sitl_telemetry import (
+    attitude_tracking_error_deg as _bridge_attitude_tracking_error_deg,
+    baro_discrepancy_hpa as _bridge_baro_discrepancy_hpa,
+    imu_disagreement_g as _bridge_imu_disagreement_g,
+)
+from follow_me.sitl_wire import (
     ESC_TELEMETRY_CHANNELS,
     MAV_CMD_NAV_LAND,
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
     MAV_RESULT_ACCEPTED,
     MAV_RESULT_IN_PROGRESS,
-    attitude_tracking_error_deg as _bridge_attitude_tracking_error_deg,
-    baro_discrepancy_hpa as _bridge_baro_discrepancy_hpa,
-    imu_disagreement_g as _bridge_imu_disagreement_g,
 )
 
-# Retained legacy name; the module is SITL-exercised but pre-flight only.
-SYNTHETIC_PRE_SITL: Final[bool] = True
-FLIGHT_READY: Final[bool] = False
-SAFETY_AUDIT_SCHEMA: Final[str] = "follow-me-safety-audit/1"
-DEFAULT_MAX_DECISION_LOG: Final[int] = 10_000
-_EDGE_TOL: Final[float] = 1e-9
-_EPS: Final[float] = 1e-9
-_MAX_AUDIT_JSON_DEPTH: Final[int] = 256
-_FORBIDDEN_GEO_KEYS: Final[frozenset[str]] = frozenset(
-    {"lat", "lon", "latitude", "longitude", "lat_deg", "lon_deg"}
+__all__ = (
+    "AutopilotAdapter",
+    "DEFAULT_MAX_DECISION_LOG",
+    "DroneState3D",
+    "FLIGHT_READY",
+    "Limits3D",
+    "SAFETY_AUDIT_SCHEMA",
+    "SYNTHETIC_PRE_SITL",
+    "SafeCommand",
+    "SafetyDecisionRecord",
+    "SafetyEnvelope",
+    "SafetySupervisor",
+    "Sim3DTick",
+    "WindProfile",
+    "point_in_polygon",
+    "segment_in_polygon",
+    "segment_outside_polygon",
+    "simulate_3d_wind",
+    "validate_safety_audit",
 )
-_AUDIT_BASE_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "schema",
-        "synthetic",
-        "flight_ready",
-        "record_decisions",
-        "max_decision_log",
-        "total_decisions",
-        "retained_decisions",
-        "dropped_decisions",
-        "clamped_decisions",
-        "passed_decisions",
-        "kill_latched_decisions",
-        "reason_counts",
-        "escalation",
-    }
-)
-_AUDIT_TOTAL_KEYS: Final[tuple[str, ...]] = (
-    "total_decisions",
-    "retained_decisions",
-    "dropped_decisions",
-    "clamped_decisions",
-    "passed_decisions",
-    "kill_latched_decisions",
-)
-_AUDIT_ESCALATION_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "kill_latched",
-        "kill_cause",
-        "rtl_requested",
-        "land_requested",
-        "escalation_attempts",
-        "escalation_confirmed",
-        "escalation_exhausted",
-        "escalation_last_ack_result",
-    }
-)
-_AUDIT_DECISION_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "seq",
-        "timestamp_s",
-        "pose_en_m",
-        "altitude_m",
-        "raw_command",
-        "safe_command",
-        "clamped",
-        "kill_latched",
-        "reasons",
-    }
-)
-_POSE_EN_KEYS: Final[frozenset[str]] = frozenset({"east_m", "north_m", "heading_deg"})
-_CMD_KEYS: Final[frozenset[str]] = frozenset({"yaw", "forward", "climb"})
+
+_OWNER_MODULES: dict[str, types.ModuleType] = {
+    **{name: _safety_geometry for name in _safety_geometry.__all__},
+    **{name: _safety_audit for name in _safety_audit.__all__},
+    **{name: _safety_wind for name in _safety_wind.__all__},
+}
 
 
-def _is_finite_number(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+class _SafetySupervisorFacadeModule(types.ModuleType):
+    """Module subclass propagating re-exported attribute reads, writes, and deletes to owners."""
 
+    _owner_get = _OWNER_MODULES.get
+    _mod_getattribute = types.ModuleType.__getattribute__
+    _mod_setattr = types.ModuleType.__setattr__
+    _mod_delattr = types.ModuleType.__delattr__
+    _obj_getattribute = object.__getattribute__
 
-def _sanitize_finite(value: object) -> float | None:
-    """Return finite float(value) or None so audit records serialize cleanly with allow_nan=False."""
-    if not _is_finite_number(value):
-        return None
-    out = float(value)
-    return 0.0 if out == 0.0 else out
+    def __getattribute__(
+        self,
+        name: str,
+        *,
+        _owner_get: Any = _owner_get,
+        _mod_getattribute: Any = _mod_getattribute,
+    ) -> Any:
+        owner = _owner_get(name)
+        if owner is not None:
+            return getattr(owner, name)
+        return _mod_getattribute(self, name)
 
+    def __setattr__(
+        self,
+        name: str,
+        value: Any,
+        *,
+        _owner_get: Any = _owner_get,
+        _mod_setattr: Any = _mod_setattr,
+    ) -> None:
+        owner = _owner_get(name)
+        if owner is not None:
+            setattr(owner, name, value)
+        _mod_setattr(self, name, value)
 
-def _check_finite(value: float, name: str) -> float:
-    if not _is_finite_number(value):
-        raise ValueError(f"{name} must be finite")
-    return float(value)
-
-
-def _check_finite_positive(value: float, name: str) -> float:
-    out = _check_finite(value, name)
-    if out <= 0.0:
-        raise ValueError(f"{name} must be finite and positive")
-    return out
+    def __delattr__(
+        self,
+        name: str,
+        *,
+        _owner_get: Any = _owner_get,
+        _mod_delattr: Any = _mod_delattr,
+        _obj_getattribute: Any = _obj_getattribute,
+    ) -> None:
+        owner = _owner_get(name)
+        if owner is not None:
+            delattr(owner, name)
+            _obj_getattribute(self, "__dict__").pop(name, None)
+            return
+        _mod_delattr(self, name)
 
 
 def _accepts_kwarg(fn: object, name: str) -> bool:
@@ -210,11 +227,11 @@ def _esc_channel_max(esc_val: object, seq_attr: str, max_attr: str) -> float | N
             not isinstance(raw_seq, Sequence)
             or isinstance(raw_seq, (str, bytes, bytearray, memoryview))
             or len(raw_seq) != ESC_TELEMETRY_CHANNELS
-            or not all(_is_finite_number(v) for v in raw_seq)
+            or not all(_safety_geometry._is_finite_number(v) for v in raw_seq)
         ):
             return None
     raw_max = getattr(esc_val, max_attr, None)
-    return float(raw_max) if _is_finite_number(raw_max) else None
+    return float(raw_max) if _safety_geometry._is_finite_number(raw_max) else None
 
 
 class AutopilotAdapter(Protocol):
@@ -239,613 +256,6 @@ class AutopilotAdapter(Protocol):
     def manual_kill_active(self) -> bool: ...
 
     def kill_reason(self) -> str | None: ...
-
-
-def _point_on_segment(
-    px: float, py: float, ax: float, ay: float, bx: float, by: float, tol: float = _EDGE_TOL
-) -> bool:
-    cross = (px - ax) * (by - ay) - (py - ay) * (bx - ax)
-    seg_len = math.hypot(bx - ax, by - ay)
-    if seg_len <= tol:
-        return math.hypot(px - ax, py - ay) <= tol
-    if abs(cross) > tol * seg_len:
-        return False
-    dot = (px - ax) * (bx - ax) + (py - ay) * (by - ay)
-    return -tol * seg_len <= dot <= seg_len * seg_len + tol * seg_len
-
-
-def _polygon_area(polygon: tuple[tuple[float, float], ...]) -> float:
-    area2 = 0.0
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        area2 += x1 * y2 - x2 * y1
-    return 0.5 * abs(area2)
-
-
-def _segments_intersect(
-    ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float
-) -> bool:
-    """Return True if closed segments AB and CD intersect or touch."""
-    ab_len = math.hypot(bx - ax, by - ay)
-    cd_len = math.hypot(dx - cx, dy - cy)
-    d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax)
-    d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx)
-    d4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx)
-    tol_ab = _EDGE_TOL * max(1.0, ab_len)
-    tol_cd = _EDGE_TOL * max(1.0, cd_len)
-    if (
-        ((d1 > tol_ab and d2 < -tol_ab) or (d1 < -tol_ab and d2 > tol_ab))
-        and ((d3 > tol_cd and d4 < -tol_cd) or (d3 < -tol_cd and d4 > tol_cd))
-    ):
-        return True
-    return (
-        _point_on_segment(cx, cy, ax, ay, bx, by)
-        or _point_on_segment(dx, dy, ax, ay, bx, by)
-        or _point_on_segment(ax, ay, cx, cy, dx, dy)
-        or _point_on_segment(bx, by, cx, cy, dx, dy)
-    )
-
-
-def _is_simple_polygon(polygon: tuple[tuple[float, float], ...]) -> bool:
-    """Return True if polygon has non-zero edges, no 180-deg foldbacks, and no self-intersections."""
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        if math.hypot(x2 - x1, y2 - y1) <= _EDGE_TOL:
-            return False
-    for i in range(n):
-        ax, ay = polygon[i]
-        bx, by = polygon[(i + 1) % n]
-        cx, cy = polygon[(i + 2) % n]
-        # Adjacent edges folding back onto each other (180-degree spike)
-        if _point_on_segment(cx, cy, ax, ay, bx, by) or _point_on_segment(ax, ay, bx, by, cx, cy):
-            return False
-        for j in range(i + 2, n):
-            if i == 0 and j == n - 1:
-                continue
-            ex1, ey1 = polygon[j]
-            ex2, ey2 = polygon[(j + 1) % n]
-            if _segments_intersect(ax, ay, bx, by, ex1, ey1, ex2, ey2):
-                return False
-    return True
-
-
-def _ray_polygon_splits(
-    ax: float,
-    ay: float,
-    ux: float,
-    uy: float,
-    max_dist: float,
-    polygon: tuple[tuple[float, float], ...],
-) -> list[float]:
-    splits = [0.0, max_dist]
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        ex, ey = x2 - x1, y2 - y1
-        qx, qy = x1 - ax, y1 - ay
-        edge_len = math.hypot(ex, ey)
-        denom = ux * ey - uy * ex
-        if abs(denom) > _EDGE_TOL * max(1.0, edge_len):
-            s = (qx * ey - qy * ex) / denom
-            t = (qx * uy - qy * ux) / denom
-            if -_EDGE_TOL <= t <= 1.0 + _EDGE_TOL and -_EDGE_TOL <= s <= max_dist + _EDGE_TOL:
-                splits.append(min(max_dist, max(0.0, s)))
-        else:
-            # Ray is parallel to edge: include endpoint projections if collinear with ray.
-            perp = abs(qx * uy - qy * ux)
-            if perp <= _EDGE_TOL * max(1.0, edge_len):
-                for px, py in ((x1, y1), (x2, y2)):
-                    proj = (px - ax) * ux + (py - ay) * uy
-                    if -_EDGE_TOL <= proj <= max_dist + _EDGE_TOL:
-                        splits.append(min(max_dist, max(0.0, proj)))
-    splits.sort()
-    unique = [splits[0]]
-    for s in splits[1:]:
-        if s - unique[-1] > _EDGE_TOL:
-            unique.append(s)
-    return unique
-
-
-def _max_safe_polygon_distance(
-    ax: float,
-    ay: float,
-    ux: float,
-    uy: float,
-    max_dist: float,
-    polygon: tuple[tuple[float, float], ...],
-) -> float:
-    """Maximum distance s in [0, max_dist] along ray A + s*u staying entirely inside polygon."""
-    if max_dist <= _EDGE_TOL:
-        return max_dist if point_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon) else 0.0
-    unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
-    safe = 0.0
-    for s0, s1 in zip(unique, unique[1:]):
-        mid = 0.5 * (s0 + s1)
-        if point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
-            safe = s1
-        else:
-            break
-    return safe
-
-
-def _point_strictly_in_polygon(
-    east: float, north: float, polygon: tuple[tuple[float, float], ...]
-) -> bool:
-    """Return True iff (east, north) lies strictly inside polygon (excluding edges/vertices)."""
-    inside = False
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        if _point_on_segment(east, north, x1, y1, x2, y2):
-            return False
-        if (y1 > north) != (y2 > north):
-            x_intersect = (x2 - x1) * (north - y1) / (y2 - y1) + x1
-            if east < x_intersect:
-                inside = not inside
-    return inside
-
-
-def _max_safe_exclusion_distance(
-    ax: float,
-    ay: float,
-    ux: float,
-    uy: float,
-    max_dist: float,
-    polygon: tuple[tuple[float, float], ...],
-) -> float:
-    """Maximum distance s in [0, max_dist] along ray A + s*u staying outside exclusion polygon."""
-    if _point_strictly_in_polygon(ax, ay, polygon):
-        return 0.0
-    if max_dist <= _EDGE_TOL:
-        return (
-            0.0
-            if _point_strictly_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon)
-            else max_dist
-        )
-    unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
-    safe = 0.0
-    for s0, s1 in zip(unique, unique[1:]):
-        mid = 0.5 * (s0 + s1)
-        if not point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
-            safe = s1
-        else:
-            break
-    return safe
-
-
-def segment_outside_polygon(
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-    polygon: tuple[tuple[float, float], ...],
-) -> bool:
-    """Return True if segment AB never enters the interior or grazes along an edge of polygon."""
-    if _point_strictly_in_polygon(ax, ay, polygon) or _point_strictly_in_polygon(bx, by, polygon):
-        return False
-    dist = math.hypot(bx - ax, by - ay)
-    if dist <= _EDGE_TOL:
-        return True
-    safe = _max_safe_exclusion_distance(ax, ay, (bx - ax) / dist, (by - ay) / dist, dist, polygon)
-    return safe >= dist - _EDGE_TOL
-
-
-def segment_in_polygon(
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-    polygon: tuple[tuple[float, float], ...],
-) -> bool:
-    """Return True if the entire closed segment AB lies inside or on the boundary of polygon."""
-    if not (point_in_polygon(ax, ay, polygon) and point_in_polygon(bx, by, polygon)):
-        return False
-    dist = math.hypot(bx - ax, by - ay)
-    if dist <= _EDGE_TOL:
-        return True
-    safe = _max_safe_polygon_distance(ax, ay, (bx - ax) / dist, (by - ay) / dist, dist, polygon)
-    return safe >= dist - _EDGE_TOL
-
-
-def _max_safe_circle_distance(
-    east: float,
-    north: float,
-    ux: float,
-    uy: float,
-    home_en: tuple[float, float],
-    max_radius_m: float,
-) -> float:
-    """Maximum distance s >= 0 along ray (east, north) + s*(ux, uy) within max_radius_m of home_en."""
-    de = east - home_en[0]
-    dn = north - home_en[1]
-    c = de * de + dn * dn - max_radius_m * max_radius_m
-    b = de * ux + dn * uy
-    if c >= -_EDGE_TOL * max(1.0, max_radius_m):
-        if b >= 0.0:
-            return 0.0
-        c = min(0.0, c)
-    disc = max(0.0, b * b - c)
-    return max(0.0, -b + math.sqrt(disc))
-
-
-def point_in_polygon(
-    east: float, north: float, polygon: tuple[tuple[float, float], ...]
-) -> bool:
-    """Return True if (east, north) lies inside or on the boundary of a simple polygon."""
-    inside = False
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        if _point_on_segment(east, north, x1, y1, x2, y2):
-            return True
-        if (y1 > north) != (y2 > north):
-            x_intersect = (x2 - x1) * (north - y1) / (y2 - y1) + x1
-            if east < x_intersect:
-                inside = not inside
-    return inside
-
-
-def _validate_polygon(polygon: tuple[tuple[float, float], ...], name: str) -> None:
-    if not isinstance(polygon, tuple):
-        raise ValueError(f"{name} must be a tuple of at least 3 vertices")
-    if len(polygon) < 3:
-        raise ValueError(f"{name} must have at least 3 vertices")
-    for idx, vertex in enumerate(polygon):
-        if not isinstance(vertex, tuple) or len(vertex) != 2:
-            raise ValueError(f"{name}[{idx}] must be a 2-tuple (east, north)")
-        _check_finite(vertex[0], f"{name}[{idx}][0]")
-        _check_finite(vertex[1], f"{name}[{idx}][1]")
-    if _polygon_area(polygon) <= _EDGE_TOL:
-        raise ValueError(f"{name} must have positive area")
-    if not _is_simple_polygon(polygon):
-        raise ValueError(f"{name} must be a simple (non-self-intersecting) polygon")
-
-
-@dataclass(frozen=True)
-class SafetyEnvelope:
-    """Horizontal geofence (radius, optional inclusion polygon, optional exclusion polygons) and altitude bounds."""
-
-    max_radius_m: float = 100.0
-    min_altitude_m: float = 1.5
-    max_altitude_m: float = 30.0
-    polygon_en: tuple[tuple[float, float], ...] | None = None
-    home_en: tuple[float, float] = (0.0, 0.0)
-    exclusion_polygons_en: tuple[tuple[tuple[float, float], ...], ...] = ()
-
-    def __post_init__(self) -> None:
-        _check_finite_positive(self.max_radius_m, "max_radius_m")
-        min_alt = _check_finite(self.min_altitude_m, "min_altitude_m")
-        max_alt = _check_finite(self.max_altitude_m, "max_altitude_m")
-        if min_alt < 0.0 or min_alt >= max_alt:
-            raise ValueError("need 0 <= min_altitude_m < max_altitude_m")
-        if len(self.home_en) != 2:
-            raise ValueError("home_en must be a 2-tuple (east, north)")
-        _check_finite(self.home_en[0], "home_en[0]")
-        _check_finite(self.home_en[1], "home_en[1]")
-        if self.polygon_en is not None:
-            _validate_polygon(self.polygon_en, "polygon_en")
-        if not isinstance(self.exclusion_polygons_en, tuple):
-            raise ValueError("exclusion_polygons_en must be a tuple of polygons")
-        for idx, excl in enumerate(self.exclusion_polygons_en):
-            _validate_polygon(excl, f"exclusion_polygons_en[{idx}]")
-
-    def distance_from_home(self, east: float, north: float) -> float:
-        return math.hypot(east - self.home_en[0], north - self.home_en[1])
-
-    def inside_radius(self, east: float, north: float) -> bool:
-        return self.distance_from_home(east, north) <= self.max_radius_m + _EDGE_TOL
-
-    def inside_geofence(self, east: float, north: float) -> bool:
-        if not self.inside_radius(east, north):
-            return False
-        if self.polygon_en is not None and not point_in_polygon(east, north, self.polygon_en):
-            return False
-        for excl in self.exclusion_polygons_en:
-            if _point_strictly_in_polygon(east, north, excl):
-                return False
-        return True
-
-
-@dataclass(frozen=True)
-class SafeCommand:
-    """Filtered command returned by SafetySupervisor.filter()."""
-
-    command: Command
-    clamped: bool
-    kill_latched: bool
-    reasons: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class SafetyDecisionRecord:
-    """One recorded SafetySupervisor.filter() decision (local EN & normalized commands only).
-
-    Never records raw global latitude/longitude coordinates; non-finite input fields are
-    sanitized to `None` so `to_dict()` always serializes under `json.dumps(..., allow_nan=False)`.
-    """
-
-    seq: int
-    timestamp_s: float | None
-    pose_east_m: float | None
-    pose_north_m: float | None
-    heading_deg: float | None
-    altitude_m: float | None
-    raw_yaw: float | None
-    raw_forward: float | None
-    raw_climb: float | None
-    safe_yaw: float
-    safe_forward: float
-    safe_climb: float
-    clamped: bool
-    kill_latched: bool
-    reasons: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, object]:
-        """Serialize to a plain JSON-safe dict with strictly local EN coordinates (zero lat/lon)."""
-        return {
-            "seq": self.seq,
-            "timestamp_s": _sanitize_finite(self.timestamp_s),
-            "pose_en_m": {
-                "east_m": _sanitize_finite(self.pose_east_m),
-                "north_m": _sanitize_finite(self.pose_north_m),
-                "heading_deg": _sanitize_finite(self.heading_deg),
-            },
-            "altitude_m": _sanitize_finite(self.altitude_m),
-            "raw_command": {
-                "yaw": _sanitize_finite(self.raw_yaw),
-                "forward": _sanitize_finite(self.raw_forward),
-                "climb": _sanitize_finite(self.raw_climb),
-            },
-            "safe_command": {
-                "yaw": _sanitize_finite(self.safe_yaw),
-                "forward": _sanitize_finite(self.safe_forward),
-                "climb": _sanitize_finite(self.safe_climb),
-            },
-            "clamped": self.clamped,
-            "kill_latched": self.kill_latched,
-            "reasons": list(self.reasons),
-        }
-
-
-def _escape_audit_key(seg: object) -> str:
-    text = str(seg)
-    out: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F or not ch.isprintable():
-            if code <= 0xFF:
-                out.append(f"\\x{code:02x}")
-            elif code <= 0xFFFF:
-                out.append(f"\\u{code:04x}")
-            else:
-                out.append(f"\\U{code:08x}")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _check_audit_int(
-    value: object,
-    name: str,
-    *,
-    minimum: int | None = None,
-    maximum: int | None = None,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer")
-    if minimum is not None and value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must be <= {maximum}")
-    return value
-
-
-def _check_audit_optional_finite(value: object, name: str) -> None:
-    if value is None:
-        return
-    if not _is_finite_number(value):
-        raise ValueError(f"{name} must be a finite number or null")
-
-
-def _format_audit_geo_path(node: tuple[object, str, object] | None) -> str:
-    parts: list[str] = []
-    cur = node
-    while cur is not None:
-        parent, sep, seg = cur
-        escaped = _escape_audit_key(seg)
-        if sep == "[":
-            parts.append(f"[{escaped}]")
-        elif sep:
-            parts.append(f"{sep}{escaped}")
-        else:
-            parts.append(escaped)
-        cur = parent  # type: ignore[assignment]
-    parts.reverse()
-    return "".join(parts)
-
-
-def _assert_audit_no_geo_keys(payload: object, root_label: str) -> None:
-    if not isinstance(payload, (Mapping, list, tuple)):
-        return
-    stack: list[tuple[object, tuple[object, str, object], int]] = [
-        (payload, (None, "", root_label), 0)
-    ]
-    while stack:
-        current, node, depth = stack.pop()
-        if depth > _MAX_AUDIT_JSON_DEPTH:
-            raise ValueError("JSON nesting depth exceeds limit")
-        if isinstance(current, Mapping):
-            child_depth = depth + 1
-            for key, value in current.items():
-                if isinstance(key, str) and key.lower() in _FORBIDDEN_GEO_KEYS:
-                    full_path = _format_audit_geo_path((node, ".", key))
-                    raise ValueError(
-                        f"forbidden geographic key {_escape_audit_key(key)!r} detected at {full_path}"
-                    )
-                if child_depth > _MAX_AUDIT_JSON_DEPTH:
-                    raise ValueError("JSON nesting depth exceeds limit")
-                if isinstance(value, (Mapping, list, tuple)):
-                    stack.append((value, (node, ".", key), child_depth))
-        elif isinstance(current, (list, tuple)):
-            child_depth = depth + 1
-            for idx, item in enumerate(current):
-                if child_depth > _MAX_AUDIT_JSON_DEPTH:
-                    raise ValueError("JSON nesting depth exceeds limit")
-                if isinstance(item, (Mapping, list, tuple)):
-                    stack.append((item, (node, "[", idx), child_depth))
-
-
-def validate_safety_audit(
-    obj: object,
-    *,
-    label: str = "audit",
-    require_decisions: bool = False,
-) -> dict[str, object]:
-    """Single authoritative validator for `follow-me-safety-audit/1` objects.
-
-    Enforces exact schema, `flight_ready is False`, non-bool non-negative integer
-    count and ring-buffer invariants, escalation schema, strictly increasing
-    `decisions[i].seq`, finite/null floats, and recursive zero `lat`/`lon` keys.
-    Raises `ValueError` on any violation.
-    """
-    if not isinstance(require_decisions, bool):
-        raise ValueError("require_decisions must be a bool")
-    if not isinstance(obj, dict):
-        raise ValueError(f"{label} root must be a JSON object")
-    _assert_audit_no_geo_keys(obj, label)
-    keys = set(obj.keys())
-    missing = _AUDIT_BASE_KEYS - keys
-    extra = keys - (_AUDIT_BASE_KEYS | {"decisions"})
-    if missing:
-        raise ValueError(f"{label} missing keys: {sorted(missing)}")
-    if extra:
-        raise ValueError(f"{label} has unexpected keys: {sorted(extra)}")
-    if obj["schema"] != SAFETY_AUDIT_SCHEMA:
-        raise ValueError(f"{label} unsupported schema: {obj['schema']!r}")
-    if not isinstance(obj["synthetic"], bool):
-        raise ValueError(f"{label}.synthetic must be a bool")
-    if obj["flight_ready"] is not False:
-        raise ValueError(f"{label}.flight_ready must be false")
-    if not isinstance(obj["record_decisions"], bool):
-        raise ValueError(f"{label}.record_decisions must be a bool")
-    max_log = _check_audit_int(
-        obj["max_decision_log"], f"{label}.max_decision_log", minimum=1, maximum=1_000_000
-    )
-
-    totals: dict[str, int] = {}
-    for key in _AUDIT_TOTAL_KEYS:
-        totals[key] = _check_audit_int(obj[key], f"{label}.{key}", minimum=0)
-    if obj["record_decisions"] is False and totals["total_decisions"] != 0:
-        raise ValueError(f"{label} record_decisions=false contradicts total_decisions > 0")
-    if totals["clamped_decisions"] + totals["passed_decisions"] != totals["total_decisions"]:
-        raise ValueError(f"{label} clamped_decisions + passed_decisions != total_decisions")
-    if totals["retained_decisions"] + totals["dropped_decisions"] != totals["total_decisions"]:
-        raise ValueError(f"{label} retained_decisions + dropped_decisions != total_decisions")
-    if totals["retained_decisions"] > max_log:
-        raise ValueError(f"{label} retained_decisions exceeds max_decision_log")
-    if totals["dropped_decisions"] > 0 and totals["retained_decisions"] != max_log:
-        raise ValueError(
-            f"{label} dropped_decisions > 0 requires retained_decisions == max_decision_log"
-        )
-    if totals["kill_latched_decisions"] > totals["clamped_decisions"]:
-        raise ValueError(f"{label} kill_latched_decisions exceeds clamped_decisions")
-
-    raw_reasons = obj["reason_counts"]
-    if not isinstance(raw_reasons, dict):
-        raise ValueError(f"{label}.reason_counts must be an object")
-    for r_key, r_val in raw_reasons.items():
-        if not isinstance(r_key, str) or not r_key:
-            raise ValueError(f"{label}.reason_counts keys must be non-empty strings")
-        _check_audit_int(r_val, f"{label}.reason_counts[{r_key!r}]", minimum=0)
-
-    esc = obj["escalation"]
-    if not isinstance(esc, dict) or set(esc.keys()) != _AUDIT_ESCALATION_KEYS:
-        raise ValueError(f"{label}.escalation has invalid keys")
-    for bool_key in (
-        "kill_latched",
-        "rtl_requested",
-        "land_requested",
-        "escalation_confirmed",
-        "escalation_exhausted",
-    ):
-        if not isinstance(esc[bool_key], bool):
-            raise ValueError(f"{label}.escalation.{bool_key} must be a bool")
-    if esc["kill_cause"] is not None and not isinstance(esc["kill_cause"], str):
-        raise ValueError(f"{label}.escalation.kill_cause must be a string or null")
-    _check_audit_int(esc["escalation_attempts"], f"{label}.escalation.escalation_attempts", minimum=0)
-    if esc["escalation_last_ack_result"] is not None:
-        _check_audit_int(
-            esc["escalation_last_ack_result"],
-            f"{label}.escalation.escalation_last_ack_result",
-        )
-
-    if "decisions" in obj:
-        decs = obj["decisions"]
-        if not isinstance(decs, list):
-            raise ValueError(f"{label}.decisions must be a list")
-        if len(decs) != totals["retained_decisions"]:
-            raise ValueError(
-                f"{label}.decisions length ({len(decs)}) != retained_decisions ({totals['retained_decisions']})"
-            )
-        prev_seq: int | None = None
-        for idx, item in enumerate(decs):
-            if not isinstance(item, dict) or set(item.keys()) != _AUDIT_DECISION_KEYS:
-                raise ValueError(f"{label}.decisions[{idx}] has invalid keys")
-            seq_val = _check_audit_int(
-                item["seq"],
-                f"{label}.decisions[{idx}].seq",
-                minimum=1,
-                maximum=totals["total_decisions"],
-            )
-            if prev_seq is not None and seq_val <= prev_seq:
-                raise ValueError(
-                    f"{label}.decisions[{idx}].seq ({seq_val}) must be strictly increasing"
-                )
-            prev_seq = seq_val
-            _check_audit_optional_finite(
-                item["timestamp_s"], f"{label}.decisions[{idx}].timestamp_s"
-            )
-            _check_audit_optional_finite(
-                item["altitude_m"], f"{label}.decisions[{idx}].altitude_m"
-            )
-            pose = item["pose_en_m"]
-            if not isinstance(pose, dict) or set(pose.keys()) != _POSE_EN_KEYS:
-                raise ValueError(f"{label}.decisions[{idx}].pose_en_m has invalid keys")
-            for pk in _POSE_EN_KEYS:
-                _check_audit_optional_finite(
-                    pose[pk], f"{label}.decisions[{idx}].pose_en_m.{pk}"
-                )
-            for cmd_key in ("raw_command", "safe_command"):
-                cobj = item[cmd_key]
-                if not isinstance(cobj, dict) or set(cobj.keys()) != _CMD_KEYS:
-                    raise ValueError(f"{label}.decisions[{idx}].{cmd_key} has invalid keys")
-                for ck in _CMD_KEYS:
-                    _check_audit_optional_finite(
-                        cobj[ck], f"{label}.decisions[{idx}].{cmd_key}.{ck}"
-                    )
-            if not isinstance(item["clamped"], bool):
-                raise ValueError(f"{label}.decisions[{idx}].clamped must be a bool")
-            if not isinstance(item["kill_latched"], bool):
-                raise ValueError(f"{label}.decisions[{idx}].kill_latched must be a bool")
-            reasons = item["reasons"]
-            if not isinstance(reasons, list) or not all(
-                isinstance(r, str) and bool(r) for r in reasons
-            ):
-                raise ValueError(
-                    f"{label}.decisions[{idx}].reasons must be a list of non-empty strings"
-                )
-    elif require_decisions:
-        raise ValueError(f"{label} must include 'decisions'")
-
-    return obj
 
 
 class SafetySupervisor:
@@ -902,8 +312,9 @@ class SafetySupervisor:
         record_decisions: bool = False,
         max_decision_log: int = DEFAULT_MAX_DECISION_LOG,
     ) -> None:
-        self.envelope = envelope or SafetyEnvelope()
-        self.lookahead_m = _check_finite_positive(lookahead_m, "lookahead_m")
+        check_pos = _safety_geometry._check_finite_positive
+        self.envelope = envelope or _safety_geometry.SafetyEnvelope()
+        self.lookahead_m = check_pos(lookahead_m, "lookahead_m")
         if not isinstance(escalate_return_home, bool):
             raise ValueError("escalate_return_home must be a bool")
         if escalate_action not in ("rtl", "land"):
@@ -925,25 +336,19 @@ class SafetySupervisor:
         if escalate_on_gps_loss and not require_gps_3d_fix:
             raise ValueError("require_gps_3d_fix=True is required when escalate_on_gps_loss=True")
         if min_battery_voltage_v is not None:
-            min_battery_voltage_v = _check_finite_positive(
-                min_battery_voltage_v, "min_battery_voltage_v"
-            )
+            min_battery_voltage_v = check_pos(min_battery_voltage_v, "min_battery_voltage_v")
         if not isinstance(suppress_on_fence_breach, bool):
             raise ValueError("suppress_on_fence_breach must be a bool")
         if min_obstacle_distance_m is not None:
-            min_obstacle_distance_m = _check_finite_positive(
-                min_obstacle_distance_m, "min_obstacle_distance_m"
-            )
+            min_obstacle_distance_m = check_pos(min_obstacle_distance_m, "min_obstacle_distance_m")
         if min_ground_clearance_m is not None:
-            min_ground_clearance_m = _check_finite_positive(
-                min_ground_clearance_m, "min_ground_clearance_m"
-            )
+            min_ground_clearance_m = check_pos(min_ground_clearance_m, "min_ground_clearance_m")
         if max_tilt_deg is not None:
-            max_tilt_deg = _check_finite_positive(max_tilt_deg, "max_tilt_deg")
+            max_tilt_deg = check_pos(max_tilt_deg, "max_tilt_deg")
             if max_tilt_deg > 90.0:
                 raise ValueError("max_tilt_deg must be in (0, 90]")
         if escalation_retry_interval_s is not None:
-            escalation_retry_interval_s = _check_finite_positive(
+            escalation_retry_interval_s = check_pos(
                 escalation_retry_interval_s, "escalation_retry_interval_s"
             )
         if (
@@ -975,7 +380,7 @@ class SafetySupervisor:
         if not isinstance(require_ekf_healthy, bool):
             raise ValueError("require_ekf_healthy must be a bool")
         if max_ekf_variance is not None:
-            max_ekf_variance = _check_finite_positive(max_ekf_variance, "max_ekf_variance")
+            max_ekf_variance = check_pos(max_ekf_variance, "max_ekf_variance")
         if not isinstance(escalate_on_ekf_unhealthy, bool):
             raise ValueError("escalate_on_ekf_unhealthy must be a bool")
         if escalate_on_ekf_unhealthy and not (
@@ -993,9 +398,7 @@ class SafetySupervisor:
         ):
             raise ValueError("min_battery_remaining_pct must be an integer in 0..100")
         if max_vibration_mps2 is not None:
-            max_vibration_mps2 = _check_finite_positive(
-                max_vibration_mps2, "max_vibration_mps2"
-            )
+            max_vibration_mps2 = check_pos(max_vibration_mps2, "max_vibration_mps2")
         if min_gps_satellites is not None and (
             isinstance(min_gps_satellites, bool)
             or not isinstance(min_gps_satellites, int)
@@ -1003,13 +406,11 @@ class SafetySupervisor:
         ):
             raise ValueError("min_gps_satellites must be an integer in 1..254")
         if max_gps_hdop is not None:
-            max_gps_hdop = _check_finite_positive(max_gps_hdop, "max_gps_hdop")
+            max_gps_hdop = check_pos(max_gps_hdop, "max_gps_hdop")
         if max_gps_h_acc_m is not None:
-            max_gps_h_acc_m = _check_finite_positive(max_gps_h_acc_m, "max_gps_h_acc_m")
+            max_gps_h_acc_m = check_pos(max_gps_h_acc_m, "max_gps_h_acc_m")
         if min_board_voltage_v is not None:
-            min_board_voltage_v = _check_finite_positive(
-                min_board_voltage_v, "min_board_voltage_v"
-            )
+            min_board_voltage_v = check_pos(min_board_voltage_v, "min_board_voltage_v")
         if max_servo_saturation_us is not None and (
             isinstance(max_servo_saturation_us, bool)
             or not isinstance(max_servo_saturation_us, int)
@@ -1084,39 +485,37 @@ class SafetySupervisor:
             seen_stick_channels.add(ch)
             checked_stick_channels.append(ch)
         if max_ahrs_error_rp is not None:
-            max_ahrs_error_rp = _check_finite_positive(max_ahrs_error_rp, "max_ahrs_error_rp")
+            max_ahrs_error_rp = check_pos(max_ahrs_error_rp, "max_ahrs_error_rp")
         if max_attitude_target_thrust is not None:
-            max_attitude_target_thrust = _check_finite_positive(
+            max_attitude_target_thrust = check_pos(
                 max_attitude_target_thrust, "max_attitude_target_thrust"
             )
             if max_attitude_target_thrust > 1.0:
                 raise ValueError("max_attitude_target_thrust must be in (0, 1]")
         if max_attitude_tracking_error_deg is not None:
-            max_attitude_tracking_error_deg = _check_finite_positive(
+            max_attitude_tracking_error_deg = check_pos(
                 max_attitude_tracking_error_deg, "max_attitude_tracking_error_deg"
             )
             if max_attitude_tracking_error_deg > 180.0:
                 raise ValueError("max_attitude_tracking_error_deg must be in (0, 180]")
         if max_imu_accel_g is not None:
-            max_imu_accel_g = _check_finite_positive(max_imu_accel_g, "max_imu_accel_g")
+            max_imu_accel_g = check_pos(max_imu_accel_g, "max_imu_accel_g")
         if max_imu_disagreement_g is not None:
-            max_imu_disagreement_g = _check_finite_positive(
-                max_imu_disagreement_g, "max_imu_disagreement_g"
-            )
+            max_imu_disagreement_g = check_pos(max_imu_disagreement_g, "max_imu_disagreement_g")
         if max_baro_discrepancy_hpa is not None:
-            max_baro_discrepancy_hpa = _check_finite_positive(
+            max_baro_discrepancy_hpa = check_pos(
                 max_baro_discrepancy_hpa, "max_baro_discrepancy_hpa"
             )
         if max_esc_rpm is not None:
-            max_esc_rpm = _check_finite_positive(max_esc_rpm, "max_esc_rpm")
+            max_esc_rpm = check_pos(max_esc_rpm, "max_esc_rpm")
         if max_esc_rpm_imbalance_pct is not None:
-            max_esc_rpm_imbalance_pct = _check_finite_positive(
+            max_esc_rpm_imbalance_pct = check_pos(
                 max_esc_rpm_imbalance_pct, "max_esc_rpm_imbalance_pct"
             )
             if max_esc_rpm_imbalance_pct > 100.0:
                 raise ValueError("max_esc_rpm_imbalance_pct must be in (0, 100]")
         if max_esc_temp_c is not None:
-            max_esc_temp_c = _check_finite_positive(max_esc_temp_c, "max_esc_temp_c")
+            max_esc_temp_c = check_pos(max_esc_temp_c, "max_esc_temp_c")
         if not isinstance(record_decisions, bool):
             raise ValueError("record_decisions must be a bool")
         if (
@@ -1281,6 +680,7 @@ class SafetySupervisor:
     ) -> SafeCommand:
         if not self.record_decisions:
             return safe
+        sanitize = _safety_geometry._sanitize_finite
         self._decision_seq += 1
         if safe.clamped:
             self._decisions_clamped_total += 1
@@ -1294,16 +694,16 @@ class SafetySupervisor:
         ):
             self._decisions_dropped += 1
         self._decision_log.append(
-            SafetyDecisionRecord(
+            _safety_audit.SafetyDecisionRecord(
                 seq=self._decision_seq,
-                timestamp_s=_sanitize_finite(timestamp_s),
-                pose_east_m=_sanitize_finite(pose.east),
-                pose_north_m=_sanitize_finite(pose.north),
-                heading_deg=_sanitize_finite(pose.heading_deg),
-                altitude_m=_sanitize_finite(altitude_m),
-                raw_yaw=_sanitize_finite(command.yaw),
-                raw_forward=_sanitize_finite(command.forward),
-                raw_climb=_sanitize_finite(command.climb),
+                timestamp_s=sanitize(timestamp_s),
+                pose_east_m=sanitize(pose.east),
+                pose_north_m=sanitize(pose.north),
+                heading_deg=sanitize(pose.heading_deg),
+                altitude_m=sanitize(altitude_m),
+                raw_yaw=sanitize(command.yaw),
+                raw_forward=sanitize(command.forward),
+                raw_climb=sanitize(command.climb),
                 safe_yaw=safe.command.yaw,
                 safe_forward=safe.command.forward,
                 safe_climb=safe.command.climb,
@@ -1332,7 +732,7 @@ class SafetySupervisor:
         if not isinstance(include_decisions, bool):
             raise ValueError("include_decisions must be a bool")
         summary: dict[str, object] = {
-            "schema": SAFETY_AUDIT_SCHEMA,
+            "schema": _safety_audit.SAFETY_AUDIT_SCHEMA,
             "synthetic": True,
             "flight_ready": False,
             "record_decisions": self.record_decisions,
@@ -1358,6 +758,601 @@ class SafetySupervisor:
         if include_decisions:
             summary["decisions"] = [rec.to_dict() for rec in self._decision_log]
         return summary
+
+    # ---- filter() decomposed private gate-family helpers ----
+
+    @staticmethod
+    def _validate_filter_inputs(
+        *,
+        mode: Mode | None,
+        bool_flags: tuple[tuple[str, object], ...],
+        servo_outputs_us: Sequence[int] | None,
+        firmware_capabilities: int | None,
+        sensor_health_mask: int | None,
+        rc_channels_us: Mapping[int, int | None] | Sequence[int | None] | None,
+        optional_numbers: tuple[tuple[str, object], ...],
+        system_time_rollback_ms: int | None,
+        system_time_rollback_count: int,
+        battery_remaining_pct: int | None,
+        gps_satellites: int | None,
+    ) -> None:
+        if mode is not None and not isinstance(mode, Mode):
+            raise ValueError("mode must be a Mode or None")
+        for flag_name, flag_val in bool_flags:
+            if not isinstance(flag_val, bool):
+                raise ValueError(f"{flag_name} must be a bool")
+        if servo_outputs_us is not None:
+            if not isinstance(servo_outputs_us, Sequence) or isinstance(
+                servo_outputs_us, (str, bytes, bytearray, memoryview)
+            ):
+                raise ValueError("servo_outputs_us must be a sequence of integers or None")
+            for idx, val in enumerate(servo_outputs_us):
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"servo_outputs_us[{idx}] must be an integer")
+        if firmware_capabilities is not None and (
+            isinstance(firmware_capabilities, bool)
+            or not isinstance(firmware_capabilities, int)
+            or firmware_capabilities < 0
+        ):
+            raise ValueError("firmware_capabilities must be a non-negative integer or None")
+        if sensor_health_mask is not None and (
+            isinstance(sensor_health_mask, bool)
+            or not isinstance(sensor_health_mask, int)
+            or sensor_health_mask < 0
+        ):
+            raise ValueError("sensor_health_mask must be a non-negative integer or None")
+        if rc_channels_us is not None:
+            if isinstance(rc_channels_us, Mapping):
+                for ch_k, ch_v in rc_channels_us.items():
+                    if isinstance(ch_k, bool) or not isinstance(ch_k, int) or not 1 <= ch_k <= 18:
+                        raise ValueError("rc_channels_us keys must be integers in 1..18")
+                    if ch_v is not None and (isinstance(ch_v, bool) or not isinstance(ch_v, int)):
+                        raise ValueError(f"rc_channels_us[{ch_k}] must be an integer or None")
+            elif isinstance(rc_channels_us, Sequence) and not isinstance(
+                rc_channels_us, (str, bytes, bytearray, memoryview)
+            ):
+                for idx, ch_v in enumerate(rc_channels_us):
+                    if ch_v is not None and (isinstance(ch_v, bool) or not isinstance(ch_v, int)):
+                        raise ValueError(f"rc_channels_us[{idx}] must be an integer or None")
+            else:
+                raise ValueError("rc_channels_us must be a mapping, sequence, or None")
+        if system_time_rollback_ms is not None and (
+            isinstance(system_time_rollback_ms, bool)
+            or not isinstance(system_time_rollback_ms, int)
+        ):
+            raise ValueError("system_time_rollback_ms must be an integer or None")
+        if (
+            isinstance(system_time_rollback_count, bool)
+            or not isinstance(system_time_rollback_count, int)
+            or system_time_rollback_count < 0
+        ):
+            raise ValueError("system_time_rollback_count must be a non-negative integer")
+        if battery_remaining_pct is not None and (
+            isinstance(battery_remaining_pct, bool)
+            or not isinstance(battery_remaining_pct, int)
+        ):
+            raise ValueError("battery_remaining_pct must be an integer or None")
+        if gps_satellites is not None and (
+            isinstance(gps_satellites, bool) or not isinstance(gps_satellites, int)
+        ):
+            raise ValueError("gps_satellites must be an integer or None")
+        for opt_name, opt_val in optional_numbers:
+            if opt_val is not None and (
+                isinstance(opt_val, bool) or not isinstance(opt_val, (int, float))
+            ):
+                raise ValueError(f"{opt_name} must be a number or None")
+
+    def _evaluate_escalation_latch(
+        self,
+        *,
+        request_return_home: bool,
+        mode: Mode | None,
+        gps_unhealthy: bool,
+        ekf_unhealthy: bool,
+        ekf_telemetry_stale: bool,
+        ekf_variance: float | None,
+        autopilot_non_guided: bool,
+    ) -> tuple[bool, bool, bool, bool, SafeCommand | None]:
+        is_finite = _safety_geometry._is_finite_number
+        edge_tol = _safety_geometry._EDGE_TOL
+        if self.escalate_return_home and (
+            request_return_home or mode is Mode.RETURN_HOME_REQUESTED
+        ):
+            self._rtl_requested = True
+        if self.require_gps_3d_fix and self.escalate_on_gps_loss and gps_unhealthy:
+            self._gps_land_requested = True
+            self._land_requested = True
+        ekf_gate_enabled = self.require_ekf_healthy or self.max_ekf_variance is not None
+        ekf_var_finite = ekf_variance is not None and is_finite(ekf_variance)
+        ekf_stale_hit = ekf_gate_enabled and (
+            ekf_telemetry_stale
+            or (
+                self.max_ekf_variance is not None
+                and (ekf_variance is None or not ekf_var_finite or float(ekf_variance) < 0.0)
+            )
+        )
+        ekf_unhealthy_hit = (
+            self.require_ekf_healthy and not ekf_telemetry_stale and ekf_unhealthy
+        )
+        ekf_var_hit = (
+            self.max_ekf_variance is not None
+            and not ekf_stale_hit
+            and ekf_var_finite
+            and float(ekf_variance) > self.max_ekf_variance + edge_tol
+        )
+        if self.escalate_on_ekf_unhealthy and (
+            ekf_stale_hit or ekf_unhealthy_hit or ekf_var_hit
+        ):
+            self._ekf_land_requested = True
+            self._land_requested = True
+        if self._rtl_requested or self._land_requested:
+            esc_reasons: list[str] = []
+            if self._rtl_requested:
+                esc_reasons.append(
+                    "mission_land_requested"
+                    if self.escalate_action == "land"
+                    else "mission_rtl_requested"
+                )
+            if self._gps_land_requested or (
+                self._land_requested and not self._ekf_land_requested
+            ):
+                esc_reasons.append("gps_loss_land_requested")
+            if self._ekf_land_requested:
+                esc_reasons.append("ekf_unhealthy_land_requested")
+            if self.suppress_non_guided and autopilot_non_guided:
+                esc_reasons.append("autopilot_non_guided")
+            return (
+                ekf_gate_enabled,
+                ekf_stale_hit,
+                ekf_unhealthy_hit,
+                ekf_var_hit,
+                _safety_audit.SafeCommand(
+                    command=Command(0.0, 0.0, 0.0),
+                    clamped=True,
+                    kill_latched=False,
+                    reasons=tuple(esc_reasons),
+                ),
+            )
+        return ekf_gate_enabled, ekf_stale_hit, ekf_unhealthy_hit, ekf_var_hit, None
+
+    def _has_non_finite_filter_inputs(
+        self,
+        *,
+        command: Command,
+        pose: Pose,
+        altitude_m: float,
+        optional_limits: tuple[object, ...],
+        gated_telemetry_checks: tuple[tuple[object, object], ...],
+    ) -> bool:
+        is_finite = _safety_geometry._is_finite_number
+        numeric_values = (
+            command.yaw,
+            command.forward,
+            command.climb,
+            pose.east,
+            pose.north,
+            pose.heading_deg,
+            altitude_m,
+        )
+        if any(not is_finite(v) for v in numeric_values):
+            return True
+        if any(v is not None and not is_finite(v) for v in optional_limits):
+            return True
+        for limit_cfg, sample_val in gated_telemetry_checks:
+            if limit_cfg is None and sample_val is not None and not is_finite(sample_val):
+                return True
+        return False
+
+    def _collect_core_health_reasons(
+        self,
+        health_reasons: list[str],
+        *,
+        gps_unhealthy: bool,
+        battery_low: bool,
+        battery_telemetry_stale: bool,
+        tilt_deg: float | None,
+        attitude_telemetry_stale: bool,
+        autopilot_fence_breached: bool,
+        fence_status_stale: bool,
+        ekf_gate_enabled: bool,
+        ekf_stale_hit: bool,
+        ekf_unhealthy_hit: bool,
+        ekf_var_hit: bool,
+    ) -> None:
+        edge_tol = _safety_geometry._EDGE_TOL
+        if self.require_gps_3d_fix and gps_unhealthy:
+            health_reasons.append("gps_no_3d_fix")
+        if self.min_battery_voltage_v is not None:
+            if battery_telemetry_stale:
+                health_reasons.append("battery_telemetry_stale")
+            elif battery_low:
+                health_reasons.append("battery_low")
+        if self.max_tilt_deg is not None:
+            if attitude_telemetry_stale or tilt_deg is None or tilt_deg < 0.0:
+                health_reasons.append("attitude_telemetry_stale")
+            elif tilt_deg > self.max_tilt_deg + edge_tol:
+                health_reasons.append("excessive_tilt")
+        if self.suppress_on_fence_breach:
+            if autopilot_fence_breached:
+                health_reasons.append("autopilot_fence_breach")
+            elif fence_status_stale:
+                health_reasons.append("fence_status_stale")
+        if ekf_gate_enabled:
+            if ekf_stale_hit:
+                health_reasons.append("ekf_telemetry_stale")
+            else:
+                if ekf_unhealthy_hit:
+                    health_reasons.append("ekf_unhealthy")
+                if ekf_var_hit:
+                    health_reasons.append("ekf_variance_exceeded")
+
+    def _collect_power_gps_system_reasons(
+        self,
+        health_reasons: list[str],
+        *,
+        battery_status_unhealthy: bool,
+        battery_status_stale: bool,
+        battery_remaining_pct: int | None,
+        vibration_mps2: float | None,
+        vibration_telemetry_stale: bool,
+        gps_telemetry_stale: bool,
+        gps_satellites: int | None,
+        gps_hdop: float | None,
+        gps_h_acc_m: float | None,
+        board_voltage_v: float | None,
+        power_status_stale: bool,
+        servo_outputs_us: Sequence[int] | None,
+        servo_output_stale: bool,
+        firmware_capabilities: int | None,
+        system_time_rollback_ms: int | None,
+        system_time_rollback_count: int,
+        system_time_stale: bool,
+        sensor_health_mask: int | None,
+        sys_status_stale: bool,
+        rc_channels_us: Mapping[int, int | None] | Sequence[int | None] | None,
+        rc_channels_stale: bool,
+    ) -> None:
+        edge_tol = _safety_geometry._EDGE_TOL
+        if self.require_battery_ok:
+            if battery_status_stale:
+                health_reasons.append("battery_status_stale")
+            elif battery_status_unhealthy:
+                health_reasons.append("battery_status_unhealthy")
+        if self.min_battery_remaining_pct is not None:
+            if battery_status_stale:
+                if "battery_status_stale" not in health_reasons:
+                    health_reasons.append("battery_status_stale")
+            elif (
+                battery_remaining_pct is None
+                or battery_remaining_pct < 0
+                or battery_remaining_pct > 100
+            ):
+                health_reasons.append("battery_remaining_unavailable")
+            elif battery_remaining_pct < self.min_battery_remaining_pct:
+                health_reasons.append("battery_remaining_low")
+        if self.max_vibration_mps2 is not None:
+            if vibration_telemetry_stale or vibration_mps2 is None or vibration_mps2 < 0.0:
+                health_reasons.append("vibration_telemetry_stale")
+            elif float(vibration_mps2) > self.max_vibration_mps2 + edge_tol:
+                health_reasons.append("excessive_vibration")
+        gps_quality_gate = (
+            self.min_gps_satellites is not None
+            or self.max_gps_hdop is not None
+            or self.max_gps_h_acc_m is not None
+        )
+        if gps_quality_gate:
+            if gps_telemetry_stale:
+                health_reasons.append("gps_telemetry_stale")
+            else:
+                if self.min_gps_satellites is not None:
+                    if gps_satellites is None or gps_satellites < 0 or gps_satellites >= 255:
+                        health_reasons.append("gps_satellites_unavailable")
+                    elif gps_satellites < self.min_gps_satellites:
+                        health_reasons.append("gps_satellites_low")
+                if self.max_gps_hdop is not None:
+                    if gps_hdop is None or float(gps_hdop) <= 0.0:
+                        health_reasons.append("gps_hdop_unavailable")
+                    elif float(gps_hdop) > self.max_gps_hdop + edge_tol:
+                        health_reasons.append("gps_hdop_high")
+                if self.max_gps_h_acc_m is not None:
+                    if gps_h_acc_m is None or float(gps_h_acc_m) <= 0.0:
+                        health_reasons.append("gps_h_acc_unavailable")
+                    elif float(gps_h_acc_m) > self.max_gps_h_acc_m + edge_tol:
+                        health_reasons.append("gps_h_acc_high")
+        if self.min_board_voltage_v is not None:
+            if power_status_stale or board_voltage_v is None or float(board_voltage_v) <= 0.0:
+                health_reasons.append("power_status_stale")
+            elif float(board_voltage_v) < self.min_board_voltage_v - edge_tol:
+                health_reasons.append("board_voltage_low")
+        if self.max_servo_saturation_us is not None:
+            if (
+                servo_output_stale
+                or servo_outputs_us is None
+                or len(servo_outputs_us) < self.servo_motor_channels
+            ):
+                health_reasons.append("servo_output_stale")
+            else:
+                motor_vals = servo_outputs_us[: self.servo_motor_channels]
+                if any(v < 0 or v > 0xFFFF for v in motor_vals):
+                    health_reasons.append("servo_output_stale")
+                elif (
+                    sum(1 for v in motor_vals if v >= self.max_servo_saturation_us)
+                    >= self.max_saturated_motors
+                ):
+                    health_reasons.append("servo_output_saturated")
+        if self.require_firmware_capabilities is not None:
+            if firmware_capabilities is None:
+                health_reasons.append("autopilot_version_missing")
+            elif (
+                firmware_capabilities & self.require_firmware_capabilities
+            ) != self.require_firmware_capabilities:
+                health_reasons.append("autopilot_capabilities_missing")
+        if self.max_system_time_rollback_ms is not None:
+            if (
+                system_time_stale
+                or system_time_rollback_ms is None
+                or system_time_rollback_ms < 0
+            ):
+                health_reasons.append("system_time_stale")
+            elif system_time_rollback_ms > self.max_system_time_rollback_ms or (
+                self.max_system_time_rollback_ms == 0 and system_time_rollback_count > 0
+            ):
+                health_reasons.append("system_time_rollback")
+        if self.require_sensor_health_mask is not None:
+            if sys_status_stale or sensor_health_mask is None:
+                health_reasons.append("sys_status_stale")
+            elif (
+                sensor_health_mask & self.require_sensor_health_mask
+            ) != self.require_sensor_health_mask:
+                health_reasons.append("sensor_unhealthy")
+        if self.pilot_stick_deadband_us is not None:
+            if rc_channels_stale or rc_channels_us is None:
+                health_reasons.append("rc_channels_stale")
+            else:
+                stick_stale = False
+                stick_override = False
+                for ch in self.pilot_stick_channels:
+                    if isinstance(rc_channels_us, Mapping):
+                        pwm = rc_channels_us.get(ch)
+                    else:
+                        pwm = rc_channels_us[ch - 1] if ch <= len(rc_channels_us) else None
+                    if pwm is None or pwm <= 0 or pwm >= 0xFFFF:
+                        stick_stale = True
+                        break
+                    if abs(pwm - self.pilot_stick_trim_us) > self.pilot_stick_deadband_us:
+                        stick_override = True
+                if stick_stale:
+                    health_reasons.append("rc_channels_stale")
+                elif stick_override:
+                    health_reasons.append("pilot_stick_override")
+
+    def _collect_attitude_imu_esc_reasons(
+        self,
+        health_reasons: list[str],
+        *,
+        ahrs_error_rp: float | None,
+        ahrs_stale: bool,
+        attitude_target_thrust: float | None,
+        attitude_target_stale: bool,
+        attitude_tracking_error_deg: float | None,
+        attitude_tracking_stale: bool,
+        imu_accel_g: float | None,
+        scaled_imu_stale: bool,
+        imu_disagreement_g: float | None,
+        imu_redundancy_stale: bool,
+        baro_discrepancy_hpa: float | None,
+        baro_redundancy_stale: bool,
+        esc_max_rpm: int | float | None,
+        esc_rpm_imbalance_pct: float | None,
+        esc_max_temp_c: int | float | None,
+        esc_telemetry_stale: bool,
+    ) -> None:
+        is_finite = _safety_geometry._is_finite_number
+        edge_tol = _safety_geometry._EDGE_TOL
+        if self.max_ahrs_error_rp is not None:
+            if ahrs_stale or ahrs_error_rp is None:
+                health_reasons.append("ahrs_stale")
+            elif (
+                not is_finite(ahrs_error_rp)
+                or abs(float(ahrs_error_rp)) > self.max_ahrs_error_rp + edge_tol
+            ):
+                health_reasons.append("ahrs_error_rp_high")
+        if self.max_attitude_target_thrust is not None:
+            if attitude_target_stale or attitude_target_thrust is None:
+                health_reasons.append("attitude_target_stale")
+            elif (
+                not is_finite(attitude_target_thrust)
+                or float(attitude_target_thrust) < 0.0
+                or float(attitude_target_thrust) > self.max_attitude_target_thrust + edge_tol
+            ):
+                health_reasons.append("attitude_target_thrust_high")
+        if self.max_attitude_tracking_error_deg is not None:
+            if attitude_tracking_stale or attitude_tracking_error_deg is None:
+                health_reasons.append("attitude_tracking_stale")
+            elif (
+                not is_finite(attitude_tracking_error_deg)
+                or float(attitude_tracking_error_deg) < 0.0
+                or float(attitude_tracking_error_deg)
+                > self.max_attitude_tracking_error_deg + edge_tol
+            ):
+                health_reasons.append("attitude_tracking_error_high")
+        if self.max_imu_accel_g is not None:
+            if scaled_imu_stale or imu_accel_g is None:
+                health_reasons.append("scaled_imu_stale")
+            elif (
+                not is_finite(imu_accel_g)
+                or float(imu_accel_g) < 0.0
+                or float(imu_accel_g) > self.max_imu_accel_g + edge_tol
+            ):
+                health_reasons.append("imu_accel_high")
+        if self.max_imu_disagreement_g is not None:
+            if imu_redundancy_stale or imu_disagreement_g is None:
+                health_reasons.append("imu_redundancy_stale")
+            elif (
+                not is_finite(imu_disagreement_g)
+                or float(imu_disagreement_g) < 0.0
+                or float(imu_disagreement_g) > self.max_imu_disagreement_g + edge_tol
+            ):
+                health_reasons.append("imu_disagreement_high")
+        if self.max_baro_discrepancy_hpa is not None:
+            if baro_redundancy_stale or baro_discrepancy_hpa is None:
+                health_reasons.append("baro_redundancy_stale")
+            elif (
+                not is_finite(baro_discrepancy_hpa)
+                or float(baro_discrepancy_hpa) < 0.0
+                or float(baro_discrepancy_hpa) > self.max_baro_discrepancy_hpa + edge_tol
+            ):
+                health_reasons.append("baro_discrepancy_high")
+        esc_gate_enabled = (
+            self.max_esc_rpm is not None
+            or self.max_esc_rpm_imbalance_pct is not None
+            or self.max_esc_temp_c is not None
+        )
+        if esc_gate_enabled:
+            if esc_telemetry_stale:
+                health_reasons.append("esc_telemetry_stale")
+            else:
+                esc_stale_added = False
+                if self.max_esc_rpm is not None:
+                    if esc_max_rpm is None:
+                        health_reasons.append("esc_telemetry_stale")
+                        esc_stale_added = True
+                    elif (
+                        not is_finite(esc_max_rpm)
+                        or float(esc_max_rpm) < 0.0
+                        or float(esc_max_rpm) > self.max_esc_rpm + edge_tol
+                    ):
+                        health_reasons.append("esc_rpm_high")
+                if self.max_esc_rpm_imbalance_pct is not None:
+                    if esc_rpm_imbalance_pct is None:
+                        if not esc_stale_added:
+                            health_reasons.append("esc_telemetry_stale")
+                            esc_stale_added = True
+                    elif (
+                        not is_finite(esc_rpm_imbalance_pct)
+                        or float(esc_rpm_imbalance_pct) < 0.0
+                        or float(esc_rpm_imbalance_pct)
+                        > self.max_esc_rpm_imbalance_pct + edge_tol
+                    ):
+                        health_reasons.append("esc_rpm_imbalance_high")
+                if self.max_esc_temp_c is not None:
+                    if esc_max_temp_c is None:
+                        if not esc_stale_added:
+                            health_reasons.append("esc_telemetry_stale")
+                            esc_stale_added = True
+                    elif (
+                        not is_finite(esc_max_temp_c)
+                        or float(esc_max_temp_c) < 0.0
+                        or float(esc_max_temp_c) > self.max_esc_temp_c + edge_tol
+                    ):
+                        health_reasons.append("esc_temp_high")
+
+    def _apply_envelope_and_proximity_clamps(
+        self,
+        command: Command,
+        pose: Pose,
+        altitude_m: float,
+        *,
+        dt: float | None,
+        max_speed_mps: float | None,
+        max_climb_mps: float | None,
+        max_yaw_rate_dps: float | None,
+        forward_obstacle_m: float | None,
+        obstacle_telemetry_stale: bool,
+        ground_clearance_m: float | None,
+        ground_clearance_stale: bool,
+    ) -> tuple[Command, tuple[str, ...]]:
+        edge_tol = _safety_geometry._EDGE_TOL
+        reasons: list[str] = []
+        yaw = max(-1.0, min(1.0, float(command.yaw)))
+        forward = max(-1.0, min(1.0, float(command.forward)))
+        climb = max(-1.0, min(1.0, float(command.climb)))
+        if yaw != command.yaw or forward != command.forward or climb != command.climb:
+            reasons.append("command_out_of_range")
+
+        env = self.envelope
+        move_heading_deg = (
+            pose.heading_deg + yaw * max_yaw_rate_dps * dt
+            if dt is not None and max_yaw_rate_dps is not None
+            else pose.heading_deg
+        )
+        h = math.radians(move_heading_deg)
+        sign = 1.0 if forward > 0.0 else (-1.0 if forward < 0.0 else 0.0)
+        ux = sign * math.sin(h)
+        uy = sign * math.cos(h)
+
+        step_aware_horiz = dt is not None and max_speed_mps is not None
+        forward, horiz_reasons = _safety_geometry._clamp_horizontal_geofence(
+            env,
+            pose.east,
+            pose.north,
+            ux,
+            uy,
+            forward,
+            lookahead_m=self.lookahead_m,
+            dt=dt,
+            max_speed_mps=max_speed_mps,
+        )
+        reasons.extend(horiz_reasons)
+
+        # Forward obstacle proximity braking (blocks approach only; permits backing away & turning)
+        if self.min_obstacle_distance_m is not None and forward > 0.0:
+            if obstacle_telemetry_stale:
+                forward = 0.0
+                reasons.append("obstacle_telemetry_stale")
+            elif forward_obstacle_m is not None:
+                if forward_obstacle_m <= self.min_obstacle_distance_m + edge_tol:
+                    forward = 0.0
+                    reasons.append("obstacle_proximity")
+                elif step_aware_horiz:
+                    assert max_speed_mps is not None and dt is not None
+                    step_scale = max_speed_mps * dt
+                    clearance = forward_obstacle_m - self.min_obstacle_distance_m
+                    if forward * step_scale > clearance + edge_tol:
+                        forward = (
+                            0.0 if clearance <= edge_tol else min(forward, clearance / step_scale)
+                        )
+                        reasons.append("obstacle_proximity")
+                else:
+                    min_probe = min(0.25, self.lookahead_m)
+                    probe_dist = max(min_probe, forward * self.lookahead_m)
+                    if forward_obstacle_m - probe_dist < self.min_obstacle_distance_m - edge_tol:
+                        forward = 0.0
+                        reasons.append("obstacle_proximity")
+
+        # Altitude ceiling and floor (still permit recovery climb/descent back inside bounds)
+        climb, alt_reasons = _safety_geometry._clamp_altitude_bounds(
+            env,
+            altitude_m,
+            climb,
+            dt=dt,
+            max_climb_mps=max_climb_mps,
+        )
+        reasons.extend(alt_reasons)
+
+        # Downward rangefinder AGL clearance floor (blocks descent only; permits climb)
+        if self.min_ground_clearance_m is not None and climb < 0.0:
+            if ground_clearance_stale or ground_clearance_m is None or ground_clearance_m < 0.0:
+                climb = 0.0
+                reasons.append("ground_clearance_stale")
+            elif dt is not None and max_climb_mps is not None:
+                climb_scale = max_climb_mps * dt
+                if ground_clearance_m <= self.min_ground_clearance_m + edge_tol:
+                    climb = 0.0
+                    reasons.append("ground_clearance_floor")
+                elif (
+                    ground_clearance_m + climb * climb_scale
+                    < self.min_ground_clearance_m - edge_tol
+                ):
+                    climb = -max(
+                        0.0, (ground_clearance_m - self.min_ground_clearance_m) / climb_scale
+                    )
+                    reasons.append("ground_clearance_floor")
+            elif ground_clearance_m <= self.min_ground_clearance_m + edge_tol:
+                climb = 0.0
+                reasons.append("ground_clearance_floor")
+
+        return Command(yaw=yaw, forward=forward, climb=climb), tuple(reasons)
 
     def filter(
         self,
@@ -1448,176 +1443,73 @@ class SafetySupervisor:
         `autopilot_non_guided=True` suppresses non-zero commands to zero. Manual kill
         always takes highest priority, followed by LAND escalation, then RTL escalation.
         """
-        if mode is not None and not isinstance(mode, Mode):
-            raise ValueError("mode must be a Mode or None")
-        if not isinstance(request_return_home, bool):
-            raise ValueError("request_return_home must be a bool")
-        if not isinstance(autopilot_non_guided, bool):
-            raise ValueError("autopilot_non_guided must be a bool")
-        if not isinstance(gps_unhealthy, bool):
-            raise ValueError("gps_unhealthy must be a bool")
-        if not isinstance(battery_low, bool):
-            raise ValueError("battery_low must be a bool")
-        if not isinstance(battery_telemetry_stale, bool):
-            raise ValueError("battery_telemetry_stale must be a bool")
-        if not isinstance(autopilot_fence_breached, bool):
-            raise ValueError("autopilot_fence_breached must be a bool")
-        if not isinstance(fence_status_stale, bool):
-            raise ValueError("fence_status_stale must be a bool")
-        if not isinstance(obstacle_telemetry_stale, bool):
-            raise ValueError("obstacle_telemetry_stale must be a bool")
-        if not isinstance(ground_clearance_stale, bool):
-            raise ValueError("ground_clearance_stale must be a bool")
-        if not isinstance(attitude_telemetry_stale, bool):
-            raise ValueError("attitude_telemetry_stale must be a bool")
-        if not isinstance(ekf_unhealthy, bool):
-            raise ValueError("ekf_unhealthy must be a bool")
-        if not isinstance(ekf_telemetry_stale, bool):
-            raise ValueError("ekf_telemetry_stale must be a bool")
-        if not isinstance(battery_status_unhealthy, bool):
-            raise ValueError("battery_status_unhealthy must be a bool")
-        if not isinstance(battery_status_stale, bool):
-            raise ValueError("battery_status_stale must be a bool")
-        if not isinstance(vibration_telemetry_stale, bool):
-            raise ValueError("vibration_telemetry_stale must be a bool")
-        if not isinstance(gps_telemetry_stale, bool):
-            raise ValueError("gps_telemetry_stale must be a bool")
-        if not isinstance(power_status_stale, bool):
-            raise ValueError("power_status_stale must be a bool")
-        if not isinstance(servo_output_stale, bool):
-            raise ValueError("servo_output_stale must be a bool")
-        if servo_outputs_us is not None:
-            if not isinstance(servo_outputs_us, Sequence) or isinstance(
-                servo_outputs_us, (str, bytes, bytearray, memoryview)
-            ):
-                raise ValueError("servo_outputs_us must be a sequence of integers or None")
-            for idx, val in enumerate(servo_outputs_us):
-                if isinstance(val, bool) or not isinstance(val, int):
-                    raise ValueError(f"servo_outputs_us[{idx}] must be an integer")
-        if firmware_capabilities is not None and (
-            isinstance(firmware_capabilities, bool)
-            or not isinstance(firmware_capabilities, int)
-            or firmware_capabilities < 0
-        ):
-            raise ValueError("firmware_capabilities must be a non-negative integer or None")
-        if not isinstance(system_time_stale, bool):
-            raise ValueError("system_time_stale must be a bool")
-        if not isinstance(sys_status_stale, bool):
-            raise ValueError("sys_status_stale must be a bool")
-        if sensor_health_mask is not None and (
-            isinstance(sensor_health_mask, bool)
-            or not isinstance(sensor_health_mask, int)
-            or sensor_health_mask < 0
-        ):
-            raise ValueError("sensor_health_mask must be a non-negative integer or None")
-        if not isinstance(rc_channels_stale, bool):
-            raise ValueError("rc_channels_stale must be a bool")
-        if rc_channels_us is not None:
-            if isinstance(rc_channels_us, Mapping):
-                for ch_k, ch_v in rc_channels_us.items():
-                    if isinstance(ch_k, bool) or not isinstance(ch_k, int) or not 1 <= ch_k <= 18:
-                        raise ValueError("rc_channels_us keys must be integers in 1..18")
-                    if ch_v is not None and (isinstance(ch_v, bool) or not isinstance(ch_v, int)):
-                        raise ValueError(f"rc_channels_us[{ch_k}] must be an integer or None")
-            elif isinstance(rc_channels_us, Sequence) and not isinstance(
-                rc_channels_us, (str, bytes, bytearray, memoryview)
-            ):
-                for idx, ch_v in enumerate(rc_channels_us):
-                    if ch_v is not None and (isinstance(ch_v, bool) or not isinstance(ch_v, int)):
-                        raise ValueError(f"rc_channels_us[{idx}] must be an integer or None")
-            else:
-                raise ValueError("rc_channels_us must be a mapping, sequence, or None")
-        if not isinstance(ahrs_stale, bool):
-            raise ValueError("ahrs_stale must be a bool")
-        if ahrs_error_rp is not None and (
-            isinstance(ahrs_error_rp, bool) or not isinstance(ahrs_error_rp, (int, float))
-        ):
-            raise ValueError("ahrs_error_rp must be a number or None")
-        if not isinstance(attitude_target_stale, bool):
-            raise ValueError("attitude_target_stale must be a bool")
-        if attitude_target_thrust is not None and (
-            isinstance(attitude_target_thrust, bool)
-            or not isinstance(attitude_target_thrust, (int, float))
-        ):
-            raise ValueError("attitude_target_thrust must be a number or None")
-        if not isinstance(attitude_tracking_stale, bool):
-            raise ValueError("attitude_tracking_stale must be a bool")
-        if attitude_tracking_error_deg is not None and (
-            isinstance(attitude_tracking_error_deg, bool)
-            or not isinstance(attitude_tracking_error_deg, (int, float))
-        ):
-            raise ValueError("attitude_tracking_error_deg must be a number or None")
-        if not isinstance(scaled_imu_stale, bool):
-            raise ValueError("scaled_imu_stale must be a bool")
-        if imu_accel_g is not None and (
-            isinstance(imu_accel_g, bool) or not isinstance(imu_accel_g, (int, float))
-        ):
-            raise ValueError("imu_accel_g must be a number or None")
-        if not isinstance(imu_redundancy_stale, bool):
-            raise ValueError("imu_redundancy_stale must be a bool")
-        if imu_disagreement_g is not None and (
-            isinstance(imu_disagreement_g, bool)
-            or not isinstance(imu_disagreement_g, (int, float))
-        ):
-            raise ValueError("imu_disagreement_g must be a number or None")
-        if not isinstance(baro_redundancy_stale, bool):
-            raise ValueError("baro_redundancy_stale must be a bool")
-        if baro_discrepancy_hpa is not None and (
-            isinstance(baro_discrepancy_hpa, bool)
-            or not isinstance(baro_discrepancy_hpa, (int, float))
-        ):
-            raise ValueError("baro_discrepancy_hpa must be a number or None")
-        if not isinstance(esc_telemetry_stale, bool):
-            raise ValueError("esc_telemetry_stale must be a bool")
-        for esc_opt_name, esc_opt_val in (
-            ("esc_max_rpm", esc_max_rpm),
-            ("esc_rpm_imbalance_pct", esc_rpm_imbalance_pct),
-            ("esc_max_temp_c", esc_max_temp_c),
-        ):
-            if esc_opt_val is not None and (
-                isinstance(esc_opt_val, bool) or not isinstance(esc_opt_val, (int, float))
-            ):
-                raise ValueError(f"{esc_opt_name} must be a number or None")
-        if system_time_rollback_ms is not None and (
-            isinstance(system_time_rollback_ms, bool)
-            or not isinstance(system_time_rollback_ms, int)
-        ):
-            raise ValueError("system_time_rollback_ms must be an integer or None")
-        if (
-            isinstance(system_time_rollback_count, bool)
-            or not isinstance(system_time_rollback_count, int)
-            or system_time_rollback_count < 0
-        ):
-            raise ValueError("system_time_rollback_count must be a non-negative integer")
-        if battery_remaining_pct is not None and (
-            isinstance(battery_remaining_pct, bool)
-            or not isinstance(battery_remaining_pct, int)
-        ):
-            raise ValueError("battery_remaining_pct must be an integer or None")
-        if gps_satellites is not None and (
-            isinstance(gps_satellites, bool) or not isinstance(gps_satellites, int)
-        ):
-            raise ValueError("gps_satellites must be an integer or None")
-        for opt_name, opt_val in (
-            ("forward_obstacle_m", forward_obstacle_m),
-            ("ground_clearance_m", ground_clearance_m),
-            ("tilt_deg", tilt_deg),
-            ("ekf_variance", ekf_variance),
-            ("vibration_mps2", vibration_mps2),
-            ("gps_hdop", gps_hdop),
-            ("gps_h_acc_m", gps_h_acc_m),
-            ("board_voltage_v", board_voltage_v),
-            ("timestamp_s", timestamp_s),
-        ):
-            if opt_val is not None and (
-                isinstance(opt_val, bool) or not isinstance(opt_val, (int, float))
-            ):
-                raise ValueError(f"{opt_name} must be a number or None")
+        self._validate_filter_inputs(
+            mode=mode,
+            bool_flags=(
+                ("request_return_home", request_return_home),
+                ("autopilot_non_guided", autopilot_non_guided),
+                ("gps_unhealthy", gps_unhealthy),
+                ("battery_low", battery_low),
+                ("battery_telemetry_stale", battery_telemetry_stale),
+                ("autopilot_fence_breached", autopilot_fence_breached),
+                ("fence_status_stale", fence_status_stale),
+                ("obstacle_telemetry_stale", obstacle_telemetry_stale),
+                ("ground_clearance_stale", ground_clearance_stale),
+                ("attitude_telemetry_stale", attitude_telemetry_stale),
+                ("ekf_unhealthy", ekf_unhealthy),
+                ("ekf_telemetry_stale", ekf_telemetry_stale),
+                ("battery_status_unhealthy", battery_status_unhealthy),
+                ("battery_status_stale", battery_status_stale),
+                ("vibration_telemetry_stale", vibration_telemetry_stale),
+                ("gps_telemetry_stale", gps_telemetry_stale),
+                ("power_status_stale", power_status_stale),
+                ("servo_output_stale", servo_output_stale),
+                ("system_time_stale", system_time_stale),
+                ("sys_status_stale", sys_status_stale),
+                ("rc_channels_stale", rc_channels_stale),
+                ("ahrs_stale", ahrs_stale),
+                ("attitude_target_stale", attitude_target_stale),
+                ("attitude_tracking_stale", attitude_tracking_stale),
+                ("scaled_imu_stale", scaled_imu_stale),
+                ("imu_redundancy_stale", imu_redundancy_stale),
+                ("baro_redundancy_stale", baro_redundancy_stale),
+                ("esc_telemetry_stale", esc_telemetry_stale),
+            ),
+            servo_outputs_us=servo_outputs_us,
+            firmware_capabilities=firmware_capabilities,
+            sensor_health_mask=sensor_health_mask,
+            rc_channels_us=rc_channels_us,
+            optional_numbers=(
+                ("ahrs_error_rp", ahrs_error_rp),
+                ("attitude_target_thrust", attitude_target_thrust),
+                ("attitude_tracking_error_deg", attitude_tracking_error_deg),
+                ("imu_accel_g", imu_accel_g),
+                ("imu_disagreement_g", imu_disagreement_g),
+                ("baro_discrepancy_hpa", baro_discrepancy_hpa),
+                ("esc_max_rpm", esc_max_rpm),
+                ("esc_rpm_imbalance_pct", esc_rpm_imbalance_pct),
+                ("esc_max_temp_c", esc_max_temp_c),
+                ("forward_obstacle_m", forward_obstacle_m),
+                ("ground_clearance_m", ground_clearance_m),
+                ("tilt_deg", tilt_deg),
+                ("ekf_variance", ekf_variance),
+                ("vibration_mps2", vibration_mps2),
+                ("gps_hdop", gps_hdop),
+                ("gps_h_acc_m", gps_h_acc_m),
+                ("board_voltage_v", board_voltage_v),
+                ("timestamp_s", timestamp_s),
+            ),
+            system_time_rollback_ms=system_time_rollback_ms,
+            system_time_rollback_count=system_time_rollback_count,
+            battery_remaining_pct=battery_remaining_pct,
+            gps_satellites=gps_satellites,
+        )
+
         if manual_kill:
             self._latch_kill(kill_reason)
         if self._kill_latched:
             return self._record_decision(
-                SafeCommand(
+                _safety_audit.SafeCommand(
                     command=Command(0.0, 0.0, 0.0),
                     clamped=True,
                     kill_latched=True,
@@ -1629,130 +1521,63 @@ class SafetySupervisor:
                 timestamp_s=timestamp_s,
             )
 
-        if self.escalate_return_home and (
-            request_return_home or mode is Mode.RETURN_HOME_REQUESTED
-        ):
-            self._rtl_requested = True
-        if self.require_gps_3d_fix and self.escalate_on_gps_loss and gps_unhealthy:
-            self._gps_land_requested = True
-            self._land_requested = True
-        ekf_gate_enabled = self.require_ekf_healthy or self.max_ekf_variance is not None
-        ekf_var_finite = ekf_variance is not None and _is_finite_number(ekf_variance)
-        ekf_stale_hit = ekf_gate_enabled and (
-            ekf_telemetry_stale
-            or (
-                self.max_ekf_variance is not None
-                and (ekf_variance is None or not ekf_var_finite or float(ekf_variance) < 0.0)
-            )
+        (
+            ekf_gate_enabled,
+            ekf_stale_hit,
+            ekf_unhealthy_hit,
+            ekf_var_hit,
+            escalated_safe,
+        ) = self._evaluate_escalation_latch(
+            request_return_home=request_return_home,
+            mode=mode,
+            gps_unhealthy=gps_unhealthy,
+            ekf_unhealthy=ekf_unhealthy,
+            ekf_telemetry_stale=ekf_telemetry_stale,
+            ekf_variance=ekf_variance,
+            autopilot_non_guided=autopilot_non_guided,
         )
-        ekf_unhealthy_hit = (
-            self.require_ekf_healthy and not ekf_telemetry_stale and ekf_unhealthy
-        )
-        ekf_var_hit = (
-            self.max_ekf_variance is not None
-            and not ekf_stale_hit
-            and ekf_var_finite
-            and float(ekf_variance) > self.max_ekf_variance + _EDGE_TOL
-        )
-        if self.escalate_on_ekf_unhealthy and (
-            ekf_stale_hit or ekf_unhealthy_hit or ekf_var_hit
-        ):
-            self._ekf_land_requested = True
-            self._land_requested = True
-        if self._rtl_requested or self._land_requested:
-            esc_reasons: list[str] = []
-            if self._rtl_requested:
-                esc_reasons.append(
-                    "mission_land_requested"
-                    if self.escalate_action == "land"
-                    else "mission_rtl_requested"
-                )
-            if self._gps_land_requested or (
-                self._land_requested and not self._ekf_land_requested
-            ):
-                esc_reasons.append("gps_loss_land_requested")
-            if self._ekf_land_requested:
-                esc_reasons.append("ekf_unhealthy_land_requested")
-            if self.suppress_non_guided and autopilot_non_guided:
-                esc_reasons.append("autopilot_non_guided")
+        if escalated_safe is not None:
             return self._record_decision(
-                SafeCommand(
-                    command=Command(0.0, 0.0, 0.0),
-                    clamped=True,
-                    kill_latched=False,
-                    reasons=tuple(esc_reasons),
-                ),
+                escalated_safe,
                 command=command,
                 pose=pose,
                 altitude_m=altitude_m,
                 timestamp_s=timestamp_s,
             )
 
-        numeric_values = (
-            command.yaw,
-            command.forward,
-            command.climb,
-            pose.east,
-            pose.north,
-            pose.heading_deg,
-            altitude_m,
-        )
-        optional_limits = (
-            dt,
-            max_speed_mps,
-            max_climb_mps,
-            max_yaw_rate_dps,
-            forward_obstacle_m,
-            ground_clearance_m,
-            tilt_deg,
-            ekf_variance,
-            vibration_mps2,
-            gps_hdop,
-            gps_h_acc_m,
-            board_voltage_v,
-            timestamp_s,
-        )
-        if any(not _is_finite_number(v) for v in numeric_values) or any(
-            v is not None and not _is_finite_number(v) for v in optional_limits
-        ) or (
-            self.max_ahrs_error_rp is None
-            and ahrs_error_rp is not None
-            and not _is_finite_number(ahrs_error_rp)
-        ) or (
-            self.max_attitude_target_thrust is None
-            and attitude_target_thrust is not None
-            and not _is_finite_number(attitude_target_thrust)
-        ) or (
-            self.max_attitude_tracking_error_deg is None
-            and attitude_tracking_error_deg is not None
-            and not _is_finite_number(attitude_tracking_error_deg)
-        ) or (
-            self.max_imu_accel_g is None
-            and imu_accel_g is not None
-            and not _is_finite_number(imu_accel_g)
-        ) or (
-            self.max_imu_disagreement_g is None
-            and imu_disagreement_g is not None
-            and not _is_finite_number(imu_disagreement_g)
-        ) or (
-            self.max_baro_discrepancy_hpa is None
-            and baro_discrepancy_hpa is not None
-            and not _is_finite_number(baro_discrepancy_hpa)
-        ) or (
-            self.max_esc_rpm is None
-            and esc_max_rpm is not None
-            and not _is_finite_number(esc_max_rpm)
-        ) or (
-            self.max_esc_rpm_imbalance_pct is None
-            and esc_rpm_imbalance_pct is not None
-            and not _is_finite_number(esc_rpm_imbalance_pct)
-        ) or (
-            self.max_esc_temp_c is None
-            and esc_max_temp_c is not None
-            and not _is_finite_number(esc_max_temp_c)
+        if self._has_non_finite_filter_inputs(
+            command=command,
+            pose=pose,
+            altitude_m=altitude_m,
+            optional_limits=(
+                dt,
+                max_speed_mps,
+                max_climb_mps,
+                max_yaw_rate_dps,
+                forward_obstacle_m,
+                ground_clearance_m,
+                tilt_deg,
+                ekf_variance,
+                vibration_mps2,
+                gps_hdop,
+                gps_h_acc_m,
+                board_voltage_v,
+                timestamp_s,
+            ),
+            gated_telemetry_checks=(
+                (self.max_ahrs_error_rp, ahrs_error_rp),
+                (self.max_attitude_target_thrust, attitude_target_thrust),
+                (self.max_attitude_tracking_error_deg, attitude_tracking_error_deg),
+                (self.max_imu_accel_g, imu_accel_g),
+                (self.max_imu_disagreement_g, imu_disagreement_g),
+                (self.max_baro_discrepancy_hpa, baro_discrepancy_hpa),
+                (self.max_esc_rpm, esc_max_rpm),
+                (self.max_esc_rpm_imbalance_pct, esc_rpm_imbalance_pct),
+                (self.max_esc_temp_c, esc_max_temp_c),
+            ),
         ):
             return self._record_decision(
-                SafeCommand(
+                _safety_audit.SafeCommand(
                     command=Command(0.0, 0.0, 0.0),
                     clamped=True,
                     kill_latched=False,
@@ -1773,244 +1598,68 @@ class SafetySupervisor:
                 raise ValueError(f"{name} must be finite and positive")
 
         health_reasons: list[str] = []
-        if self.require_gps_3d_fix and gps_unhealthy:
-            health_reasons.append("gps_no_3d_fix")
-        if self.min_battery_voltage_v is not None:
-            if battery_telemetry_stale:
-                health_reasons.append("battery_telemetry_stale")
-            elif battery_low:
-                health_reasons.append("battery_low")
-        if self.max_tilt_deg is not None:
-            if attitude_telemetry_stale or tilt_deg is None or tilt_deg < 0.0:
-                health_reasons.append("attitude_telemetry_stale")
-            elif tilt_deg > self.max_tilt_deg + _EDGE_TOL:
-                health_reasons.append("excessive_tilt")
-        if self.suppress_on_fence_breach:
-            if autopilot_fence_breached:
-                health_reasons.append("autopilot_fence_breach")
-            elif fence_status_stale:
-                health_reasons.append("fence_status_stale")
-        if ekf_gate_enabled:
-            if ekf_stale_hit:
-                health_reasons.append("ekf_telemetry_stale")
-            else:
-                if ekf_unhealthy_hit:
-                    health_reasons.append("ekf_unhealthy")
-                if ekf_var_hit:
-                    health_reasons.append("ekf_variance_exceeded")
-        if self.require_battery_ok:
-            if battery_status_stale:
-                health_reasons.append("battery_status_stale")
-            elif battery_status_unhealthy:
-                health_reasons.append("battery_status_unhealthy")
-        if self.min_battery_remaining_pct is not None:
-            if battery_status_stale:
-                if "battery_status_stale" not in health_reasons:
-                    health_reasons.append("battery_status_stale")
-            elif (
-                battery_remaining_pct is None
-                or battery_remaining_pct < 0
-                or battery_remaining_pct > 100
-            ):
-                health_reasons.append("battery_remaining_unavailable")
-            elif battery_remaining_pct < self.min_battery_remaining_pct:
-                health_reasons.append("battery_remaining_low")
-        if self.max_vibration_mps2 is not None:
-            if vibration_telemetry_stale or vibration_mps2 is None or vibration_mps2 < 0.0:
-                health_reasons.append("vibration_telemetry_stale")
-            elif float(vibration_mps2) > self.max_vibration_mps2 + _EDGE_TOL:
-                health_reasons.append("excessive_vibration")
-        gps_quality_gate = (
-            self.min_gps_satellites is not None
-            or self.max_gps_hdop is not None
-            or self.max_gps_h_acc_m is not None
+        self._collect_core_health_reasons(
+            health_reasons,
+            gps_unhealthy=gps_unhealthy,
+            battery_low=battery_low,
+            battery_telemetry_stale=battery_telemetry_stale,
+            tilt_deg=tilt_deg,
+            attitude_telemetry_stale=attitude_telemetry_stale,
+            autopilot_fence_breached=autopilot_fence_breached,
+            fence_status_stale=fence_status_stale,
+            ekf_gate_enabled=ekf_gate_enabled,
+            ekf_stale_hit=ekf_stale_hit,
+            ekf_unhealthy_hit=ekf_unhealthy_hit,
+            ekf_var_hit=ekf_var_hit,
         )
-        if gps_quality_gate:
-            if gps_telemetry_stale:
-                health_reasons.append("gps_telemetry_stale")
-            else:
-                if self.min_gps_satellites is not None:
-                    if gps_satellites is None or gps_satellites < 0 or gps_satellites >= 255:
-                        health_reasons.append("gps_satellites_unavailable")
-                    elif gps_satellites < self.min_gps_satellites:
-                        health_reasons.append("gps_satellites_low")
-                if self.max_gps_hdop is not None:
-                    if gps_hdop is None or float(gps_hdop) <= 0.0:
-                        health_reasons.append("gps_hdop_unavailable")
-                    elif float(gps_hdop) > self.max_gps_hdop + _EDGE_TOL:
-                        health_reasons.append("gps_hdop_high")
-                if self.max_gps_h_acc_m is not None:
-                    if gps_h_acc_m is None or float(gps_h_acc_m) <= 0.0:
-                        health_reasons.append("gps_h_acc_unavailable")
-                    elif float(gps_h_acc_m) > self.max_gps_h_acc_m + _EDGE_TOL:
-                        health_reasons.append("gps_h_acc_high")
-        if self.min_board_voltage_v is not None:
-            if power_status_stale or board_voltage_v is None or float(board_voltage_v) <= 0.0:
-                health_reasons.append("power_status_stale")
-            elif float(board_voltage_v) < self.min_board_voltage_v - _EDGE_TOL:
-                health_reasons.append("board_voltage_low")
-        if self.max_servo_saturation_us is not None:
-            if (
-                servo_output_stale
-                or servo_outputs_us is None
-                or len(servo_outputs_us) < self.servo_motor_channels
-            ):
-                health_reasons.append("servo_output_stale")
-            else:
-                motor_vals = servo_outputs_us[: self.servo_motor_channels]
-                if any(v < 0 or v > 0xFFFF for v in motor_vals):
-                    health_reasons.append("servo_output_stale")
-                elif (
-                    sum(1 for v in motor_vals if v >= self.max_servo_saturation_us)
-                    >= self.max_saturated_motors
-                ):
-                    health_reasons.append("servo_output_saturated")
-        if self.require_firmware_capabilities is not None:
-            if firmware_capabilities is None:
-                health_reasons.append("autopilot_version_missing")
-            elif (
-                firmware_capabilities & self.require_firmware_capabilities
-            ) != self.require_firmware_capabilities:
-                health_reasons.append("autopilot_capabilities_missing")
-        if self.max_system_time_rollback_ms is not None:
-            if (
-                system_time_stale
-                or system_time_rollback_ms is None
-                or system_time_rollback_ms < 0
-            ):
-                health_reasons.append("system_time_stale")
-            elif system_time_rollback_ms > self.max_system_time_rollback_ms or (
-                self.max_system_time_rollback_ms == 0 and system_time_rollback_count > 0
-            ):
-                health_reasons.append("system_time_rollback")
-        if self.require_sensor_health_mask is not None:
-            if sys_status_stale or sensor_health_mask is None:
-                health_reasons.append("sys_status_stale")
-            elif (
-                sensor_health_mask & self.require_sensor_health_mask
-            ) != self.require_sensor_health_mask:
-                health_reasons.append("sensor_unhealthy")
-        if self.pilot_stick_deadband_us is not None:
-            if rc_channels_stale or rc_channels_us is None:
-                health_reasons.append("rc_channels_stale")
-            else:
-                stick_stale = False
-                stick_override = False
-                for ch in self.pilot_stick_channels:
-                    if isinstance(rc_channels_us, Mapping):
-                        pwm = rc_channels_us.get(ch)
-                    else:
-                        pwm = rc_channels_us[ch - 1] if ch <= len(rc_channels_us) else None
-                    if pwm is None or pwm <= 0 or pwm >= 0xFFFF:
-                        stick_stale = True
-                        break
-                    if abs(pwm - self.pilot_stick_trim_us) > self.pilot_stick_deadband_us:
-                        stick_override = True
-                if stick_stale:
-                    health_reasons.append("rc_channels_stale")
-                elif stick_override:
-                    health_reasons.append("pilot_stick_override")
-        if self.max_ahrs_error_rp is not None:
-            if ahrs_stale or ahrs_error_rp is None:
-                health_reasons.append("ahrs_stale")
-            elif (
-                not _is_finite_number(ahrs_error_rp)
-                or abs(float(ahrs_error_rp)) > self.max_ahrs_error_rp + _EDGE_TOL
-            ):
-                health_reasons.append("ahrs_error_rp_high")
-        if self.max_attitude_target_thrust is not None:
-            if attitude_target_stale or attitude_target_thrust is None:
-                health_reasons.append("attitude_target_stale")
-            elif (
-                not _is_finite_number(attitude_target_thrust)
-                or float(attitude_target_thrust) < 0.0
-                or float(attitude_target_thrust) > self.max_attitude_target_thrust + _EDGE_TOL
-            ):
-                health_reasons.append("attitude_target_thrust_high")
-        if self.max_attitude_tracking_error_deg is not None:
-            if attitude_tracking_stale or attitude_tracking_error_deg is None:
-                health_reasons.append("attitude_tracking_stale")
-            elif (
-                not _is_finite_number(attitude_tracking_error_deg)
-                or float(attitude_tracking_error_deg) < 0.0
-                or float(attitude_tracking_error_deg)
-                > self.max_attitude_tracking_error_deg + _EDGE_TOL
-            ):
-                health_reasons.append("attitude_tracking_error_high")
-        if self.max_imu_accel_g is not None:
-            if scaled_imu_stale or imu_accel_g is None:
-                health_reasons.append("scaled_imu_stale")
-            elif (
-                not _is_finite_number(imu_accel_g)
-                or float(imu_accel_g) < 0.0
-                or float(imu_accel_g) > self.max_imu_accel_g + _EDGE_TOL
-            ):
-                health_reasons.append("imu_accel_high")
-        if self.max_imu_disagreement_g is not None:
-            if imu_redundancy_stale or imu_disagreement_g is None:
-                health_reasons.append("imu_redundancy_stale")
-            elif (
-                not _is_finite_number(imu_disagreement_g)
-                or float(imu_disagreement_g) < 0.0
-                or float(imu_disagreement_g) > self.max_imu_disagreement_g + _EDGE_TOL
-            ):
-                health_reasons.append("imu_disagreement_high")
-        if self.max_baro_discrepancy_hpa is not None:
-            if baro_redundancy_stale or baro_discrepancy_hpa is None:
-                health_reasons.append("baro_redundancy_stale")
-            elif (
-                not _is_finite_number(baro_discrepancy_hpa)
-                or float(baro_discrepancy_hpa) < 0.0
-                or float(baro_discrepancy_hpa) > self.max_baro_discrepancy_hpa + _EDGE_TOL
-            ):
-                health_reasons.append("baro_discrepancy_high")
-        esc_gate_enabled = (
-            self.max_esc_rpm is not None
-            or self.max_esc_rpm_imbalance_pct is not None
-            or self.max_esc_temp_c is not None
+        self._collect_power_gps_system_reasons(
+            health_reasons,
+            battery_status_unhealthy=battery_status_unhealthy,
+            battery_status_stale=battery_status_stale,
+            battery_remaining_pct=battery_remaining_pct,
+            vibration_mps2=vibration_mps2,
+            vibration_telemetry_stale=vibration_telemetry_stale,
+            gps_telemetry_stale=gps_telemetry_stale,
+            gps_satellites=gps_satellites,
+            gps_hdop=gps_hdop,
+            gps_h_acc_m=gps_h_acc_m,
+            board_voltage_v=board_voltage_v,
+            power_status_stale=power_status_stale,
+            servo_outputs_us=servo_outputs_us,
+            servo_output_stale=servo_output_stale,
+            firmware_capabilities=firmware_capabilities,
+            system_time_rollback_ms=system_time_rollback_ms,
+            system_time_rollback_count=system_time_rollback_count,
+            system_time_stale=system_time_stale,
+            sensor_health_mask=sensor_health_mask,
+            sys_status_stale=sys_status_stale,
+            rc_channels_us=rc_channels_us,
+            rc_channels_stale=rc_channels_stale,
         )
-        if esc_gate_enabled:
-            if esc_telemetry_stale:
-                health_reasons.append("esc_telemetry_stale")
-            else:
-                esc_stale_added = False
-                if self.max_esc_rpm is not None:
-                    if esc_max_rpm is None:
-                        health_reasons.append("esc_telemetry_stale")
-                        esc_stale_added = True
-                    elif (
-                        not _is_finite_number(esc_max_rpm)
-                        or float(esc_max_rpm) < 0.0
-                        or float(esc_max_rpm) > self.max_esc_rpm + _EDGE_TOL
-                    ):
-                        health_reasons.append("esc_rpm_high")
-                if self.max_esc_rpm_imbalance_pct is not None:
-                    if esc_rpm_imbalance_pct is None:
-                        if not esc_stale_added:
-                            health_reasons.append("esc_telemetry_stale")
-                            esc_stale_added = True
-                    elif (
-                        not _is_finite_number(esc_rpm_imbalance_pct)
-                        or float(esc_rpm_imbalance_pct) < 0.0
-                        or float(esc_rpm_imbalance_pct) > self.max_esc_rpm_imbalance_pct + _EDGE_TOL
-                    ):
-                        health_reasons.append("esc_rpm_imbalance_high")
-                if self.max_esc_temp_c is not None:
-                    if esc_max_temp_c is None:
-                        if not esc_stale_added:
-                            health_reasons.append("esc_telemetry_stale")
-                            esc_stale_added = True
-                    elif (
-                        not _is_finite_number(esc_max_temp_c)
-                        or float(esc_max_temp_c) < 0.0
-                        or float(esc_max_temp_c) > self.max_esc_temp_c + _EDGE_TOL
-                    ):
-                        health_reasons.append("esc_temp_high")
+        self._collect_attitude_imu_esc_reasons(
+            health_reasons,
+            ahrs_error_rp=ahrs_error_rp,
+            ahrs_stale=ahrs_stale,
+            attitude_target_thrust=attitude_target_thrust,
+            attitude_target_stale=attitude_target_stale,
+            attitude_tracking_error_deg=attitude_tracking_error_deg,
+            attitude_tracking_stale=attitude_tracking_stale,
+            imu_accel_g=imu_accel_g,
+            scaled_imu_stale=scaled_imu_stale,
+            imu_disagreement_g=imu_disagreement_g,
+            imu_redundancy_stale=imu_redundancy_stale,
+            baro_discrepancy_hpa=baro_discrepancy_hpa,
+            baro_redundancy_stale=baro_redundancy_stale,
+            esc_max_rpm=esc_max_rpm,
+            esc_rpm_imbalance_pct=esc_rpm_imbalance_pct,
+            esc_max_temp_c=esc_max_temp_c,
+            esc_telemetry_stale=esc_telemetry_stale,
+        )
         if health_reasons:
             if self.suppress_non_guided and autopilot_non_guided:
                 health_reasons.append("autopilot_non_guided")
             return self._record_decision(
-                SafeCommand(
+                _safety_audit.SafeCommand(
                     command=Command(0.0, 0.0, 0.0),
                     clamped=True,
                     kill_latched=False,
@@ -2025,7 +1674,7 @@ class SafetySupervisor:
         if self.suppress_non_guided and autopilot_non_guided:
             if command.yaw != 0.0 or command.forward != 0.0 or command.climb != 0.0:
                 return self._record_decision(
-                    SafeCommand(
+                    _safety_audit.SafeCommand(
                         command=Command(0.0, 0.0, 0.0),
                         clamped=True,
                         kill_latched=False,
@@ -2037,7 +1686,7 @@ class SafetySupervisor:
                     timestamp_s=timestamp_s,
                 )
             return self._record_decision(
-                SafeCommand(
+                _safety_audit.SafeCommand(
                     command=Command(0.0, 0.0, 0.0),
                     clamped=False,
                     kill_latched=False,
@@ -2049,200 +1698,25 @@ class SafetySupervisor:
                 timestamp_s=timestamp_s,
             )
 
-        reasons: list[str] = []
-        yaw = max(-1.0, min(1.0, float(command.yaw)))
-        forward = max(-1.0, min(1.0, float(command.forward)))
-        climb = max(-1.0, min(1.0, float(command.climb)))
-        if yaw != command.yaw or forward != command.forward or climb != command.climb:
-            reasons.append("command_out_of_range")
-
-        env = self.envelope
-        move_heading_deg = (
-            pose.heading_deg + yaw * max_yaw_rate_dps * dt
-            if dt is not None and max_yaw_rate_dps is not None
-            else pose.heading_deg
+        safe_cmd, reasons = self._apply_envelope_and_proximity_clamps(
+            command,
+            pose,
+            altitude_m,
+            dt=dt,
+            max_speed_mps=max_speed_mps,
+            max_climb_mps=max_climb_mps,
+            max_yaw_rate_dps=max_yaw_rate_dps,
+            forward_obstacle_m=forward_obstacle_m,
+            obstacle_telemetry_stale=obstacle_telemetry_stale,
+            ground_clearance_m=ground_clearance_m,
+            ground_clearance_stale=ground_clearance_stale,
         )
-        h = math.radians(move_heading_deg)
-        sign = 1.0 if forward > 0.0 else (-1.0 if forward < 0.0 else 0.0)
-        ux = sign * math.sin(h)
-        uy = sign * math.cos(h)
-
-        # Horizontal radius and polygon geofences
-        dist = env.distance_from_home(pose.east, pose.north)
-        step_aware_horiz = dt is not None and max_speed_mps is not None
-        if step_aware_horiz:
-            step_scale = max_speed_mps * dt
-            if dist > env.max_radius_m + _EDGE_TOL:
-                forward = 0.0
-                reasons.append("geofence_radius")
-            elif forward != 0.0:
-                req_dist = abs(forward) * step_scale
-                safe_r = _max_safe_circle_distance(
-                    pose.east, pose.north, ux, uy, env.home_en, env.max_radius_m
-                )
-                if req_dist > safe_r + _EDGE_TOL:
-                    forward = (
-                        0.0
-                        if safe_r <= _EDGE_TOL
-                        else math.copysign(min(abs(forward), safe_r / step_scale), forward)
-                    )
-                    reasons.append("geofence_radius")
-
-            if env.polygon_en is not None:
-                if not point_in_polygon(pose.east, pose.north, env.polygon_en):
-                    forward = 0.0
-                    reasons.append("geofence_polygon")
-                elif forward != 0.0:
-                    req_dist = abs(forward) * step_scale
-                    safe_p = _max_safe_polygon_distance(
-                        pose.east, pose.north, ux, uy, req_dist, env.polygon_en
-                    )
-                    if safe_p < req_dist - _EDGE_TOL:
-                        forward = (
-                            0.0
-                            if safe_p <= _EDGE_TOL
-                            else math.copysign(min(abs(forward), safe_p / step_scale), forward)
-                        )
-                        reasons.append("geofence_polygon")
-
-            if env.exclusion_polygons_en:
-                if any(
-                    _point_strictly_in_polygon(pose.east, pose.north, excl)
-                    for excl in env.exclusion_polygons_en
-                ):
-                    forward = 0.0
-                    reasons.append("geofence_exclusion")
-                elif forward != 0.0:
-                    req_dist = abs(forward) * step_scale
-                    safe_e = min(
-                        _max_safe_exclusion_distance(
-                            pose.east, pose.north, ux, uy, req_dist, excl
-                        )
-                        for excl in env.exclusion_polygons_en
-                    )
-                    if safe_e < req_dist - _EDGE_TOL:
-                        forward = (
-                            0.0
-                            if safe_e <= _EDGE_TOL
-                            else math.copysign(min(abs(forward), safe_e / step_scale), forward)
-                        )
-                        reasons.append("geofence_exclusion")
-        else:
-            min_probe = min(0.25, self.lookahead_m)
-            probe_dist = max(min_probe, abs(forward) * self.lookahead_m) if forward != 0.0 else 0.0
-            next_e = pose.east + probe_dist * ux
-            next_n = pose.north + probe_dist * uy
-
-            if dist > env.max_radius_m + _EDGE_TOL:
-                forward = 0.0
-                reasons.append("geofence_radius")
-            elif forward != 0.0:
-                next_dist = env.distance_from_home(next_e, next_n)
-                if next_dist > env.max_radius_m + _EDGE_TOL and next_dist > dist:
-                    forward = 0.0
-                    reasons.append("geofence_radius")
-
-            if env.polygon_en is not None:
-                if not point_in_polygon(pose.east, pose.north, env.polygon_en):
-                    forward = 0.0
-                    reasons.append("geofence_polygon")
-                elif forward != 0.0 and not segment_in_polygon(
-                    pose.east, pose.north, next_e, next_n, env.polygon_en
-                ):
-                    forward = 0.0
-                    reasons.append("geofence_polygon")
-
-            if env.exclusion_polygons_en:
-                if any(
-                    _point_strictly_in_polygon(pose.east, pose.north, excl)
-                    for excl in env.exclusion_polygons_en
-                ):
-                    forward = 0.0
-                    reasons.append("geofence_exclusion")
-                elif forward != 0.0 and any(
-                    not segment_outside_polygon(pose.east, pose.north, next_e, next_n, excl)
-                    for excl in env.exclusion_polygons_en
-                ):
-                    forward = 0.0
-                    reasons.append("geofence_exclusion")
-
-        # Forward obstacle proximity braking (blocks approach only; permits backing away & turning)
-        if self.min_obstacle_distance_m is not None and forward > 0.0:
-            if obstacle_telemetry_stale:
-                forward = 0.0
-                reasons.append("obstacle_telemetry_stale")
-            elif forward_obstacle_m is not None:
-                if forward_obstacle_m <= self.min_obstacle_distance_m + _EDGE_TOL:
-                    forward = 0.0
-                    reasons.append("obstacle_proximity")
-                elif step_aware_horiz:
-                    step_scale = max_speed_mps * dt
-                    clearance = forward_obstacle_m - self.min_obstacle_distance_m
-                    if forward * step_scale > clearance + _EDGE_TOL:
-                        forward = (
-                            0.0 if clearance <= _EDGE_TOL else min(forward, clearance / step_scale)
-                        )
-                        reasons.append("obstacle_proximity")
-                else:
-                    min_probe = min(0.25, self.lookahead_m)
-                    probe_dist = max(min_probe, forward * self.lookahead_m)
-                    if forward_obstacle_m - probe_dist < self.min_obstacle_distance_m - _EDGE_TOL:
-                        forward = 0.0
-                        reasons.append("obstacle_proximity")
-
-        # Altitude ceiling and floor (still permit recovery climb/descent back inside bounds)
-        if dt is not None and max_climb_mps is not None:
-            climb_scale = max_climb_mps * dt
-            if climb > 0.0:
-                if altitude_m >= env.max_altitude_m - _EDGE_TOL:
-                    climb = 0.0
-                    reasons.append("altitude_ceiling")
-                elif altitude_m + climb * climb_scale > env.max_altitude_m + _EDGE_TOL:
-                    climb = max(0.0, (env.max_altitude_m - altitude_m) / climb_scale)
-                    reasons.append("altitude_ceiling")
-            if climb < 0.0:
-                if altitude_m <= env.min_altitude_m + _EDGE_TOL:
-                    climb = 0.0
-                    reasons.append("altitude_floor")
-                elif altitude_m + climb * climb_scale < env.min_altitude_m - _EDGE_TOL:
-                    climb = -max(0.0, (altitude_m - env.min_altitude_m) / climb_scale)
-                    reasons.append("altitude_floor")
-        else:
-            if altitude_m >= env.max_altitude_m - _EDGE_TOL and climb > 0.0:
-                climb = 0.0
-                reasons.append("altitude_ceiling")
-            if altitude_m <= env.min_altitude_m + _EDGE_TOL and climb < 0.0:
-                climb = 0.0
-                reasons.append("altitude_floor")
-
-        # Downward rangefinder AGL clearance floor (blocks descent only; permits climb)
-        if self.min_ground_clearance_m is not None and climb < 0.0:
-            if ground_clearance_stale or ground_clearance_m is None or ground_clearance_m < 0.0:
-                climb = 0.0
-                reasons.append("ground_clearance_stale")
-            elif dt is not None and max_climb_mps is not None:
-                climb_scale = max_climb_mps * dt
-                if ground_clearance_m <= self.min_ground_clearance_m + _EDGE_TOL:
-                    climb = 0.0
-                    reasons.append("ground_clearance_floor")
-                elif (
-                    ground_clearance_m + climb * climb_scale
-                    < self.min_ground_clearance_m - _EDGE_TOL
-                ):
-                    climb = -max(
-                        0.0, (ground_clearance_m - self.min_ground_clearance_m) / climb_scale
-                    )
-                    reasons.append("ground_clearance_floor")
-            elif ground_clearance_m <= self.min_ground_clearance_m + _EDGE_TOL:
-                climb = 0.0
-                reasons.append("ground_clearance_floor")
-
         return self._record_decision(
-            SafeCommand(
-                command=Command(yaw=yaw, forward=forward, climb=climb),
+            _safety_audit.SafeCommand(
+                command=safe_cmd,
                 clamped=bool(reasons),
                 kill_latched=False,
-                reasons=tuple(reasons),
+                reasons=reasons,
             ),
             command=command,
             pose=pose,
@@ -2250,52 +1724,19 @@ class SafetySupervisor:
             timestamp_s=timestamp_s,
         )
 
-    def step_adapter(
+    # ---- step_adapter() decomposed private telemetry-polling helpers ----
+
+    def _poll_and_step_clock(
         self,
         adapter: AutopilotAdapter,
-        command: Command,
         *,
-        now: float | None = None,
-        dt: float | None = None,
-        max_speed_mps: float | None = None,
-        max_climb_mps: float | None = None,
-        max_yaw_rate_dps: float | None = None,
-        request_return_home: bool = False,
-        mode: Mode | None = None,
-        forward_obstacle_m: float | None = None,
-    ) -> SafeCommand:
-        """Drain, read state, filter `command`, and forward the safe command.
-
-        Uses the adapter's `hover_speed_mps`/`climb_speed_mps`/`yaw_rate_dps` and
-        a real elapsed step (adapter `now()` or an explicit `dt`) so geofence and
-        altitude clipping predict with the same m/s scale that `send()` transmits.
-        Fakes without polling or limits keep the old lookahead behavior.
-        When opt-in `escalate_return_home=True` is enabled, triggers
-        `adapter.request_return_to_launch()` (or `adapter.request_land()` when
-        `escalate_action="land"`) once on `Mode.RETURN_HOME_REQUESTED` /
-        `request_return_home=True` unless a kill or GPS-loss LAND is latched
-        (retrying on a subsequent tick only if the local transmit failed with a
-        transport error or raised before sending). When opt-in
-        `require_gps_3d_fix=True` is enabled, fails closed to zero commands
-        whenever `gps_raw()` is missing, stale, or lacks a 3D fix, and with
-        `escalate_on_gps_loss=True` latches single-shot `adapter.request_land()`
-        (outranking mission RTL). When opt-in `min_battery_voltage_v`,
-        `max_tilt_deg`, or `suppress_on_fence_breach=True` is set, fails closed
-        whenever the corresponding telemetry is missing/stale/invalid or violates
-        its limit. When opt-in `min_obstacle_distance_m` or
-        `min_ground_clearance_m` is set, clamps forward approach or downward
-        descent respectively. When opt-in `suppress_non_guided=True` is enabled,
-        fails closed by suppressing non-zero commands whenever the adapter does
-        not report a fresh autopilot `custom_mode == guided_custom_mode`. When
-        opt-in `require_ekf_healthy=True` or `max_ekf_variance` is set, fails
-        closed on missing/stale/unhealthy `ekf_status()` or excess variance, and
-        with `escalate_on_ekf_unhealthy=True` latches `adapter.request_land()`
-        (outranking mission RTL and always outranked by `manual_kill`). When
-        opt-in `require_battery_ok=True`, `min_battery_remaining_pct`, or
-        `max_vibration_mps2` is set, fails closed whenever `battery_status()` or
-        `vibration()` telemetry is missing, stale, unhealthy, below remaining %,
-        or above the vibration limit.
-        """
+        now: float | None,
+        dt: float | None,
+        max_speed_mps: float | None,
+        max_climb_mps: float | None,
+        max_yaw_rate_dps: float | None,
+    ) -> tuple[float | None, str | None, float | None, float | None, float | None, float | None]:
+        is_finite = _safety_geometry._is_finite_number
         if now is not None:
             if isinstance(now, bool) or not isinstance(now, (int, float)):
                 raise ValueError("now must be finite")
@@ -2311,7 +1752,7 @@ class SafetySupervisor:
             clock = getattr(adapter, "now", None)
             if callable(clock):
                 raw_clock = clock()
-                if _is_finite_number(raw_clock):
+                if is_finite(raw_clock):
                     current = float(raw_clock)
         poll = getattr(adapter, "poll", None)
         if callable(poll):
@@ -2336,15 +1777,20 @@ class SafetySupervisor:
         if current is not None:
             self._last_step_s = current
 
-        speed = max_speed_mps
-        if speed is None:
-            speed = getattr(adapter, "hover_speed_mps", None)
-        climb = max_climb_mps
-        if climb is None:
-            climb = getattr(adapter, "climb_speed_mps", None)
-        yaw_rate = max_yaw_rate_dps
-        if yaw_rate is None:
-            yaw_rate = getattr(adapter, "yaw_rate_dps", None)
+        speed = max_speed_mps if max_speed_mps is not None else getattr(adapter, "hover_speed_mps", None)
+        climb = max_climb_mps if max_climb_mps is not None else getattr(adapter, "climb_speed_mps", None)
+        yaw_rate = (
+            max_yaw_rate_dps if max_yaw_rate_dps is not None else getattr(adapter, "yaw_rate_dps", None)
+        )
+        return current, kill_reason, step, speed, climb, yaw_rate
+
+    def _read_nav_proximity_telemetry(
+        self,
+        adapter: AutopilotAdapter,
+        current: float | None,
+        forward_obstacle_m: float | None,
+    ) -> dict[str, Any]:
+        is_finite = _safety_geometry._is_finite_number
 
         autopilot_non_guided = False
         if self.suppress_non_guided:
@@ -2354,10 +1800,7 @@ class SafetySupervisor:
                 autopilot_non_guided = True
             else:
                 fresh_getter = getattr(adapter, "autopilot_state_fresh", None)
-                if callable(fresh_getter):
-                    ap_fresh = _call_with_optional_now(fresh_getter, current)
-                else:
-                    ap_fresh = True
+                ap_fresh = _call_with_optional_now(fresh_getter, current) if callable(fresh_getter) else True
                 if not ap_fresh or ap_state.custom_mode != self.guided_custom_mode:
                     autopilot_non_guided = True
 
@@ -2377,33 +1820,6 @@ class SafetySupervisor:
                     gps_fresh = True
                 if not gps_fresh or getattr(gps, "has_3d_fix", False) is not True:
                     gps_unhealthy = True
-
-        battery_low = False
-        battery_telemetry_stale = False
-        if self.min_battery_voltage_v is not None:
-            ss_getter = getattr(adapter, "sys_status", None)
-            ss = ss_getter() if callable(ss_getter) else None
-            if ss is None:
-                battery_telemetry_stale = True
-            else:
-                ss_fresh_getter = getattr(adapter, "sys_status_fresh", None)
-                if callable(ss_fresh_getter):
-                    ss_fresh = (
-                        ss_fresh_getter(current) if current is not None else ss_fresh_getter()
-                    )
-                else:
-                    ss_fresh = True
-                volts = getattr(ss, "voltage_battery_v", None)
-                if (
-                    not ss_fresh
-                    or volts is None
-                    or isinstance(volts, bool)
-                    or not isinstance(volts, (int, float))
-                    or not math.isfinite(volts)
-                ):
-                    battery_telemetry_stale = True
-                elif volts < self.min_battery_voltage_v:
-                    battery_low = True
 
         autopilot_fence_breached = False
         fence_status_stale = False
@@ -2427,38 +1843,6 @@ class SafetySupervisor:
                     autopilot_fence_breached = True
                 elif fs_fresh is not True:
                     fence_status_stale = True
-
-        tilt_deg: float | None = None
-        attitude_telemetry_stale = False
-        if self.max_tilt_deg is not None:
-            att_getter = getattr(adapter, "attitude", None)
-            att = att_getter() if callable(att_getter) else None
-            if att is None:
-                attitude_telemetry_stale = True
-            else:
-                att_fresh_getter = getattr(adapter, "attitude_state_fresh", None)
-                if not callable(att_fresh_getter):
-                    att_fresh_getter = getattr(adapter, "attitude_fresh", None)
-                if callable(att_fresh_getter):
-                    att_fresh = (
-                        att_fresh_getter(current) if current is not None else att_fresh_getter()
-                    )
-                else:
-                    att_fresh = True
-                raw_tilt = getattr(att, "total_tilt_deg", None)
-                if raw_tilt is None:
-                    raw_tilt = getattr(att, "max_tilt_deg", None)
-                if (
-                    att_fresh is not True
-                    or raw_tilt is None
-                    or isinstance(raw_tilt, bool)
-                    or not isinstance(raw_tilt, (int, float))
-                    or not math.isfinite(raw_tilt)
-                    or raw_tilt < 0.0
-                ):
-                    attitude_telemetry_stale = True
-                else:
-                    tilt_deg = float(raw_tilt)
 
         obs_dist = forward_obstacle_m
         obstacle_telemetry_stale = False
@@ -2553,10 +1937,11 @@ class SafetySupervisor:
                 ekf_telemetry_stale = True
             else:
                 ekf_fresh_getter = getattr(adapter, "ekf_status_fresh", None)
-                if callable(ekf_fresh_getter):
-                    ekf_fresh = _call_health_fresh(ekf_fresh_getter, current)
-                else:
-                    ekf_fresh = True
+                ekf_fresh = (
+                    _call_health_fresh(ekf_fresh_getter, current)
+                    if callable(ekf_fresh_getter)
+                    else True
+                )
                 if ekf_fresh is not True:
                     ekf_telemetry_stale = True
                 else:
@@ -2564,10 +1949,98 @@ class SafetySupervisor:
                         ekf_unhealthy = True
                     if self.max_ekf_variance is not None:
                         raw_var = getattr(ekf, "max_variance", None)
-                        if not _is_finite_number(raw_var) or float(raw_var) < 0.0:
+                        if not is_finite(raw_var) or float(raw_var) < 0.0:
                             ekf_telemetry_stale = True
                         else:
                             ekf_variance = float(raw_var)
+
+        gps_telemetry_stale = False
+        gps_satellites: int | None = None
+        gps_hdop: float | None = None
+        gps_h_acc_m: float | None = None
+        if (
+            self.min_gps_satellites is not None
+            or self.max_gps_hdop is not None
+            or self.max_gps_h_acc_m is not None
+        ):
+            gps_getter = getattr(adapter, "gps_raw", None)
+            gps = gps_getter() if callable(gps_getter) else None
+            if gps is None:
+                gps_telemetry_stale = True
+            else:
+                gps_fresh_getter = getattr(adapter, "gps_raw_fresh", None)
+                gps_fresh = (
+                    _call_health_fresh(gps_fresh_getter, current)
+                    if callable(gps_fresh_getter)
+                    else True
+                )
+                if gps_fresh is not True:
+                    gps_telemetry_stale = True
+                else:
+                    if self.min_gps_satellites is not None:
+                        raw_sats = getattr(gps, "satellites_visible", None)
+                        if not isinstance(raw_sats, bool) and isinstance(raw_sats, int):
+                            gps_satellites = raw_sats
+                    if self.max_gps_hdop is not None:
+                        raw_hdop = getattr(gps, "eph_m", None)
+                        if is_finite(raw_hdop):
+                            gps_hdop = float(raw_hdop)
+                    if self.max_gps_h_acc_m is not None:
+                        raw_hacc = getattr(gps, "h_acc_m", None)
+                        if is_finite(raw_hacc) and float(raw_hacc) > 0.0:
+                            gps_h_acc_m = float(raw_hacc)
+
+        return {
+            "autopilot_non_guided": autopilot_non_guided,
+            "gps_unhealthy": gps_unhealthy,
+            "autopilot_fence_breached": autopilot_fence_breached,
+            "fence_status_stale": fence_status_stale,
+            "forward_obstacle_m": obs_dist,
+            "obstacle_telemetry_stale": obstacle_telemetry_stale,
+            "ground_clearance_m": ground_clearance_m,
+            "ground_clearance_stale": ground_clearance_stale,
+            "ekf_unhealthy": ekf_unhealthy,
+            "ekf_telemetry_stale": ekf_telemetry_stale,
+            "ekf_variance": ekf_variance,
+            "gps_telemetry_stale": gps_telemetry_stale,
+            "gps_satellites": gps_satellites,
+            "gps_hdop": gps_hdop,
+            "gps_h_acc_m": gps_h_acc_m,
+        }
+
+    def _read_power_system_esc_telemetry(
+        self,
+        adapter: AutopilotAdapter,
+        current: float | None,
+    ) -> dict[str, Any]:
+        is_finite = _safety_geometry._is_finite_number
+
+        battery_low = False
+        battery_telemetry_stale = False
+        if self.min_battery_voltage_v is not None:
+            ss_getter = getattr(adapter, "sys_status", None)
+            ss = ss_getter() if callable(ss_getter) else None
+            if ss is None:
+                battery_telemetry_stale = True
+            else:
+                ss_fresh_getter = getattr(adapter, "sys_status_fresh", None)
+                if callable(ss_fresh_getter):
+                    ss_fresh = (
+                        ss_fresh_getter(current) if current is not None else ss_fresh_getter()
+                    )
+                else:
+                    ss_fresh = True
+                volts = getattr(ss, "voltage_battery_v", None)
+                if (
+                    not ss_fresh
+                    or volts is None
+                    or isinstance(volts, bool)
+                    or not isinstance(volts, (int, float))
+                    or not math.isfinite(volts)
+                ):
+                    battery_telemetry_stale = True
+                elif volts < self.min_battery_voltage_v:
+                    battery_low = True
 
         battery_status_unhealthy = False
         battery_status_stale = False
@@ -2587,10 +2060,11 @@ class SafetySupervisor:
                 battery_status_stale = True
             else:
                 bs_fresh_getter = getattr(adapter, "battery_status_fresh", None)
-                if callable(bs_fresh_getter):
-                    bs_fresh = _call_health_fresh(bs_fresh_getter, current, fallback_pos_arg=0)
-                else:
-                    bs_fresh = True
+                bs_fresh = (
+                    _call_health_fresh(bs_fresh_getter, current, fallback_pos_arg=0)
+                    if callable(bs_fresh_getter)
+                    else True
+                )
                 if bs_fresh is not True:
                     battery_status_stale = True
                 else:
@@ -2614,54 +2088,16 @@ class SafetySupervisor:
                 vibration_telemetry_stale = True
             else:
                 vib_fresh_getter = getattr(adapter, "vibration_fresh", None)
-                if callable(vib_fresh_getter):
-                    vib_fresh = _call_health_fresh(vib_fresh_getter, current)
-                else:
-                    vib_fresh = True
+                vib_fresh = (
+                    _call_health_fresh(vib_fresh_getter, current)
+                    if callable(vib_fresh_getter)
+                    else True
+                )
                 raw_vib = getattr(vib, "max_vibration_mps2", None)
-                if (
-                    vib_fresh is not True
-                    or not _is_finite_number(raw_vib)
-                    or float(raw_vib) < 0.0
-                ):
+                if vib_fresh is not True or not is_finite(raw_vib) or float(raw_vib) < 0.0:
                     vibration_telemetry_stale = True
                 else:
                     vibration_mps2 = float(raw_vib)
-
-        gps_telemetry_stale = False
-        gps_satellites: int | None = None
-        gps_hdop: float | None = None
-        gps_h_acc_m: float | None = None
-        if (
-            self.min_gps_satellites is not None
-            or self.max_gps_hdop is not None
-            or self.max_gps_h_acc_m is not None
-        ):
-            gps_getter = getattr(adapter, "gps_raw", None)
-            gps = gps_getter() if callable(gps_getter) else None
-            if gps is None:
-                gps_telemetry_stale = True
-            else:
-                gps_fresh_getter = getattr(adapter, "gps_raw_fresh", None)
-                if callable(gps_fresh_getter):
-                    gps_fresh = _call_health_fresh(gps_fresh_getter, current)
-                else:
-                    gps_fresh = True
-                if gps_fresh is not True:
-                    gps_telemetry_stale = True
-                else:
-                    if self.min_gps_satellites is not None:
-                        raw_sats = getattr(gps, "satellites_visible", None)
-                        if not isinstance(raw_sats, bool) and isinstance(raw_sats, int):
-                            gps_satellites = raw_sats
-                    if self.max_gps_hdop is not None:
-                        raw_hdop = getattr(gps, "eph_m", None)
-                        if _is_finite_number(raw_hdop):
-                            gps_hdop = float(raw_hdop)
-                    if self.max_gps_h_acc_m is not None:
-                        raw_hacc = getattr(gps, "h_acc_m", None)
-                        if _is_finite_number(raw_hacc) and float(raw_hacc) > 0.0:
-                            gps_h_acc_m = float(raw_hacc)
 
         board_voltage_v: float | None = None
         power_status_stale = False
@@ -2672,15 +2108,16 @@ class SafetySupervisor:
                 power_status_stale = True
             else:
                 ps_fresh_getter = getattr(adapter, "power_status_fresh", None)
-                if callable(ps_fresh_getter):
-                    ps_fresh = _call_health_fresh(ps_fresh_getter, current)
-                else:
-                    ps_fresh = True
+                ps_fresh = (
+                    _call_health_fresh(ps_fresh_getter, current)
+                    if callable(ps_fresh_getter)
+                    else True
+                )
                 if ps_fresh is not True:
                     power_status_stale = True
                 else:
                     raw_vcc = getattr(ps, "vcc_v", None)
-                    if _is_finite_number(raw_vcc) and float(raw_vcc) > 0.0:
+                    if is_finite(raw_vcc) and float(raw_vcc) > 0.0:
                         board_voltage_v = float(raw_vcc)
                     else:
                         power_status_stale = True
@@ -2702,10 +2139,11 @@ class SafetySupervisor:
                 servo_output_stale = True
             else:
                 so_fresh_getter = getattr(adapter, "servo_output_raw_fresh", None)
-                if callable(so_fresh_getter):
-                    so_fresh = _call_health_fresh(so_fresh_getter, current, fallback_pos_arg=0)
-                else:
-                    so_fresh = True
+                so_fresh = (
+                    _call_health_fresh(so_fresh_getter, current, fallback_pos_arg=0)
+                    if callable(so_fresh_getter)
+                    else True
+                )
                 if so_fresh is not True:
                     servo_output_stale = True
                 else:
@@ -2742,10 +2180,11 @@ class SafetySupervisor:
                 system_time_stale = True
             else:
                 st_fresh_getter = getattr(adapter, "system_time_fresh", None)
-                if callable(st_fresh_getter):
-                    st_fresh = _call_health_fresh(st_fresh_getter, current)
-                else:
-                    st_fresh = True
+                st_fresh = (
+                    _call_health_fresh(st_fresh_getter, current)
+                    if callable(st_fresh_getter)
+                    else True
+                )
                 if st_fresh is not True:
                     system_time_stale = True
                 else:
@@ -2773,10 +2212,11 @@ class SafetySupervisor:
                 sys_status_stale = True
             else:
                 ss_fresh_getter = getattr(adapter, "sys_status_fresh", None)
-                if callable(ss_fresh_getter):
-                    ss_fresh = _call_with_optional_now(ss_fresh_getter, current) is True
-                else:
-                    ss_fresh = True
+                ss_fresh = (
+                    _call_with_optional_now(ss_fresh_getter, current) is True
+                    if callable(ss_fresh_getter)
+                    else True
+                )
                 if not ss_fresh:
                     sys_status_stale = True
                 else:
@@ -2790,7 +2230,9 @@ class SafetySupervisor:
                                     all_bits_healthy = False
                                     break
                             bit <<= 1
-                        sensor_health_mask = self.require_sensor_health_mask if all_bits_healthy else 0
+                        sensor_health_mask = (
+                            self.require_sensor_health_mask if all_bits_healthy else 0
+                        )
                     else:
                         pres = getattr(ss, "onboard_control_sensors_present", None)
                         enab = getattr(ss, "onboard_control_sensors_enabled", None)
@@ -2812,10 +2254,11 @@ class SafetySupervisor:
                 rc_channels_stale = True
             else:
                 rc_fresh_getter = getattr(adapter, "rc_channels_fresh", None)
-                if callable(rc_fresh_getter):
-                    rc_fresh = _call_health_fresh(rc_fresh_getter, current)
-                else:
-                    rc_fresh = True
+                rc_fresh = (
+                    _call_health_fresh(rc_fresh_getter, current)
+                    if callable(rc_fresh_getter)
+                    else True
+                )
                 if rc_fresh is not True:
                     rc_channels_stale = True
                 else:
@@ -2857,6 +2300,110 @@ class SafetySupervisor:
                     if not rc_channels_stale:
                         rc_channels_us = pwms
 
+        esc_max_rpm: float | None = None
+        esc_rpm_imbalance_pct: float | None = None
+        esc_max_temp_c: float | None = None
+        esc_telemetry_stale = False
+        if (
+            self.max_esc_rpm is not None
+            or self.max_esc_rpm_imbalance_pct is not None
+            or self.max_esc_temp_c is not None
+        ):
+            esc_getter = getattr(adapter, "esc_telemetry_1_to_4", None)
+            esc_val = esc_getter() if callable(esc_getter) else None
+            if esc_val is None:
+                esc_telemetry_stale = True
+            else:
+                esc_fresh_getter = getattr(adapter, "esc_telemetry_1_to_4_fresh", None)
+                esc_fresh = (
+                    _call_health_fresh(esc_fresh_getter, current)
+                    if callable(esc_fresh_getter)
+                    else True
+                )
+                if esc_fresh is not True:
+                    esc_telemetry_stale = True
+                else:
+                    if self.max_esc_rpm is not None:
+                        esc_max_rpm = _esc_channel_max(esc_val, "rpm", "max_rpm")
+                    if self.max_esc_rpm_imbalance_pct is not None:
+                        imb_fn = getattr(esc_val, "rpm_imbalance_pct", None)
+                        if callable(imb_fn):
+                            try:
+                                raw_imb = imb_fn()
+                            except TypeError:
+                                raw_imb = None
+                        else:
+                            raw_imb = imb_fn
+                        if is_finite(raw_imb):
+                            esc_rpm_imbalance_pct = float(raw_imb)
+                    if self.max_esc_temp_c is not None:
+                        esc_max_temp_c = _esc_channel_max(esc_val, "temperature_c", "max_temp_c")
+
+        return {
+            "battery_low": battery_low,
+            "battery_telemetry_stale": battery_telemetry_stale,
+            "battery_status_unhealthy": battery_status_unhealthy,
+            "battery_status_stale": battery_status_stale,
+            "battery_remaining_pct": battery_remaining_pct,
+            "vibration_mps2": vibration_mps2,
+            "vibration_telemetry_stale": vibration_telemetry_stale,
+            "board_voltage_v": board_voltage_v,
+            "power_status_stale": power_status_stale,
+            "servo_outputs_us": servo_outputs_us,
+            "servo_output_stale": servo_output_stale,
+            "firmware_capabilities": firmware_capabilities,
+            "system_time_rollback_ms": system_time_rollback_ms,
+            "system_time_rollback_count": system_time_rollback_count,
+            "system_time_stale": system_time_stale,
+            "sensor_health_mask": sensor_health_mask,
+            "sys_status_stale": sys_status_stale,
+            "rc_channels_us": rc_channels_us,
+            "rc_channels_stale": rc_channels_stale,
+            "esc_max_rpm": esc_max_rpm,
+            "esc_rpm_imbalance_pct": esc_rpm_imbalance_pct,
+            "esc_max_temp_c": esc_max_temp_c,
+            "esc_telemetry_stale": esc_telemetry_stale,
+        }
+
+    def _read_attitude_imu_baro_telemetry(
+        self,
+        adapter: AutopilotAdapter,
+        current: float | None,
+    ) -> dict[str, Any]:
+        is_finite = _safety_geometry._is_finite_number
+
+        tilt_deg: float | None = None
+        attitude_telemetry_stale = False
+        if self.max_tilt_deg is not None:
+            att_getter = getattr(adapter, "attitude", None)
+            att = att_getter() if callable(att_getter) else None
+            if att is None:
+                attitude_telemetry_stale = True
+            else:
+                att_fresh_getter = getattr(adapter, "attitude_state_fresh", None)
+                if not callable(att_fresh_getter):
+                    att_fresh_getter = getattr(adapter, "attitude_fresh", None)
+                if callable(att_fresh_getter):
+                    att_fresh = (
+                        att_fresh_getter(current) if current is not None else att_fresh_getter()
+                    )
+                else:
+                    att_fresh = True
+                raw_tilt = getattr(att, "total_tilt_deg", None)
+                if raw_tilt is None:
+                    raw_tilt = getattr(att, "max_tilt_deg", None)
+                if (
+                    att_fresh is not True
+                    or raw_tilt is None
+                    or isinstance(raw_tilt, bool)
+                    or not isinstance(raw_tilt, (int, float))
+                    or not math.isfinite(raw_tilt)
+                    or raw_tilt < 0.0
+                ):
+                    attitude_telemetry_stale = True
+                else:
+                    tilt_deg = float(raw_tilt)
+
         ahrs_error_rp: float | None = None
         ahrs_stale = False
         if self.max_ahrs_error_rp is not None:
@@ -2866,15 +2413,16 @@ class SafetySupervisor:
                 ahrs_stale = True
             else:
                 ahrs_fresh_getter = getattr(adapter, "ahrs_fresh", None)
-                if callable(ahrs_fresh_getter):
-                    ahrs_fresh = _call_health_fresh(ahrs_fresh_getter, current)
-                else:
-                    ahrs_fresh = True
+                ahrs_fresh = (
+                    _call_health_fresh(ahrs_fresh_getter, current)
+                    if callable(ahrs_fresh_getter)
+                    else True
+                )
                 if ahrs_fresh is not True:
                     ahrs_stale = True
                 else:
                     raw_err = getattr(ahrs_val, "error_rp", None)
-                    if _is_finite_number(raw_err):
+                    if is_finite(raw_err):
                         ahrs_error_rp = float(raw_err)
                     else:
                         ahrs_stale = True
@@ -2888,15 +2436,16 @@ class SafetySupervisor:
                 attitude_target_stale = True
             else:
                 at_fresh_getter = getattr(adapter, "attitude_target_fresh", None)
-                if callable(at_fresh_getter):
-                    at_fresh = _call_health_fresh(at_fresh_getter, current)
-                else:
-                    at_fresh = True
+                at_fresh = (
+                    _call_health_fresh(at_fresh_getter, current)
+                    if callable(at_fresh_getter)
+                    else True
+                )
                 if at_fresh is not True:
                     attitude_target_stale = True
                 else:
                     raw_thrust = getattr(at_val, "thrust", None)
-                    if _is_finite_number(raw_thrust):
+                    if is_finite(raw_thrust):
                         attitude_target_thrust = float(raw_thrust)
                     else:
                         attitude_target_stale = True
@@ -2914,7 +2463,7 @@ class SafetySupervisor:
                     )
                 except TypeError:
                     raw_trk = None
-                if _is_finite_number(raw_trk):
+                if is_finite(raw_trk):
                     attitude_tracking_error_deg = float(raw_trk)
                 else:
                     attitude_tracking_stale = True
@@ -2948,9 +2497,9 @@ class SafetySupervisor:
                         y_deg = getattr(att_val, "yaw_deg", None)
                         tgt_q = getattr(at_val, "q", None)
                         if (
-                            _is_finite_number(r_deg)
-                            and _is_finite_number(p_deg)
-                            and _is_finite_number(y_deg)
+                            is_finite(r_deg)
+                            and is_finite(p_deg)
+                            and is_finite(y_deg)
                             and tgt_q is not None
                         ):
                             computed_err = _bridge_attitude_tracking_error_deg(
@@ -2975,15 +2524,16 @@ class SafetySupervisor:
                 scaled_imu_stale = True
             else:
                 imu_fresh_getter = getattr(adapter, "scaled_imu_fresh", None)
-                if callable(imu_fresh_getter):
-                    imu_fresh = _call_health_fresh(imu_fresh_getter, current)
-                else:
-                    imu_fresh = True
+                imu_fresh = (
+                    _call_health_fresh(imu_fresh_getter, current)
+                    if callable(imu_fresh_getter)
+                    else True
+                )
                 if imu_fresh is not True:
                     scaled_imu_stale = True
                 else:
                     raw_accel = getattr(imu_val, "accel_norm_g", None)
-                    if _is_finite_number(raw_accel):
+                    if is_finite(raw_accel):
                         imu_accel_g = float(raw_accel)
                     else:
                         scaled_imu_stale = True
@@ -3001,7 +2551,7 @@ class SafetySupervisor:
                     )
                 except TypeError:
                     raw_dis = None
-                if _is_finite_number(raw_dis):
+                if is_finite(raw_dis):
                     imu_disagreement_g = float(raw_dis)
                 else:
                     imu_redundancy_stale = True
@@ -3039,7 +2589,7 @@ class SafetySupervisor:
                     )
                 except TypeError:
                     raw_bdis = None
-                if _is_finite_number(raw_bdis):
+                if is_finite(raw_bdis):
                     baro_discrepancy_hpa = float(raw_bdis)
                 else:
                     baro_redundancy_stale = True
@@ -3064,43 +2614,83 @@ class SafetySupervisor:
                         else:
                             baro_discrepancy_hpa = comp_b
 
-        esc_max_rpm: float | None = None
-        esc_rpm_imbalance_pct: float | None = None
-        esc_max_temp_c: float | None = None
-        esc_telemetry_stale = False
-        if (
-            self.max_esc_rpm is not None
-            or self.max_esc_rpm_imbalance_pct is not None
-            or self.max_esc_temp_c is not None
-        ):
-            esc_getter = getattr(adapter, "esc_telemetry_1_to_4", None)
-            esc_val = esc_getter() if callable(esc_getter) else None
-            if esc_val is None:
-                esc_telemetry_stale = True
-            else:
-                esc_fresh_getter = getattr(adapter, "esc_telemetry_1_to_4_fresh", None)
-                if callable(esc_fresh_getter):
-                    esc_fresh = _call_health_fresh(esc_fresh_getter, current)
-                else:
-                    esc_fresh = True
-                if esc_fresh is not True:
-                    esc_telemetry_stale = True
-                else:
-                    if self.max_esc_rpm is not None:
-                        esc_max_rpm = _esc_channel_max(esc_val, "rpm", "max_rpm")
-                    if self.max_esc_rpm_imbalance_pct is not None:
-                        imb_fn = getattr(esc_val, "rpm_imbalance_pct", None)
-                        if callable(imb_fn):
-                            try:
-                                raw_imb = imb_fn()
-                            except TypeError:
-                                raw_imb = None
-                        else:
-                            raw_imb = imb_fn
-                        if _is_finite_number(raw_imb):
-                            esc_rpm_imbalance_pct = float(raw_imb)
-                    if self.max_esc_temp_c is not None:
-                        esc_max_temp_c = _esc_channel_max(esc_val, "temperature_c", "max_temp_c")
+        return {
+            "tilt_deg": tilt_deg,
+            "attitude_telemetry_stale": attitude_telemetry_stale,
+            "ahrs_error_rp": ahrs_error_rp,
+            "ahrs_stale": ahrs_stale,
+            "attitude_target_thrust": attitude_target_thrust,
+            "attitude_target_stale": attitude_target_stale,
+            "attitude_tracking_error_deg": attitude_tracking_error_deg,
+            "attitude_tracking_stale": attitude_tracking_stale,
+            "imu_accel_g": imu_accel_g,
+            "scaled_imu_stale": scaled_imu_stale,
+            "imu_disagreement_g": imu_disagreement_g,
+            "imu_redundancy_stale": imu_redundancy_stale,
+            "baro_discrepancy_hpa": baro_discrepancy_hpa,
+            "baro_redundancy_stale": baro_redundancy_stale,
+        }
+
+    def step_adapter(
+        self,
+        adapter: AutopilotAdapter,
+        command: Command,
+        *,
+        now: float | None = None,
+        dt: float | None = None,
+        max_speed_mps: float | None = None,
+        max_climb_mps: float | None = None,
+        max_yaw_rate_dps: float | None = None,
+        request_return_home: bool = False,
+        mode: Mode | None = None,
+        forward_obstacle_m: float | None = None,
+    ) -> SafeCommand:
+        """Drain, read state, filter `command`, and forward the safe command.
+
+        Uses the adapter's `hover_speed_mps`/`climb_speed_mps`/`yaw_rate_dps` and
+        a real elapsed step (adapter `now()` or an explicit `dt`) so geofence and
+        altitude clipping predict with the same m/s scale that `send()` transmits.
+        Fakes without polling or limits keep the old lookahead behavior.
+        When opt-in `escalate_return_home=True` is enabled, triggers
+        `adapter.request_return_to_launch()` (or `adapter.request_land()` when
+        `escalate_action="land"`) once on `Mode.RETURN_HOME_REQUESTED` /
+        `request_return_home=True` unless a kill or GPS-loss LAND is latched
+        (retrying on a subsequent tick only if the local transmit failed with a
+        transport error or raised before sending). When opt-in
+        `require_gps_3d_fix=True` is enabled, fails closed to zero commands
+        whenever `gps_raw()` is missing, stale, or lacks a 3D fix, and with
+        `escalate_on_gps_loss=True` latches single-shot `adapter.request_land()`
+        (outranking mission RTL). When opt-in `min_battery_voltage_v`,
+        `max_tilt_deg`, or `suppress_on_fence_breach=True` is set, fails closed
+        whenever the corresponding telemetry is missing/stale/invalid or violates
+        its limit. When opt-in `min_obstacle_distance_m` or
+        `min_ground_clearance_m` is set, clamps forward approach or downward
+        descent respectively. When opt-in `suppress_non_guided=True` is enabled,
+        fails closed by suppressing non-zero commands whenever the adapter does
+        not report a fresh autopilot `custom_mode == guided_custom_mode`. When
+        opt-in `require_ekf_healthy=True` or `max_ekf_variance` is set, fails
+        closed on missing/stale/unhealthy `ekf_status()` or excess variance, and
+        with `escalate_on_ekf_unhealthy=True` latches `adapter.request_land()`
+        (outranking mission RTL and always outranked by `manual_kill`). When
+        opt-in `require_battery_ok=True`, `min_battery_remaining_pct`, or
+        `max_vibration_mps2` is set, fails closed whenever `battery_status()` or
+        `vibration()` telemetry is missing, stale, unhealthy, below remaining %,
+        or above the vibration limit.
+        """
+        current, kill_reason, step, speed, climb, yaw_rate = self._poll_and_step_clock(
+            adapter,
+            now=now,
+            dt=dt,
+            max_speed_mps=max_speed_mps,
+            max_climb_mps=max_climb_mps,
+            max_yaw_rate_dps=max_yaw_rate_dps,
+        )
+        telemetry_kwargs: dict[str, Any] = {}
+        telemetry_kwargs.update(
+            self._read_nav_proximity_telemetry(adapter, current, forward_obstacle_m)
+        )
+        telemetry_kwargs.update(self._read_power_system_esc_telemetry(adapter, current))
+        telemetry_kwargs.update(self._read_attitude_imu_baro_telemetry(adapter, current))
 
         kill_getter = adapter.manual_kill_active
         manual_kill = (
@@ -3120,59 +2710,8 @@ class SafetySupervisor:
             max_yaw_rate_dps=yaw_rate,
             request_return_home=request_return_home,
             mode=mode,
-            autopilot_non_guided=autopilot_non_guided,
-            gps_unhealthy=gps_unhealthy,
-            battery_low=battery_low,
-            battery_telemetry_stale=battery_telemetry_stale,
-            autopilot_fence_breached=autopilot_fence_breached,
-            fence_status_stale=fence_status_stale,
-            forward_obstacle_m=obs_dist,
-            obstacle_telemetry_stale=obstacle_telemetry_stale,
-            ground_clearance_m=ground_clearance_m,
-            ground_clearance_stale=ground_clearance_stale,
-            tilt_deg=tilt_deg,
-            attitude_telemetry_stale=attitude_telemetry_stale,
-            ekf_unhealthy=ekf_unhealthy,
-            ekf_telemetry_stale=ekf_telemetry_stale,
-            ekf_variance=ekf_variance,
-            battery_status_unhealthy=battery_status_unhealthy,
-            battery_status_stale=battery_status_stale,
-            battery_remaining_pct=battery_remaining_pct,
-            vibration_mps2=vibration_mps2,
-            vibration_telemetry_stale=vibration_telemetry_stale,
-            gps_telemetry_stale=gps_telemetry_stale,
-            gps_satellites=gps_satellites,
-            gps_hdop=gps_hdop,
-            gps_h_acc_m=gps_h_acc_m,
-            board_voltage_v=board_voltage_v,
-            power_status_stale=power_status_stale,
-            servo_outputs_us=servo_outputs_us,
-            servo_output_stale=servo_output_stale,
-            firmware_capabilities=firmware_capabilities,
-            system_time_rollback_ms=system_time_rollback_ms,
-            system_time_rollback_count=system_time_rollback_count,
-            system_time_stale=system_time_stale,
-            sensor_health_mask=sensor_health_mask,
-            sys_status_stale=sys_status_stale,
-            rc_channels_us=rc_channels_us,
-            rc_channels_stale=rc_channels_stale,
-            ahrs_error_rp=ahrs_error_rp,
-            ahrs_stale=ahrs_stale,
-            attitude_target_thrust=attitude_target_thrust,
-            attitude_target_stale=attitude_target_stale,
-            attitude_tracking_error_deg=attitude_tracking_error_deg,
-            attitude_tracking_stale=attitude_tracking_stale,
-            imu_accel_g=imu_accel_g,
-            scaled_imu_stale=scaled_imu_stale,
-            imu_disagreement_g=imu_disagreement_g,
-            imu_redundancy_stale=imu_redundancy_stale,
-            baro_discrepancy_hpa=baro_discrepancy_hpa,
-            baro_redundancy_stale=baro_redundancy_stale,
-            esc_max_rpm=esc_max_rpm,
-            esc_rpm_imbalance_pct=esc_rpm_imbalance_pct,
-            esc_max_temp_c=esc_max_temp_c,
-            esc_telemetry_stale=esc_telemetry_stale,
             timestamp_s=current,
+            **telemetry_kwargs,
         )
         if self._land_requested and not safe.kill_latched:
             self._dispatch_escalation(
@@ -3215,6 +2754,8 @@ class SafetySupervisor:
         current: float | None,
     ) -> tuple[bool, bool]:
         """Return `(confirmed, in_progress_fresh)` for the active escalation cycle."""
+        is_finite = _safety_geometry._is_finite_number
+        eps = _safety_geometry._EPS
         first_s = self._escalation_first_attempt_s
         baseline = self._escalation_baseline_ack
         in_progress_fresh = False
@@ -3226,9 +2767,7 @@ class SafetySupervisor:
             pending = pending_getter(cmd_id)
             if pending is not None:
                 sent_s = getattr(pending, "sent_s", None)
-                if first_s is None or (
-                    _is_finite_number(sent_s) and float(sent_s) >= first_s
-                ):
+                if first_s is None or (is_finite(sent_s) and float(sent_s) >= first_s):
                     used_pending = True
                     ack = getattr(pending, "ack", None)
         if not used_pending:
@@ -3237,12 +2776,12 @@ class SafetySupervisor:
             ack_cmd = getattr(ack, "command", None)
             ack_result = getattr(ack, "result", None)
             ack_time = getattr(ack, "updated_s", None)
-            ack_time_valid = _is_finite_number(ack_time)
+            ack_time_valid = is_finite(ack_time)
             if first_s is not None:
                 fresh_for_cycle = ack_time_valid and float(ack_time) >= first_s
             elif baseline is not None:
                 base_time = getattr(baseline, "updated_s", None)
-                base_time_valid = _is_finite_number(base_time)
+                base_time_valid = is_finite(base_time)
                 is_same_or_older = (
                     ack is baseline
                     or ack == baseline
@@ -3269,7 +2808,7 @@ class SafetySupervisor:
                     and self.escalation_retry_interval_s is not None
                     and current is not None
                     and ack_time_valid
-                    and current - float(ack_time) + _EPS < self.escalation_retry_interval_s
+                    and current - float(ack_time) + eps < self.escalation_retry_interval_s
                 ):
                     in_progress_fresh = True
 
@@ -3278,13 +2817,14 @@ class SafetySupervisor:
             ap_state = ap_getter() if callable(ap_getter) else None
             if ap_state is not None:
                 fresh_getter = getattr(adapter, "autopilot_state_fresh", None)
-                if callable(fresh_getter):
-                    ap_fresh = _call_with_optional_now(fresh_getter, current)
-                else:
-                    ap_fresh = True
+                ap_fresh = (
+                    _call_with_optional_now(fresh_getter, current)
+                    if callable(fresh_getter)
+                    else True
+                )
                 ap_updated_s = getattr(ap_state, "updated_s", None)
                 ap_after_attempt = first_s is None or ap_updated_s is None or (
-                    _is_finite_number(ap_updated_s) and float(ap_updated_s) >= first_s
+                    is_finite(ap_updated_s) and float(ap_updated_s) >= first_s
                 )
                 cm = getattr(ap_state, "custom_mode", None)
                 if (
@@ -3309,6 +2849,8 @@ class SafetySupervisor:
         step: float | None,
         is_land: bool,
     ) -> None:
+        is_finite = _safety_geometry._is_finite_number
+        eps = _safety_geometry._EPS
         if self._escalation_active_cmd is not None and self._escalation_active_cmd != cmd_id:
             self._escalation_active_cmd = cmd_id
             self._escalation_attempts = 0
@@ -3374,7 +2916,7 @@ class SafetySupervisor:
                     post_pending = pending_getter(cmd_id)
                     if post_pending is not None and post_pending != pre_pending:
                         cand_s = getattr(post_pending, "sent_s", None)
-                        if _is_finite_number(cand_s):
+                        if is_finite(cand_s):
                             attempt_s = float(cand_s)
                 self._escalation_attempts = 1
                 self._escalation_first_attempt_s = attempt_s
@@ -3400,12 +2942,12 @@ class SafetySupervisor:
                 elapsed_since_attempt = current - self._escalation_last_attempt_s
                 if elapsed_since_attempt > self._escalation_elapsed_s:
                     self._escalation_elapsed_s = elapsed_since_attempt
-                if elapsed_since_attempt + _EPS < self.escalation_retry_interval_s:
+                if elapsed_since_attempt + eps < self.escalation_retry_interval_s:
                     return
             else:
                 if step is not None and step > 0.0:
                     self._escalation_elapsed_s += step
-                if self._escalation_elapsed_s + _EPS < self.escalation_retry_interval_s:
+                if self._escalation_elapsed_s + eps < self.escalation_retry_interval_s:
                     return
 
         sender = getattr(adapter, sender_name, None)
@@ -3446,7 +2988,7 @@ class SafetySupervisor:
                     self._escalation_attempts > 0 or post_pending != pre_pending
                 ):
                     cand_s = getattr(post_pending, "sent_s", None)
-                    if _is_finite_number(cand_s):
+                    if is_finite(cand_s):
                         attempt_s = float(cand_s)
             if self._escalation_attempts == 0:
                 self._escalation_first_attempt_s = attempt_s
@@ -3462,211 +3004,6 @@ class SafetySupervisor:
                 self._rtl_command_sent = True
 
 
-# ---- Isolated 3D climb + wind disturbance kinematic verification harness ----
-# Leaves sim.py's 2D defaults untouched. Simplified point-mass kinematics only;
-# not PX4/ArduPilot SITL and not aerodynamics validation.
-
-
-@dataclass(frozen=True)
-class WindProfile:
-    """Synthetic 3D wind disturbance: constant vector plus optional timed gust."""
-
-    east_mps: float = 0.0
-    north_mps: float = 0.0
-    up_mps: float = 0.0
-    gust_east_mps: float = 0.0
-    gust_north_mps: float = 0.0
-    gust_up_mps: float = 0.0
-    gust_start_s: float = 0.0
-    gust_end_s: float = 0.0
-
-    def __post_init__(self) -> None:
-        for field_name in (
-            "east_mps",
-            "north_mps",
-            "up_mps",
-            "gust_east_mps",
-            "gust_north_mps",
-            "gust_up_mps",
-            "gust_start_s",
-            "gust_end_s",
-        ):
-            _check_finite(getattr(self, field_name), field_name)
-        if self.gust_end_s < self.gust_start_s:
-            raise ValueError("gust_end_s must be >= gust_start_s")
-
-    def at(self, t: float) -> tuple[float, float, float]:
-        if self.gust_end_s > self.gust_start_s and self.gust_start_s <= t <= self.gust_end_s:
-            return (
-                self.east_mps + self.gust_east_mps,
-                self.north_mps + self.gust_north_mps,
-                self.up_mps + self.gust_up_mps,
-            )
-        return (self.east_mps, self.north_mps, self.up_mps)
-
-
-@dataclass(frozen=True)
-class Limits3D:
-    """Placeholder 3D point-mass speed limits (not an aerodynamic model)."""
-
-    max_speed_mps: float = 10.0
-    max_yaw_rate_dps: float = 90.0
-    max_climb_mps: float = 3.0
-
-    def __post_init__(self) -> None:
-        _check_finite_positive(self.max_speed_mps, "max_speed_mps")
-        _check_finite_positive(self.max_yaw_rate_dps, "max_yaw_rate_dps")
-        _check_finite_positive(self.max_climb_mps, "max_climb_mps")
-
-
-@dataclass(frozen=True)
-class DroneState3D:
-    east: float
-    north: float
-    altitude_m: float
-    heading_deg: float
-
-    @property
-    def pose(self) -> Pose:
-        return Pose(self.east, self.north, self.heading_deg)
-
-
-@dataclass(frozen=True)
-class Sim3DTick:
-    t: float
-    drone: DroneState3D
-    rider_en: tuple[float, float]
-    rider_altitude_m: float
-    raw_command: Command
-    safe: SafeCommand
-    wind_enu: tuple[float, float, float]
-    horizontal_distance_m: float
-    altitude_error_m: float
-
-
-def _rider_en_at(fixes: list[RiderFix], i: int, t: float) -> tuple[float, float]:
-    a = fixes[i]
-    if i + 1 == len(fixes):
-        return a.east, a.north
-    b = fixes[i + 1]
-    s = min(1.0, max(0.0, (t - a.t) / (b.t - a.t)))
-    return a.east + s * (b.east - a.east), a.north + s * (b.north - a.north)
-
-
-def simulate_3d_wind(
-    fixes: list[RiderFix],
-    *,
-    council: Council | None = None,
-    supervisor: SafetySupervisor | None = None,
-    wind: WindProfile = WindProfile(),
-    limits: Limits3D = Limits3D(),
-    dt: float = 0.5,
-    start: DroneState3D | None = None,
-    rider_altitude_m: float = 0.0,
-    target_altitude_offset_m: float = 3.0,
-    kill_at_s: float | None = None,
-) -> list[Sim3DTick]:
-    """Run an isolated 3D climb + constant/gust wind kinematic verification rollout.
-
-    Combines the council's horizontal follow command with FollowController's vertical
-    framing climb loop, filters every command through SafetySupervisor, and advances
-    a 3D point-mass drone under synthetic constant/gust wind disturbances.
-    """
-    _check_finite_positive(dt, "dt")
-    _check_finite(rider_altitude_m, "rider_altitude_m")
-    _check_finite_positive(target_altitude_offset_m, "target_altitude_offset_m")
-    if len(fixes) < 2:
-        raise ValueError("need at least two fixes")
-    for fix in fixes:
-        _check_finite(fix.t, "fix.t")
-        _check_finite(fix.east, "fix.east")
-        _check_finite(fix.north, "fix.north")
-        _check_finite_positive(fix.accuracy_m, "accuracy_m")
-    for a, b in zip(fixes, fixes[1:]):
-        if b.t <= a.t:
-            raise ValueError("fix times must increase")
-    if kill_at_s is not None:
-        _check_finite(kill_at_s, "kill_at_s")
-
-    council = council or Council()
-    supervisor = supervisor or SafetySupervisor()
-    desired_alt = rider_altitude_m + target_altitude_offset_m
-    drone = start or DroneState3D(
-        east=fixes[0].east,
-        north=fixes[0].north - 5.0,
-        altitude_m=max(supervisor.envelope.min_altitude_m, desired_alt),
-        heading_deg=0.0,
-    )
-
-    ticks: list[Sim3DTick] = []
-    t0 = fixes[0].t
-    i = 0
-    for k in range(int((fixes[-1].t - t0) / dt + _EPS) + 1):
-        t = t0 + k * dt
-        while i + 1 < len(fixes) and fixes[i + 1].t <= t + _EPS:
-            i += 1
-        fix = fixes[i]
-        rider_e, rider_n = _rider_en_at(fixes, i, t)
-        readings: list[Reading] = []
-        if t - fix.t <= 2.0 + _EPS:
-            est = offset_estimate(
-                fix.east - drone.east, fix.north - drone.north, fix.accuracy_m, drone.heading_deg
-            )
-            readings.append(Reading("phone_gnss", est, age_s=max(0.0, t - fix.t)))
-
-        result = council.tick(readings, Conditions(), now=t, pose=drone.pose)
-
-        # Compute climb command through FollowController's vertical framing law when tracking.
-        climb_cmd = result.command.climb
-        if result.estimate is not None and result.gain_scale > 0.0:
-            horiz_range = max(result.estimate.range, 1.0)
-            # Drone above desired altitude -> target sits below center (cy > 0.5) -> descend (climb < 0).
-            cy = 0.5 + math.atan2(drone.altitude_m - desired_alt, horiz_range) / council.vfov_rad
-            cy = max(0.0, min(1.0, cy))
-            vert_cmd = council.controller.update(Detection(cx=0.5, cy=cy, height=council.controller.target_height))
-            climb_cmd = vert_cmd.climb * result.gain_scale
-
-        raw_cmd = Command(yaw=result.command.yaw, forward=result.command.forward, climb=climb_cmd)
-        manual_kill = kill_at_s is not None and t >= kill_at_s - _EPS
-        safe = supervisor.filter(
-            raw_cmd,
-            drone.pose,
-            drone.altitude_m,
-            manual_kill=manual_kill,
-            dt=dt,
-            max_speed_mps=limits.max_speed_mps,
-            max_climb_mps=limits.max_climb_mps,
-            max_yaw_rate_dps=limits.max_yaw_rate_dps,
-        )
-        wind_enu = wind.at(t)
-        horiz_dist = math.hypot(rider_e - drone.east, rider_n - drone.north)
-        alt_err = drone.altitude_m - desired_alt
-
-        ticks.append(
-            Sim3DTick(
-                t=t,
-                drone=drone,
-                rider_en=(rider_e, rider_n),
-                rider_altitude_m=rider_altitude_m,
-                raw_command=raw_cmd,
-                safe=safe,
-                wind_enu=wind_enu,
-                horizontal_distance_m=horiz_dist,
-                altitude_error_m=alt_err,
-            )
-        )
-
-        # Advance 3D point-mass drone under filtered command + wind disturbance.
-        heading = (drone.heading_deg + safe.command.yaw * limits.max_yaw_rate_dps * dt) % 360.0
-        h = math.radians(heading)
-        v_fwd = safe.command.forward * limits.max_speed_mps
-        v_up = safe.command.climb * limits.max_climb_mps
-        we, wn, wu = wind_enu
-        drone = DroneState3D(
-            east=drone.east + (v_fwd * math.sin(h) + we) * dt,
-            north=drone.north + (v_fwd * math.cos(h) + wn) * dt,
-            altitude_m=max(0.0, drone.altitude_m + (v_up + wu) * dt),
-            heading_deg=heading,
-        )
-
-    return ticks
+_facade_module = sys.modules.get(__name__)
+if _facade_module is not None:
+    _facade_module.__class__ = _SafetySupervisorFacadeModule

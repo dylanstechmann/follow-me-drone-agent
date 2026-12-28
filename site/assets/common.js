@@ -100,12 +100,45 @@ export async function fetchJSON(url) {
   return response.json();
 }
 
+let nextTooltipId = 0;
+
 // One floating tooltip per page. Rows are {value, label, color}; the value leads.
 export function makeTooltip() {
-  const tip = h("div", { class: "tooltip", role: "status", hidden: true });
+  nextTooltipId += 1;
+  const tipId = nextTooltipId === 1 ? "floating-tooltip" : `floating-tooltip-${nextTooltipId}`;
+  const tip = h("div", { id: tipId, class: "tooltip", role: "tooltip", hidden: true });
   document.body.appendChild(tip);
+  let activeTrigger = null;
+
+  const hide = () => {
+    tip.hidden = true;
+    if (activeTrigger) {
+      if (activeTrigger.getAttribute("aria-describedby") === tipId) {
+        activeTrigger.removeAttribute("aria-describedby");
+      }
+      activeTrigger = null;
+    }
+  };
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !tip.hidden) {
+        hide();
+      }
+    });
+  }
+
   return {
-    show(title, rows, x, y) {
+    id: tipId,
+    element: tip,
+    show(title, rows, x, y, trigger = null) {
+      if (
+        activeTrigger &&
+        activeTrigger !== trigger &&
+        activeTrigger.getAttribute("aria-describedby") === tipId
+      ) {
+        activeTrigger.removeAttribute("aria-describedby");
+      }
       clear(tip);
       if (title) tip.appendChild(h("div", { class: "title" }, title));
       for (const row of rows) {
@@ -118,6 +151,12 @@ export function makeTooltip() {
         );
       }
       tip.hidden = false;
+      if (trigger && typeof trigger.setAttribute === "function") {
+        activeTrigger = trigger;
+        trigger.setAttribute("aria-describedby", tipId);
+      } else {
+        activeTrigger = null;
+      }
       const pad = 14;
       const box = tip.getBoundingClientRect();
       let left = x + pad;
@@ -127,9 +166,7 @@ export function makeTooltip() {
       tip.style.left = `${Math.max(8, left)}px`;
       tip.style.top = `${Math.max(8, top)}px`;
     },
-    hide() {
-      tip.hidden = true;
-    },
+    hide,
   };
 }
 

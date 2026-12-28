@@ -5508,8 +5508,10 @@ def test_wave24_blackbox_modular_acyclic_dag_and_reexports(
         "follow_me.controller",
         "follow_me.safety_supervisor",
         "follow_me.sitl_bridge",
+        "follow_me.sitl_wire",
     }
     assert "follow_me.blackbox_io" in core_imports
+    assert "follow_me.sitl_wire" in core_imports
     assert "follow_me.blackbox_gate" not in core_imports
     assert "follow_me.blackbox" not in core_imports
 
@@ -5528,14 +5530,24 @@ def test_wave24_blackbox_modular_acyclic_dag_and_reexports(
         "follow_me.blackbox_gate",
     } <= facade_imports
 
-    # Zero upward `sys.modules` / `_facade_attr` / `follow_me.blackbox` code coupling in lower layers.
+    # Zero upward `sys.modules` / `_facade_attr` / `follow_me.blackbox` code coupling in lower layers,
+    # and zero `struct` import in `blackbox_core.py` (strip allowlist deduplicated onto `sitl_wire`).
+    import follow_me.sitl_wire as sitl_wire
+
+    assert blackbox_core._STRIP_SAFE_MSGIDS is sitl_wire._STRIP_SAFE_MSGIDS
+    assert blackbox_core._SAFE_COMMAND_LONG_IDS is sitl_wire._SAFE_COMMAND_LONG_IDS
+    assert blackbox_core._is_safe_command_long_payload is sitl_wire._is_safe_command_long_payload
     for sub_path in (io_path, core_path, gate_path):
         sub_tree = ast.parse(sub_path.read_text(encoding="utf-8"))
         for node in ast.walk(sub_tree):
             if isinstance(node, ast.Import):
                 assert all(a.name != "sys" for a in node.names), sub_path.name
+                if sub_path is core_path:
+                    assert all(a.name != "struct" for a in node.names), sub_path.name
             elif isinstance(node, ast.ImportFrom):
                 assert node.module != "sys", sub_path.name
+                if sub_path is core_path:
+                    assert node.module != "struct", sub_path.name
             elif isinstance(node, ast.Name):
                 assert node.id != "_facade_attr", sub_path.name
             elif isinstance(node, ast.Attribute):

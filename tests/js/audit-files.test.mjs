@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import * as auditSchema from "../../site/assets/audit-schema.js";
+import * as auditFiles from "../../site/assets/audit-files.js";
 import {
   AUDIT_SCHEMA,
   DIFF_SCHEMA,
+  FILTERED_DECISIONS_EXPORT_SCHEMA,
   FORBIDDEN_KEYS,
   GATE_SCHEMA,
   INSPECT_SCHEMA,
   MAX_AUDIT_FILE_BYTES,
   MAX_JSON_DEPTH,
+  POLICY_GATE_EXPORT_SCHEMA,
   auditDiffDownloadName,
   auditFileSelection,
+  auditFilteredDownloadName,
   classifyAuditPayload,
   compareAuditSummaries,
   computeAltitudeScale,
@@ -25,9 +30,15 @@ import {
   fmtBoundNum,
   formatBlackboxDiffCommand,
   formatTelemetryBoundsSummary,
+  neutralizeCsvFormula,
   parseStrictAuditText,
+  policyGateDownloadName,
   scanStrictJson,
   serializeAuditDiffForExport,
+  serializeFilteredDecisionsCsv,
+  serializeFilteredDecisionsJson,
+  serializePolicyGateCasesCsv,
+  serializePolicyGateCasesJson,
   tallyRetainedReasons,
 } from "../../site/assets/audit-files.js";
 import { sanitizeDownloadStem } from "../../site/assets/common.js";
@@ -1539,4 +1550,201 @@ test("Inspect and Diff filter helpers handle invalid inputs, boundary severities
     filterDecisionDivergences(divergences, { field: "reasons", query: "BOARD_VOLTAGE" }).map((d) => d.index),
     [0],
   );
+});
+
+test("audit-schema.js barrel parity, safe triage download stems, and offline JSON/CSV filtered exports", () => {
+  // 1. Barrel parity: every public schema/scanner/validator export on audit-files.js === audit-schema.js.
+  for (const name of [
+    "AUDIT_SCHEMA",
+    "INSPECT_SCHEMA",
+    "DIFF_SCHEMA",
+    "GATE_SCHEMA",
+    "MAX_AUDIT_FILE_BYTES",
+    "MAX_JSON_DEPTH",
+    "FORBIDDEN_KEYS",
+    "ESCALATION_REASONS",
+    "auditFileSelection",
+    "scanStrictJson",
+    "parseStrictAuditText",
+    "validateAudit",
+    "validateInspect",
+    "validateDiff",
+    "validateGate",
+    "classifyAuditPayload",
+  ]) {
+    assert.strictEqual(auditFiles[name], auditSchema[name], `barrel mismatch on ${name}`);
+  }
+
+  // 2. Static JS hygiene across all split audit ES modules (zero innerHTML, zero Wave N jargon).
+  for (const jsRel of [
+    "../../site/assets/audit-schema.js",
+    "../../site/assets/audit-files.js",
+    "../../site/assets/audit-plots.js",
+    "../../site/assets/audit-views.js",
+    "../../site/assets/audit.js",
+  ]) {
+    const src = readFileSync(new URL(jsRel, import.meta.url), "utf8");
+    for (const forbidden of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
+      assert.equal(src.includes(forbidden), false, `${forbidden} found in ${jsRel}`);
+    }
+    assert.equal(/\bWave\s+\d+/i.test(src), false, `Wave N jargon found in ${jsRel}`);
+  }
+
+  // 3. Safe download filenames via sanitizeDownloadStem.
+  assert.equal(auditFilteredDownloadName("data/audit-example-baseline.json", "json"), "audit-example-baseline.filtered-decisions.json");
+  assert.equal(auditFilteredDownloadName("data/audit-example-baseline.json", "csv"), "audit-example-baseline.filtered-decisions.csv");
+  assert.equal(auditFilteredDownloadName("../../etc/CON.json", "csv"), "export-CON.filtered-decisions.csv");
+  assert.equal(auditFilteredDownloadName("", "json"), "safety-audit.filtered-decisions.json");
+  assert.equal(auditFilteredDownloadName(null, "csv"), "safety-audit.filtered-decisions.csv");
+  assert.throws(() => auditFilteredDownloadName("run.json", "xml"), /json.*csv/i);
+
+  assert.equal(policyGateDownloadName("data/audit-example-gate.json", "json"), "audit-example-gate.policy-gate.json");
+  assert.equal(policyGateDownloadName("data/audit-example-gate.json", "csv"), "audit-example-gate.policy-gate.csv");
+  assert.equal(policyGateDownloadName("C:\\temp\\AUX.json", "json"), "export-AUX.policy-gate.json");
+  assert.equal(policyGateDownloadName("", "csv"), "policy-suite.policy-gate.csv");
+  assert.throws(() => policyGateDownloadName("gate.json", "txt"), /json.*csv/i);
+
+  // 4. Formula-injection neutralization across all six trigger characters (=, +, -, @, \t, \r).
+  assert.equal(neutralizeCsvFormula("=cmd|' /C calc'!A0"), "'=cmd|' /C calc'!A0");
+  assert.equal(neutralizeCsvFormula("+1+2"), "'+1+2");
+  assert.equal(neutralizeCsvFormula("-1"), "'-1");
+  assert.equal(neutralizeCsvFormula("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+  assert.equal(neutralizeCsvFormula("\t=1"), "'\t=1");
+  assert.equal(neutralizeCsvFormula("\r=1"), "'\r=1");
+  assert.equal(neutralizeCsvFormula("nominal_reason"), "nominal_reason");
+
+  // 5. serializeFilteredDecisionsJson: valid filtered slice, empty slice, NaN/geo rejection.
+  const audit = makeAudit();
+  const filtered = filterAuditDecisions(audit.decisions, { filter: "clamped" });
+  const jsonText = serializeFilteredDecisionsJson(audit, filtered, { filter: "clamped", reason: "autopilot_non_guided" });
+  const parsedJson = parseStrictAuditText(jsonText);
+  assert.equal(parsedJson.schema, FILTERED_DECISIONS_EXPORT_SCHEMA);
+  assert.equal(parsedJson.source_schema, AUDIT_SCHEMA);
+  assert.equal(parsedJson.synthetic, true);
+  assert.equal(parsedJson.flight_ready, false);
+  assert.deepEqual(parsedJson.filter, { status: "clamped", reason: "autopilot_non_guided" });
+  assert.equal(parsedJson.filtered_decisions_count, 1);
+  assert.deepEqual(parsedJson.filtered_reason_counts, { autopilot_non_guided: 1 });
+  assert.equal(parsedJson.decisions.length, 1);
+  assert.equal(parsedJson.decisions[0].seq, 2);
+  assert.equal(Object.hasOwn(parsedJson.decisions[0], "escalated"), false);
+
+  // Also accepts normalized classified audit.data (carrying UI-only `.escalated` on decisions).
+  const classifiedAudit = classifyAuditPayload(audit);
+  const fromClassified = parseStrictAuditText(
+    serializeFilteredDecisionsJson(classifiedAudit.data, classifiedAudit.data.decisions.slice(1)),
+  );
+  assert.equal(fromClassified.filtered_decisions_count, 1);
+
+  // Empty filtered list succeeds cleanly.
+  const emptyAuditJson = parseStrictAuditText(serializeFilteredDecisionsJson(audit, []));
+  assert.equal(emptyAuditJson.filtered_decisions_count, 0);
+  assert.deepEqual(emptyAuditJson.decisions, []);
+  assert.equal(emptyAuditJson.flight_ready, false);
+  assert.equal(emptyAuditJson.synthetic, true);
+
+  // Rejects non-finite numbers and forbidden geo/privacy keys fail-closed.
+  const nanDecision = makeDecision(3, { altitude_m: Number.NaN });
+  assert.throws(() => serializeFilteredDecisionsJson(audit, [nanDecision]), /Non-finite/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([nanDecision]), /Non-finite/i);
+  const infDecision = makeDecision(3, { pose_en_m: { east_m: Number.POSITIVE_INFINITY, north_m: 0, heading_deg: 0 } });
+  assert.throws(() => serializeFilteredDecisionsJson(audit, [infDecision]), /Non-finite/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([infDecision]), /Non-finite/i);
+  const geoDecision = { ...makeDecision(3), lat: 26.37 };
+  assert.throws(() => serializeFilteredDecisionsJson(audit, [geoDecision]), /Forbidden geographic\/privacy key/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([geoDecision]), /Forbidden geographic\/privacy key/i);
+  assert.throws(() => serializeFilteredDecisionsJson(audit, filtered, { uid: "abc" }), /Forbidden geographic\/privacy key/i);
+
+  // 6. serializeFilteredDecisionsCsv: RFC 4180 CRLF, negative finite numbers, quoting/newlines, formula neutralization, empty list.
+  const emptyDecisionsCsv = serializeFilteredDecisionsCsv([]);
+  assert.equal(emptyDecisionsCsv.endsWith("\r\n"), true);
+  assert.equal(emptyDecisionsCsv.split("\r\n").filter(Boolean).length, 1);
+
+  const adversarialDecisions = [
+    makeDecision(1, {
+      timestamp_s: -0,
+      pose_en_m: { east_m: -2.5, north_m: 1.25, heading_deg: 0 },
+      raw_command: { yaw: -0.5, forward: 0.25, climb: 0 },
+      safe_command: { yaw: -0.5, forward: 0, climb: 0 },
+      clamped: true,
+      reasons: ["=cmd"],
+    }),
+    makeDecision(2, { clamped: true, reasons: ["+1"] }),
+    makeDecision(3, { clamped: true, reasons: ["-1"] }),
+    makeDecision(4, { clamped: true, reasons: ["@SUM(A1)"] }),
+    makeDecision(5, { clamped: true, reasons: ["\t=1"] }),
+    makeDecision(6, { clamped: true, reasons: ["\r=1"] }),
+    makeDecision(7, { clamped: true, reasons: ['quote,"comma"\nline2'] }),
+  ];
+  const decCsv = serializeFilteredDecisionsCsv(adversarialDecisions);
+  assert.ok(decCsv.includes("1,0,-2.5,1.25,0,5,-0.5,0.25,0,-0.5,0,0,true,false,clamped,'=cmd\r\n"));
+  assert.ok(decCsv.includes(",'+1\r\n"));
+  assert.ok(decCsv.includes(",'-1\r\n"));
+  assert.ok(decCsv.includes(",'@SUM(A1)\r\n"));
+  assert.ok(decCsv.includes(",'\t=1\r\n"));
+  assert.ok(decCsv.includes(",\"'\r=1\"\r\n"));
+  assert.ok(decCsv.includes(",\"quote,\"\"comma\"\"\nline2\"\r\n"));
+
+  // 7. serializePolicyGateCasesJson & serializePolicyGateCasesCsv: formula injection, quoting, empty list, geo/NaN rejection.
+  const gate = {
+    schema: GATE_SCHEMA,
+    synthetic: true,
+    flight_ready: false,
+    passed: false,
+    total_cases: 2,
+    passed_cases: 1,
+    failed_cases: 1,
+    cases: [
+      {
+        id: "=case_formula",
+        passed: true,
+        failures: [],
+        framing_errors: 0,
+        signature_errors: 0,
+        unknown_msgid_count: 0,
+        total_decisions: 4,
+        passed_decisions: 4,
+        clamped_decisions: 0,
+        escalated_decisions: 0,
+        reason_counts: {},
+        baseline_identical: true,
+      },
+      {
+        id: "-case_neg",
+        passed: false,
+        failures: ["+1+2", 'bad,"quote"\nline'],
+        framing_errors: 1,
+        signature_errors: 0,
+        unknown_msgid_count: 0,
+        total_decisions: 4,
+        passed_decisions: 2,
+        clamped_decisions: 2,
+        escalated_decisions: 0,
+        reason_counts: { "@SUM": 2 },
+        baseline_identical: false,
+      },
+    ],
+  };
+  const gateJson = parseStrictAuditText(
+    serializePolicyGateCasesJson(gate, [gate.cases[1]], { status: "failed", query: "neg" }),
+  );
+  assert.equal(gateJson.schema, POLICY_GATE_EXPORT_SCHEMA);
+  assert.equal(gateJson.source_schema, GATE_SCHEMA);
+  assert.equal(gateJson.synthetic, true);
+  assert.equal(gateJson.flight_ready, false);
+  assert.equal(gateJson.filtered_cases_count, 1);
+  assert.equal(gateJson.cases[0].id, "-case_neg");
+
+  const emptyGateCsv = serializePolicyGateCasesCsv([]);
+  assert.equal(emptyGateCsv.endsWith("\r\n"), true);
+  assert.equal(emptyGateCsv.split("\r\n").filter(Boolean).length, 1);
+
+  const gateCsv = serializePolicyGateCasesCsv(gate.cases);
+  assert.ok(gateCsv.includes("'=case_formula,true,4,4,0,0,0,0,0,true,,\r\n"));
+  assert.ok(gateCsv.includes("'-case_neg,false,4,2,2,0,1,0,0,false,'@SUM=2,\"'+1+2; bad,\"\"quote\"\"\nline\"\r\n"));
+
+  // Rejects forbidden geo keys & NaN in Policy Gate exports fail-closed.
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], lon: -80.1 }]), /Forbidden geographic\/privacy key/i);
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], total_decisions: Number.NaN }]), /Non-finite/i);
+  assert.throws(() => serializePolicyGateCasesJson(gate, [{ ...gate.cases[0], time_unix_usec: 1 }]), /Forbidden geographic\/privacy key/i);
 });

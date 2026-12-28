@@ -12078,9 +12078,10 @@ def test_wave25_r2_max_frames_none_header_only_samples_and_strip_fail_closed() -
     import follow_me.sitl_transports as sitl_transports
     import follow_me.sitl_wire as sitl_wire
 
-    # Exact set-equality parity between sitl_wire/sitl_transports and canonical blackbox allowlists/denylists.
-    assert sitl_wire._STRIP_SAFE_MSGIDS == blackbox_core._STRIP_SAFE_MSGIDS
-    assert sitl_wire._SAFE_COMMAND_LONG_IDS == blackbox_core._SAFE_COMMAND_LONG_IDS
+    # Canonical identity parity between sitl_wire and blackbox_core strip allowlists, plus denylist parity.
+    assert sitl_wire._STRIP_SAFE_MSGIDS is blackbox_core._STRIP_SAFE_MSGIDS
+    assert sitl_wire._SAFE_COMMAND_LONG_IDS is blackbox_core._SAFE_COMMAND_LONG_IDS
+    assert sitl_wire._is_safe_command_long_payload is blackbox_core._is_safe_command_long_payload
     assert sitl_transports._FORBIDDEN_STRIP_META_KEYS == (
         blackbox_io.FORBIDDEN_GEO_KEYS | blackbox_io.FORBIDDEN_PRIVACY_KEYS
     )

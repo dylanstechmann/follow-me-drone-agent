@@ -142,6 +142,46 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#forget-audit").isHidden(), true);
     assert.equal(await page.locator("#audit-view").getAttribute("aria-live"), null);
 
+    // Floating tooltip uses role="tooltip" (not noisy role="status") + keyboard focus & Escape dismiss on SVG markers
+    const tooltipMeta = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      return tip ? { id: tip.id, role: tip.getAttribute("role"), hidden: tip.hidden } : null;
+    });
+    assert.deepEqual(tooltipMeta, { id: "floating-tooltip", role: "tooltip", hidden: true });
+    const focusableMarkers = page.locator('#audit-view svg.audit-svg circle.audit-marker[tabindex="0"]');
+    const focusMarkerCount = await focusableMarkers.count();
+    assert.ok(focusMarkerCount >= 2, `expected >= 2 keyboard-focusable SVG markers, got ${focusMarkerCount}`);
+    const firstMarker = focusableMarkers.first();
+    assert.equal(await firstMarker.getAttribute("role"), "button");
+    assert.match(await firstMarker.getAttribute("aria-label"), /^Seq #\d+,/);
+    await firstMarker.focus();
+    const afterMarkerFocus = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      const active = document.activeElement;
+      return {
+        tipHidden: tip.hidden,
+        tipText: tip.textContent || "",
+        describedBy: active?.getAttribute("aria-describedby"),
+      };
+    });
+    assert.equal(afterMarkerFocus.tipHidden, false, "Focusing SVG marker must display floating tooltip");
+    assert.match(afterMarkerFocus.tipText, /Seq #\d+/);
+    assert.equal(afterMarkerFocus.describedBy, "floating-tooltip");
+    await page.keyboard.press("Escape");
+    const afterMarkerEscape = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      const active = document.activeElement;
+      return {
+        tipHidden: tip.hidden,
+        describedBy: active?.getAttribute("aria-describedby"),
+        stillOnMarker: Boolean(active && active.matches("circle.audit-marker")),
+      };
+    });
+    assert.equal(afterMarkerEscape.tipHidden, true, "Pressing Escape must dismiss SVG marker tooltip");
+    assert.equal(afterMarkerEscape.describedBy, null, "Dismissing tooltip must clear aria-describedby");
+    assert.equal(afterMarkerEscape.stillOnMarker, true, "Dismissing tooltip must keep focus on SVG marker");
+    await page.evaluate(() => document.activeElement?.blur());
+
     // Baseline audit (<= 100 rows): summary bar stays visible while Prev/Next buttons stay hidden
     assert.equal(await page.locator("#audit-view .audit-page-bar").isHidden(), false);
     assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), true);
@@ -171,6 +211,31 @@ const server = createServer(async (req, res) => {
     const servoRows = await page.locator("#audit-view tbody tr").count();
     assert.equal(servoRows, 3, `expected 3 servo_output_saturated rows, got ${servoRows}`);
 
+    // Offline filtered Safety Audit JSON & CSV downloads (exact 3 filtered rows, flight_ready: false, zero network egress)
+    const [auditJsonDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-audit-json").click(),
+    ]);
+    assert.equal(auditJsonDl.suggestedFilename(), "audit-example-baseline.filtered-decisions.json");
+    const auditJsonExport = JSON.parse(await readFile(await auditJsonDl.path(), "utf8"));
+    assert.equal(auditJsonExport.schema, "follow-me-safety-audit-filtered-export/1");
+    assert.equal(auditJsonExport.synthetic, true);
+    assert.equal(auditJsonExport.flight_ready, false);
+    assert.equal(auditJsonExport.filtered_decisions_count, 3);
+    assert.equal(auditJsonExport.decisions.length, 3);
+    assert.ok(auditJsonExport.decisions.every((d) => d.reasons.includes("servo_output_saturated")));
+
+    const [auditCsvDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-audit-csv").click(),
+    ]);
+    assert.equal(auditCsvDl.suggestedFilename(), "audit-example-baseline.filtered-decisions.csv");
+    const auditCsvLines = (await readFile(await auditCsvDl.path(), "utf8")).split("\r\n").filter(Boolean);
+    assert.equal(auditCsvLines.length, 4, `expected header + 3 CSV rows, got ${auditCsvLines.length}`);
+    assert.match(auditCsvLines[0], /^seq,timestamp_s,east_m,/);
+    assert.ok(auditCsvLines.slice(1).every((line) => line.includes("servo_output_saturated")));
+    assert.match(await page.locator("#audit-status").textContent(), /Nothing was uploaded/);
+
     // Second click on active reason bar toggles it off and restores all rows
     await servoBar.click();
     assert.equal(await servoBar.getAttribute("aria-pressed"), "false");
@@ -184,6 +249,8 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       "No decisions match the active filter.",
     );
+    assert.equal(await page.locator("#btn-export-audit-json").isDisabled(), true);
+    assert.equal(await page.locator("#btn-export-audit-csv").isDisabled(), true);
 
     // Synced <select> reason filter switches active reason bar & rows
     await page.locator('#audit-view button[data-filter="all"]').click();
@@ -456,6 +523,8 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       "No decisions match the active filter.",
     );
+    assert.equal(await page.locator("#btn-export-audit-json").isDisabled(), true);
+    assert.equal(await page.locator("#btn-export-audit-csv").isDisabled(), true);
 
     // 4b. Summary-only audit keeps Reason-code breakdown static (no clickable bar buttons)
     const summaryOnlyAudit = JSON.parse(JSON.stringify(baselineObj));
@@ -564,7 +633,7 @@ const server = createServer(async (req, res) => {
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 2 cases\./);
     assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "ci_case_beta");
 
-    // Policy Gate passed + searching failed case ID "ci_case_beta" -> 0 of 2 cases
+    // Policy Gate passed + searching failed case ID "ci_case_beta" -> 0 of 2 cases (export buttons disabled)
     await page.locator('#audit-view button[data-gate-filter="passed"]').click();
     await page.locator("#audit-view input.audit-search-input").fill("ci_case_beta");
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 0 of 2 cases\./);
@@ -572,6 +641,74 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       "No policy gate cases match the active filter.",
     );
+    assert.equal(await page.locator("#btn-export-gate-json").isDisabled(), true);
+    assert.equal(await page.locator("#btn-export-gate-csv").isDisabled(), true);
+
+    // 7b. Policy Gate filtered JSON & formula-neutralized CSV export on local adversarial case
+    const formulaGate = {
+      schema: "follow-me-blackbox-gate/1",
+      synthetic: true,
+      flight_ready: false,
+      passed: false,
+      total_cases: 2,
+      passed_cases: 1,
+      failed_cases: 1,
+      cases: [
+        {
+          id: "safe_pass_case",
+          passed: true,
+          failures: [],
+          framing_errors: 0,
+          signature_errors: 0,
+          unknown_msgid_count: 0,
+          total_decisions: 2,
+          passed_decisions: 2,
+          clamped_decisions: 0,
+          escalated_decisions: 0,
+          reason_counts: {},
+          baseline_identical: true,
+        },
+        {
+          id: "=cmd_case",
+          passed: false,
+          failures: ["-1+SUM(A1)"],
+          framing_errors: 0,
+          signature_errors: 0,
+          unknown_msgid_count: 0,
+          total_decisions: 2,
+          passed_decisions: 1,
+          clamped_decisions: 1,
+          escalated_decisions: 0,
+          reason_counts: { "+1_reason": 1 },
+          baseline_identical: false,
+        },
+      ],
+    };
+    await uploadFiles([{ name: "triage-gate.json", body: formulaGate }]);
+    await page.waitForFunction(() => document.querySelector("#audit-view")?.textContent?.includes("=cmd_case"));
+    await page.locator('#audit-view button[data-gate-filter="failed"]').click();
+    const [gateJsonDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-gate-json").click(),
+    ]);
+    assert.equal(gateJsonDl.suggestedFilename(), "triage-gate.policy-gate.json");
+    const gateJsonExport = JSON.parse(await readFile(await gateJsonDl.path(), "utf8"));
+    assert.equal(gateJsonExport.schema, "follow-me-blackbox-gate-filtered-export/1");
+    assert.equal(gateJsonExport.synthetic, true);
+    assert.equal(gateJsonExport.flight_ready, false);
+    assert.equal(gateJsonExport.filtered_cases_count, 1);
+    assert.equal(gateJsonExport.cases[0].id, "=cmd_case");
+
+    const [gateCsvDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-gate-csv").click(),
+    ]);
+    assert.equal(gateCsvDl.suggestedFilename(), "triage-gate.policy-gate.csv");
+    const gateCsvText = await readFile(await gateCsvDl.path(), "utf8");
+    const gateCsvLines = gateCsvText.split("\r\n").filter(Boolean);
+    assert.equal(gateCsvLines.length, 2);
+    assert.ok(gateCsvLines[1].startsWith("'=cmd_case,false,"), `expected formula-neutralized case ID, got: ${gateCsvLines[1]}`);
+    assert.ok(gateCsvLines[1].includes("'+1_reason=1,'-1+SUM(A1)"), `expected formula-neutralized reason/failure, got: ${gateCsvLines[1]}`);
 
     // 8. Local 2-file compare upload + real Blob download + re-upload round-trip + Copy CLI command
     await uploadFiles([
@@ -1075,6 +1212,18 @@ const server = createServer(async (req, res) => {
       } else if (pageName === "replay.html") {
         // #tick-status must start empty on initial load
         assert.equal(await page.locator("#tick-status").textContent(), "");
+      }
+
+      // Monotonic heading hierarchy (starts at h1; never jumps > +1 level, e.g. h1 -> h3) across all 7 rendered pages
+      const headingLevels = await page.evaluate(() =>
+        Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
+      );
+      assert.ok(headingLevels.length >= 1 && headingLevels[0] === 1, `${pageName}: expected rendered h1 first, got ${JSON.stringify(headingLevels)}`);
+      for (let hi = 1; hi < headingLevels.length; hi += 1) {
+        assert.ok(
+          headingLevels[hi] <= headingLevels[hi - 1] + 1,
+          `${pageName}: skipped heading level h${headingLevels[hi - 1]} -> h${headingLevels[hi]} in ${JSON.stringify(headingLevels)}`,
+        );
       }
 
       // Skip-link focus visibility and activation moving focus/scroll to #main-content

@@ -3,6 +3,7 @@
 
 SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
 Imports only pure Python stdlib, public contracts from `follow_me.sitl_bridge`,
+canonical strip-safe allowlists from `follow_me.sitl_wire`,
 `follow_me.safety_supervisor`, `follow_me.controller.Command`, and `follow_me.blackbox_io`.
 Zero dependency on `blackbox_gate` or `blackbox`.
 """
@@ -10,7 +11,6 @@ Zero dependency on `blackbox_gate` or `blackbox`.
 from __future__ import annotations
 
 import math
-import struct
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,38 +49,24 @@ from follow_me.sitl_bridge import (
     DEFAULT_STALE_AFTER_S,
     DEFAULT_YAW_RATE_DPS,
     KILL_THRESHOLD_US,
-    MAV_CMD_DO_SET_MODE,
-    MAV_CMD_NAV_LAND,
-    MAV_CMD_NAV_RETURN_TO_LAUNCH,
-    MAV_CMD_REQUEST_MESSAGE,
-    MAV_CMD_SET_MESSAGE_INTERVAL,
     MAV_MODE_FLAG_GUIDED_ENABLED,
     MESSAGE_LENGTHS,
     MESSAGE_NAMES,
     MSG_AHRS,
     MSG_ALTITUDE,
     MSG_ATTITUDE,
-    MSG_ATTITUDE_QUATERNION,
     MSG_ATTITUDE_TARGET,
     MSG_BATTERY_STATUS,
-    MSG_COMMAND_ACK,
     MSG_COMMAND_LONG,
-    MSG_DISTANCE_SENSOR,
     MSG_EKF_STATUS_REPORT,
     MSG_ESC_TELEMETRY_1_TO_4,
-    MSG_EXTENDED_SYS_STATE,
     MSG_FENCE_STATUS,
     MSG_GLOBAL_POSITION_INT,
     MSG_GPS_RAW_INT,
     MSG_HEARTBEAT,
     MSG_HOME_POSITION,
     MSG_LOCAL_POSITION_NED,
-    MSG_MISSION_CURRENT,
     MSG_NAV_CONTROLLER_OUTPUT,
-    MSG_OBSTACLE_DISTANCE,
-    MSG_PARAM_REQUEST_READ,
-    MSG_PARAM_VALUE,
-    MSG_POSITION_TARGET_LOCAL_NED,
     MSG_POWER_STATUS,
     MSG_RC_CHANNELS,
     MSG_SCALED_IMU,
@@ -89,7 +75,6 @@ from follow_me.sitl_bridge import (
     MSG_SCALED_PRESSURE2,
     MSG_SERVO_OUTPUT_RAW,
     MSG_SETUP_SIGNING,
-    MSG_SET_POSITION_TARGET_LOCAL_NED,
     MSG_STATUSTEXT,
     MSG_SYSTEM_TIME,
     MSG_SYS_STATUS,
@@ -103,6 +88,11 @@ from follow_me.sitl_bridge import (
     export_capture_dict,
     iter_wire_packets,
     loads_capture_envelope,
+)
+from follow_me.sitl_wire import (
+    _SAFE_COMMAND_LONG_IDS,
+    _STRIP_SAFE_MSGIDS,
+    _is_safe_command_long_payload,
 )
 
 __all__ = (
@@ -156,59 +146,11 @@ _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
 # Fail-closed privacy & secret stripping sets:
 # - Known global-position frames (IDs 24, 33, 242) are counted as global-position strips.
 # - SETUP_SIGNING (ID 256) carries a plaintext 32-byte signing secret and is always dropped.
-# - AUTOPILOT_VERSION (ID 148, board hardware uid/uid2) and SYSTEM_TIME (ID 2, wall-clock
-#   Unix epoch time_unix_usec) stay excluded from `_STRIP_SAFE_MSGIDS` (fail-closed stripped).
-# - Only explicitly audited non-geo, non-secret known messages (including SERVO_OUTPUT_RAW 36
-#   and NAV_CONTROLLER_OUTPUT 62, plus non-geo COMMAND_LONG commands with zeroed param5/param6)
-#   survive stripping; all unknown/dialect messages (e.g. AHRS2 178, SIMSTATE 164,
-#   GPS_GLOBAL_ORIGIN 49) and malformed/garbage frames drop.
+# - Canonical strip-safe message and COMMAND_LONG allowlists (`_STRIP_SAFE_MSGIDS`,
+#   `_SAFE_COMMAND_LONG_IDS`, `_is_safe_command_long_payload`) are imported directly from
+#   `follow_me.sitl_wire` so wire and black-box privacy rules share a single source of truth.
 _STRIP_GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
     {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
-)
-_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
-    {
-        MSG_HEARTBEAT,
-        MSG_SYS_STATUS,
-        MSG_PARAM_REQUEST_READ,
-        MSG_PARAM_VALUE,
-        MSG_SCALED_IMU,
-        MSG_SCALED_IMU2,
-        MSG_SCALED_PRESSURE,
-        MSG_SCALED_PRESSURE2,
-        MSG_ATTITUDE,
-        MSG_ATTITUDE_QUATERNION,
-        MSG_LOCAL_POSITION_NED,
-        MSG_SERVO_OUTPUT_RAW,
-        MSG_MISSION_CURRENT,
-        MSG_NAV_CONTROLLER_OUTPUT,
-        MSG_RC_CHANNELS,
-        MSG_VFR_HUD,
-        MSG_COMMAND_ACK,
-        MSG_ATTITUDE_TARGET,
-        MSG_SET_POSITION_TARGET_LOCAL_NED,
-        MSG_POSITION_TARGET_LOCAL_NED,
-        MSG_POWER_STATUS,
-        MSG_DISTANCE_SENSOR,
-        MSG_ALTITUDE,
-        MSG_BATTERY_STATUS,
-        MSG_FENCE_STATUS,
-        MSG_AHRS,
-        MSG_EKF_STATUS_REPORT,
-        MSG_VIBRATION,
-        MSG_EXTENDED_SYS_STATE,
-        MSG_STATUSTEXT,
-        MSG_OBSTACLE_DISTANCE,
-        MSG_ESC_TELEMETRY_1_TO_4,
-    }
-)
-_SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
-    {
-        MAV_CMD_NAV_RETURN_TO_LAUNCH,
-        MAV_CMD_NAV_LAND,
-        MAV_CMD_DO_SET_MODE,
-        MAV_CMD_SET_MESSAGE_INTERVAL,
-        MAV_CMD_REQUEST_MESSAGE,
-    }
 )
 
 _AUDIT_TOTAL_KEYS: Final[tuple[str, ...]] = (
@@ -327,18 +269,6 @@ def _load_capture_file(
         return loads_capture_envelope(text, max_frames=max_frames)
     except ValueError as exc:
         raise BlackboxError(str(exc)) from exc
-
-
-def _is_safe_command_long_payload(payload: bytes) -> bool:
-    """Return True only for audited non-geo COMMAND_LONG commands with zeroed param5/param6."""
-    max_len = MESSAGE_LENGTHS[MSG_COMMAND_LONG]
-    if len(payload) > max_len:
-        return False
-    padded = payload + b"\x00" * (max_len - len(payload))
-    _p1, _p2, _p3, _p4, p5, p6, _p7, command = struct.unpack_from("<7fH", padded, 0)
-    if command not in _SAFE_COMMAND_LONG_IDS:
-        return False
-    return math.isfinite(p5) and math.isfinite(p6) and p5 == 0.0 and p6 == 0.0
 
 
 def filter_capture_frames_for_strip(

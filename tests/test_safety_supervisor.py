@@ -4298,3 +4298,263 @@ def test_wave23_empty_or_malformed_esc_telemetry_tuples_fail_closed_without_imba
 
     duck_high = _EscOnlyAdapter(SimpleNamespace(max_rpm=9500, max_temp_c=40))
     assert sup_both.step_adapter(duck_high, cmd).reasons == ("esc_rpm_high",)
+
+
+def test_safety_supervisor_modular_acyclic_dag_and_reexports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 4-module acyclic safety_supervisor DAG, __all__ parity, isolated imports, and facade monkeypatch parity."""
+    import ast
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from typing import Any
+
+    from follow_me import (
+        safety_audit,
+        safety_geometry,
+        safety_supervisor as sup_mod,
+        safety_wind,
+    )
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "follow_me"
+
+    def _follow_me_imports(path: Path) -> set[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "follow_me" or alias.name.startswith("follow_me."):
+                        mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    if node.module:
+                        mods.add(f"follow_me.{node.module}")
+                    else:
+                        for alias in node.names:
+                            mods.add(f"follow_me.{alias.name}")
+                elif node.module == "follow_me":
+                    for alias in node.names:
+                        mods.add(f"follow_me.{alias.name}")
+                elif node.module and node.module.startswith("follow_me."):
+                    mods.add(node.module)
+        return mods
+
+    def _top_level_defs(path: Path) -> set[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        return {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+
+    def _ast_all(path: Path) -> tuple[str, ...]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        val = ast.literal_eval(node.value)
+                        assert isinstance(val, (tuple, list)) and val
+                        assert all(isinstance(x, str) and not x.startswith("_") for x in val)
+                        assert len(val) == len(set(val))
+                        return tuple(val)
+        raise AssertionError(f"missing literal __all__ in {path.name}")
+
+    geom_path = pkg_dir / "safety_geometry.py"
+    audit_path = pkg_dir / "safety_audit.py"
+    wind_path = pkg_dir / "safety_wind.py"
+    facade_path = pkg_dir / "safety_supervisor.py"
+
+    geom_imports = _follow_me_imports(geom_path)
+    audit_imports = _follow_me_imports(audit_path)
+    wind_imports = _follow_me_imports(wind_path)
+    facade_imports = _follow_me_imports(facade_path)
+
+    # 1. Strictly acyclic downward DAG with zero sitl_* in lower modules and zero sitl_bridge/sitl_transports in supervisor.
+    assert geom_imports == set()
+    assert audit_imports == {"follow_me.controller", "follow_me.safety_geometry"}
+    assert wind_imports <= {
+        "follow_me.companion",
+        "follow_me.context",
+        "follow_me.controller",
+        "follow_me.council",
+        "follow_me.fusion",
+        "follow_me.motion",
+        "follow_me.safety_audit",
+        "follow_me.safety_geometry",
+        "follow_me.sim",
+    }
+    assert all(not m.startswith("follow_me.sitl_") for m in geom_imports | audit_imports | wind_imports)
+    assert "follow_me.safety_supervisor" not in (geom_imports | audit_imports | wind_imports)
+    assert facade_imports == {
+        "follow_me.controller",
+        "follow_me.mode",
+        "follow_me.motion",
+        "follow_me.safety_audit",
+        "follow_me.safety_geometry",
+        "follow_me.safety_wind",
+        "follow_me.sitl_telemetry",
+        "follow_me.sitl_wire",
+    }
+    assert "follow_me.sitl_bridge" not in facade_imports
+    assert "follow_me.sitl_transports" not in facade_imports
+
+    # Zero `sys` imports in lower layers.
+    for sub_path in (geom_path, audit_path, wind_path):
+        sub_tree = ast.parse(sub_path.read_text(encoding="utf-8"))
+        for node in ast.walk(sub_tree):
+            if isinstance(node, ast.Import):
+                assert all(a.name != "sys" for a in node.names), sub_path.name
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "sys", sub_path.name
+
+    # 2. Disjoint top-level defs & __all__ ownership parity.
+    geom_defs = _top_level_defs(geom_path)
+    audit_defs = _top_level_defs(audit_path)
+    wind_defs = _top_level_defs(wind_path)
+    facade_defs = _top_level_defs(facade_path)
+    assert geom_defs.isdisjoint(audit_defs)
+    assert geom_defs.isdisjoint(wind_defs)
+    assert audit_defs.isdisjoint(wind_defs)
+    assert facade_defs.isdisjoint(geom_defs | audit_defs | wind_defs)
+
+    geom_all = _ast_all(geom_path)
+    audit_all = _ast_all(audit_path)
+    wind_all = _ast_all(wind_path)
+    facade_all = _ast_all(facade_path)
+    assert safety_geometry.__all__ == geom_all
+    assert safety_audit.__all__ == audit_all
+    assert safety_wind.__all__ == wind_all
+    assert sup_mod.__all__ == facade_all
+    assert len(geom_all) == 4
+    assert len(audit_all) == 7
+    assert len(wind_all) == 5
+    assert len(facade_all) == 18
+    assert set(geom_all).isdisjoint(audit_all)
+    assert set(geom_all).isdisjoint(wind_all)
+    assert set(audit_all).isdisjoint(wind_all)
+    facade_own = {"AutopilotAdapter", "SafetySupervisor"}
+    assert set(facade_all) == set(geom_all) | set(audit_all) | set(wind_all) | facade_own
+    for own_name in facade_own:
+        assert own_name not in sup_mod._OWNER_MODULES
+
+    for owner_mod, symbols in (
+        (safety_geometry, geom_all),
+        (safety_audit, audit_all),
+        (safety_wind, wind_all),
+    ):
+        for name in symbols:
+            assert getattr(sup_mod, name) is getattr(owner_mod, name), name
+            assert sup_mod._OWNER_MODULES[name] is owner_mod, name
+
+    # 3. Isolated subprocesses:
+    # 3a. Lower 3 modules import & run (including simulate_3d_wind default supervisor) with ZERO sitl_* or safety_supervisor loaded.
+    env = dict(os.environ)
+    src_path = str(pkg_dir.parent)
+    env["PYTHONPATH"] = (
+        src_path if not env.get("PYTHONPATH") else f"{src_path}{os.pathsep}{env['PYTHONPATH']}"
+    )
+    isolated_lower = "\n".join(
+        [
+            "import sys",
+            "import follow_me.safety_geometry as sg",
+            "import follow_me.safety_audit as sa",
+            "import follow_me.safety_wind as sw",
+            "from follow_me.sim import RiderFix",
+            "assert 'follow_me.safety_supervisor' not in sys.modules",
+            "assert not any(m.startswith('follow_me.sitl_') for m in sys.modules)",
+            "env = sg.SafetyEnvelope(max_radius_m=50.0)",
+            "assert env.inside_geofence(10.0, 10.0)",
+            "assert sg.point_in_polygon(0.0, 0.0, ((-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)))",
+            "assert sa.FLIGHT_READY is False and sa.SYNTHETIC_PRE_SITL is True",
+            "ticks = sw.simulate_3d_wind([RiderFix(0.0, 0.0, 0.0, 1.0), RiderFix(2.0, 0.0, 4.0, 1.0)], kill_at_s=1.5)",
+            "assert len(ticks) >= 3 and ticks[-1].safe.kill_latched is True",
+            "assert 'follow_me.safety_supervisor' not in sys.modules",
+            "assert not any(m.startswith('follow_me.sitl_') for m in sys.modules)",
+        ]
+    )
+    proc_lower = subprocess.run(
+        [sys.executable, "-B", "-c", isolated_lower],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc_lower.returncode == 0, proc_lower.stderr
+
+    # 3b. Importing safety_supervisor never loads sitl_bridge or sitl_transports.
+    isolated_sup = "\n".join(
+        [
+            "import sys",
+            "import follow_me.safety_supervisor as sup",
+            "from follow_me.controller import Command",
+            "from follow_me.motion import Pose",
+            "assert 'follow_me.sitl_bridge' not in sys.modules",
+            "assert 'follow_me.sitl_transports' not in sys.modules",
+            "assert 'follow_me.sitl_wire' in sys.modules",
+            "assert 'follow_me.sitl_telemetry' in sys.modules",
+            "s = sup.SafetySupervisor(record_decisions=True)",
+            "res = s.filter(Command(0.0, 0.5, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False)",
+            "assert res.clamped is False",
+            "sup.validate_safety_audit(s.audit_summary(include_decisions=True), require_decisions=True)",
+            "assert 'follow_me.sitl_bridge' not in sys.modules",
+            "assert 'follow_me.sitl_transports' not in sys.modules",
+        ]
+    )
+    proc_sup = subprocess.run(
+        [sys.executable, "-B", "-c", isolated_sup],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc_sup.returncode == 0, proc_sup.stderr
+
+    # 4. Bidirectional monkeypatching + shutdown-safe _SafetySupervisorFacadeModule parity.
+    calls: list[str] = []
+    orig_validate = safety_audit.validate_safety_audit
+
+    def _spy_sub(obj: object, **kwargs: Any) -> dict[str, object]:
+        calls.append("sub")
+        return orig_validate(obj, **kwargs)
+
+    def _spy_fac(obj: object, **kwargs: Any) -> dict[str, object]:
+        calls.append("fac")
+        return orig_validate(obj, **kwargs)
+
+    sample_audit = SafetySupervisor(record_decisions=True).audit_summary(include_decisions=True)
+    monkeypatch.setattr(safety_audit, "validate_safety_audit", _spy_sub)
+    assert sup_mod.validate_safety_audit is _spy_sub
+    sup_mod.validate_safety_audit(sample_audit)
+    assert calls == ["sub"]
+
+    calls.clear()
+    monkeypatch.setattr(sup_mod, "validate_safety_audit", _spy_fac)
+    assert safety_audit.validate_safety_audit is _spy_fac
+    safety_audit.validate_safety_audit(sample_audit)
+    assert calls == ["fac"]
+
+    # Simulate interpreter shutdown clearing module globals on safety_supervisor.
+    sup_dict = object.__getattribute__(sup_mod, "__dict__")
+    orig_owner_map = sup_dict["_OWNER_MODULES"]
+    orig_types_mod = sup_dict["types"]
+    orig_pip = safety_geometry.point_in_polygon
+    try:
+        sup_dict["_OWNER_MODULES"] = None
+        sup_dict["types"] = None
+        assert sup_mod.point_in_polygon is orig_pip
+        setattr(sup_mod, "_tmp_shutdown_attr", 123)
+        assert sup_mod._tmp_shutdown_attr == 123
+        delattr(sup_mod, "_tmp_shutdown_attr")
+        assert not hasattr(sup_mod, "_tmp_shutdown_attr")
+    finally:
+        sup_dict["_OWNER_MODULES"] = orig_owner_map
+        sup_dict["types"] = orig_types_mod
+        setattr(safety_geometry, "point_in_polygon", orig_pip)
+        setattr(sup_mod, "point_in_polygon", orig_pip)
+        sup_dict.pop("_tmp_shutdown_attr", None)

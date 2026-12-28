@@ -371,7 +371,7 @@ input[type="range"] { accent-color: var(--accent); width: 100%; }
 
 svg { display: block; }
 svg text { fill: var(--ink-2); font-size: 12px; font-family: inherit; }
-.chart-title { font-weight: 600; margin: 0 0 2px; }
+.chart-title { font-size: 1rem; font-weight: 600; line-height: 1.5; margin: 0 0 2px; }
 .chart-sub { font-size: 0.85rem; color: var(--ink-2); margin: 0 0 10px; }
 
 .tooltip {
@@ -833,6 +833,8 @@ body.dragging .drop-hint { border-color: var(--accent); }
 }
 .audit-plot-card { margin: 0; min-width: 0; }
 .audit-svg { width: 100%; max-width: 100%; height: auto; }
+.audit-marker { cursor: pointer; }
+.audit-marker:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .audit-bar-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .audit-bar-row { display: grid; gap: 4px; min-width: 0; }
 .audit-bar-btn {
@@ -969,4 +971,12 @@ body.dragging .drop-hint { border-color: var(--accent); }
   .audit-tile-crit { border-left: 3px solid CanvasText; }
   .audit-bar-fill { background: Highlight; }
   .audit-bar-btn[aria-pressed="true"] { border-color: Highlight; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto !important; }
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    transition: none !important;
+    animation: none !important;
+  }
 }
