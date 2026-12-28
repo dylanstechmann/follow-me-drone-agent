@@ -181,6 +181,7 @@ __all__ = (
     "OBSTACLE_DISTANCE_UNKNOWN_CM",
     "PARAM_ID_MAX_LEN",
     "RC_INVALID_RAW",
+    "SAFE_COMMAND_LONG_IDS",
     "SERVO_OUTPUT_CHANNELS",
     "SIGNATURE_EPOCH_OFFSET_S",
     "SIGNATURE_LEN",
@@ -188,6 +189,7 @@ __all__ = (
     "SIGNATURE_SECRET_KEY_LEN",
     "SIGNATURE_TIMESTAMP_MAX",
     "STATUSTEXT_MAX_LEN",
+    "STRIP_SAFE_MSGIDS",
     "SYNTHETIC_PRE_SITL",
     "SYS_STATUS_VOLTAGE_INVALID_MV",
     "SignatureError",
@@ -235,6 +237,7 @@ __all__ = (
     "encode_system_time",
     "encode_vfr_hud",
     "encode_vibration",
+    "is_safe_command_long_payload",
     "iter_wire_packets",
     "mavlink_crc",
     "signing_timestamp_now",
@@ -1899,7 +1902,7 @@ def _datagram_has_global_position(data: bytes) -> bool:
     return False
 
 
-_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
+STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
     {
         MSG_HEARTBEAT,
         MSG_SYS_STATUS,
@@ -1935,7 +1938,7 @@ _STRIP_SAFE_MSGIDS: Final[frozenset[int]] = frozenset(
         MSG_ESC_TELEMETRY_1_TO_4,
     }
 )
-_SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
+SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
     {
         MAV_CMD_NAV_RETURN_TO_LAUNCH,
         MAV_CMD_NAV_LAND,
@@ -1946,16 +1949,22 @@ _SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = frozenset(
 )
 
 
-def _is_safe_command_long_payload(payload: bytes) -> bool:
+def is_safe_command_long_payload(payload: bytes) -> bool:
     """Return True only for audited non-geo COMMAND_LONG commands with zeroed param5/param6."""
     max_len = MESSAGE_LENGTHS[MSG_COMMAND_LONG]
     if len(payload) > max_len:
         return False
     padded = payload + b"\x00" * (max_len - len(payload))
     _p1, _p2, _p3, _p4, p5, p6, _p7, command = struct.unpack_from("<7fH", padded, 0)
-    if command not in _SAFE_COMMAND_LONG_IDS:
+    if command not in SAFE_COMMAND_LONG_IDS:
         return False
     return math.isfinite(p5) and math.isfinite(p6) and p5 == 0.0 and p6 == 0.0
+
+
+# Backward-compatible private aliases for existing callers/tests.
+_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = STRIP_SAFE_MSGIDS
+_SAFE_COMMAND_LONG_IDS: Final[frozenset[int]] = SAFE_COMMAND_LONG_IDS
+_is_safe_command_long_payload = is_safe_command_long_payload
 
 
 def _datagram_is_strip_safe(data: bytes) -> bool:
@@ -1966,9 +1975,9 @@ def _datagram_is_strip_safe(data: bytes) -> bool:
             return False
         packets += 1
         if pkt.msgid == MSG_COMMAND_LONG:
-            if not _is_safe_command_long_payload(pkt.payload):
+            if not is_safe_command_long_payload(pkt.payload):
                 return False
-        elif pkt.msgid in _STRIP_SAFE_MSGIDS:
+        elif pkt.msgid in STRIP_SAFE_MSGIDS:
             assert pkt.msgid is not None
             if pkt.payload_len > MESSAGE_LENGTHS[pkt.msgid]:
                 return False

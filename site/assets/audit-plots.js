@@ -74,32 +74,39 @@ function decisionStateKey(dec) {
   return 0;
 }
 
-function selectBoundedPlotIndices(valid, maxCircles = MAX_PLOT_CIRCLES) {
-  const n = valid.length;
-  if (n <= maxCircles) return downsampleIndices(n, n);
+function selectPrioritizedIndices(valid, candidateIndices = null, maxCount = MAX_PLOT_CIRCLES) {
+  const candidates = candidateIndices ?? downsampleIndices(valid.length, valid.length);
+  const n = candidates.length;
+  if (n <= maxCount) return candidates.slice();
+  if (maxCount <= 0) return [];
 
   // Always prioritize endpoints and state transitions, capping even transitions
   // if a pathological log alternates state on every step.
   const transitions = [];
-  for (let i = 0; i < n; i += 1) {
-    if (i === 0 || i === n - 1 || decisionStateKey(valid[i]) !== decisionStateKey(valid[i - 1])) {
-      transitions.push(i);
+  for (let pos = 0; pos < n; pos += 1) {
+    const idx = candidates[pos];
+    if (
+      pos === 0 ||
+      pos === n - 1 ||
+      decisionStateKey(valid[idx]) !== decisionStateKey(valid[candidates[pos - 1]])
+    ) {
+      transitions.push(idx);
     }
   }
-  if (transitions.length >= maxCircles) {
-    return downsampleArray(transitions, maxCircles);
+  if (transitions.length >= maxCount) {
+    return downsampleArray(transitions, maxCount);
   }
 
   const chosen = new Set(transitions);
-  const remaining = maxCircles - chosen.size;
+  const remaining = maxCount - chosen.size;
   const highlighted = [];
   const nominal = [];
-  for (let i = 0; i < n; i += 1) {
-    if (chosen.has(i)) continue;
-    if (valid[i].clamped || valid[i].escalated) {
-      highlighted.push(i);
+  for (const idx of candidates) {
+    if (chosen.has(idx)) continue;
+    if (valid[idx].clamped || valid[idx].escalated) {
+      highlighted.push(idx);
     } else {
-      nominal.push(i);
+      nominal.push(idx);
     }
   }
 
@@ -114,44 +121,6 @@ function selectBoundedPlotIndices(valid, maxCircles = MAX_PLOT_CIRCLES) {
   }
 
   return Array.from(chosen).sort((a, b) => a - b);
-}
-
-function selectKeyboardMarkerSet(valid, dotIndices, maxMarkers = MAX_KEYBOARD_MARKERS) {
-  if (dotIndices.length <= maxMarkers) return new Set(dotIndices);
-  const transitions = [];
-  for (let pos = 0; pos < dotIndices.length; pos += 1) {
-    const idx = dotIndices[pos];
-    if (
-      pos === 0 ||
-      pos === dotIndices.length - 1 ||
-      decisionStateKey(valid[idx]) !== decisionStateKey(valid[dotIndices[pos - 1]])
-    ) {
-      transitions.push(idx);
-    }
-  }
-  if (transitions.length >= maxMarkers) {
-    return new Set(downsampleArray(transitions, maxMarkers));
-  }
-  const chosen = new Set(transitions);
-  const remaining = maxMarkers - chosen.size;
-  const highlighted = [];
-  const nominal = [];
-  for (const idx of dotIndices) {
-    if (chosen.has(idx)) continue;
-    if (valid[idx].clamped || valid[idx].escalated) highlighted.push(idx);
-    else nominal.push(idx);
-  }
-  if (highlighted.length > 0) {
-    const hBudget = Math.min(
-      highlighted.length,
-      nominal.length > 0 ? Math.max(1, Math.floor(remaining * 0.75)) : remaining,
-    );
-    for (const idx of downsampleArray(highlighted, hBudget)) chosen.add(idx);
-    for (const idx of downsampleArray(nominal, Math.min(nominal.length, remaining - hBudget))) chosen.add(idx);
-  } else {
-    for (const idx of downsampleArray(nominal, remaining)) chosen.add(idx);
-  }
-  return chosen;
 }
 
 export function fmtSignedInt(val) {
@@ -344,7 +313,7 @@ export function mountPaginatedTable(
   };
 }
 
-function bindMarkerInteraction(dot, tooltip, { title, rows, focusable }) {
+function bindMarkerInteraction(dot, tooltip, { title, rows, focusable, focusMarkers = null }) {
   const showAtMarker = () => {
     const rect = dot.getBoundingClientRect();
     tooltip.show(title, rows, rect.left + rect.width / 2, rect.top + rect.height / 2, dot);
@@ -360,9 +329,22 @@ function bindMarkerInteraction(dot, tooltip, { title, rows, focusable }) {
   });
 
   if (focusable) {
-    dot.addEventListener("focus", showAtMarker);
+    const setActiveTabStop = () => {
+      if (!Array.isArray(focusMarkers) || focusMarkers.length === 0) return;
+      for (const marker of focusMarkers) {
+        marker.setAttribute("tabindex", marker === dot ? "0" : "-1");
+      }
+    };
+
+    dot.addEventListener("focus", () => {
+      setActiveTabStop();
+      showAtMarker();
+    });
     dot.addEventListener("blur", () => tooltip.hide());
-    dot.addEventListener("click", showAtMarker);
+    dot.addEventListener("click", () => {
+      setActiveTabStop();
+      showAtMarker();
+    });
     dot.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         if (tooltip.element && !tooltip.element.hidden) {
@@ -372,6 +354,24 @@ function bindMarkerInteraction(dot, tooltip, { title, rows, focusable }) {
       } else if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
         showAtMarker();
+      } else if (
+        Array.isArray(focusMarkers) &&
+        focusMarkers.length > 1 &&
+        (ev.key === "ArrowRight" || ev.key === "ArrowLeft" || ev.key === "Home" || ev.key === "End")
+      ) {
+        const curIdx = focusMarkers.indexOf(dot);
+        if (curIdx < 0) return;
+        let nextIdx = curIdx;
+        if (ev.key === "ArrowRight") nextIdx = Math.min(focusMarkers.length - 1, curIdx + 1);
+        else if (ev.key === "ArrowLeft") nextIdx = Math.max(0, curIdx - 1);
+        else if (ev.key === "Home") nextIdx = 0;
+        else if (ev.key === "End") nextIdx = focusMarkers.length - 1;
+        ev.preventDefault();
+        if (nextIdx !== curIdx) {
+          focusMarkers[nextIdx].setAttribute("tabindex", "0");
+          dot.setAttribute("tabindex", "-1");
+          focusMarkers[nextIdx].focus();
+        }
       }
     });
   }
@@ -503,9 +503,10 @@ export function drawLocalEnPlot(container, decisions, tooltip) {
     }, rootSvg);
   }
 
-  // Strictly bounded circle nodes (<= 600) with keyboard-focusable key markers (<= 24).
-  const dotIndices = selectBoundedPlotIndices(valid, MAX_PLOT_CIRCLES);
-  const focusSet = selectKeyboardMarkerSet(valid, dotIndices, MAX_KEYBOARD_MARKERS);
+  // Strictly bounded circle nodes (<= 600) with roving-tabindex keyboard markers (<= 24).
+  const dotIndices = selectPrioritizedIndices(valid, null, MAX_PLOT_CIRCLES);
+  const focusSet = new Set(selectPrioritizedIndices(valid, dotIndices, MAX_KEYBOARD_MARKERS));
+  const focusMarkers = [];
   for (const i of dotIndices) {
     const d = valid[i];
     const x = sx(d.pose_en_m.east_m);
@@ -526,11 +527,12 @@ export function drawLocalEnPlot(container, decisions, tooltip) {
     };
     if (focusable) {
       attrs.class = "audit-marker";
-      attrs.tabindex = "0";
+      attrs.tabindex = focusMarkers.length === 0 ? "0" : "-1";
       attrs.role = "button";
       attrs["aria-label"] = `Seq #${d.seq}, ${timeText}, ${statusText}, ${fixed(d.pose_en_m.east_m, 2)} E, ${fixed(d.pose_en_m.north_m, 2)} N m, alt ${fmtNum(d.altitude_m, 2, " m")}, ${reasonText}`;
     }
     const dot = svg("circle", attrs, rootSvg);
+    if (focusable) focusMarkers.push(dot);
     bindMarkerInteraction(dot, tooltip, {
       title: `Seq #${d.seq} (${timeText})`,
       rows: [
@@ -539,7 +541,17 @@ export function drawLocalEnPlot(container, decisions, tooltip) {
         { value: fmtNum(d.altitude_m, 2, " m"), label: "alt" },
       ],
       focusable,
+      focusMarkers,
     });
+  }
+  if (focusMarkers.length > 0) {
+    const markerHint = focusMarkers.length < valid.length
+      ? `${focusMarkers.length} key markers focusable with Arrow, Home, and End keys; all ${valid.length} retained decisions appear in the table below`
+      : `${focusMarkers.length} markers focusable with Arrow, Home, and End keys`;
+    rootSvg.setAttribute(
+      "aria-label",
+      `Top-down local East-North trajectory of safety supervisor decisions (${markerHint})`,
+    );
   }
 
   // Axis captions
@@ -656,8 +668,9 @@ export function drawAltitudePlot(container, decisions, tooltip) {
     }, rootSvg);
   }
 
-  const dotIndices = selectBoundedPlotIndices(valid, MAX_PLOT_CIRCLES);
-  const focusSet = selectKeyboardMarkerSet(valid, dotIndices, MAX_KEYBOARD_MARKERS);
+  const dotIndices = selectPrioritizedIndices(valid, null, MAX_PLOT_CIRCLES);
+  const focusSet = new Set(selectPrioritizedIndices(valid, dotIndices, MAX_KEYBOARD_MARKERS));
+  const focusMarkers = [];
   for (const i of dotIndices) {
     const d = valid[i];
     const px = sxAt(i);
@@ -678,11 +691,12 @@ export function drawAltitudePlot(container, decisions, tooltip) {
     };
     if (focusable) {
       attrs.class = "audit-marker";
-      attrs.tabindex = "0";
+      attrs.tabindex = focusMarkers.length === 0 ? "0" : "-1";
       attrs.role = "button";
       attrs["aria-label"] = `Seq #${d.seq}, ${xText}, alt ${fixed(d.altitude_m, 2)} m, ${statusText}, ${reasonText}`;
     }
     const dot = svg("circle", attrs, rootSvg);
+    if (focusable) focusMarkers.push(dot);
     bindMarkerInteraction(dot, tooltip, {
       title: `Seq #${d.seq} (${xText})`,
       rows: [
@@ -690,7 +704,17 @@ export function drawAltitudePlot(container, decisions, tooltip) {
         { value: statusText, label: reasonText, color },
       ],
       focusable,
+      focusMarkers,
     });
+  }
+  if (focusMarkers.length > 0) {
+    const markerHint = focusMarkers.length < valid.length
+      ? `${focusMarkers.length} key markers focusable with Arrow, Home, and End keys; all ${valid.length} retained decisions appear in the table below`
+      : `${focusMarkers.length} markers focusable with Arrow, Home, and End keys`;
+    rootSvg.setAttribute(
+      "aria-label",
+      `Local altitude profile across safety supervisor decisions (${markerHint})`,
+    );
   }
 
   const xAxisText = svg("text", { x: pad.left + plotW / 2, y: H - 8, "text-anchor": "middle" }, rootSvg);

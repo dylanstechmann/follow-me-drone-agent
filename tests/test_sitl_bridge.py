@@ -11665,52 +11665,10 @@ def test_sitl_bridge_modular_acyclic_dag_and_reexports(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify 4-module acyclic sitl_bridge DAG, __all__ parity, isolated imports, and bidirectional monkeypatch parity."""
+    from _facade_helpers import _ast_all, _follow_me_imports, _top_level_defs
     from follow_me import sitl_telemetry, sitl_transports, sitl_wire
 
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "follow_me"
-
-    def _follow_me_imports(path: Path) -> set[str]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        mods: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "follow_me" or alias.name.startswith("follow_me."):
-                        mods.add(alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    if node.module:
-                        mods.add(f"follow_me.{node.module}")
-                    else:
-                        for alias in node.names:
-                            mods.add(f"follow_me.{alias.name}")
-                elif node.module == "follow_me":
-                    for alias in node.names:
-                        mods.add(f"follow_me.{alias.name}")
-                elif node.module and node.module.startswith("follow_me."):
-                    mods.add(node.module)
-        return mods
-
-    def _top_level_defs(path: Path) -> set[str]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        return {
-            node.name
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-
-    def _ast_all(path: Path) -> tuple[str, ...]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "__all__":
-                        val = ast.literal_eval(node.value)
-                        assert isinstance(val, (tuple, list)) and val
-                        assert all(isinstance(x, str) and not x.startswith("_") for x in val)
-                        assert len(val) == len(set(val))
-                        return tuple(val)
-        raise AssertionError(f"missing literal __all__ in {path.name}")
 
     wire_path = pkg_dir / "sitl_wire.py"
     telemetry_path = pkg_dir / "sitl_telemetry.py"
@@ -11778,10 +11736,10 @@ def test_sitl_bridge_modular_acyclic_dag_and_reexports(
     assert sitl_telemetry.__all__ == telemetry_all
     assert sitl_transports.__all__ == transports_all
     assert bridge.__all__ == facade_all
-    assert len(wire_all) == 220
+    assert len(wire_all) == 223
     assert len(telemetry_all) == 37
     assert len(transports_all) == 17
-    assert len(facade_all) == 282
+    assert len(facade_all) == 285
     assert set(wire_all).isdisjoint(telemetry_all)
     assert set(wire_all).isdisjoint(transports_all)
     assert set(telemetry_all).isdisjoint(transports_all)
@@ -12078,10 +12036,15 @@ def test_wave25_r2_max_frames_none_header_only_samples_and_strip_fail_closed() -
     import follow_me.sitl_transports as sitl_transports
     import follow_me.sitl_wire as sitl_wire
 
-    # Canonical identity parity between sitl_wire and blackbox_core strip allowlists, plus denylist parity.
-    assert sitl_wire._STRIP_SAFE_MSGIDS is blackbox_core._STRIP_SAFE_MSGIDS
-    assert sitl_wire._SAFE_COMMAND_LONG_IDS is blackbox_core._SAFE_COMMAND_LONG_IDS
-    assert sitl_wire._is_safe_command_long_payload is blackbox_core._is_safe_command_long_payload
+    # Canonical identity parity between public sitl_wire allowlists, _-prefixed aliases, and blackbox_core, plus denylist parity.
+    assert sitl_wire.STRIP_SAFE_MSGIDS is sitl_wire._STRIP_SAFE_MSGIDS
+    assert sitl_wire.SAFE_COMMAND_LONG_IDS is sitl_wire._SAFE_COMMAND_LONG_IDS
+    assert sitl_wire.is_safe_command_long_payload is sitl_wire._is_safe_command_long_payload
+    assert bridge.STRIP_SAFE_MSGIDS is sitl_wire.STRIP_SAFE_MSGIDS
+    assert bridge.SAFE_COMMAND_LONG_IDS is sitl_wire.SAFE_COMMAND_LONG_IDS
+    assert bridge.is_safe_command_long_payload is sitl_wire.is_safe_command_long_payload
+    assert sitl_wire.STRIP_SAFE_MSGIDS is blackbox_core._STRIP_SAFE_MSGIDS
+    assert sitl_wire.is_safe_command_long_payload is blackbox_core._is_safe_command_long_payload
     assert sitl_transports._FORBIDDEN_STRIP_META_KEYS == (
         blackbox_io.FORBIDDEN_GEO_KEYS | blackbox_io.FORBIDDEN_PRIVACY_KEYS
     )

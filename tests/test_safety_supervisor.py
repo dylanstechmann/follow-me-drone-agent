@@ -4311,6 +4311,7 @@ def test_safety_supervisor_modular_acyclic_dag_and_reexports(
     from pathlib import Path
     from typing import Any
 
+    from _facade_helpers import _ast_all, _follow_me_imports, _top_level_defs
     from follow_me import (
         safety_audit,
         safety_geometry,
@@ -4319,49 +4320,6 @@ def test_safety_supervisor_modular_acyclic_dag_and_reexports(
     )
 
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "follow_me"
-
-    def _follow_me_imports(path: Path) -> set[str]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        mods: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "follow_me" or alias.name.startswith("follow_me."):
-                        mods.add(alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    if node.module:
-                        mods.add(f"follow_me.{node.module}")
-                    else:
-                        for alias in node.names:
-                            mods.add(f"follow_me.{alias.name}")
-                elif node.module == "follow_me":
-                    for alias in node.names:
-                        mods.add(f"follow_me.{alias.name}")
-                elif node.module and node.module.startswith("follow_me."):
-                    mods.add(node.module)
-        return mods
-
-    def _top_level_defs(path: Path) -> set[str]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        return {
-            node.name
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-
-    def _ast_all(path: Path) -> tuple[str, ...]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "__all__":
-                        val = ast.literal_eval(node.value)
-                        assert isinstance(val, (tuple, list)) and val
-                        assert all(isinstance(x, str) and not x.startswith("_") for x in val)
-                        assert len(val) == len(set(val))
-                        return tuple(val)
-        raise AssertionError(f"missing literal __all__ in {path.name}")
 
     geom_path = pkg_dir / "safety_geometry.py"
     audit_path = pkg_dir / "safety_audit.py"
@@ -4591,11 +4549,33 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
         assert sup_mod.segment_in_polygon(bad, 0.0, 1.0, 0.0, box) is False  # type: ignore[arg-type]
         assert sup_mod.segment_outside_polygon(bad, 20.0, 1.0, 20.0, box) is False  # type: ignore[arg-type]
 
-    # Overflowing finite segments (-1e308 to 1e308) fail closed in both segment helpers.
+    # Overflowing finite segments fail closed in both segment helpers:
+    # segment_in_polygon uses interior endpoints inside huge_box so it exercises the distance overflow guard.
+    huge_box = ((-8e307, -8e307), (8e307, -8e307), (8e307, 8e307), (-8e307, 8e307))
+    assert sup_mod.point_in_polygon(-6e307, 0.0, huge_box) is True
+    assert sup_mod.point_in_polygon(6e307, 0.0, huge_box) is True
+    assert sup_mod.segment_in_polygon(-6e307, 0.0, 6e307, 0.0, huge_box) is False
     assert sup_mod.segment_outside_polygon(-1e308, 0.0, 1e308, 0.0, box) is False
     assert sup_mod.segment_outside_polygon(-1e308, 20.0, 1e308, 20.0, box) is False
-    assert sup_mod.segment_in_polygon(-1e308, 0.0, 1e308, 0.0, box) is False
     assert env.inside_radius(1e308, 1e308) is False
+
+    # Intermediate float-overflow hardening regressions:
+    # 1. _ray_polygon_splits returns None (and polygon/exclusion distance helpers fail closed to 0.0) on huge edges.
+    from follow_me import safety_geometry as sg
+
+    huge_poly = ((-1e307, -1e307), (5e306, -1e307), (5e306, 1e307), (-1e307, 1e307))
+    assert sg._ray_polygon_splits(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) is None
+    assert sg._max_safe_polygon_distance(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) == 0.0
+    assert sg._max_safe_exclusion_distance(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) == 0.0
+
+    # 2. _max_safe_circle_distance normalizes by max_radius_m so 1e155 avoids squaring overflow.
+    big_circle_dist = sg._max_safe_circle_distance(5e154, 0.0, 1.0, 0.0, (0.0, 0.0), 1e155)
+    assert math.isfinite(big_circle_dist) and big_circle_dist == pytest.approx(5e154, rel=1e-9)
+
+    # 3. Slanted point_in_polygon at 1e200 / 1e250 avoids (north - y1) * (x2 - x1) overflow.
+    slanted_huge = ((0.0, 0.0), (1e250, 1e200), (0.0, 2e200))
+    assert sg.point_in_polygon(1e249, 1e200, slanted_huge) is True
+    assert sg.point_in_polygon(2e250, 1e200, slanted_huge) is False
 
     # SafetyEnvelope rejects non-tuple home_en (e.g. list).
     with pytest.raises(ValueError, match="home_en"):
@@ -4626,3 +4606,83 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
     assert len(ticks) >= 2
     assert len(wrapped_calls) == len(ticks)
     assert all(isinstance(t.safe, _SpySafeCommand) for t in ticks)
+
+
+def test_default_wind_supervisor_parity_with_safety_supervisor() -> None:
+    """Verify `_DefaultWindSupervisor.filter()` matches `SafetySupervisor.filter()` bit-for-bit across all shared gates."""
+    from types import SimpleNamespace
+    from follow_me import safety_wind
+    from follow_me.sim import RiderFix
+
+    cases = [
+        # (cmd, pose, altitude_m, manual_kill, kwargs)
+        ("nominal", Command(0.2, 0.5, 0.1), Pose(10.0, -5.0, 35.0), 6.0, False, {"dt": 0.25, "max_speed_mps": 6.0, "max_climb_mps": 2.0, "max_yaw_rate_dps": 45.0}),
+        ("out_of_range", Command(-2.5, 3.0, -4.0), Pose(0.0, 0.0, 0.0), 10.0, False, {"dt": 0.25, "max_speed_mps": 6.0, "max_climb_mps": 2.0, "max_yaw_rate_dps": 45.0}),
+        ("non_finite_cmd", SimpleNamespace(yaw=float("nan"), forward=0.5, climb=0.0), Pose(0.0, 0.0, 0.0), 5.0, False, {}),  # type: ignore[arg-type]
+        ("non_finite_alt", Command(0.0, 0.5, 0.0), Pose(0.0, 0.0, 0.0), float("inf"), False, {}),
+        ("bool_input", Command(0.0, 0.5, 0.0), Pose(0.0, 0.0, 0.0), True, False, {}),  # type: ignore[arg-type]
+        ("geofence_radius_dt", Command(0.0, 1.0, 0.0), Pose(99.5, 0.0, 90.0), 10.0, False, {"dt": 0.5, "max_speed_mps": 4.0, "max_climb_mps": 2.0, "max_yaw_rate_dps": 45.0}),
+        ("geofence_radius_lookahead", Command(0.0, 1.0, 0.0), Pose(99.8, 0.0, 90.0), 10.0, False, {}),
+        ("altitude_ceiling", Command(0.0, 0.2, 1.0), Pose(0.0, 0.0, 0.0), 29.6, False, {"dt": 0.5, "max_speed_mps": 4.0, "max_climb_mps": 2.0}),
+        ("altitude_floor", Command(0.0, 0.2, -1.0), Pose(0.0, 0.0, 0.0), 1.8, False, {"dt": 0.5, "max_speed_mps": 4.0, "max_climb_mps": 2.0}),
+        ("altitude_floor_no_dt", Command(0.0, 0.2, -1.0), Pose(0.0, 0.0, 0.0), 1.5, False, {}),
+        ("yaw_projected_radius", Command(1.0, 1.0, 0.0), Pose(99.6, 0.0, 0.0), 10.0, False, {"dt": 1.0, "max_speed_mps": 4.0, "max_yaw_rate_dps": 90.0}),
+    ]
+    for label, cmd, pose, alt, kill, kwargs in cases:
+        sup_default = safety_wind._DefaultWindSupervisor()
+        sup_full = SafetySupervisor()
+        r_def = sup_default.filter(cmd, pose, alt, kill, **kwargs)
+        r_full = sup_full.filter(cmd, pose, alt, kill, **kwargs)
+        assert r_def == r_full, f"parity mismatch on {label}: {r_def!r} != {r_full!r}"
+
+    # Non-positive step limits raise ValueError identically on both supervisors.
+    for bad_kwargs in (
+        {"dt": 0.0},
+        {"dt": -0.5},
+        {"max_speed_mps": 0.0},
+        {"max_climb_mps": -1.0},
+        {"max_yaw_rate_dps": 0.0},
+    ):
+        with pytest.raises(ValueError, match="must be finite and positive"):
+            safety_wind._DefaultWindSupervisor().filter(Command(0.0, 0.5, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, **bad_kwargs)
+        with pytest.raises(ValueError, match="must be finite and positive"):
+            SafetySupervisor().filter(Command(0.0, 0.5, 0.0), Pose(0.0, 0.0, 0.0), 5.0, False, **bad_kwargs)
+
+    # Manual kill latch parity across kill -> post-kill steps.
+    sup_default = safety_wind._DefaultWindSupervisor()
+    sup_full = SafetySupervisor()
+    for kill_flag in (True, False, False):
+        r_def = sup_default.filter(Command(0.5, 0.5, 0.5), Pose(0.0, 0.0, 0.0), 5.0, kill_flag)
+        r_full = sup_full.filter(Command(0.5, 0.5, 0.5), Pose(0.0, 0.0, 0.0), 5.0, kill_flag)
+        assert r_def == r_full
+        assert r_def.kill_latched is True
+
+    # Full simulate_3d_wind(..., supervisor=None) vs supervisor=SafetySupervisor() rollout equality
+    # hitting default radius clamping (100 m), altitude ceiling (30 m), and manual kill latching!
+    fixes = [
+        RiderFix(float(i), 98.0 + i * 2.5, 0.0, 1.0)
+        for i in range(10)
+    ]
+    start = safety_wind.DroneState3D(east=97.0, north=0.0, altitude_m=29.2, heading_deg=90.0)
+    wind = safety_wind.WindProfile(east_mps=0.5, north_mps=0.0, up_mps=0.2)
+    ticks_default = safety_wind.simulate_3d_wind(
+        fixes,
+        wind=wind,
+        target_altitude_offset_m=35.0,
+        start=start,
+        supervisor=None,
+        kill_at_s=7.0,
+    )
+    ticks_full = safety_wind.simulate_3d_wind(
+        fixes,
+        wind=wind,
+        target_altitude_offset_m=35.0,
+        start=start,
+        supervisor=SafetySupervisor(),
+        kill_at_s=7.0,
+    )
+    assert ticks_default == ticks_full
+    all_reasons = {r for tick in ticks_default for r in tick.safe.reasons}
+    assert "geofence_radius" in all_reasons
+    assert "altitude_ceiling" in all_reasons
+    assert "manual_kill_latched" in all_reasons

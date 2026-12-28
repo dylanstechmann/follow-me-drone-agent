@@ -264,7 +264,7 @@ class SafetySupervisor:
     def __init__(
         self,
         envelope: SafetyEnvelope | None = None,
-        lookahead_m: float = 0.5,
+        lookahead_m: float = _safety_geometry.DEFAULT_LOOKAHEAD_M,
         *,
         escalate_return_home: bool = False,
         escalate_action: str = "rtl",
@@ -1263,24 +1263,16 @@ class SafetySupervisor:
         ground_clearance_stale: bool,
     ) -> tuple[Command, tuple[str, ...]]:
         edge_tol = _safety_geometry._EDGE_TOL
-        reasons: list[str] = []
-        yaw = max(-1.0, min(1.0, float(command.yaw)))
-        forward = max(-1.0, min(1.0, float(command.forward)))
-        climb = max(-1.0, min(1.0, float(command.climb)))
-        if yaw != command.yaw or forward != command.forward or climb != command.climb:
-            reasons.append("command_out_of_range")
+        yaw, forward, climb, ux, uy, reasons = _safety_geometry._prepare_clamped_command(
+            command.yaw,
+            command.forward,
+            command.climb,
+            pose.heading_deg,
+            dt=dt,
+            max_yaw_rate_dps=max_yaw_rate_dps,
+        )
 
         env = self.envelope
-        move_heading_deg = (
-            pose.heading_deg + yaw * max_yaw_rate_dps * dt
-            if dt is not None and max_yaw_rate_dps is not None
-            else pose.heading_deg
-        )
-        h = math.radians(move_heading_deg)
-        sign = 1.0 if forward > 0.0 else (-1.0 if forward < 0.0 else 0.0)
-        ux = sign * math.sin(h)
-        uy = sign * math.cos(h)
-
         step_aware_horiz = dt is not None and max_speed_mps is not None
         forward, horiz_reasons = _safety_geometry._clamp_horizontal_geofence(
             env,
@@ -1588,14 +1580,9 @@ class SafetySupervisor:
                 altitude_m=altitude_m,
                 timestamp_s=timestamp_s,
             )
-        for name, val in (
-            ("dt", dt),
-            ("max_speed_mps", max_speed_mps),
-            ("max_climb_mps", max_climb_mps),
-            ("max_yaw_rate_dps", max_yaw_rate_dps),
-        ):
-            if val is not None and val <= 0.0:
-                raise ValueError(f"{name} must be finite and positive")
+        _safety_geometry._validate_step_limits(
+            dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps
+        )
 
         health_reasons: list[str] = []
         self._collect_core_health_reasons(

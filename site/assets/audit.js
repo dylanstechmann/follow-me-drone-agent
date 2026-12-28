@@ -61,8 +61,23 @@ function main() {
     gate: document.getElementById("btn-ex-gate"),
   };
 
+  let lastStatusMsg = "";
+  let repeatStatusToggle = false;
   function setStatus(message, isError = false) {
-    statusEl.textContent = message;
+    if (!message) {
+      lastStatusMsg = "";
+      repeatStatusToggle = false;
+      statusEl.textContent = "";
+      statusEl.classList.remove("error");
+      return;
+    }
+    if (message === lastStatusMsg) {
+      repeatStatusToggle = !repeatStatusToggle;
+    } else {
+      lastStatusMsg = message;
+      repeatStatusToggle = false;
+    }
+    statusEl.textContent = repeatStatusToggle ? `${message}\u00a0` : message;
     statusEl.classList.toggle("error", isError);
   }
 
@@ -78,7 +93,6 @@ function main() {
     if (classified.kind === "audit") {
       renderAuditView(viewEl, classified, tooltip, {
         sourceName: sourceName || "safety-audit.json",
-        onStatus: setStatus,
       });
     } else if (classified.kind === "inspect") {
       renderInspectView(viewEl, classified);
@@ -87,7 +101,6 @@ function main() {
     } else if (classified.kind === "gate") {
       renderGateView(viewEl, classified, {
         sourceName: sourceName || "policy-suite.json",
-        onStatus: setStatus,
       });
     }
   }

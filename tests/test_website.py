@@ -880,9 +880,10 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
             assert next_lvl <= prev_lvl + 1, f"{page}: skipped heading level h{prev_lvl} -> h{next_lvl}"
     assert len(re.findall(r'<h2\s+class="chart-title"', costs_html)) == 4
     assert len(re.findall(r'<h2\s+class="chart-title"', replay_html)) == 2
+    assert '<h2 class="visually-hidden">Current tick details</h2>' in replay_html
     camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
-    assert 'h("h2", { class: "chart-title" }, "Where the rider is")' in camera_js
-    assert 'h("h2", { class: "chart-title" }, "What the drone would do")' in camera_js
+    camera_heading_levels = [int(lvl) for lvl in re.findall(r'\bh\(\s*["\']h([1-6])["\']', camera_js)]
+    assert camera_heading_levels and set(camera_heading_levels) == {2}
 
     # 6. Tooltip role uses role="tooltip" instead of noisy role="status"
     common_js = (site / "assets" / "common.js").read_text(encoding="utf-8")

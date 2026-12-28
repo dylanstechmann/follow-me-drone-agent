@@ -964,6 +964,7 @@ body.dragging .drop-hint { border-color: var(--accent); }
   margin-top: 10px;
 }
 .audit-action-status { margin: 8px 0 0; overflow-wrap: anywhere; }
+.audit-action-status:empty { display: none; }
 .audit-action-status.error { color: var(--critical); }
 @media (forced-colors: active) {
   .audit-tile-good,

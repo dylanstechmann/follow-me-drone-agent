@@ -5444,52 +5444,10 @@ def test_wave24_blackbox_modular_acyclic_dag_and_reexports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify 4-module acyclic blackbox DAG, __all__ parity, isolated imports, bidirectional monkeypatch, and dir_fd read hardening."""
+    from _facade_helpers import _ast_all, _follow_me_imports, _top_level_defs
     from follow_me import blackbox_core, blackbox_gate, blackbox_io
 
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "follow_me"
-
-    def _follow_me_imports(path: Path) -> set[str]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        mods: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "follow_me" or alias.name.startswith("follow_me."):
-                        mods.add(alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    if node.module:
-                        mods.add(f"follow_me.{node.module}")
-                    else:
-                        for alias in node.names:
-                            mods.add(f"follow_me.{alias.name}")
-                elif node.module == "follow_me":
-                    for alias in node.names:
-                        mods.add(f"follow_me.{alias.name}")
-                elif node.module and node.module.startswith("follow_me."):
-                    mods.add(node.module)
-        return mods
-
-    def _top_level_defs(path: Path) -> set[str]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        return {
-            node.name
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-
-    def _ast_all(path: Path) -> tuple[str, ...]:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "__all__":
-                        val = ast.literal_eval(node.value)
-                        assert isinstance(val, (tuple, list)) and val
-                        assert all(isinstance(x, str) and not x.startswith("_") for x in val)
-                        assert len(val) == len(set(val))
-                        return tuple(val)
-        raise AssertionError(f"missing literal __all__ in {path.name}")
 
     io_path = pkg_dir / "blackbox_io.py"
     core_path = pkg_dir / "blackbox_core.py"
@@ -5534,9 +5492,11 @@ def test_wave24_blackbox_modular_acyclic_dag_and_reexports(
     # and zero `struct` import in `blackbox_core.py` (strip allowlist deduplicated onto `sitl_wire`).
     import follow_me.sitl_wire as sitl_wire
 
+    assert blackbox_core._STRIP_SAFE_MSGIDS is sitl_wire.STRIP_SAFE_MSGIDS
     assert blackbox_core._STRIP_SAFE_MSGIDS is sitl_wire._STRIP_SAFE_MSGIDS
-    assert blackbox_core._SAFE_COMMAND_LONG_IDS is sitl_wire._SAFE_COMMAND_LONG_IDS
+    assert blackbox_core._is_safe_command_long_payload is sitl_wire.is_safe_command_long_payload
     assert blackbox_core._is_safe_command_long_payload is sitl_wire._is_safe_command_long_payload
+    assert not hasattr(blackbox_core, "_SAFE_COMMAND_LONG_IDS")
     for sub_path in (io_path, core_path, gate_path):
         sub_tree = ast.parse(sub_path.read_text(encoding="utf-8"))
         for node in ast.walk(sub_tree):

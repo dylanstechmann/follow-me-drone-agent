@@ -53,11 +53,11 @@ class _WindSupervisor(Protocol):
 
 
 class _DefaultWindSupervisor:
-    """Default envelope + latching-kill supervisor matching default `SafetySupervisor()`."""
+    """Default envelope + latching-kill supervisor sharing `safety_geometry`'s clamping core with `SafetySupervisor`."""
 
     def __init__(self) -> None:
         self.envelope = _safety_geometry.SafetyEnvelope()
-        self.lookahead_m = 0.5
+        self.lookahead_m = _safety_geometry.DEFAULT_LOOKAHEAD_M
         self._kill_latched = False
 
     def filter(
@@ -81,76 +81,34 @@ class _DefaultWindSupervisor:
                 kill_latched=True,
                 reasons=("manual_kill_latched",),
             )
-        numeric_values = (
-            command.yaw,
-            command.forward,
-            command.climb,
-            pose.east,
-            pose.north,
-            pose.heading_deg,
-            altitude_m,
+        clamped = _safety_geometry._clamp_default_envelope(
+            self.envelope,
+            yaw=command.yaw,
+            forward=command.forward,
+            climb=command.climb,
+            east=pose.east,
+            north=pose.north,
+            heading_deg=pose.heading_deg,
+            altitude_m=altitude_m,
+            lookahead_m=self.lookahead_m,
+            dt=dt,
+            max_speed_mps=max_speed_mps,
+            max_climb_mps=max_climb_mps,
+            max_yaw_rate_dps=max_yaw_rate_dps,
         )
-        optional_limits = (dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
-        if any(not _safety_geometry._is_finite_number(v) for v in numeric_values) or any(
-            v is not None and not _safety_geometry._is_finite_number(v) for v in optional_limits
-        ):
+        if clamped is None:
             return _safety_audit.SafeCommand(
                 command=Command(0.0, 0.0, 0.0),
                 clamped=True,
                 kill_latched=False,
                 reasons=("non_finite_input",),
             )
-        for name, val in (
-            ("dt", dt),
-            ("max_speed_mps", max_speed_mps),
-            ("max_climb_mps", max_climb_mps),
-            ("max_yaw_rate_dps", max_yaw_rate_dps),
-        ):
-            if val is not None and val <= 0.0:
-                raise ValueError(f"{name} must be finite and positive")
-
-        reasons: list[str] = []
-        yaw = max(-1.0, min(1.0, float(command.yaw)))
-        forward = max(-1.0, min(1.0, float(command.forward)))
-        climb = max(-1.0, min(1.0, float(command.climb)))
-        if yaw != command.yaw or forward != command.forward or climb != command.climb:
-            reasons.append("command_out_of_range")
-
-        move_heading_deg = (
-            pose.heading_deg + yaw * max_yaw_rate_dps * dt
-            if dt is not None and max_yaw_rate_dps is not None
-            else pose.heading_deg
-        )
-        h = math.radians(move_heading_deg)
-        sign = 1.0 if forward > 0.0 else (-1.0 if forward < 0.0 else 0.0)
-        ux = sign * math.sin(h)
-        uy = sign * math.cos(h)
-
-        forward, horiz_reasons = _safety_geometry._clamp_horizontal_geofence(
-            self.envelope,
-            pose.east,
-            pose.north,
-            ux,
-            uy,
-            forward,
-            lookahead_m=self.lookahead_m,
-            dt=dt,
-            max_speed_mps=max_speed_mps,
-        )
-        reasons.extend(horiz_reasons)
-        climb, alt_reasons = _safety_geometry._clamp_altitude_bounds(
-            self.envelope,
-            altitude_m,
-            climb,
-            dt=dt,
-            max_climb_mps=max_climb_mps,
-        )
-        reasons.extend(alt_reasons)
+        yaw, forward, climb, reasons = clamped
         return _safety_audit.SafeCommand(
             command=Command(yaw=yaw, forward=forward, climb=climb),
             clamped=bool(reasons),
             kill_latched=False,
-            reasons=tuple(reasons),
+            reasons=reasons,
         )
 
 
@@ -262,8 +220,11 @@ def simulate_3d_wind(
     """Run an isolated 3D climb + constant/gust wind kinematic verification rollout.
 
     Combines the council's horizontal follow command with FollowController's vertical
-    framing climb loop, filters every command through SafetySupervisor, and advances
-    a 3D point-mass drone under synthetic constant/gust wind disturbances.
+    framing climb loop, filters every command through `supervisor` (when `supervisor`
+    is `None`, uses the default envelope/kill-latch supervisor sharing
+    `safety_geometry`'s clamping core with `SafetySupervisor` without loading
+    `sitl_*`), and advances a 3D point-mass drone under synthetic constant/gust wind
+    disturbances.
     """
     _safety_geometry._check_finite_positive(dt, "dt")
     _safety_geometry._check_finite(rider_altitude_m, "rider_altitude_m")

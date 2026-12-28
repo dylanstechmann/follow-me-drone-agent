@@ -20,7 +20,7 @@ stack (`sitl_wire` -> `sitl_telemetry` & `sitl_transports` -> `sitl_bridge`):
   capture/replay helpers.
 - `follow_me.sitl_bridge` (this facade): `MavlinkAdapter` implementing
   `safety_supervisor.AutopilotAdapter`, adapter defaults/`StaleStateError`, and the
-  282-symbol `__all__` re-export surface. `_SitlBridgeFacadeModule` propagates
+  285-symbol `__all__` re-export surface. `_SitlBridgeFacadeModule` propagates
   attribute reads, writes, and deletes bidirectionally to each symbol's owning module
   via `_OWNER_MODULES` (including `json` on `sitl_transports` and the 3 retained
   private test seams `_MESSAGES`, `_datagram_has_global_position`, and
@@ -226,6 +226,7 @@ from follow_me.sitl_wire import (
     OBSTACLE_DISTANCE_UNKNOWN_CM,
     PARAM_ID_MAX_LEN,
     RC_INVALID_RAW,
+    SAFE_COMMAND_LONG_IDS,
     SERVO_OUTPUT_CHANNELS,
     SIGNATURE_EPOCH_OFFSET_S,
     SIGNATURE_LEN,
@@ -233,6 +234,7 @@ from follow_me.sitl_wire import (
     SIGNATURE_SECRET_KEY_LEN,
     SIGNATURE_TIMESTAMP_MAX,
     STATUSTEXT_MAX_LEN,
+    STRIP_SAFE_MSGIDS,
     SYNTHETIC_PRE_SITL,
     SYS_STATUS_VOLTAGE_INVALID_MV,
     SignatureError,
@@ -282,6 +284,7 @@ from follow_me.sitl_wire import (
     encode_system_time,
     encode_vfr_hud,
     encode_vibration,
+    is_safe_command_long_payload,
     iter_wire_packets,
     mavlink_crc,
     signing_timestamp_now,
@@ -566,6 +569,7 @@ __all__ = (
     "ReassembledStatusText",
     "RecordingTransport",
     "ReplayTransport",
+    "SAFE_COMMAND_LONG_IDS",
     "SERVO_OUTPUT_CHANNELS",
     "SIGNATURE_EPOCH_OFFSET_S",
     "SIGNATURE_LEN",
@@ -573,6 +577,7 @@ __all__ = (
     "SIGNATURE_SECRET_KEY_LEN",
     "SIGNATURE_TIMESTAMP_MAX",
     "STATUSTEXT_MAX_LEN",
+    "STRIP_SAFE_MSGIDS",
     "SYNTHETIC_ALTITUDE_COMPID",
     "SYNTHETIC_ALTITUDE_INTERVAL_S",
     "SYNTHETIC_PRE_SITL",
@@ -638,6 +643,7 @@ __all__ = (
     "euler_to_quaternion",
     "export_capture_dict",
     "imu_disagreement_g",
+    "is_safe_command_long_payload",
     "iter_wire_packets",
     "loads_capture_envelope",
     "loads_capture_json",

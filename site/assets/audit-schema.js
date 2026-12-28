@@ -6,6 +6,8 @@ export const AUDIT_SCHEMA = "follow-me-safety-audit/1";
 export const INSPECT_SCHEMA = "follow-me-mavlink-inspect/1";
 export const DIFF_SCHEMA = "follow-me-safety-audit-diff/1";
 export const GATE_SCHEMA = "follow-me-blackbox-gate/1";
+export const FILTERED_DECISIONS_EXPORT_SCHEMA = "follow-me-safety-audit-filtered-export/1";
+export const POLICY_GATE_EXPORT_SCHEMA = "follow-me-blackbox-gate-filtered-export/1";
 
 export const MAX_AUDIT_FILE_BYTES = 16 * 1024 * 1024;
 export const MAX_JSON_DEPTH = 256;
@@ -81,7 +83,9 @@ export const AUDIT_DECISION_KEYS = [
 const AUDIT_DECISION_SET = new Set(AUDIT_DECISION_KEYS);
 
 export const POSE_EN_KEYS = ["east_m", "north_m", "heading_deg"];
+const POSE_EN_SET = new Set(POSE_EN_KEYS);
 export const CMD_KEYS = ["yaw", "forward", "climb"];
+const CMD_SET = new Set(CMD_KEYS);
 
 const DIFF_STATUS_SET = new Set(["both_present", "neither_present", "presence_mismatch"]);
 const DIFF_KIND_SET = new Set(["mismatch", "length_mismatch"]);
@@ -560,7 +564,91 @@ export function copyNonNegIntMap(raw, label) {
   return out;
 }
 
-export function validateAudit(obj) {
+function validateNonNegIntMapInPlace(raw, label) {
+  if (!isPlainObject(raw)) {
+    throw new Error(`${label} must be an object.`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!key) throw new Error(`${label} keys must be non-empty strings.`);
+    if (!isNonNegInt(raw[key])) {
+      throw new Error(`${label}["${escapeSegment(key)}"] must be a non-negative integer.`);
+    }
+  }
+}
+
+export function validateAuditDecision(item, idx, options = {}) {
+  const {
+    allowEscalated = false,
+    stripEscalated = false,
+    clone = true,
+    maxSeq = null,
+    labelPrefix = "audit.decisions",
+  } = options;
+  const pfx = `${labelPrefix}[${idx}]`;
+  if (!isPlainObject(item)) throw new Error(`${pfx} must be an object.`);
+  const hasEscalated = allowEscalated && Object.hasOwn(item, "escalated");
+  const expectedKeys = hasEscalated ? AUDIT_DECISION_KEYS.length + 1 : AUDIT_DECISION_KEYS.length;
+  const keys = Object.keys(item);
+  if (keys.length !== expectedKeys) {
+    throw new Error(`${pfx} has missing or unexpected keys.`);
+  }
+  for (const key of keys) {
+    if (!AUDIT_DECISION_SET.has(key) && !(hasEscalated && key === "escalated")) {
+      throw new Error(`${pfx} has unexpected key "${escapeSegment(key)}".`);
+    }
+  }
+  if (hasEscalated && typeof item.escalated !== "boolean") {
+    throw new Error(`${pfx}.escalated must be a boolean.`);
+  }
+  if (!isSafeInt(item.seq) || item.seq < 1 || (maxSeq !== null && item.seq > maxSeq)) {
+    throw new Error(`${pfx}.seq out of range.`);
+  }
+  if (!isFiniteOrNull(item.timestamp_s)) throw new Error(`${pfx}.timestamp_s must be finite or null.`);
+  if (!isFiniteOrNull(item.altitude_m)) throw new Error(`${pfx}.altitude_m must be finite or null.`);
+
+  if (!isPlainObject(item.pose_en_m)) throw new Error(`${pfx}.pose_en_m must be an object.`);
+  assertExactKeys(item.pose_en_m, POSE_EN_SET, POSE_EN_KEYS.length, `${pfx}.pose_en_m`);
+  for (const pk of POSE_EN_KEYS) {
+    if (!isFiniteOrNull(item.pose_en_m[pk])) throw new Error(`${pfx}.pose_en_m.${pk} must be finite or null.`);
+  }
+  for (const ck of ["raw_command", "safe_command"]) {
+    if (!isPlainObject(item[ck])) throw new Error(`${pfx}.${ck} must be an object.`);
+    assertExactKeys(item[ck], CMD_SET, CMD_KEYS.length, `${pfx}.${ck}`);
+    for (const axis of CMD_KEYS) {
+      if (!isFiniteOrNull(item[ck][axis])) throw new Error(`${pfx}.${ck}.${axis} must be finite or null.`);
+    }
+  }
+  if (typeof item.clamped !== "boolean") throw new Error(`${pfx}.clamped must be a boolean.`);
+  if (typeof item.kill_latched !== "boolean") throw new Error(`${pfx}.kill_latched must be a boolean.`);
+  if (!Array.isArray(item.reasons) || !item.reasons.every((r) => typeof r === "string" && r.length > 0)) {
+    throw new Error(`${pfx}.reasons must be an array of non-empty strings.`);
+  }
+  if (!clone) {
+    return item;
+  }
+  const out = {
+    seq: item.seq,
+    timestamp_s: item.timestamp_s,
+    pose_en_m: {
+      east_m: item.pose_en_m.east_m,
+      north_m: item.pose_en_m.north_m,
+      heading_deg: item.pose_en_m.heading_deg,
+    },
+    altitude_m: item.altitude_m,
+    raw_command: { yaw: item.raw_command.yaw, forward: item.raw_command.forward, climb: item.raw_command.climb },
+    safe_command: { yaw: item.safe_command.yaw, forward: item.safe_command.forward, climb: item.safe_command.climb },
+    clamped: item.clamped,
+    kill_latched: item.kill_latched,
+    reasons: [...item.reasons],
+  };
+  if (!stripEscalated) {
+    out.escalated = item.kill_latched || item.reasons.some((r) => ESCALATION_REASONS.has(r));
+  }
+  return out;
+}
+
+export function validateAuditHeader(obj) {
+  if (!isPlainObject(obj)) throw new Error("Safety audit must be a JSON object.");
   const keys = Object.keys(obj);
   const hasDecisions = Object.hasOwn(obj, "decisions");
   const expectedCount = hasDecisions ? AUDIT_BASE_KEYS.length + 1 : AUDIT_BASE_KEYS.length;
@@ -571,6 +659,9 @@ export function validateAudit(obj) {
     if (!AUDIT_BASE_SET.has(key) && key !== "decisions") {
       throw new Error(`Safety audit has unexpected key "${escapeSegment(key)}".`);
     }
+  }
+  if (obj.schema !== AUDIT_SCHEMA) {
+    throw new Error(`Expected ${AUDIT_SCHEMA}, got "${escapeSegment(obj.schema)}".`);
   }
   if (typeof obj.synthetic !== "boolean") throw new Error("audit.synthetic must be a boolean.");
   if (obj.flight_ready !== false) throw new Error("audit.flight_ready must be false.");
@@ -617,79 +708,15 @@ export function validateAudit(obj) {
   if (esc.escalation_last_ack_result !== null && !isSafeInt(esc.escalation_last_ack_result)) {
     throw new Error("audit.escalation.escalation_last_ack_result must be an integer or null.");
   }
-
-  let decisions;
-  let escalatedDecisions = 0;
-  let escalatedExact = false;
-
   if (hasDecisions) {
     if (!Array.isArray(obj.decisions)) throw new Error("audit.decisions must be an array.");
     if (obj.decisions.length !== obj.retained_decisions) {
       throw new Error(`audit.decisions length (${obj.decisions.length}) != retained_decisions (${obj.retained_decisions}).`);
     }
-    decisions = [];
-    let prevSeq = 0;
-    for (let i = 0; i < obj.decisions.length; i += 1) {
-      const item = obj.decisions[i];
-      const pfx = `audit.decisions[${i}]`;
-      if (!isPlainObject(item)) throw new Error(`${pfx} must be an object.`);
-      assertExactKeys(item, AUDIT_DECISION_SET, AUDIT_DECISION_KEYS.length, pfx);
-      if (!isSafeInt(item.seq) || item.seq < 1 || item.seq > obj.total_decisions) {
-        throw new Error(`${pfx}.seq out of range.`);
-      }
-      if (item.seq <= prevSeq) throw new Error(`${pfx}.seq must be strictly increasing.`);
-      prevSeq = item.seq;
-      if (!isFiniteOrNull(item.timestamp_s)) throw new Error(`${pfx}.timestamp_s must be finite or null.`);
-      if (!isFiniteOrNull(item.altitude_m)) throw new Error(`${pfx}.altitude_m must be finite or null.`);
-
-      if (!isPlainObject(item.pose_en_m)) throw new Error(`${pfx}.pose_en_m must be an object.`);
-      assertExactKeys(item.pose_en_m, new Set(POSE_EN_KEYS), POSE_EN_KEYS.length, `${pfx}.pose_en_m`);
-      for (const pk of POSE_EN_KEYS) {
-        if (!isFiniteOrNull(item.pose_en_m[pk])) throw new Error(`${pfx}.pose_en_m.${pk} must be finite or null.`);
-      }
-      for (const ck of ["raw_command", "safe_command"]) {
-        if (!isPlainObject(item[ck])) throw new Error(`${pfx}.${ck} must be an object.`);
-        assertExactKeys(item[ck], new Set(CMD_KEYS), CMD_KEYS.length, `${pfx}.${ck}`);
-        for (const axis of CMD_KEYS) {
-          if (!isFiniteOrNull(item[ck][axis])) throw new Error(`${pfx}.${ck}.${axis} must be finite or null.`);
-        }
-      }
-      if (typeof item.clamped !== "boolean") throw new Error(`${pfx}.clamped must be a boolean.`);
-      if (typeof item.kill_latched !== "boolean") throw new Error(`${pfx}.kill_latched must be a boolean.`);
-      if (!Array.isArray(item.reasons) || !item.reasons.every((r) => typeof r === "string" && r.length > 0)) {
-        throw new Error(`${pfx}.reasons must be an array of non-empty strings.`);
-      }
-      const isEscalated = item.kill_latched || item.reasons.some((r) => ESCALATION_REASONS.has(r));
-      if (isEscalated) escalatedDecisions += 1;
-      decisions.push({
-        seq: item.seq,
-        timestamp_s: item.timestamp_s,
-        pose_en_m: {
-          east_m: item.pose_en_m.east_m,
-          north_m: item.pose_en_m.north_m,
-          heading_deg: item.pose_en_m.heading_deg,
-        },
-        altitude_m: item.altitude_m,
-        raw_command: { yaw: item.raw_command.yaw, forward: item.raw_command.forward, climb: item.raw_command.climb },
-        safe_command: { yaw: item.safe_command.yaw, forward: item.safe_command.forward, climb: item.safe_command.climb },
-        clamped: item.clamped,
-        kill_latched: item.kill_latched,
-        reasons: [...item.reasons],
-        escalated: isEscalated,
-      });
-    }
-    escalatedExact = obj.dropped_decisions === 0;
-  } else {
-    let maxEscReason = 0;
-    for (const reason of ESCALATION_REASONS) {
-      const c = reasonCounts[reason] || 0;
-      if (c > maxEscReason) maxEscReason = c;
-    }
-    escalatedDecisions = Math.min(obj.clamped_decisions, obj.kill_latched_decisions + maxEscReason);
-    escalatedExact = false;
   }
 
-  const normalized = {
+  return {
+    hasDecisions,
     schema: AUDIT_SCHEMA,
     synthetic: obj.synthetic,
     flight_ready: false,
@@ -712,6 +739,59 @@ export function validateAudit(obj) {
       escalation_exhausted: esc.escalation_exhausted,
       escalation_last_ack_result: esc.escalation_last_ack_result,
     },
+  };
+}
+
+export function validateAudit(obj) {
+  const header = validateAuditHeader(obj);
+  const { hasDecisions } = header;
+  let decisions;
+  let escalatedDecisions = 0;
+  let escalatedExact = false;
+
+  if (hasDecisions) {
+    decisions = [];
+    let prevSeq = 0;
+    for (let i = 0; i < obj.decisions.length; i += 1) {
+      const normalizedItem = validateAuditDecision(obj.decisions[i], i, {
+        allowEscalated: false,
+        stripEscalated: false,
+        clone: true,
+        maxSeq: header.total_decisions,
+        labelPrefix: "audit.decisions",
+      });
+      if (normalizedItem.seq <= prevSeq) {
+        throw new Error(`audit.decisions[${i}].seq must be strictly increasing.`);
+      }
+      prevSeq = normalizedItem.seq;
+      if (normalizedItem.escalated) escalatedDecisions += 1;
+      decisions.push(normalizedItem);
+    }
+    escalatedExact = header.dropped_decisions === 0;
+  } else {
+    let maxEscReason = 0;
+    for (const reason of ESCALATION_REASONS) {
+      const c = header.reason_counts[reason] || 0;
+      if (c > maxEscReason) maxEscReason = c;
+    }
+    escalatedDecisions = Math.min(header.clamped_decisions, header.kill_latched_decisions + maxEscReason);
+    escalatedExact = false;
+  }
+
+  const normalized = {
+    schema: AUDIT_SCHEMA,
+    synthetic: header.synthetic,
+    flight_ready: false,
+    record_decisions: header.record_decisions,
+    max_decision_log: header.max_decision_log,
+    total_decisions: header.total_decisions,
+    retained_decisions: header.retained_decisions,
+    dropped_decisions: header.dropped_decisions,
+    clamped_decisions: header.clamped_decisions,
+    passed_decisions: header.passed_decisions,
+    kill_latched_decisions: header.kill_latched_decisions,
+    reason_counts: header.reason_counts,
+    escalation: header.escalation,
   };
   if (hasDecisions) normalized.decisions = decisions;
 
@@ -1326,8 +1406,64 @@ export function validateDiff(obj) {
   };
 }
 
+export function validateGateCase(c, idx, options = {}) {
+  const { clone = true, labelPrefix = "gate.cases" } = options;
+  const pfx = `${labelPrefix}[${idx}]`;
+  if (!isPlainObject(c)) throw new Error(`${pfx} must be an object.`);
+  assertExactKeys(c, GATE_CASE_SET, GATE_CASE_KEYS.length, pfx);
+  if (typeof c.id !== "string" || !c.id) {
+    throw new Error(`${pfx}.id must be a non-empty string.`);
+  }
+  if (typeof c.passed !== "boolean") throw new Error(`${pfx}.passed must be a boolean.`);
+  if (!Array.isArray(c.failures) || !c.failures.every((f) => typeof f === "string")) {
+    throw new Error(`${pfx}.failures must be an array of strings.`);
+  }
+  if (c.passed !== (c.failures.length === 0)) {
+    throw new Error(`${pfx}.passed contradicts failures length.`);
+  }
+  for (const k of [
+    "framing_errors", "signature_errors", "unknown_msgid_count",
+    "total_decisions", "passed_decisions", "clamped_decisions", "escalated_decisions",
+  ]) {
+    if (!isNonNegInt(c[k])) throw new Error(`${pfx}.${k} must be a non-negative integer.`);
+  }
+  if (c.passed_decisions + c.clamped_decisions !== c.total_decisions) {
+    throw new Error(`${pfx} passed_decisions + clamped_decisions != total_decisions.`);
+  }
+  if (c.escalated_decisions > c.clamped_decisions) {
+    throw new Error(`${pfx} escalated_decisions exceeds clamped_decisions.`);
+  }
+  if (c.baseline_identical !== null && typeof c.baseline_identical !== "boolean") {
+    throw new Error(`${pfx}.baseline_identical must be a boolean or null.`);
+  }
+  if (c.baseline_identical === false && c.passed === true) {
+    throw new Error(`${pfx}.passed cannot be true when baseline_identical is false.`);
+  }
+  if (!clone) {
+    validateNonNegIntMapInPlace(c.reason_counts, `${pfx}.reason_counts`);
+    return c;
+  }
+  return {
+    id: c.id,
+    passed: c.passed,
+    failures: [...c.failures],
+    framing_errors: c.framing_errors,
+    signature_errors: c.signature_errors,
+    unknown_msgid_count: c.unknown_msgid_count,
+    total_decisions: c.total_decisions,
+    passed_decisions: c.passed_decisions,
+    clamped_decisions: c.clamped_decisions,
+    escalated_decisions: c.escalated_decisions,
+    reason_counts: copyNonNegIntMap(c.reason_counts, `${pfx}.reason_counts`),
+    baseline_identical: c.baseline_identical,
+  };
+}
+
 export function validateGate(obj) {
   assertExactKeys(obj, GATE_ROOT_SET, GATE_ROOT_KEYS.length, "gate");
+  if (obj.schema !== GATE_SCHEMA) {
+    throw new Error(`Expected ${GATE_SCHEMA}, got "${escapeSegment(obj.schema)}".`);
+  }
   if (typeof obj.synthetic !== "boolean") throw new Error("gate.synthetic must be a boolean.");
   if (obj.flight_ready !== false) throw new Error("gate.flight_ready must be false.");
   if (typeof obj.passed !== "boolean") throw new Error("gate.passed must be a boolean.");
@@ -1350,57 +1486,14 @@ export function validateGate(obj) {
   let actualPassed = 0;
   let actualFailed = 0;
   const cases = obj.cases.map((c, idx) => {
-    const pfx = `gate.cases[${idx}]`;
-    if (!isPlainObject(c)) throw new Error(`${pfx} must be an object.`);
-    assertExactKeys(c, GATE_CASE_SET, GATE_CASE_KEYS.length, pfx);
-    if (typeof c.id !== "string" || !c.id) {
-      throw new Error(`${pfx}.id must be a non-empty string.`);
+    const cleanCase = validateGateCase(c, idx, { clone: true, labelPrefix: "gate.cases" });
+    if (seenIds.has(cleanCase.id)) {
+      throw new Error(`gate duplicate case id "${escapeSegment(cleanCase.id)}".`);
     }
-    if (seenIds.has(c.id)) {
-      throw new Error(`gate duplicate case id "${escapeSegment(c.id)}".`);
-    }
-    seenIds.add(c.id);
-    if (typeof c.passed !== "boolean") throw new Error(`${pfx}.passed must be a boolean.`);
-    if (!Array.isArray(c.failures) || !c.failures.every((f) => typeof f === "string")) {
-      throw new Error(`${pfx}.failures must be an array of strings.`);
-    }
-    if (c.passed !== (c.failures.length === 0)) {
-      throw new Error(`${pfx}.passed contradicts failures length.`);
-    }
-    if (c.passed) actualPassed += 1;
+    seenIds.add(cleanCase.id);
+    if (cleanCase.passed) actualPassed += 1;
     else actualFailed += 1;
-    for (const k of [
-      "framing_errors", "signature_errors", "unknown_msgid_count",
-      "total_decisions", "passed_decisions", "clamped_decisions", "escalated_decisions",
-    ]) {
-      if (!isNonNegInt(c[k])) throw new Error(`${pfx}.${k} must be a non-negative integer.`);
-    }
-    if (c.passed_decisions + c.clamped_decisions !== c.total_decisions) {
-      throw new Error(`${pfx} passed_decisions + clamped_decisions != total_decisions.`);
-    }
-    if (c.escalated_decisions > c.clamped_decisions) {
-      throw new Error(`${pfx} escalated_decisions exceeds clamped_decisions.`);
-    }
-    if (c.baseline_identical !== null && typeof c.baseline_identical !== "boolean") {
-      throw new Error(`${pfx}.baseline_identical must be a boolean or null.`);
-    }
-    if (c.baseline_identical === false && c.passed === true) {
-      throw new Error(`${pfx}.passed cannot be true when baseline_identical is false.`);
-    }
-    return {
-      id: c.id,
-      passed: c.passed,
-      failures: [...c.failures],
-      framing_errors: c.framing_errors,
-      signature_errors: c.signature_errors,
-      unknown_msgid_count: c.unknown_msgid_count,
-      total_decisions: c.total_decisions,
-      passed_decisions: c.passed_decisions,
-      clamped_decisions: c.clamped_decisions,
-      escalated_decisions: c.escalated_decisions,
-      reason_counts: copyNonNegIntMap(c.reason_counts, `${pfx}.reason_counts`),
-      baseline_identical: c.baseline_identical,
-    };
+    return cleanCase;
   });
   if (actualPassed !== obj.passed_cases || actualFailed !== obj.failed_cases) {
     throw new Error("gate passed_cases/failed_cases do not match cases[i].passed outcomes.");

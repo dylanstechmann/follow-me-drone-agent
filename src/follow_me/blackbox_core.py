@@ -90,10 +90,13 @@ from follow_me.sitl_bridge import (
     loads_capture_envelope,
 )
 from follow_me.sitl_wire import (
-    _SAFE_COMMAND_LONG_IDS,
-    _STRIP_SAFE_MSGIDS,
-    _is_safe_command_long_payload,
+    STRIP_SAFE_MSGIDS,
+    is_safe_command_long_payload,
 )
+
+# Backward-compatible private aliases pointing directly to sitl_wire canonical objects.
+_STRIP_SAFE_MSGIDS: Final[frozenset[int]] = STRIP_SAFE_MSGIDS
+_is_safe_command_long_payload = is_safe_command_long_payload
 
 __all__ = (
     "AUDIT_DIFF_SCHEMA",
@@ -146,9 +149,9 @@ _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
 # Fail-closed privacy & secret stripping sets:
 # - Known global-position frames (IDs 24, 33, 242) are counted as global-position strips.
 # - SETUP_SIGNING (ID 256) carries a plaintext 32-byte signing secret and is always dropped.
-# - Canonical strip-safe message and COMMAND_LONG allowlists (`_STRIP_SAFE_MSGIDS`,
-#   `_SAFE_COMMAND_LONG_IDS`, `_is_safe_command_long_payload`) are imported directly from
-#   `follow_me.sitl_wire` so wire and black-box privacy rules share a single source of truth.
+# - Canonical strip-safe message and COMMAND_LONG allowlists (`STRIP_SAFE_MSGIDS`,
+#   `is_safe_command_long_payload`) are imported directly from `follow_me.sitl_wire`
+#   so wire and black-box privacy rules share a single source of truth.
 _STRIP_GLOBAL_POSITION_MSGIDS: Final[frozenset[int]] = frozenset(
     {MSG_GPS_RAW_INT, MSG_GLOBAL_POSITION_INT, MSG_HOME_POSITION}
 )
@@ -311,9 +314,9 @@ def filter_capture_frames_for_strip(
                 break
             packets += 1
             if pkt.msgid == MSG_COMMAND_LONG:
-                if not _is_safe_command_long_payload(pkt.payload):
+                if not is_safe_command_long_payload(pkt.payload):
                     saw_unallowlisted = True
-            elif pkt.msgid in _STRIP_SAFE_MSGIDS:
+            elif pkt.msgid in STRIP_SAFE_MSGIDS:
                 assert pkt.msgid is not None
                 if pkt.payload_len > MESSAGE_LENGTHS[pkt.msgid]:
                     saw_unallowlisted = True

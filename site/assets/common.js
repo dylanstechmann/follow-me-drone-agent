@@ -142,7 +142,11 @@ function attachTooltipKeydown() {
   });
 }
 
-// One floating tooltip per page. Rows are {value, label, color}; the value leads.
+/**
+ * Creates a floating `role="tooltip"` element with a unique ID, shared document
+ * Escape dismissal, `aria-describedby` token preservation on the active trigger,
+ * and a `destroy()` teardown hook. Rows are `{ value, label, color }`; value leads.
+ */
 export function makeTooltip() {
   nextTooltipId += 1;
   const tipId = nextTooltipId === 1 ? "floating-tooltip" : `floating-tooltip-${nextTooltipId}`;

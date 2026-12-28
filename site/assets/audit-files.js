@@ -3,7 +3,6 @@
 
 import { fixed, sanitizeDownloadStem } from "./common.js";
 import {
-  AUDIT_DECISION_KEYS,
   AUDIT_ESCALATION_KEYS,
   AUDIT_SCHEMA,
   AUDIT_TOTAL_KEYS,
@@ -12,28 +11,26 @@ import {
   DIFF_ROOT_SET,
   DIFF_SCHEMA,
   ESCALATION_REASONS,
+  FILTERED_DECISIONS_EXPORT_SCHEMA,
   FORBIDDEN_KEYS,
-  GATE_CASE_KEYS,
   GATE_SCHEMA,
   INSPECT_SCHEMA,
   MAX_AUDIT_FILE_BYTES,
   MAX_JSON_DEPTH,
-  POSE_EN_KEYS,
-  assertExactKeys,
+  POLICY_GATE_EXPORT_SCHEMA,
   auditFileSelection,
   checkTreeSafety,
   classifyAuditPayload,
-  copyNonNegIntMap,
   escapeSegment,
-  isFiniteOrNull,
-  isNonNegInt,
   isPlainObject,
-  isSafeInt,
   parseStrictAuditText,
   scanStrictJson,
   validateAudit,
+  validateAuditDecision,
+  validateAuditHeader,
   validateDiff,
   validateGate,
+  validateGateCase,
   validateInspect,
 } from "./audit-schema.js";
 
@@ -41,30 +38,28 @@ export {
   AUDIT_SCHEMA,
   DIFF_SCHEMA,
   ESCALATION_REASONS,
+  FILTERED_DECISIONS_EXPORT_SCHEMA,
   FORBIDDEN_KEYS,
   GATE_SCHEMA,
   INSPECT_SCHEMA,
   MAX_AUDIT_FILE_BYTES,
   MAX_JSON_DEPTH,
+  POLICY_GATE_EXPORT_SCHEMA,
   auditFileSelection,
   classifyAuditPayload,
   parseStrictAuditText,
   scanStrictJson,
   validateAudit,
+  validateAuditDecision,
   validateDiff,
   validateGate,
+  validateGateCase,
   validateInspect,
 };
 
-export const FILTERED_DECISIONS_EXPORT_SCHEMA = "follow-me-safety-audit-filtered-export/1";
-export const POLICY_GATE_EXPORT_SCHEMA = "follow-me-blackbox-gate-filtered-export/1";
-
 const MAX_CLIENT_DIVERGENCES = 50;
 const FORMULA_INJECTION_PREFIX = /^(?:[\t\r\n]|[\s\x00-\x1f]*[=+\-@])/;
-const AUDIT_DECISION_SET = new Set(AUDIT_DECISION_KEYS);
-const POSE_EN_SET = new Set(POSE_EN_KEYS);
-const CMD_SET = new Set(CMD_KEYS);
-const GATE_CASE_SET = new Set(GATE_CASE_KEYS);
+const UTF8_ENCODER = new TextEncoder();
 
 function decisionSnap(d) {
   return {
@@ -731,7 +726,7 @@ export function neutralizeCsvFormula(text) {
 }
 
 function csvQuote(str) {
-  return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+  return /[",;\t\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 
 function csvTextCell(value) {
@@ -753,89 +748,6 @@ function csvBoolCell(value, label) {
   return value ? "true" : "false";
 }
 
-function normalizeDecisionForExport(item, idx) {
-  const pfx = `filteredDecisions[${idx}]`;
-  if (!isPlainObject(item)) {
-    throw new Error(`Cannot export decisions: ${pfx} must be an object.`);
-  }
-  checkTreeSafety(item, pfx);
-  const keys = Object.keys(item);
-  const hasEscalated = Object.hasOwn(item, "escalated");
-  if (hasEscalated && typeof item.escalated !== "boolean") {
-    throw new Error(`Cannot export decisions: ${pfx}.escalated must be a boolean.`);
-  }
-  const expectedCount = AUDIT_DECISION_KEYS.length + (hasEscalated ? 1 : 0);
-  if (keys.length !== expectedCount) {
-    throw new Error(`Cannot export decisions: ${pfx} has missing or unexpected keys.`);
-  }
-  for (const key of keys) {
-    if (!AUDIT_DECISION_SET.has(key) && key !== "escalated") {
-      throw new Error(`Cannot export decisions: ${pfx} has unexpected key "${escapeSegment(key)}".`);
-    }
-  }
-  if (!isSafeInt(item.seq) || item.seq < 1) {
-    throw new Error(`Cannot export decisions: ${pfx}.seq must be a positive integer.`);
-  }
-  if (!isFiniteOrNull(item.timestamp_s)) {
-    throw new Error(`Cannot export decisions: ${pfx}.timestamp_s must be finite or null.`);
-  }
-  if (!isFiniteOrNull(item.altitude_m)) {
-    throw new Error(`Cannot export decisions: ${pfx}.altitude_m must be finite or null.`);
-  }
-  if (!isPlainObject(item.pose_en_m)) {
-    throw new Error(`Cannot export decisions: ${pfx}.pose_en_m must be an object.`);
-  }
-  assertExactKeys(item.pose_en_m, POSE_EN_SET, POSE_EN_KEYS.length, `${pfx}.pose_en_m`);
-  for (const pk of POSE_EN_KEYS) {
-    if (!isFiniteOrNull(item.pose_en_m[pk])) {
-      throw new Error(`Cannot export decisions: ${pfx}.pose_en_m.${pk} must be finite or null.`);
-    }
-  }
-  for (const ck of ["raw_command", "safe_command"]) {
-    if (!isPlainObject(item[ck])) {
-      throw new Error(`Cannot export decisions: ${pfx}.${ck} must be an object.`);
-    }
-    assertExactKeys(item[ck], CMD_SET, CMD_KEYS.length, `${pfx}.${ck}`);
-    for (const axis of CMD_KEYS) {
-      if (!isFiniteOrNull(item[ck][axis])) {
-        throw new Error(`Cannot export decisions: ${pfx}.${ck}.${axis} must be finite or null.`);
-      }
-    }
-  }
-  if (typeof item.clamped !== "boolean") {
-    throw new Error(`Cannot export decisions: ${pfx}.clamped must be a boolean.`);
-  }
-  if (typeof item.kill_latched !== "boolean") {
-    throw new Error(`Cannot export decisions: ${pfx}.kill_latched must be a boolean.`);
-  }
-  if (!Array.isArray(item.reasons) || !item.reasons.every((r) => typeof r === "string" && r.length > 0)) {
-    throw new Error(`Cannot export decisions: ${pfx}.reasons must be an array of non-empty strings.`);
-  }
-  return {
-    seq: item.seq,
-    timestamp_s: item.timestamp_s,
-    pose_en_m: {
-      east_m: item.pose_en_m.east_m,
-      north_m: item.pose_en_m.north_m,
-      heading_deg: item.pose_en_m.heading_deg,
-    },
-    altitude_m: item.altitude_m,
-    raw_command: {
-      yaw: item.raw_command.yaw,
-      forward: item.raw_command.forward,
-      climb: item.raw_command.climb,
-    },
-    safe_command: {
-      yaw: item.safe_command.yaw,
-      forward: item.safe_command.forward,
-      climb: item.safe_command.climb,
-    },
-    clamped: item.clamped,
-    kill_latched: item.kill_latched,
-    reasons: [...item.reasons],
-  };
-}
-
 function decisionStatusTag(dec) {
   if (dec.kill_latched) return "kill_latched";
   if (dec.reasons.some((r) => ESCALATION_REASONS.has(r))) return "escalated";
@@ -843,85 +755,28 @@ function decisionStatusTag(dec) {
   return "passed";
 }
 
-function normalizeGateCaseForExport(item, idx) {
-  const pfx = `filteredCases[${idx}]`;
-  if (!isPlainObject(item)) {
-    throw new Error(`Cannot export policy gate cases: ${pfx} must be an object.`);
-  }
-  checkTreeSafety(item, pfx);
-  assertExactKeys(item, GATE_CASE_SET, GATE_CASE_KEYS.length, pfx);
-  if (typeof item.id !== "string" || !item.id) {
-    throw new Error(`Cannot export policy gate cases: ${pfx}.id must be a non-empty string.`);
-  }
-  if (typeof item.passed !== "boolean") {
-    throw new Error(`Cannot export policy gate cases: ${pfx}.passed must be a boolean.`);
-  }
-  if (!Array.isArray(item.failures) || !item.failures.every((f) => typeof f === "string")) {
-    throw new Error(`Cannot export policy gate cases: ${pfx}.failures must be an array of strings.`);
-  }
-  if (item.passed !== (item.failures.length === 0)) {
-    throw new Error(`Cannot export policy gate cases: ${pfx}.passed contradicts failures length.`);
-  }
-  for (const k of [
-    "framing_errors",
-    "signature_errors",
-    "unknown_msgid_count",
-    "total_decisions",
-    "passed_decisions",
-    "clamped_decisions",
-    "escalated_decisions",
-  ]) {
-    if (!isNonNegInt(item[k])) {
-      throw new Error(`Cannot export policy gate cases: ${pfx}.${k} must be a non-negative integer.`);
+function serializeBoundedExportJson(exportObj, label) {
+  checkTreeSafety(exportObj, label);
+  let text = `${JSON.stringify(exportObj, null, 2)}\n`;
+  if (UTF8_ENCODER.encode(text).byteLength > MAX_AUDIT_FILE_BYTES) {
+    text = `${JSON.stringify(exportObj)}\n`;
+    if (UTF8_ENCODER.encode(text).byteLength > MAX_AUDIT_FILE_BYTES) {
+      throw new Error(`Cannot export ${label}: serialized JSON exceeds the 16 MB export limit.`);
     }
   }
-  if (item.passed_decisions + item.clamped_decisions !== item.total_decisions) {
-    throw new Error(`Cannot export policy gate cases: ${pfx} passed_decisions + clamped_decisions != total_decisions.`);
-  }
-  if (item.escalated_decisions > item.clamped_decisions) {
-    throw new Error(`Cannot export policy gate cases: ${pfx} escalated_decisions exceeds clamped_decisions.`);
-  }
-  if (item.baseline_identical !== null && typeof item.baseline_identical !== "boolean") {
-    throw new Error(`Cannot export policy gate cases: ${pfx}.baseline_identical must be a boolean or null.`);
-  }
-  if (item.baseline_identical === false && item.passed === true) {
-    throw new Error(`Cannot export policy gate cases: ${pfx}.passed cannot be true when baseline_identical is false.`);
-  }
-  return {
-    id: item.id,
-    passed: item.passed,
-    failures: [...item.failures],
-    framing_errors: item.framing_errors,
-    signature_errors: item.signature_errors,
-    unknown_msgid_count: item.unknown_msgid_count,
-    total_decisions: item.total_decisions,
-    passed_decisions: item.passed_decisions,
-    clamped_decisions: item.clamped_decisions,
-    escalated_decisions: item.escalated_decisions,
-    reason_counts: copyNonNegIntMap(item.reason_counts, `${pfx}.reason_counts`),
-    baseline_identical: item.baseline_identical,
-  };
+  return text;
 }
 
 export function serializeFilteredDecisionsJson(audit, filteredDecisions, filterMeta = {}) {
   if (!isPlainObject(audit)) {
     throw new Error("Cannot export filtered decisions: expected a safety audit object.");
   }
-  checkTreeSafety(audit, "audit");
-  // Allow already-normalized audit objects that carry UI-only `.escalated` on decisions by
-  // validating clean canonical audit fields without triggering Object.prototype.__proto__ setters.
-  const auditClean = Object.create(null);
+  const auditHeaderView = Object.create(null);
   for (const key of Object.keys(audit)) {
-    if (key === "decisions" && Array.isArray(audit.decisions)) {
-      auditClean.decisions = audit.decisions.map((d, idx) => normalizeDecisionForExport(d, idx));
-    } else {
-      auditClean[key] = audit[key];
-    }
+    if (key !== "decisions") auditHeaderView[key] = audit[key];
   }
-  const validated = classifyAuditPayload(auditClean);
-  if (validated.kind !== "audit") {
-    throw new Error(`Cannot export filtered decisions: expected ${AUDIT_SCHEMA}, got "${validated.schema}".`);
-  }
+  checkTreeSafety(auditHeaderView, "audit");
+  const header = validateAuditHeader(audit);
   if (!Array.isArray(filteredDecisions)) {
     throw new Error("Cannot export filtered decisions: filteredDecisions must be an array.");
   }
@@ -931,34 +786,57 @@ export function serializeFilteredDecisionsJson(audit, filteredDecisions, filterM
   if (isPlainObject(filterMeta)) {
     checkTreeSafety(filterMeta, "filterMeta");
   }
-  const cleanDecisions = filteredDecisions.map((d, idx) => normalizeDecisionForExport(d, idx));
+  const cleanDecisions = filteredDecisions.map((d, idx) => {
+    checkTreeSafety(d, `filteredDecisions[${idx}]`);
+    return validateAuditDecision(d, idx, {
+      allowEscalated: true,
+      stripEscalated: true,
+      clone: true,
+      labelPrefix: "filteredDecisions",
+    });
+  });
   const sortedReasonCounts = Object.create(null);
   const rawCounts = tallyRetainedReasons(cleanDecisions);
   for (const key of Object.keys(rawCounts).sort()) {
     sortedReasonCounts[key] = rawCounts[key];
   }
+  const statusFilter = typeof filterMeta?.filter === "string"
+    ? filterMeta.filter
+    : typeof filterMeta?.status === "string"
+      ? filterMeta.status
+      : "all";
   const exportObj = {
     schema: FILTERED_DECISIONS_EXPORT_SCHEMA,
     source_schema: AUDIT_SCHEMA,
-    synthetic: true,
+    synthetic: header.synthetic,
     flight_ready: false,
     filter: {
-      status: typeof filterMeta?.filter === "string" ? filterMeta.filter : "all",
+      status: statusFilter,
       reason: typeof filterMeta?.reason === "string" ? filterMeta.reason : "",
     },
     source_totals: {
-      total_decisions: validated.data.total_decisions,
-      retained_decisions: validated.data.retained_decisions,
-      dropped_decisions: validated.data.dropped_decisions,
+      total_decisions: header.total_decisions,
+      retained_decisions: header.retained_decisions,
+      dropped_decisions: header.dropped_decisions,
+      clamped_decisions: header.clamped_decisions,
+      passed_decisions: header.passed_decisions,
+      kill_latched_decisions: header.kill_latched_decisions,
+    },
+    source_escalation: {
+      kill_latched: header.escalation.kill_latched,
+      kill_cause: header.escalation.kill_cause,
+      rtl_requested: header.escalation.rtl_requested,
+      land_requested: header.escalation.land_requested,
+      escalation_attempts: header.escalation.escalation_attempts,
+      escalation_confirmed: header.escalation.escalation_confirmed,
+      escalation_exhausted: header.escalation.escalation_exhausted,
+      escalation_last_ack_result: header.escalation.escalation_last_ack_result,
     },
     filtered_decisions_count: cleanDecisions.length,
     filtered_reason_counts: sortedReasonCounts,
     decisions: cleanDecisions,
   };
-  checkTreeSafety(exportObj, "filtered_export");
-  const text = `${JSON.stringify(exportObj, null, 2)}\n`;
-  parseStrictAuditText(text);
-  return text;
+  return serializeBoundedExportJson(exportObj, "filtered_export");
 }
 
 const DECISIONS_CSV_HEADER = [
@@ -986,8 +864,16 @@ export function serializeFilteredDecisionsCsv(filteredDecisions) {
   }
   const rows = [DECISIONS_CSV_HEADER];
   for (let i = 0; i < filteredDecisions.length; i += 1) {
-    const d = normalizeDecisionForExport(filteredDecisions[i], i);
     const pfx = `filteredDecisions[${i}]`;
+    const raw = filteredDecisions[i];
+    checkTreeSafety(raw, pfx);
+    const d = validateAuditDecision(raw, i, {
+      allowEscalated: true,
+      stripEscalated: true,
+      clone: false,
+      labelPrefix: "filteredDecisions",
+    });
+    const reasonsText = d.reasons.map((r) => neutralizeCsvFormula(r)).join("; ");
     rows.push(
       [
         csvOptionalNumberCell(d.seq, `${pfx}.seq`),
@@ -1005,7 +891,7 @@ export function serializeFilteredDecisionsCsv(filteredDecisions) {
         csvBoolCell(d.clamped, `${pfx}.clamped`),
         csvBoolCell(d.kill_latched, `${pfx}.kill_latched`),
         csvTextCell(decisionStatusTag(d)),
-        csvTextCell(d.reasons.join("; ")),
+        csvTextCell(reasonsText),
       ].join(","),
     );
   }
@@ -1029,11 +915,14 @@ export function serializePolicyGateCasesJson(gate, filteredCases, filterMeta = {
   if (isPlainObject(filterMeta)) {
     checkTreeSafety(filterMeta, "filterMeta");
   }
-  const cleanCases = filteredCases.map((c, idx) => normalizeGateCaseForExport(c, idx));
+  const cleanCases = filteredCases.map((c, idx) => {
+    checkTreeSafety(c, `filteredCases[${idx}]`);
+    return validateGateCase(c, idx, { clone: true, labelPrefix: "filteredCases" });
+  });
   const exportObj = {
     schema: POLICY_GATE_EXPORT_SCHEMA,
     source_schema: GATE_SCHEMA,
-    synthetic: true,
+    synthetic: validated.data.synthetic,
     flight_ready: false,
     filter: {
       status: typeof filterMeta?.status === "string" ? filterMeta.status : "all",
@@ -1048,10 +937,7 @@ export function serializePolicyGateCasesJson(gate, filteredCases, filterMeta = {
     filtered_cases_count: cleanCases.length,
     cases: cleanCases,
   };
-  checkTreeSafety(exportObj, "policy_gate_export");
-  const text = `${JSON.stringify(exportObj, null, 2)}\n`;
-  parseStrictAuditText(text);
-  return text;
+  return serializeBoundedExportJson(exportObj, "policy_gate_export");
 }
 
 const GATE_CASES_CSV_HEADER = [
@@ -1075,12 +961,15 @@ export function serializePolicyGateCasesCsv(filteredCases) {
   }
   const rows = [GATE_CASES_CSV_HEADER];
   for (let i = 0; i < filteredCases.length; i += 1) {
-    const c = normalizeGateCaseForExport(filteredCases[i], i);
     const pfx = `filteredCases[${i}]`;
+    const raw = filteredCases[i];
+    checkTreeSafety(raw, pfx);
+    const c = validateGateCase(raw, i, { clone: false, labelPrefix: "filteredCases" });
     const reasonsText = Object.keys(c.reason_counts)
       .sort()
-      .map((k) => `${k}=${c.reason_counts[k]}`)
+      .map((k) => `${neutralizeCsvFormula(k)}=${c.reason_counts[k]}`)
       .join("; ");
+    const failuresText = c.failures.map((f) => neutralizeCsvFormula(f)).join("; ");
     const baselineStr = c.baseline_identical === null ? "" : c.baseline_identical ? "true" : "false";
     rows.push(
       [
@@ -1095,7 +984,7 @@ export function serializePolicyGateCasesCsv(filteredCases) {
         csvOptionalNumberCell(c.unknown_msgid_count, `${pfx}.unknown_msgid_count`),
         baselineStr,
         csvTextCell(reasonsText),
-        csvTextCell(c.failures.join("; ")),
+        csvTextCell(failuresText),
       ].join(","),
     );
   }

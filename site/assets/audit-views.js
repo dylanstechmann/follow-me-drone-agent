@@ -40,7 +40,7 @@ export function renderAuditView(
   root,
   classified,
   tooltip,
-  { sourceName = "safety-audit.json", onStatus = null } = {},
+  { sourceName = "safety-audit.json" } = {},
 ) {
   const data = classified.data;
   const esc = data.escalation;
@@ -104,7 +104,7 @@ export function renderAuditView(
     const enCard = h(
       "figure",
       { class: "card audit-plot-card" },
-      h("p", { class: "chart-title" }, "Local EN top-down trajectory"),
+      h("h2", { class: "chart-title" }, "Local EN top-down trajectory"),
       h("p", { class: "chart-sub" }, "Meters east/north from home origin. Local coordinates only — zero latitude/longitude."),
     );
     drawLocalEnPlot(enCard, decisions, tooltip);
@@ -112,7 +112,7 @@ export function renderAuditView(
     const altCard = h(
       "figure",
       { class: "card audit-plot-card" },
-      h("p", { class: "chart-title" }, "Local altitude profile"),
+      h("h2", { class: "chart-title" }, "Local altitude profile"),
       h("p", { class: "chart-sub" }, "Relative local altitude (m) across supervisor decisions."),
     );
     drawAltitudePlot(altCard, decisions, tooltip);
@@ -237,14 +237,29 @@ export function renderAuditView(
 
   const exportStatus = h("p", {
     class: "small muted audit-action-status",
-    hidden: true,
+    role: "status",
+    "aria-live": "polite",
+    "aria-atomic": "true",
   });
 
+  let lastExportMsg = "";
+  let repeatExportToggle = false;
   const setExportMsg = (msg, isErr = false) => {
-    exportStatus.hidden = !msg;
-    exportStatus.textContent = msg;
+    if (!msg) {
+      lastExportMsg = "";
+      repeatExportToggle = false;
+      exportStatus.textContent = "";
+      exportStatus.classList.remove("error");
+      return;
+    }
+    if (msg === lastExportMsg) {
+      repeatExportToggle = !repeatExportToggle;
+    } else {
+      lastExportMsg = msg;
+      repeatExportToggle = false;
+    }
+    exportStatus.textContent = repeatExportToggle ? `${msg}\u00a0` : msg;
     exportStatus.classList.toggle("error", isErr);
-    if (typeof onStatus === "function") onStatus(msg, isErr);
   };
 
   const exportJsonBtn = h(
@@ -334,11 +349,7 @@ export function renderAuditView(
     exportCsvBtn.disabled = noRows;
   }
 
-  const clearExportStatus = () => {
-    exportStatus.hidden = true;
-    exportStatus.textContent = "";
-    exportStatus.classList.remove("error");
-  };
+  const clearExportStatus = () => setExportMsg("");
 
   let decisionTable = null;
   function applyDecisionFilter() {
@@ -405,9 +416,14 @@ export function renderAuditView(
     filterBar.appendChild(reasonSelect);
   }
   filterBar.appendChild(resetBtn);
-  filterBar.appendChild(exportJsonBtn);
-  filterBar.appendChild(exportCsvBtn);
+  const exportGroup = h(
+    "div",
+    { class: "audit-cli-actions", role: "group", "aria-label": "Export filtered decisions" },
+    exportJsonBtn,
+    exportCsvBtn,
+  );
   tableCard.appendChild(filterBar);
+  tableCard.appendChild(exportGroup);
   tableCard.appendChild(exportStatus);
 
   decisionTable = mountPaginatedTable(tableCard, {
@@ -1046,7 +1062,7 @@ export function renderDiffView(root, diffData, compareNames = null, onStatus = n
 export function renderGateView(
   root,
   classified,
-  { sourceName = "policy-suite.json", onStatus = null } = {},
+  { sourceName = "policy-suite.json" } = {},
 ) {
   const data = classified.data;
   root.appendChild(
@@ -1055,7 +1071,7 @@ export function renderGateView(
       { class: "audit-banner" },
       makeChip(data.schema, "var(--accent)"),
       data.passed ? makeChip("✓ ALL PASSED", "var(--good)") : makeChip("✕ FAILED", "var(--critical)"),
-      makeChip("synthetic · flight_ready: false", "var(--warning)"),
+      makeChip(data.synthetic ? "Synthetic · flight_ready: false" : "Pre-flight · flight_ready: false", "var(--warning)"),
     ),
   );
 
@@ -1083,14 +1099,29 @@ export function renderGateView(
 
   const gateExportStatus = h("p", {
     class: "small muted audit-action-status",
-    hidden: true,
+    role: "status",
+    "aria-live": "polite",
+    "aria-atomic": "true",
   });
 
+  let lastGateExportMsg = "";
+  let repeatGateExportToggle = false;
   const setGateExportMsg = (msg, isErr = false) => {
-    gateExportStatus.hidden = !msg;
-    gateExportStatus.textContent = msg;
+    if (!msg) {
+      lastGateExportMsg = "";
+      repeatGateExportToggle = false;
+      gateExportStatus.textContent = "";
+      gateExportStatus.classList.remove("error");
+      return;
+    }
+    if (msg === lastGateExportMsg) {
+      repeatGateExportToggle = !repeatGateExportToggle;
+    } else {
+      lastGateExportMsg = msg;
+      repeatGateExportToggle = false;
+    }
+    gateExportStatus.textContent = repeatGateExportToggle ? `${msg}\u00a0` : msg;
     gateExportStatus.classList.toggle("error", isErr);
-    if (typeof onStatus === "function") onStatus(msg, isErr);
   };
 
   const gateExportJsonBtn = h(
@@ -1215,9 +1246,14 @@ export function renderGateView(
   }
   gateFilterBar.appendChild(searchInput);
   gateFilterBar.appendChild(clearBtn);
-  gateFilterBar.appendChild(gateExportJsonBtn);
-  gateFilterBar.appendChild(gateExportCsvBtn);
+  const gateExportGroup = h(
+    "div",
+    { class: "audit-cli-actions", role: "group", "aria-label": "Export filtered policy gate cases" },
+    gateExportJsonBtn,
+    gateExportCsvBtn,
+  );
   card.appendChild(gateFilterBar);
+  card.appendChild(gateExportGroup);
   card.appendChild(gateExportStatus);
 
   const wrap = h("div", {
@@ -1234,11 +1270,7 @@ export function renderGateView(
     "aria-atomic": "true",
   });
 
-  const clearGateExportStatus = () => {
-    gateExportStatus.hidden = true;
-    gateExportStatus.textContent = "";
-    gateExportStatus.classList.remove("error");
-  };
+  const clearGateExportStatus = () => setGateExportMsg("");
 
   function renderGateRows() {
     clearGateExportStatus();

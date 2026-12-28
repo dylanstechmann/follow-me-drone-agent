@@ -21,6 +21,7 @@ __all__ = (
 
 _EDGE_TOL: Final[float] = 1e-9
 _EPS: Final[float] = 1e-9
+DEFAULT_LOOKAHEAD_M: Final[float] = 0.5
 
 
 def _is_finite_number(value: object) -> bool:
@@ -137,7 +138,7 @@ def _ray_polygon_splits(
     uy: float,
     max_dist: float,
     polygon: tuple[tuple[float, float], ...],
-) -> list[float]:
+) -> list[float] | None:
     splits = [0.0, max_dist]
     n = len(polygon)
     for i in range(n):
@@ -147,17 +148,32 @@ def _ray_polygon_splits(
         qx, qy = x1 - ax, y1 - ay
         edge_len = math.hypot(ex, ey)
         denom = ux * ey - uy * ex
+        if not (
+            math.isfinite(ex)
+            and math.isfinite(ey)
+            and math.isfinite(qx)
+            and math.isfinite(qy)
+            and math.isfinite(edge_len)
+            and math.isfinite(denom)
+        ):
+            return None
         if abs(denom) > _EDGE_TOL * max(1.0, edge_len):
             s = (qx * ey - qy * ex) / denom
             t = (qx * uy - qy * ux) / denom
+            if not (math.isfinite(s) and math.isfinite(t)):
+                return None
             if -_EDGE_TOL <= t <= 1.0 + _EDGE_TOL and -_EDGE_TOL <= s <= max_dist + _EDGE_TOL:
                 splits.append(min(max_dist, max(0.0, s)))
         else:
             # Ray is parallel to edge: include endpoint projections if collinear with ray.
             perp = abs(qx * uy - qy * ux)
+            if not math.isfinite(perp):
+                return None
             if perp <= _EDGE_TOL * max(1.0, edge_len):
                 for px, py in ((x1, y1), (x2, y2)):
                     proj = (px - ax) * ux + (py - ay) * uy
+                    if not math.isfinite(proj):
+                        return None
                     if -_EDGE_TOL <= proj <= max_dist + _EDGE_TOL:
                         splits.append(min(max_dist, max(0.0, proj)))
     splits.sort()
@@ -182,9 +198,13 @@ def _max_safe_polygon_distance(
     if max_dist <= _EDGE_TOL:
         return max_dist if point_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon) else 0.0
     unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
+    if unique is None:
+        return 0.0
     safe = 0.0
     for s0, s1 in zip(unique, unique[1:]):
-        mid = 0.5 * (s0 + s1)
+        mid = s0 + 0.5 * (s1 - s0)
+        if not math.isfinite(mid):
+            return 0.0
         if point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
             safe = s1
         else:
@@ -206,7 +226,15 @@ def _point_strictly_in_polygon(
         if _point_on_segment(east, north, x1, y1, x2, y2):
             return False
         if (y1 > north) != (y2 > north):
-            x_intersect = (x2 - x1) * (north - y1) / (y2 - y1) + x1
+            dy = y2 - y1
+            num = north - y1
+            dx = x2 - x1
+            if not (math.isfinite(dy) and math.isfinite(num) and math.isfinite(dx)) or dy == 0.0:
+                return False
+            t = num / dy
+            x_intersect = x1 + t * dx
+            if not (math.isfinite(t) and math.isfinite(x_intersect)):
+                return False
             if east < x_intersect:
                 inside = not inside
     return inside
@@ -232,9 +260,13 @@ def _max_safe_exclusion_distance(
             else max_dist
         )
     unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
+    if unique is None:
+        return 0.0
     safe = 0.0
     for s0, s1 in zip(unique, unique[1:]):
-        mid = 0.5 * (s0 + s1)
+        mid = s0 + 0.5 * (s1 - s0)
+        if not math.isfinite(mid):
+            return 0.0
         if not point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
             safe = s1
         else:
@@ -293,16 +325,34 @@ def _max_safe_circle_distance(
     max_radius_m: float,
 ) -> float:
     """Maximum distance s >= 0 along ray (east, north) + s*(ux, uy) within max_radius_m of home_en."""
+    if not all(_is_finite_number(v) for v in (east, north, ux, uy, max_radius_m)) or max_radius_m <= 0.0:
+        return 0.0
     de = east - home_en[0]
     dn = north - home_en[1]
-    c = de * de + dn * dn - max_radius_m * max_radius_m
-    b = de * ux + dn * uy
-    if c >= -_EDGE_TOL * max(1.0, max_radius_m):
-        if b >= 0.0:
+    if not (math.isfinite(de) and math.isfinite(dn)):
+        return 0.0
+    de_s = de / max_radius_m
+    dn_s = dn / max_radius_m
+    b_s = de_s * ux + dn_s * uy
+    c_s = de_s * de_s + dn_s * dn_s - 1.0
+    tol_s = _EDGE_TOL * (max(1.0 / max_radius_m, 1.0) / max_radius_m)
+    if not (
+        math.isfinite(de_s)
+        and math.isfinite(dn_s)
+        and math.isfinite(b_s)
+        and math.isfinite(c_s)
+        and math.isfinite(tol_s)
+    ):
+        return 0.0
+    if c_s >= -tol_s:
+        if b_s >= 0.0:
             return 0.0
-        c = min(0.0, c)
-    disc = max(0.0, b * b - c)
-    return max(0.0, -b + math.sqrt(disc))
+        c_s = min(0.0, c_s)
+    disc_s = max(0.0, b_s * b_s - c_s)
+    if not math.isfinite(disc_s):
+        return 0.0
+    out = max(0.0, (-b_s + math.sqrt(disc_s)) * max_radius_m)
+    return out if math.isfinite(out) else 0.0
 
 
 def point_in_polygon(
@@ -319,7 +369,15 @@ def point_in_polygon(
         if _point_on_segment(east, north, x1, y1, x2, y2):
             return True
         if (y1 > north) != (y2 > north):
-            x_intersect = (x2 - x1) * (north - y1) / (y2 - y1) + x1
+            dy = y2 - y1
+            num = north - y1
+            dx = x2 - x1
+            if not (math.isfinite(dy) and math.isfinite(num) and math.isfinite(dx)) or dy == 0.0:
+                return False
+            t = num / dy
+            x_intersect = x1 + t * dx
+            if not (math.isfinite(t) and math.isfinite(x_intersect)):
+                return False
             if east < x_intersect:
                 inside = not inside
     return inside
@@ -343,7 +401,11 @@ def _validate_polygon(polygon: tuple[tuple[float, float], ...], name: str) -> No
 
 @dataclass(frozen=True)
 class SafetyEnvelope:
-    """Horizontal geofence (radius, optional inclusion polygon, optional exclusion polygons) and altitude bounds."""
+    """Horizontal geofence (radius, optional inclusion polygon, optional exclusion polygons) and altitude bounds.
+
+    `home_en` must be an exact 2-tuple `(east, north)` of finite numbers (lists and other
+    non-tuple sequences are rejected to preserve immutable hashable envelope invariants).
+    """
 
     max_radius_m: float = 100.0
     min_altitude_m: float = 1.5
@@ -535,3 +597,102 @@ def _clamp_altitude_bounds(
             climb = 0.0
             reasons.append("altitude_floor")
     return climb, reasons
+
+
+def _validate_step_limits(
+    dt: float | None,
+    max_speed_mps: float | None,
+    max_climb_mps: float | None,
+    max_yaw_rate_dps: float | None,
+) -> None:
+    """Ensure any supplied step-limit parameter is strictly positive."""
+    for name, val in (
+        ("dt", dt),
+        ("max_speed_mps", max_speed_mps),
+        ("max_climb_mps", max_climb_mps),
+        ("max_yaw_rate_dps", max_yaw_rate_dps),
+    ):
+        if val is not None and val <= 0.0:
+            raise ValueError(f"{name} must be finite and positive")
+
+
+def _prepare_clamped_command(
+    yaw: float,
+    forward: float,
+    climb: float,
+    heading_deg: float,
+    *,
+    dt: float | None,
+    max_yaw_rate_dps: float | None,
+) -> tuple[float, float, float, float, float, list[str]]:
+    """Clamp normalized axes to [-1, 1] and project the signed horizontal unit ray (ux, uy)."""
+    reasons: list[str] = []
+    yaw_c = max(-1.0, min(1.0, float(yaw)))
+    forward_c = max(-1.0, min(1.0, float(forward)))
+    climb_c = max(-1.0, min(1.0, float(climb)))
+    if yaw_c != yaw or forward_c != forward or climb_c != climb:
+        reasons.append("command_out_of_range")
+    move_heading_deg = (
+        heading_deg + yaw_c * max_yaw_rate_dps * dt
+        if dt is not None and max_yaw_rate_dps is not None
+        else heading_deg
+    )
+    h = math.radians(move_heading_deg)
+    sign = 1.0 if forward_c > 0.0 else (-1.0 if forward_c < 0.0 else 0.0)
+    ux = sign * math.sin(h)
+    uy = sign * math.cos(h)
+    return yaw_c, forward_c, climb_c, ux, uy, reasons
+
+
+def _clamp_default_envelope(
+    env: SafetyEnvelope,
+    *,
+    yaw: float,
+    forward: float,
+    climb: float,
+    east: float,
+    north: float,
+    heading_deg: float,
+    altitude_m: float,
+    lookahead_m: float = DEFAULT_LOOKAHEAD_M,
+    dt: float | None = None,
+    max_speed_mps: float | None = None,
+    max_climb_mps: float | None = None,
+    max_yaw_rate_dps: float | None = None,
+) -> tuple[float, float, float, tuple[str, ...]] | None:
+    """Validate finite inputs & step limits and clamp (yaw, forward, climb) against `env`.
+
+    Returns `None` when any numeric input or optional limit is non-finite (caller emits
+    `non_finite_input`); raises `ValueError` if any supplied step limit is non-positive.
+    """
+    numeric_values = (yaw, forward, climb, east, north, heading_deg, altitude_m)
+    optional_limits = (dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
+    if any(not _is_finite_number(v) for v in numeric_values) or any(
+        v is not None and not _is_finite_number(v) for v in optional_limits
+    ):
+        return None
+    _validate_step_limits(dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
+    yaw_c, forward_c, climb_c, ux, uy, reasons = _prepare_clamped_command(
+        yaw, forward, climb, heading_deg, dt=dt, max_yaw_rate_dps=max_yaw_rate_dps
+    )
+    forward_c, horiz_reasons = _clamp_horizontal_geofence(
+        env,
+        east,
+        north,
+        ux,
+        uy,
+        forward_c,
+        lookahead_m=lookahead_m,
+        dt=dt,
+        max_speed_mps=max_speed_mps,
+    )
+    reasons.extend(horiz_reasons)
+    climb_c, alt_reasons = _clamp_altitude_bounds(
+        env,
+        altitude_m,
+        climb_c,
+        dt=dt,
+        max_climb_mps=max_climb_mps,
+    )
+    reasons.extend(alt_reasons)
+    return yaw_c, forward_c, climb_c, tuple(reasons)
