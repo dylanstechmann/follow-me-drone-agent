@@ -871,7 +871,7 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
     assert ".table-wrap:focus-visible" in style_css
     assert "@media (prefers-reduced-motion: reduce)" in style_css
 
-    # 5. Heading hierarchy monotonicity across all 7 static HTML pages (specifically costs.html h1 -> h2 -> h3)
+    # 5. Heading hierarchy monotonicity across all 7 static HTML pages (incl. costs.html, replay.html, & camera.js)
     for page in built_html_pages:
         html = (site / page).read_text(encoding="utf-8")
         levels = [int(m.group(1)) for m in re.finditer(r"<h([1-6])\b", html)]
@@ -879,10 +879,15 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
         for prev_lvl, next_lvl in zip(levels, levels[1:]):
             assert next_lvl <= prev_lvl + 1, f"{page}: skipped heading level h{prev_lvl} -> h{next_lvl}"
     assert len(re.findall(r'<h2\s+class="chart-title"', costs_html)) == 4
+    assert len(re.findall(r'<h2\s+class="chart-title"', replay_html)) == 2
+    camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
+    assert 'h("h2", { class: "chart-title" }, "Where the rider is")' in camera_js
+    assert 'h("h2", { class: "chart-title" }, "What the drone would do")' in camera_js
 
     # 6. Tooltip role uses role="tooltip" instead of noisy role="status"
     common_js = (site / "assets" / "common.js").read_text(encoding="utf-8")
     assert 'role: "tooltip"' in common_js
+    assert 'role: "status"' not in common_js
 
     scenario_css = (site / "assets" / "scenario.css").read_text(encoding="utf-8")
     assert "filter: brightness(1.08)" not in scenario_css

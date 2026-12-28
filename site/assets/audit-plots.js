@@ -365,8 +365,10 @@ function bindMarkerInteraction(dot, tooltip, { title, rows, focusable }) {
     dot.addEventListener("click", showAtMarker);
     dot.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
-        ev.preventDefault();
-        tooltip.hide();
+        if (tooltip.element && !tooltip.element.hidden) {
+          ev.preventDefault();
+          tooltip.hide();
+        }
       } else if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
         showAtMarker();
@@ -526,7 +528,7 @@ export function drawLocalEnPlot(container, decisions, tooltip) {
       attrs.class = "audit-marker";
       attrs.tabindex = "0";
       attrs.role = "button";
-      attrs["aria-label"] = `Seq #${d.seq}, ${timeText}, ${statusText}, alt ${fmtNum(d.altitude_m, 2, " m")}, ${reasonText}`;
+      attrs["aria-label"] = `Seq #${d.seq}, ${timeText}, ${statusText}, ${fixed(d.pose_en_m.east_m, 2)} E, ${fixed(d.pose_en_m.north_m, 2)} N m, alt ${fmtNum(d.altitude_m, 2, " m")}, ${reasonText}`;
     }
     const dot = svg("circle", attrs, rootSvg);
     bindMarkerInteraction(dot, tooltip, {

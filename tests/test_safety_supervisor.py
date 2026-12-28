@@ -4539,6 +4539,18 @@ def test_safety_supervisor_modular_acyclic_dag_and_reexports(
     safety_audit.validate_safety_audit(sample_audit)
     assert calls == ["fac"]
 
+    # Owned-symbol __delattr__ facade propagation test.
+    orig_seg_in = safety_geometry.segment_in_polygon
+    try:
+        delattr(sup_mod, "segment_in_polygon")
+        assert not hasattr(safety_geometry, "segment_in_polygon")
+        assert not hasattr(sup_mod, "segment_in_polygon")
+    finally:
+        setattr(safety_geometry, "segment_in_polygon", orig_seg_in)
+        setattr(sup_mod, "segment_in_polygon", orig_seg_in)
+    assert sup_mod.segment_in_polygon is orig_seg_in
+    assert safety_geometry.segment_in_polygon is orig_seg_in
+
     # Simulate interpreter shutdown clearing module globals on safety_supervisor.
     sup_dict = object.__getattribute__(sup_mod, "__dict__")
     orig_owner_map = sup_dict["_OWNER_MODULES"]
@@ -4558,3 +4570,59 @@ def test_safety_supervisor_modular_acyclic_dag_and_reexports(
         setattr(safety_geometry, "point_in_polygon", orig_pip)
         setattr(sup_mod, "point_in_polygon", orig_pip)
         sup_dict.pop("_tmp_shutdown_attr", None)
+
+
+def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fail-closed geometry/envelope/DroneState3D guards and facade monkeypatch propagation into simulate_3d_wind."""
+    from follow_me import safety_audit, safety_supervisor as sup_mod, safety_wind
+    from follow_me.sim import RiderFix
+
+    box = ((-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0))
+    env = SafetyEnvelope(max_radius_m=50.0, polygon_en=box)
+
+    # Non-finite, bool, and overflowing segment endpoints fail closed (False).
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+        assert sup_mod.point_in_polygon(bad, 0.0, box) is False  # type: ignore[arg-type]
+        assert sup_mod.point_in_polygon(0.0, bad, box) is False  # type: ignore[arg-type]
+        assert env.inside_radius(bad, 0.0) is False  # type: ignore[arg-type]
+        assert env.inside_geofence(bad, 0.0) is False  # type: ignore[arg-type]
+        assert sup_mod.segment_in_polygon(bad, 0.0, 1.0, 0.0, box) is False  # type: ignore[arg-type]
+        assert sup_mod.segment_outside_polygon(bad, 20.0, 1.0, 20.0, box) is False  # type: ignore[arg-type]
+
+    # Overflowing finite segments (-1e308 to 1e308) fail closed in both segment helpers.
+    assert sup_mod.segment_outside_polygon(-1e308, 0.0, 1e308, 0.0, box) is False
+    assert sup_mod.segment_outside_polygon(-1e308, 20.0, 1e308, 20.0, box) is False
+    assert sup_mod.segment_in_polygon(-1e308, 0.0, 1e308, 0.0, box) is False
+    assert env.inside_radius(1e308, 1e308) is False
+
+    # SafetyEnvelope rejects non-tuple home_en (e.g. list).
+    with pytest.raises(ValueError, match="home_en"):
+        SafetyEnvelope(home_en=[0.0, 0.0])  # type: ignore[arg-type]
+
+    # DroneState3D rejects NaN/inf/bool altitude or coordinates rather than clamping NaN via max(0.0, nan).
+    for bad_val in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="altitude_m"):
+            safety_wind.DroneState3D(east=0.0, north=0.0, altitude_m=bad_val, heading_deg=0.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="east"):
+        safety_wind.DroneState3D(east=float("nan"), north=0.0, altitude_m=3.0, heading_deg=0.0)
+
+    # Monkeypatching safety_supervisor.SafeCommand propagates into simulate_3d_wind().
+    from dataclasses import dataclass
+
+    orig_safe_cmd = safety_audit.SafeCommand
+    wrapped_calls: list[object] = []
+
+    @dataclass(frozen=True)
+    class _SpySafeCommand(orig_safe_cmd):  # type: ignore[valid-type, misc]
+        def __post_init__(self) -> None:
+            wrapped_calls.append(self)
+
+    monkeypatch.setattr(sup_mod, "SafeCommand", _SpySafeCommand)
+    assert safety_audit.SafeCommand is _SpySafeCommand
+    fixes = [RiderFix(0.0, 0.0, 0.0, 1.0), RiderFix(1.0, 0.0, 2.0, 1.0)]
+    ticks = sup_mod.simulate_3d_wind(fixes)
+    assert len(ticks) >= 2
+    assert len(wrapped_calls) == len(ticks)
+    assert all(isinstance(t.safe, _SpySafeCommand) for t in ticks)

@@ -101,6 +101,46 @@ export async function fetchJSON(url) {
 }
 
 let nextTooltipId = 0;
+const activeTooltips = new Set();
+const tooltipKeydownDocs = new WeakSet();
+
+function addDescribedByToken(el, token) {
+  if (!el || typeof el.setAttribute !== "function") return;
+  const cur = typeof el.getAttribute === "function" ? (el.getAttribute("aria-describedby") || "") : "";
+  const tokens = cur.split(/\s+/).filter(Boolean);
+  if (!tokens.includes(token)) tokens.push(token);
+  el.setAttribute("aria-describedby", tokens.join(" "));
+}
+
+function removeDescribedByToken(el, token) {
+  if (!el || typeof el.getAttribute !== "function") return;
+  const cur = el.getAttribute("aria-describedby") || "";
+  const tokens = cur.split(/\s+/).filter(Boolean).filter((t) => t !== token);
+  if (tokens.length > 0) {
+    if (typeof el.setAttribute === "function") el.setAttribute("aria-describedby", tokens.join(" "));
+  } else if (typeof el.removeAttribute === "function") {
+    el.removeAttribute("aria-describedby");
+  }
+}
+
+function attachTooltipKeydown() {
+  if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  if (tooltipKeydownDocs.has(document)) return;
+  tooltipKeydownDocs.add(document);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    for (const entry of Array.from(activeTooltips)) {
+      if (entry.element && entry.element.isConnected === false) {
+        entry.hide();
+        activeTooltips.delete(entry);
+        continue;
+      }
+      if (entry.element && !entry.element.hidden) {
+        entry.hide();
+      }
+    }
+  });
+}
 
 // One floating tooltip per page. Rows are {value, label, color}; the value leads.
 export function makeTooltip() {
@@ -113,31 +153,19 @@ export function makeTooltip() {
   const hide = () => {
     tip.hidden = true;
     if (activeTrigger) {
-      if (activeTrigger.getAttribute("aria-describedby") === tipId) {
-        activeTrigger.removeAttribute("aria-describedby");
-      }
+      removeDescribedByToken(activeTrigger, tipId);
       activeTrigger = null;
     }
   };
 
-  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-    document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && !tip.hidden) {
-        hide();
-      }
-    });
-  }
+  attachTooltipKeydown();
 
-  return {
+  const api = {
     id: tipId,
     element: tip,
     show(title, rows, x, y, trigger = null) {
-      if (
-        activeTrigger &&
-        activeTrigger !== trigger &&
-        activeTrigger.getAttribute("aria-describedby") === tipId
-      ) {
-        activeTrigger.removeAttribute("aria-describedby");
+      if (activeTrigger && activeTrigger !== trigger) {
+        removeDescribedByToken(activeTrigger, tipId);
       }
       clear(tip);
       if (title) tip.appendChild(h("div", { class: "title" }, title));
@@ -153,21 +181,32 @@ export function makeTooltip() {
       tip.hidden = false;
       if (trigger && typeof trigger.setAttribute === "function") {
         activeTrigger = trigger;
-        trigger.setAttribute("aria-describedby", tipId);
+        addDescribedByToken(trigger, tipId);
       } else {
         activeTrigger = null;
       }
       const pad = 14;
-      const box = tip.getBoundingClientRect();
+      const box = typeof tip.getBoundingClientRect === "function"
+        ? tip.getBoundingClientRect()
+        : { width: 0, height: 0 };
+      const winW = typeof window !== "undefined" ? window.innerWidth : 1024;
+      const winH = typeof window !== "undefined" ? window.innerHeight : 768;
       let left = x + pad;
       let top = y + pad;
-      if (left + box.width > window.innerWidth - 8) left = x - box.width - pad;
-      if (top + box.height > window.innerHeight - 8) top = y - box.height - pad;
+      if (left + box.width > winW - 8) left = x - box.width - pad;
+      if (top + box.height > winH - 8) top = y - box.height - pad;
       tip.style.left = `${Math.max(8, left)}px`;
       tip.style.top = `${Math.max(8, top)}px`;
     },
     hide,
+    destroy() {
+      hide();
+      activeTooltips.delete(api);
+      if (typeof tip.remove === "function") tip.remove();
+    },
   };
+  activeTooltips.add(api);
+  return api;
 }
 
 const THEMES = ["auto", "light", "dark"];

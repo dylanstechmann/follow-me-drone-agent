@@ -153,7 +153,9 @@ const server = createServer(async (req, res) => {
     assert.ok(focusMarkerCount >= 2, `expected >= 2 keyboard-focusable SVG markers, got ${focusMarkerCount}`);
     const firstMarker = focusableMarkers.first();
     assert.equal(await firstMarker.getAttribute("role"), "button");
-    assert.match(await firstMarker.getAttribute("aria-label"), /^Seq #\d+,/);
+    assert.match(await firstMarker.getAttribute("aria-label"), /^Seq #\d+, .*, -?\d+\.\d+ E, -?\d+\.\d+ N m, alt /);
+
+    // 1a. Blur-driven hide + aria-describedby cleanup before Escape test
     await firstMarker.focus();
     const afterMarkerFocus = await page.evaluate(() => {
       const tip = document.querySelector("#floating-tooltip");
@@ -167,6 +169,41 @@ const server = createServer(async (req, res) => {
     assert.equal(afterMarkerFocus.tipHidden, false, "Focusing SVG marker must display floating tooltip");
     assert.match(afterMarkerFocus.tipText, /Seq #\d+/);
     assert.equal(afterMarkerFocus.describedBy, "floating-tooltip");
+
+    await page.evaluate(() => document.activeElement?.blur());
+    const afterMarkerBlur = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      const m = document.querySelector('#audit-view svg.audit-svg circle.audit-marker[tabindex="0"]');
+      return {
+        tipHidden: tip.hidden,
+        describedBy: m?.getAttribute("aria-describedby"),
+      };
+    });
+    assert.equal(afterMarkerBlur.tipHidden, true, "Blurring SVG marker must hide floating tooltip");
+    assert.equal(afterMarkerBlur.describedBy, null, "Blurring SVG marker must clear aria-describedby");
+
+    // 1b. Keyboard Tab focus-visible outline in light & dark themes, Escape dismiss, and Enter/Space reopen
+    await firstMarker.focus();
+    await page.keyboard.press("Tab");
+    for (const theme of THEMES) {
+      await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+      const focusStyle = await page.evaluate(() => {
+        const el = document.activeElement;
+        const cs = el ? getComputedStyle(el) : null;
+        return {
+          isMarker: Boolean(el && el.matches("circle.audit-marker")),
+          focusVisible: Boolean(el && el.matches(":focus-visible")),
+          outlineStyle: cs?.outlineStyle || "",
+          outlineWidth: parseFloat(cs?.outlineWidth || "0"),
+        };
+      });
+      assert.equal(focusStyle.isMarker, true, `${theme}: Tab must focus next SVG marker`);
+      assert.equal(focusStyle.focusVisible, true, `${theme}: Tabbed SVG marker must match :focus-visible`);
+      assert.notEqual(focusStyle.outlineStyle, "none", `${theme}: .audit-marker:focus-visible must draw an outline`);
+      assert.ok(focusStyle.outlineWidth >= 2, `${theme}: outlineWidth must be >= 2px, got ${focusStyle.outlineWidth}`);
+    }
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+
     await page.keyboard.press("Escape");
     const afterMarkerEscape = await page.evaluate(() => {
       const tip = document.querySelector("#floating-tooltip");
@@ -180,6 +217,22 @@ const server = createServer(async (req, res) => {
     assert.equal(afterMarkerEscape.tipHidden, true, "Pressing Escape must dismiss SVG marker tooltip");
     assert.equal(afterMarkerEscape.describedBy, null, "Dismissing tooltip must clear aria-describedby");
     assert.equal(afterMarkerEscape.stillOnMarker, true, "Dismissing tooltip must keep focus on SVG marker");
+
+    await page.keyboard.press("Enter");
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip").hidden),
+      false,
+      "Pressing Enter on focused SVG marker after Escape must reopen tooltip",
+    );
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), true);
+    await page.keyboard.press("Space");
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip").hidden),
+      false,
+      "Pressing Space on focused SVG marker after Escape must reopen tooltip",
+    );
+    await page.keyboard.press("Escape");
     await page.evaluate(() => document.activeElement?.blur());
 
     // Baseline audit (<= 100 rows): summary bar stays visible while Prev/Next buttons stay hidden
@@ -216,6 +269,11 @@ const server = createServer(async (req, res) => {
       page.waitForEvent("download"),
       page.locator("#btn-export-audit-json").click(),
     ]);
+    assert.equal(
+      await page.evaluate(() => document.activeElement === document.querySelector("#btn-export-audit-json")),
+      true,
+      "Safety Audit JSON export click must retain focus on export button",
+    );
     assert.equal(auditJsonDl.suggestedFilename(), "audit-example-baseline.filtered-decisions.json");
     const auditJsonExport = JSON.parse(await readFile(await auditJsonDl.path(), "utf8"));
     assert.equal(auditJsonExport.schema, "follow-me-safety-audit-filtered-export/1");
@@ -235,12 +293,45 @@ const server = createServer(async (req, res) => {
     assert.match(auditCsvLines[0], /^seq,timestamp_s,east_m,/);
     assert.ok(auditCsvLines.slice(1).every((line) => line.includes("servo_output_saturated")));
     assert.match(await page.locator("#audit-status").textContent(), /Nothing was uploaded/);
+    assert.equal(await page.locator("#audit-view .audit-action-status").isHidden(), false);
+    assert.match(await page.locator("#audit-view .audit-action-status").textContent(), /Saved audit-example-baseline\.filtered-decisions\.csv locally \(3 decision rows\)/);
 
-    // Second click on active reason bar toggles it off and restores all rows
+    // URL.createObjectURL error fallback displays inline + live-region error cleanly
+    const auditErrCheck = await page.evaluate(() => {
+      const origCreate = URL.createObjectURL;
+      try {
+        URL.createObjectURL = () => {
+          throw new Error("simulated blob error");
+        };
+        document.querySelector("#btn-export-audit-json").click();
+        const inline = document.querySelector("#audit-view .audit-action-status");
+        const live = document.querySelector("#audit-status");
+        return {
+          inlineHidden: inline.hidden,
+          inlineError: inline.classList.contains("error"),
+          inlineText: inline.textContent,
+          liveError: live.classList.contains("error"),
+          liveText: live.textContent,
+        };
+      } finally {
+        URL.createObjectURL = origCreate;
+      }
+    });
+    assert.equal(auditErrCheck.inlineHidden, false);
+    assert.equal(auditErrCheck.inlineError, true);
+    assert.match(auditErrCheck.inlineText, /Could not export filtered JSON: simulated blob error/);
+    assert.equal(auditErrCheck.liveError, true);
+    assert.match(auditErrCheck.liveText, /Could not export filtered JSON: simulated blob error/);
+
+    // Second click on active reason bar toggles it off, restores all rows, and clears stale exportStatus without clobbering #audit-status
+    const statusBeforeFilterClear = await page.locator("#audit-status").textContent();
     await servoBar.click();
     assert.equal(await servoBar.getAttribute("aria-pressed"), "false");
     assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
     assert.equal(await page.locator("#audit-view tbody tr").count(), initialRows);
+    assert.equal(await page.locator("#audit-view .audit-action-status").isHidden(), true, "Filter change must clear & hide stale audit exportStatus");
+    assert.equal(await page.locator("#audit-view .audit-action-status").textContent(), "");
+    assert.equal(await page.locator("#audit-status").textContent(), statusBeforeFilterClear, "Clearing inline exportStatus must not clobber #audit-status");
 
     // Selecting "escalated" + incompatible reason renders empty-state message
     await page.locator('#audit-view button[data-filter="escalated"]').click();
@@ -297,7 +388,9 @@ const server = createServer(async (req, res) => {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
-    // 2. Switch to prebuilt Black-Box Inspect (27 message types + all 12 Wave 18-21 telemetry_bounds cards)
+    // 2. Re-render cleanup while tooltip is open + switch to prebuilt Black-Box Inspect (27 message types + all 12 Wave 18-21 telemetry_bounds cards)
+    await page.locator('#audit-view svg.audit-svg circle.audit-marker[tabindex="0"]').first().focus();
+    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), false);
     await page.locator("#btn-ex-inspect").click();
     await page.waitForFunction(() => {
       const txt = document.querySelector("#audit-view")?.textContent || "";
@@ -324,6 +417,11 @@ const server = createServer(async (req, res) => {
         txt.includes("FENCE_ENABLE")
       );
     });
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip").hidden),
+      true,
+      "Re-rendering view while SVG tooltip is open must hide floating tooltip",
+    );
     assert.equal(await page.locator("#btn-ex-inspect").getAttribute("aria-pressed"), "true");
 
     // Inspect Wire & Sig Errors subtitle includes Malformed count
@@ -691,6 +789,11 @@ const server = createServer(async (req, res) => {
       page.waitForEvent("download"),
       page.locator("#btn-export-gate-json").click(),
     ]);
+    assert.equal(
+      await page.evaluate(() => document.activeElement === document.querySelector("#btn-export-gate-json")),
+      true,
+      "Policy Gate JSON export click must retain focus on export button",
+    );
     assert.equal(gateJsonDl.suggestedFilename(), "triage-gate.policy-gate.json");
     const gateJsonExport = JSON.parse(await readFile(await gateJsonDl.path(), "utf8"));
     assert.equal(gateJsonExport.schema, "follow-me-blackbox-gate-filtered-export/1");
@@ -709,6 +812,16 @@ const server = createServer(async (req, res) => {
     assert.equal(gateCsvLines.length, 2);
     assert.ok(gateCsvLines[1].startsWith("'=cmd_case,false,"), `expected formula-neutralized case ID, got: ${gateCsvLines[1]}`);
     assert.ok(gateCsvLines[1].includes("'+1_reason=1,'-1+SUM(A1)"), `expected formula-neutralized reason/failure, got: ${gateCsvLines[1]}`);
+    assert.match(await page.locator("#audit-status").textContent(), /Saved triage-gate\.policy-gate\.csv locally \(1 case\)\. Nothing was uploaded\./);
+    assert.equal(await page.locator("#audit-view .audit-action-status").isHidden(), false);
+    assert.match(await page.locator("#audit-view .audit-action-status").textContent(), /Saved triage-gate\.policy-gate\.csv locally \(1 case\)\. Nothing was uploaded\./);
+
+    // Changing Policy Gate filter clears & hides stale inline gateExportStatus without clobbering #audit-status
+    const gateStatusBeforeClear = await page.locator("#audit-status").textContent();
+    await page.locator('#audit-view button[data-gate-filter="all"]').click();
+    assert.equal(await page.locator("#audit-view .audit-action-status").isHidden(), true, "Policy Gate filter change must clear stale gateExportStatus");
+    assert.equal(await page.locator("#audit-view .audit-action-status").textContent(), "");
+    assert.equal(await page.locator("#audit-status").textContent(), gateStatusBeforeClear, "Clearing Policy Gate inline status must not clobber #audit-status");
 
     // 8. Local 2-file compare upload + real Blob download + re-upload round-trip + Copy CLI command
     await uploadFiles([
@@ -853,16 +966,21 @@ const server = createServer(async (req, res) => {
       const svgs = Array.from(document.querySelectorAll("#audit-view svg.audit-svg"));
       return svgs.map((el) => {
         const circles = Array.from(el.querySelectorAll("circle"));
+        const keyboardMarkers = Array.from(el.querySelectorAll("circle.audit-marker"));
         const polylines = Array.from(el.querySelectorAll("polyline"));
         const hasNaN =
           circles.some((c) => c.getAttribute("cx")?.includes("NaN") || c.getAttribute("cy")?.includes("NaN")) ||
           polylines.some((p) => p.getAttribute("points")?.includes("NaN"));
-        return { circleCount: circles.length, hasNaN };
+        return { circleCount: circles.length, keyboardMarkerCount: keyboardMarkers.length, hasNaN };
       });
     });
     assert.equal(svgStats.length, 2);
     for (const st of svgStats) {
       assert.ok(st.circleCount > 0 && st.circleCount <= 600, `expected <= 600 SVG circles, got ${st.circleCount}`);
+      assert.ok(
+        st.keyboardMarkerCount > 0 && st.keyboardMarkerCount <= 24,
+        `expected 1..24 keyboard-focusable SVG markers (MAX_KEYBOARD_MARKERS), got ${st.keyboardMarkerCount}`,
+      );
       assert.equal(st.hasNaN, false, "SVG attributes must never contain NaN");
     }
     assert.match(await page.locator("#audit-view").textContent(), /Escalated \(retained\)/);

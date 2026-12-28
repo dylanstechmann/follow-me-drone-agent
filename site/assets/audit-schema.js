@@ -532,7 +532,7 @@ export function parseStrictAuditText(text) {
   return parsed;
 }
 
-function assertExactKeys(obj, allowedSet, expectedCount, label) {
+export function assertExactKeys(obj, allowedSet, expectedCount, label) {
   const keys = Object.keys(obj);
   if (keys.length !== expectedCount) {
     throw new Error(`${label} has missing or unexpected keys.`);

@@ -58,11 +58,15 @@ def _point_on_segment(
 ) -> bool:
     cross = (px - ax) * (by - ay) - (py - ay) * (bx - ax)
     seg_len = math.hypot(bx - ax, by - ay)
+    if not (math.isfinite(cross) and math.isfinite(seg_len)):
+        return False
     if seg_len <= tol:
         return math.hypot(px - ax, py - ay) <= tol
     if abs(cross) > tol * seg_len:
         return False
     dot = (px - ax) * (bx - ax) + (py - ay) * (by - ay)
+    if not math.isfinite(dot):
+        return False
     return -tol * seg_len <= dot <= seg_len * seg_len + tol * seg_len
 
 
@@ -173,6 +177,8 @@ def _max_safe_polygon_distance(
     polygon: tuple[tuple[float, float], ...],
 ) -> float:
     """Maximum distance s in [0, max_dist] along ray A + s*u staying entirely inside polygon."""
+    if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)) or max_dist < 0.0:
+        return 0.0
     if max_dist <= _EDGE_TOL:
         return max_dist if point_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon) else 0.0
     unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
@@ -190,6 +196,8 @@ def _point_strictly_in_polygon(
     east: float, north: float, polygon: tuple[tuple[float, float], ...]
 ) -> bool:
     """Return True iff (east, north) lies strictly inside polygon (excluding edges/vertices)."""
+    if not (_is_finite_number(east) and _is_finite_number(north)):
+        return False
     inside = False
     n = len(polygon)
     for i in range(n):
@@ -213,6 +221,8 @@ def _max_safe_exclusion_distance(
     polygon: tuple[tuple[float, float], ...],
 ) -> float:
     """Maximum distance s in [0, max_dist] along ray A + s*u staying outside exclusion polygon."""
+    if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)) or max_dist < 0.0:
+        return 0.0
     if _point_strictly_in_polygon(ax, ay, polygon):
         return 0.0
     if max_dist <= _EDGE_TOL:
@@ -240,9 +250,13 @@ def segment_outside_polygon(
     polygon: tuple[tuple[float, float], ...],
 ) -> bool:
     """Return True if segment AB never enters the interior or grazes along an edge of polygon."""
+    if not all(_is_finite_number(v) for v in (ax, ay, bx, by)):
+        return False
     if _point_strictly_in_polygon(ax, ay, polygon) or _point_strictly_in_polygon(bx, by, polygon):
         return False
     dist = math.hypot(bx - ax, by - ay)
+    if not math.isfinite(dist):
+        return False
     if dist <= _EDGE_TOL:
         return True
     safe = _max_safe_exclusion_distance(ax, ay, (bx - ax) / dist, (by - ay) / dist, dist, polygon)
@@ -257,9 +271,13 @@ def segment_in_polygon(
     polygon: tuple[tuple[float, float], ...],
 ) -> bool:
     """Return True if the entire closed segment AB lies inside or on the boundary of polygon."""
+    if not all(_is_finite_number(v) for v in (ax, ay, bx, by)):
+        return False
     if not (point_in_polygon(ax, ay, polygon) and point_in_polygon(bx, by, polygon)):
         return False
     dist = math.hypot(bx - ax, by - ay)
+    if not math.isfinite(dist):
+        return False
     if dist <= _EDGE_TOL:
         return True
     safe = _max_safe_polygon_distance(ax, ay, (bx - ax) / dist, (by - ay) / dist, dist, polygon)
@@ -291,6 +309,8 @@ def point_in_polygon(
     east: float, north: float, polygon: tuple[tuple[float, float], ...]
 ) -> bool:
     """Return True if (east, north) lies inside or on the boundary of a simple polygon."""
+    if not (_is_finite_number(east) and _is_finite_number(north)):
+        return False
     inside = False
     n = len(polygon)
     for i in range(n):
@@ -338,7 +358,7 @@ class SafetyEnvelope:
         max_alt = _check_finite(self.max_altitude_m, "max_altitude_m")
         if min_alt < 0.0 or min_alt >= max_alt:
             raise ValueError("need 0 <= min_altitude_m < max_altitude_m")
-        if len(self.home_en) != 2:
+        if not isinstance(self.home_en, tuple) or len(self.home_en) != 2:
             raise ValueError("home_en must be a 2-tuple (east, north)")
         _check_finite(self.home_en[0], "home_en[0]")
         _check_finite(self.home_en[1], "home_en[1]")
@@ -353,9 +373,14 @@ class SafetyEnvelope:
         return math.hypot(east - self.home_en[0], north - self.home_en[1])
 
     def inside_radius(self, east: float, north: float) -> bool:
-        return self.distance_from_home(east, north) <= self.max_radius_m + _EDGE_TOL
+        if not (_is_finite_number(east) and _is_finite_number(north)):
+            return False
+        dist = self.distance_from_home(east, north)
+        return math.isfinite(dist) and dist <= self.max_radius_m + _EDGE_TOL
 
     def inside_geofence(self, east: float, north: float) -> bool:
+        if not (_is_finite_number(east) and _is_finite_number(north)):
+            return False
         if not self.inside_radius(east, north):
             return False
         if self.polygon_en is not None and not point_in_polygon(east, north, self.polygon_en):

@@ -14,22 +14,14 @@ import math
 from dataclasses import dataclass
 from typing import Protocol
 
+import follow_me.safety_audit as _safety_audit
+import follow_me.safety_geometry as _safety_geometry
 from follow_me.companion import offset_estimate
 from follow_me.context import Conditions
 from follow_me.controller import Command, Detection
 from follow_me.council import Council
 from follow_me.fusion import Reading
 from follow_me.motion import Pose
-from follow_me.safety_audit import SafeCommand
-from follow_me.safety_geometry import (
-    SafetyEnvelope,
-    _EPS,
-    _check_finite,
-    _check_finite_positive,
-    _clamp_altitude_bounds,
-    _clamp_horizontal_geofence,
-    _is_finite_number,
-)
 from follow_me.sim import RiderFix
 
 __all__ = (
@@ -44,7 +36,7 @@ __all__ = (
 class _WindSupervisor(Protocol):
     """Minimal supervisor contract used by `simulate_3d_wind()`."""
 
-    envelope: SafetyEnvelope
+    envelope: _safety_geometry.SafetyEnvelope
 
     def filter(
         self,
@@ -57,14 +49,14 @@ class _WindSupervisor(Protocol):
         max_speed_mps: float | None = None,
         max_climb_mps: float | None = None,
         max_yaw_rate_dps: float | None = None,
-    ) -> SafeCommand: ...
+    ) -> _safety_audit.SafeCommand: ...
 
 
 class _DefaultWindSupervisor:
     """Default envelope + latching-kill supervisor matching default `SafetySupervisor()`."""
 
     def __init__(self) -> None:
-        self.envelope = SafetyEnvelope()
+        self.envelope = _safety_geometry.SafetyEnvelope()
         self.lookahead_m = 0.5
         self._kill_latched = False
 
@@ -79,11 +71,11 @@ class _DefaultWindSupervisor:
         max_speed_mps: float | None = None,
         max_climb_mps: float | None = None,
         max_yaw_rate_dps: float | None = None,
-    ) -> SafeCommand:
+    ) -> _safety_audit.SafeCommand:
         if manual_kill:
             self._kill_latched = True
         if self._kill_latched:
-            return SafeCommand(
+            return _safety_audit.SafeCommand(
                 command=Command(0.0, 0.0, 0.0),
                 clamped=True,
                 kill_latched=True,
@@ -99,10 +91,10 @@ class _DefaultWindSupervisor:
             altitude_m,
         )
         optional_limits = (dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
-        if any(not _is_finite_number(v) for v in numeric_values) or any(
-            v is not None and not _is_finite_number(v) for v in optional_limits
+        if any(not _safety_geometry._is_finite_number(v) for v in numeric_values) or any(
+            v is not None and not _safety_geometry._is_finite_number(v) for v in optional_limits
         ):
-            return SafeCommand(
+            return _safety_audit.SafeCommand(
                 command=Command(0.0, 0.0, 0.0),
                 clamped=True,
                 kill_latched=False,
@@ -134,7 +126,7 @@ class _DefaultWindSupervisor:
         ux = sign * math.sin(h)
         uy = sign * math.cos(h)
 
-        forward, horiz_reasons = _clamp_horizontal_geofence(
+        forward, horiz_reasons = _safety_geometry._clamp_horizontal_geofence(
             self.envelope,
             pose.east,
             pose.north,
@@ -146,7 +138,7 @@ class _DefaultWindSupervisor:
             max_speed_mps=max_speed_mps,
         )
         reasons.extend(horiz_reasons)
-        climb, alt_reasons = _clamp_altitude_bounds(
+        climb, alt_reasons = _safety_geometry._clamp_altitude_bounds(
             self.envelope,
             altitude_m,
             climb,
@@ -154,7 +146,7 @@ class _DefaultWindSupervisor:
             max_climb_mps=max_climb_mps,
         )
         reasons.extend(alt_reasons)
-        return SafeCommand(
+        return _safety_audit.SafeCommand(
             command=Command(yaw=yaw, forward=forward, climb=climb),
             clamped=bool(reasons),
             kill_latched=False,
@@ -186,7 +178,7 @@ class WindProfile:
             "gust_start_s",
             "gust_end_s",
         ):
-            _check_finite(getattr(self, field_name), field_name)
+            _safety_geometry._check_finite(getattr(self, field_name), field_name)
         if self.gust_end_s < self.gust_start_s:
             raise ValueError("gust_end_s must be >= gust_start_s")
 
@@ -209,9 +201,9 @@ class Limits3D:
     max_climb_mps: float = 3.0
 
     def __post_init__(self) -> None:
-        _check_finite_positive(self.max_speed_mps, "max_speed_mps")
-        _check_finite_positive(self.max_yaw_rate_dps, "max_yaw_rate_dps")
-        _check_finite_positive(self.max_climb_mps, "max_climb_mps")
+        _safety_geometry._check_finite_positive(self.max_speed_mps, "max_speed_mps")
+        _safety_geometry._check_finite_positive(self.max_yaw_rate_dps, "max_yaw_rate_dps")
+        _safety_geometry._check_finite_positive(self.max_climb_mps, "max_climb_mps")
 
 
 @dataclass(frozen=True)
@@ -220,6 +212,12 @@ class DroneState3D:
     north: float
     altitude_m: float
     heading_deg: float
+
+    def __post_init__(self) -> None:
+        _safety_geometry._check_finite(self.east, "east")
+        _safety_geometry._check_finite(self.north, "north")
+        _safety_geometry._check_finite(self.altitude_m, "altitude_m")
+        _safety_geometry._check_finite(self.heading_deg, "heading_deg")
 
     @property
     def pose(self) -> Pose:
@@ -233,7 +231,7 @@ class Sim3DTick:
     rider_en: tuple[float, float]
     rider_altitude_m: float
     raw_command: Command
-    safe: SafeCommand
+    safe: _safety_audit.SafeCommand
     wind_enu: tuple[float, float, float]
     horizontal_distance_m: float
     altitude_error_m: float
@@ -267,21 +265,21 @@ def simulate_3d_wind(
     framing climb loop, filters every command through SafetySupervisor, and advances
     a 3D point-mass drone under synthetic constant/gust wind disturbances.
     """
-    _check_finite_positive(dt, "dt")
-    _check_finite(rider_altitude_m, "rider_altitude_m")
-    _check_finite_positive(target_altitude_offset_m, "target_altitude_offset_m")
+    _safety_geometry._check_finite_positive(dt, "dt")
+    _safety_geometry._check_finite(rider_altitude_m, "rider_altitude_m")
+    _safety_geometry._check_finite_positive(target_altitude_offset_m, "target_altitude_offset_m")
     if len(fixes) < 2:
         raise ValueError("need at least two fixes")
     for fix in fixes:
-        _check_finite(fix.t, "fix.t")
-        _check_finite(fix.east, "fix.east")
-        _check_finite(fix.north, "fix.north")
-        _check_finite_positive(fix.accuracy_m, "accuracy_m")
+        _safety_geometry._check_finite(fix.t, "fix.t")
+        _safety_geometry._check_finite(fix.east, "fix.east")
+        _safety_geometry._check_finite(fix.north, "fix.north")
+        _safety_geometry._check_finite_positive(fix.accuracy_m, "accuracy_m")
     for a, b in zip(fixes, fixes[1:]):
         if b.t <= a.t:
             raise ValueError("fix times must increase")
     if kill_at_s is not None:
-        _check_finite(kill_at_s, "kill_at_s")
+        _safety_geometry._check_finite(kill_at_s, "kill_at_s")
 
     council = council or Council()
     active_supervisor: _WindSupervisor = (
@@ -298,14 +296,15 @@ def simulate_3d_wind(
     ticks: list[Sim3DTick] = []
     t0 = fixes[0].t
     i = 0
-    for k in range(int((fixes[-1].t - t0) / dt + _EPS) + 1):
+    eps = _safety_geometry._EPS
+    for k in range(int((fixes[-1].t - t0) / dt + eps) + 1):
         t = t0 + k * dt
-        while i + 1 < len(fixes) and fixes[i + 1].t <= t + _EPS:
+        while i + 1 < len(fixes) and fixes[i + 1].t <= t + eps:
             i += 1
         fix = fixes[i]
         rider_e, rider_n = _rider_en_at(fixes, i, t)
         readings: list[Reading] = []
-        if t - fix.t <= 2.0 + _EPS:
+        if t - fix.t <= 2.0 + eps:
             est = offset_estimate(
                 fix.east - drone.east, fix.north - drone.north, fix.accuracy_m, drone.heading_deg
             )
@@ -326,7 +325,7 @@ def simulate_3d_wind(
             climb_cmd = vert_cmd.climb * result.gain_scale
 
         raw_cmd = Command(yaw=result.command.yaw, forward=result.command.forward, climb=climb_cmd)
-        manual_kill = kill_at_s is not None and t >= kill_at_s - _EPS
+        manual_kill = kill_at_s is not None and t >= kill_at_s - eps
         safe = active_supervisor.filter(
             raw_cmd,
             drone.pose,

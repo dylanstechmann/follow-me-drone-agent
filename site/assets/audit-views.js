@@ -334,8 +334,15 @@ export function renderAuditView(
     exportCsvBtn.disabled = noRows;
   }
 
+  const clearExportStatus = () => {
+    exportStatus.hidden = true;
+    exportStatus.textContent = "";
+    exportStatus.classList.remove("error");
+  };
+
   let decisionTable = null;
   function applyDecisionFilter() {
+    clearExportStatus();
     currentFiltered = filterAuditDecisions(decisions, { filter: activeFilter, reason: activeReason });
     syncFilterControls();
     decisionTable?.updateItems(currentFiltered);
@@ -1227,7 +1234,14 @@ export function renderGateView(
     "aria-atomic": "true",
   });
 
+  const clearGateExportStatus = () => {
+    gateExportStatus.hidden = true;
+    gateExportStatus.textContent = "";
+    gateExportStatus.classList.remove("error");
+  };
+
   function renderGateRows() {
+    clearGateExportStatus();
     clear(tbody);
     clear(summaryBar);
     wrap.scrollTop = 0;

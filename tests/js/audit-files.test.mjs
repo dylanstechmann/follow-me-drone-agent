@@ -1747,4 +1747,184 @@ test("audit-schema.js barrel parity, safe triage download stems, and offline JSO
   assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], lon: -80.1 }]), /Forbidden geographic\/privacy key/i);
   assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], total_decisions: Number.NaN }]), /Non-finite/i);
   assert.throws(() => serializePolicyGateCasesJson(gate, [{ ...gate.cases[0], time_unix_usec: 1 }]), /Forbidden geographic\/privacy key/i);
+
+  // 8. Export hardening regressions: __proto__ setter bypass, whitespace/newline CSV formula injection,
+  //    exact own keys, gate-case invariants, non-array / flight_ready: true rejections.
+  const protoGeoAudit = makeAudit();
+  Object.defineProperty(protoGeoAudit, "__proto__", {
+    value: { lat: 26.37 },
+    enumerable: true,
+    configurable: true,
+  });
+  assert.throws(() => serializeFilteredDecisionsJson(protoGeoAudit, []), /Forbidden geographic\/privacy key/i);
+
+  const protoUidAudit = makeAudit();
+  Object.defineProperty(protoUidAudit, "__proto__", {
+    value: { uid: "abc" },
+    enumerable: true,
+    configurable: true,
+  });
+  assert.throws(() => serializeFilteredDecisionsJson(protoUidAudit, []), /Forbidden geographic\/privacy key/i);
+
+  const protoExtraAudit = makeAudit();
+  Object.defineProperty(protoExtraAudit, "__proto__", {
+    value: 1,
+    enumerable: true,
+    configurable: true,
+  });
+  assert.throws(() => serializeFilteredDecisionsJson(protoExtraAudit, []), /unexpected/i);
+
+  const protoReasonDecision = makeDecision(2, { clamped: true, reasons: ["__proto__"] });
+  const protoReasonJsonText = serializeFilteredDecisionsJson(audit, [protoReasonDecision]);
+  assert.ok(protoReasonJsonText.includes('"__proto__": 1'), "expected own __proto__ reason count in JSON");
+  const protoReasonParsed = parseStrictAuditText(protoReasonJsonText);
+  assert.equal(Object.hasOwn(protoReasonParsed.filtered_reason_counts, "__proto__"), true);
+  assert.equal(protoReasonParsed.filtered_reason_counts["__proto__"], 1);
+
+  // Leading-whitespace/newline/control formula payloads & fail-closed neutralizeCsvFormula coercion.
+  assert.equal(neutralizeCsvFormula(" =1+1"), "' =1+1");
+  assert.equal(neutralizeCsvFormula("\n=1+1"), "'\n=1+1");
+  assert.equal(neutralizeCsvFormula("\u00A0=1+1"), "'\u00A0=1+1");
+  assert.equal(neutralizeCsvFormula("  +cmd"), "'  +cmd");
+  assert.equal(neutralizeCsvFormula("\x00@SUM(A1)"), "'\x00@SUM(A1)");
+  assert.equal(neutralizeCsvFormula(null), "");
+  assert.equal(neutralizeCsvFormula(undefined), "");
+  assert.equal(neutralizeCsvFormula(-0), "0");
+  assert.equal(neutralizeCsvFormula(42), "42");
+  assert.equal(neutralizeCsvFormula(true), "true");
+  assert.equal(neutralizeCsvFormula(false), "false");
+  for (const badCell of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, {}, Object.create(null), Symbol("x"), () => {}]) {
+    assert.throws(() => neutralizeCsvFormula(badCell), /Cannot export CSV/);
+  }
+
+  // Exact own keys on decisions (reject unexpected keys on decision, pose_en_m, raw_command, bad escalated).
+  assert.throws(() => serializeFilteredDecisionsCsv([{ ...makeDecision(1), extra: 1 }]), /unexpected key/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([{ ...makeDecision(1), escalated: "yes" }]), /escalated must be a boolean/i);
+  assert.throws(
+    () => serializeFilteredDecisionsCsv([makeDecision(1, { pose_en_m: { east_m: 0, north_m: 0, heading_deg: 0, extra: 1 } })]),
+    /unexpected key/i,
+  );
+  assert.throws(
+    () => serializeFilteredDecisionsCsv([makeDecision(1, { raw_command: { yaw: 0, forward: 0, climb: 0, extra: 1 } })]),
+    /unexpected key/i,
+  );
+
+  // Exact own keys and all 4 validateGate invariants on gate cases.
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], extra: 1 }]), /unexpected key/i);
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], failures: ["unexpected"] }]), /contradicts failures length/i);
+  assert.throws(
+    () => serializePolicyGateCasesCsv([{ ...gate.cases[0], passed_decisions: 1, clamped_decisions: 1, total_decisions: 4 }]),
+    /passed_decisions \+ clamped_decisions != total_decisions/i,
+  );
+  assert.throws(
+    () => serializePolicyGateCasesCsv([{ ...gate.cases[0], escalated_decisions: 1, clamped_decisions: 0 }]),
+    /escalated_decisions exceeds clamped_decisions/i,
+  );
+  assert.throws(
+    () => serializePolicyGateCasesCsv([{ ...gate.cases[0], baseline_identical: false, passed: true, failures: [] }]),
+    /baseline_identical is false/i,
+  );
+
+  // flight_ready: true and non-array inputs fail closed.
+  assert.throws(() => serializeFilteredDecisionsJson({ ...audit, flight_ready: true }, []), /flight_ready must be false/i);
+  assert.throws(() => serializeFilteredDecisionsJson(audit, "not-an-array"), /must be an array/i);
+  assert.throws(() => serializeFilteredDecisionsCsv("not-an-array"), /must be an array/i);
+  assert.throws(() => serializePolicyGateCasesJson({ ...gate, flight_ready: true }, []), /flight_ready must be false/i);
+  assert.throws(() => serializePolicyGateCasesJson(gate, null), /must be an array/i);
+  assert.throws(() => serializePolicyGateCasesCsv(null), /must be an array/i);
+});
+
+test("common.js makeTooltip() lifecycle: single keydown listener, aria-describedby token merge, disconnected pruning & destroy()", async () => {
+  const { makeTooltip } = await import("../../site/assets/common.js");
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+
+  function makeMockEl(tag) {
+    const attrs = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      style: {},
+      hidden: false,
+      isConnected: true,
+      textContent: "",
+      get firstChild() {
+        return el.children[0] || null;
+      },
+      appendChild(child) {
+        el.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = el.children.indexOf(child);
+        if (idx >= 0) el.children.splice(idx, 1);
+      },
+      remove() {
+        el.isConnected = false;
+      },
+      setAttribute(k, v) {
+        if (k === "hidden") el.hidden = true;
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        if (k === "hidden") el.hidden = false;
+        attrs.delete(k);
+      },
+      getBoundingClientRect() {
+        return { width: 120, height: 40 };
+      },
+    };
+    return el;
+  }
+
+  const keydownListeners = [];
+  const mockBody = makeMockEl("body");
+  globalThis.document = {
+    body: mockBody,
+    createElement: (tag) => makeMockEl(tag),
+    createTextNode: (t) => ({ nodeValue: String(t) }),
+    addEventListener(type, fn) {
+      if (type === "keydown") keydownListeners.push(fn);
+    },
+  };
+  globalThis.window = { innerWidth: 1024, innerHeight: 768 };
+
+  try {
+    const tip1 = makeTooltip();
+    const tip2 = makeTooltip();
+    assert.equal(keydownListeners.length, 1, "makeTooltip() must attach only one document keydown listener");
+    assert.equal(tip1.element.getAttribute("role"), "tooltip");
+    assert.equal(tip2.element.getAttribute("role"), "tooltip");
+
+    // Preserve pre-existing aria-describedby tokens on trigger across show/hide.
+    const triggerA = makeMockEl("circle");
+    triggerA.setAttribute("aria-describedby", "existing-help");
+    tip1.show("Seq #1", [{ value: "Passed", label: "nominal" }], 100, 100, triggerA);
+    assert.equal(tip1.element.hidden, false);
+    assert.equal(triggerA.getAttribute("aria-describedby"), `existing-help ${tip1.id}`);
+
+    // Escape hides visible connected tooltip and prunes disconnected tooltip.
+    tip2.show("Seq #2", [{ value: "Clamped", label: "reason" }], 100, 100, null);
+    tip2.element.isConnected = false;
+    keydownListeners[0]({ key: "Escape" });
+    assert.equal(tip1.element.hidden, true);
+    assert.equal(triggerA.getAttribute("aria-describedby"), "existing-help");
+    assert.equal(tip2.element.hidden, true);
+
+    // Trigger with no prior aria-describedby has attribute cleanly removed on hide/destroy.
+    const triggerB = makeMockEl("circle");
+    tip1.show("Seq #3", [{ value: "Passed", label: "nominal" }], 50, 50, triggerB);
+    assert.equal(triggerB.getAttribute("aria-describedby"), tip1.id);
+    tip1.destroy();
+    assert.equal(tip1.element.hidden, true);
+    assert.equal(tip1.element.isConnected, false);
+    assert.equal(triggerB.getAttribute("aria-describedby"), null);
+    tip2.destroy();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });
