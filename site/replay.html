@@ -75,12 +75,14 @@
 
     <section class="grid-2 replay-grid drop-hint">
       <figure class="card plot-card" style="margin: 0">
-        <p class="chart-title">Top-down view from the drone</p>
+        <h2 class="chart-title">Top-down view from the drone</h2>
         <p class="chart-sub">Meters. The drone is at the bottom, facing up. Circles show each reading's one-sigma uncertainty.</p>
         <svg id="plot" role="img" aria-label="Top-down plot of the readings and the fused estimate for the current tick"></svg>
         <ul class="legend" id="plot-legend"></ul>
       </figure>
-      <div class="card" id="tick-panel"></div>
+      <div class="card" id="tick-panel">
+        <h2 class="visually-hidden">Current tick details</h2>
+      </div>
     </section>
 
     <section class="card">
@@ -100,7 +102,7 @@
         <span class="small muted" id="tick-count"></span>
       </div>
       <p id="tick-status" class="visually-hidden" role="status"></p>
-      <p class="chart-title">Mode at each tick</p>
+      <h2 class="chart-title">Mode at each tick</h2>
       <p class="chart-sub" id="strip-sub">Click or drag to jump. The modes are the fallback ladder, from tracking down to a return-home request.</p>
       <div class="strip" id="strip" role="img" aria-label="Mode for each tick of the log"></div>
       <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Tick">

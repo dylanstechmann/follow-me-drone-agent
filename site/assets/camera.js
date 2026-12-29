@@ -172,8 +172,8 @@ function panel(tick, people, markerSeen) {
     h("div", { class: "tick-head" },
       h("span", { class: "chip" }, h("span", { class: "dot", style: { background: info.color } }), `${info.icon} ${info.label}`),
       h("span", { class: "small muted" }, `${people} ${people === 1 ? "person" : "people"} found${state.crop ? " in the crop" : ""}, marker ${markerSeen ? "seen" : "not seen"}, ${fixed(state.detectMs, 0)} ms to detect`)),
-    h("div", { class: "panel-block" }, h("h3", {}, "Where the rider is"), h("p", { class: "small" }, where)),
-    h("div", { class: "panel-block" }, h("h3", {}, "What the drone would do"), h("div", { class: "cmd" }, commandRows(tick.command))),
+    h("div", { class: "panel-block" }, h("h2", { class: "chart-title" }, "Where the rider is"), h("p", { class: "small" }, where)),
+    h("div", { class: "panel-block" }, h("h2", { class: "chart-title" }, "What the drone would do"), h("div", { class: "cmd" }, commandRows(tick.command))),
     h("p", { class: "small muted" }, "The drone does not move here, so a lost rider walks down the modes: dead reckoning, hold after 5 s, a return-home request after 50 s."),
   );
 }

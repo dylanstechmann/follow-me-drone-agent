@@ -697,6 +697,7 @@ function renderPanel(tick) {
   });
   const badges = settingBadges(state.trace.settings);
   clear(els.panel).append(
+    h("h2", { class: "visually-hidden" }, "Current tick details"),
     h("div", { class: "tick-head" },
       h("span", { class: "t" }, `t = ${fixed(tick.t, 1)} s`),
       h("span", { class: "chip" }, h("span", { class: "dot", style: { background: info.color } }), `${info.icon} ${info.label}`),

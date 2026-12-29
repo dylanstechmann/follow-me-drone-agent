@@ -100,12 +100,77 @@ export async function fetchJSON(url) {
   return response.json();
 }
 
-// One floating tooltip per page. Rows are {value, label, color}; the value leads.
+let nextTooltipId = 0;
+const activeTooltips = new Set();
+const tooltipKeydownDocs = new WeakSet();
+
+function addDescribedByToken(el, token) {
+  if (!el || typeof el.setAttribute !== "function") return;
+  const cur = typeof el.getAttribute === "function" ? (el.getAttribute("aria-describedby") || "") : "";
+  const tokens = cur.split(/\s+/).filter(Boolean);
+  if (!tokens.includes(token)) tokens.push(token);
+  el.setAttribute("aria-describedby", tokens.join(" "));
+}
+
+function removeDescribedByToken(el, token) {
+  if (!el || typeof el.getAttribute !== "function") return;
+  const cur = el.getAttribute("aria-describedby") || "";
+  const tokens = cur.split(/\s+/).filter(Boolean).filter((t) => t !== token);
+  if (tokens.length > 0) {
+    if (typeof el.setAttribute === "function") el.setAttribute("aria-describedby", tokens.join(" "));
+  } else if (typeof el.removeAttribute === "function") {
+    el.removeAttribute("aria-describedby");
+  }
+}
+
+function attachTooltipKeydown() {
+  if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  if (tooltipKeydownDocs.has(document)) return;
+  tooltipKeydownDocs.add(document);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    for (const entry of Array.from(activeTooltips)) {
+      if (entry.element && entry.element.isConnected === false) {
+        entry.hide();
+        activeTooltips.delete(entry);
+        continue;
+      }
+      if (entry.element && !entry.element.hidden) {
+        entry.hide();
+      }
+    }
+  });
+}
+
+/**
+ * Creates a floating `role="tooltip"` element with a unique ID, shared document
+ * Escape dismissal, `aria-describedby` token preservation on the active trigger,
+ * and a `destroy()` teardown hook. Rows are `{ value, label, color }`; value leads.
+ */
 export function makeTooltip() {
-  const tip = h("div", { class: "tooltip", role: "status", hidden: true });
+  nextTooltipId += 1;
+  const tipId = nextTooltipId === 1 ? "floating-tooltip" : `floating-tooltip-${nextTooltipId}`;
+  const tip = h("div", { id: tipId, class: "tooltip", role: "tooltip", hidden: true });
   document.body.appendChild(tip);
-  return {
-    show(title, rows, x, y) {
+  let activeTrigger = null;
+
+  const hide = () => {
+    tip.hidden = true;
+    if (activeTrigger) {
+      removeDescribedByToken(activeTrigger, tipId);
+      activeTrigger = null;
+    }
+  };
+
+  attachTooltipKeydown();
+
+  const api = {
+    id: tipId,
+    element: tip,
+    show(title, rows, x, y, trigger = null) {
+      if (activeTrigger && activeTrigger !== trigger) {
+        removeDescribedByToken(activeTrigger, tipId);
+      }
       clear(tip);
       if (title) tip.appendChild(h("div", { class: "title" }, title));
       for (const row of rows) {
@@ -118,19 +183,34 @@ export function makeTooltip() {
         );
       }
       tip.hidden = false;
+      if (trigger && typeof trigger.setAttribute === "function") {
+        activeTrigger = trigger;
+        addDescribedByToken(trigger, tipId);
+      } else {
+        activeTrigger = null;
+      }
       const pad = 14;
-      const box = tip.getBoundingClientRect();
+      const box = typeof tip.getBoundingClientRect === "function"
+        ? tip.getBoundingClientRect()
+        : { width: 0, height: 0 };
+      const winW = typeof window !== "undefined" ? window.innerWidth : 1024;
+      const winH = typeof window !== "undefined" ? window.innerHeight : 768;
       let left = x + pad;
       let top = y + pad;
-      if (left + box.width > window.innerWidth - 8) left = x - box.width - pad;
-      if (top + box.height > window.innerHeight - 8) top = y - box.height - pad;
+      if (left + box.width > winW - 8) left = x - box.width - pad;
+      if (top + box.height > winH - 8) top = y - box.height - pad;
       tip.style.left = `${Math.max(8, left)}px`;
       tip.style.top = `${Math.max(8, top)}px`;
     },
-    hide() {
-      tip.hidden = true;
+    hide,
+    destroy() {
+      hide();
+      activeTooltips.delete(api);
+      if (typeof tip.remove === "function") tip.remove();
     },
   };
+  activeTooltips.add(api);
+  return api;
 }
 
 const THEMES = ["auto", "light", "dark"];

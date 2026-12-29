@@ -656,9 +656,9 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     ):
         assert req_reason in all_gate_reasons, req_reason
 
-    # Built site file count stays strictly at 75 files (PY_MODULES == 16)
+    # Built site file count stays strictly at 78 files (PY_MODULES == 16; +3 audit ES modules)
     built_files = [p for p in site.rglob("*") if p.is_file()]
-    assert len(built_files) == 75
+    assert len(built_files) == 78
 
     # Zero host path leaks or internal Wave jargon in any generated audit example JSON
     for name in (
@@ -682,7 +682,7 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     assert "data/audit-example-gate.json" in audit_html
     assert "follow_me.blackbox sweep" in audit_html
 
-    for js_name in ("audit.js", "audit-files.js"):
+    for js_name in ("audit.js", "audit-files.js", "audit-schema.js", "audit-plots.js", "audit-views.js"):
         src = (site / "assets" / js_name).read_text(encoding="utf-8")
         for forbidden_dom in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
             assert forbidden_dom not in src, f"{forbidden_dom} found in {js_name}"
@@ -869,6 +869,29 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
     assert ".skip-link:focus-visible" in style_css
     assert ".file-btn:focus-within" in style_css
     assert ".table-wrap:focus-visible" in style_css
+    assert ".audit-action-status:empty { margin: 0; }" in style_css
+    assert "@media (prefers-reduced-motion: reduce)" in style_css
+
+    # 5. Heading hierarchy monotonicity across all 7 static HTML pages (incl. costs.html, replay.html, & camera.js)
+    for page in built_html_pages:
+        html = (site / page).read_text(encoding="utf-8")
+        levels = [int(m.group(1)) for m in re.finditer(r"<h([1-6])\b", html)]
+        assert levels and levels[0] == 1, f"{page}: expected page to start with <h1>, got {levels}"
+        for prev_lvl, next_lvl in zip(levels, levels[1:]):
+            assert next_lvl <= prev_lvl + 1, f"{page}: skipped heading level h{prev_lvl} -> h{next_lvl}"
+    assert len(re.findall(r'<h2\s+class="chart-title"', costs_html)) == 4
+    assert len(re.findall(r'<h2\s+class="chart-title"', replay_html)) == 2
+    assert '<h2 class="visually-hidden">Current tick details</h2>' in replay_html
+    camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
+    camera_heading_levels = [int(lvl) for lvl in re.findall(r'\bh\(\s*["\']h([1-6])["\']', camera_js)]
+    assert camera_heading_levels and set(camera_heading_levels) == {2}
+    audit_views_js = (site / "assets" / "audit-views.js").read_text(encoding="utf-8")
+    assert len(re.findall(r'h\(\s*["\']h2["\']\s*,\s*\{\s*class:\s*["\']chart-title["\']\s*\}', audit_views_js)) == 2
+
+    # 6. Tooltip role uses role="tooltip" instead of noisy role="status"
+    common_js = (site / "assets" / "common.js").read_text(encoding="utf-8")
+    assert 'role: "tooltip"' in common_js
+    assert 'role: "status"' not in common_js
 
     scenario_css = (site / "assets" / "scenario.css").read_text(encoding="utf-8")
     assert "filter: brightness(1.08)" not in scenario_css

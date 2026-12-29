@@ -142,6 +142,185 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#forget-audit").isHidden(), true);
     assert.equal(await page.locator("#audit-view").getAttribute("aria-live"), null);
 
+    // Floating tooltip uses role="tooltip" (not noisy role="status") + roving tabindex & Escape dismiss on BOTH SVG plots
+    const tooltipMeta = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      return tip ? { id: tip.id, role: tip.getAttribute("role"), hidden: tip.hidden } : null;
+    });
+    assert.deepEqual(tooltipMeta, { id: "floating-tooltip", role: "tooltip", hidden: true });
+    assert.equal(await page.locator("#audit-view h2.chart-title").count(), 2, "Audit plots must use <h2 class='chart-title'>");
+
+    const rovingCounts = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("#audit-view svg.audit-svg")).map((svgEl) => ({
+        tabZero: svgEl.querySelectorAll('circle.audit-marker[tabindex="0"]').length,
+        tabNeg: svgEl.querySelectorAll('circle.audit-marker[tabindex="-1"]').length,
+        total: svgEl.querySelectorAll("circle.audit-marker").length,
+      })),
+    );
+    assert.equal(rovingCounts.length, 2);
+    for (const [idx, rc] of rovingCounts.entries()) {
+      assert.equal(rc.tabZero, 1, `SVG plot ${idx} must expose exactly 1 roving tabindex="0" stop, got ${rc.tabZero}`);
+      assert.ok(rc.total >= 2 && rc.tabNeg === rc.total - 1, `SVG plot ${idx} roving counts mismatch: ${JSON.stringify(rc)}`);
+    }
+
+    const firstMarker = page.locator('#audit-view svg.audit-svg').nth(0).locator('circle.audit-marker[tabindex="0"]');
+    assert.equal(await firstMarker.getAttribute("role"), "button");
+    assert.match(await firstMarker.getAttribute("aria-label"), /^Seq #\d+, .*, -?\d+\.\d+ E, -?\d+\.\d+ N m, alt /);
+
+    // 1a. Blur-driven hide + aria-describedby cleanup + pointerleave retention on focused marker
+    await firstMarker.focus();
+    const afterMarkerFocus = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      const active = document.activeElement;
+      return {
+        tipHidden: tip.hidden,
+        tipText: tip.textContent || "",
+        describedBy: active?.getAttribute("aria-describedby"),
+      };
+    });
+    assert.equal(afterMarkerFocus.tipHidden, false, "Focusing SVG marker must display floating tooltip");
+    assert.match(afterMarkerFocus.tipText, /Seq #\d+/);
+    assert.equal(afterMarkerFocus.describedBy, "floating-tooltip");
+
+    // pointerleave while marker stays focused must keep tooltip visible
+    const afterPointerLeaveFocused = await page.evaluate(() => {
+      const active = document.activeElement;
+      active.dispatchEvent(new PointerEvent("pointerleave", { bubbles: false }));
+      return {
+        tipHidden: document.querySelector("#floating-tooltip").hidden,
+        describedBy: active.getAttribute("aria-describedby"),
+      };
+    });
+    assert.equal(afterPointerLeaveFocused.tipHidden, false, "pointerleave on focused SVG marker must keep tooltip visible");
+    assert.equal(afterPointerLeaveFocused.describedBy, "floating-tooltip");
+
+    await page.evaluate(() => document.activeElement?.blur());
+    const afterMarkerBlur = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      const m = document.querySelector('#audit-view svg.audit-svg circle.audit-marker[tabindex="0"]');
+      return {
+        tipHidden: tip.hidden,
+        describedBy: m?.getAttribute("aria-describedby"),
+      };
+    });
+    assert.equal(afterMarkerBlur.tipHidden, true, "Blurring SVG marker must hide floating tooltip");
+    assert.equal(afterMarkerBlur.describedBy, null, "Blurring SVG marker must clear aria-describedby");
+
+    // 1b. Roving ArrowRight / ArrowLeft / End / Home navigation on BOTH drawLocalEnPlot (0) and drawAltitudePlot (1)
+    for (const plotIdx of [0, 1]) {
+      const plotActive = page.locator("#audit-view svg.audit-svg").nth(plotIdx).locator('circle.audit-marker[tabindex="0"]');
+      await plotActive.focus();
+      const getPlotState = (idx) =>
+        page.evaluate((pIdx) => {
+          const svgEl = document.querySelectorAll("#audit-view svg.audit-svg")[pIdx];
+          const markers = Array.from(svgEl.querySelectorAll("circle.audit-marker"));
+          const activeIdx = markers.indexOf(document.activeElement);
+          const tabZeroIdx = markers.findIndex((m) => m.getAttribute("tabindex") === "0");
+          const tabZeroCount = markers.filter((m) => m.getAttribute("tabindex") === "0").length;
+          return { count: markers.length, activeIdx, tabZeroIdx, tabZeroCount };
+        }, idx);
+
+      const s0 = await getPlotState(plotIdx);
+      assert.equal(s0.activeIdx, 0, `plot ${plotIdx}: expected initial active marker 0`);
+      assert.equal(s0.tabZeroCount, 1);
+
+      // Modifier-chord guard: Alt+ArrowRight must NOT move roving focus or intercept browser shortcuts
+      await page.keyboard.press("Alt+ArrowRight");
+      const sAlt = await getPlotState(plotIdx);
+      assert.equal(sAlt.activeIdx, 0, `plot ${plotIdx}: Alt+ArrowRight must not hijack browser navigation or move marker focus`);
+      assert.equal(sAlt.tabZeroIdx, 0);
+
+      await page.keyboard.press("ArrowRight");
+      const s1 = await getPlotState(plotIdx);
+      assert.equal(s1.activeIdx, 1, `plot ${plotIdx}: ArrowRight must move focus to marker 1`);
+      assert.equal(s1.tabZeroIdx, 1);
+      assert.equal(s1.tabZeroCount, 1);
+
+      await page.keyboard.press("ArrowLeft");
+      const sBack = await getPlotState(plotIdx);
+      assert.equal(sBack.activeIdx, 0, `plot ${plotIdx}: ArrowLeft must move focus back to marker 0`);
+      assert.equal(sBack.tabZeroIdx, 0);
+
+      await page.keyboard.press("End");
+      const sEnd = await getPlotState(plotIdx);
+      assert.equal(sEnd.activeIdx, sEnd.count - 1, `plot ${plotIdx}: End must move focus to last marker`);
+      assert.equal(sEnd.tabZeroIdx, sEnd.count - 1);
+
+      await page.keyboard.press("Home");
+      const sHome = await getPlotState(plotIdx);
+      assert.equal(sHome.activeIdx, 0, `plot ${plotIdx}: Home must move focus back to marker 0`);
+      assert.equal(sHome.tabZeroIdx, 0);
+    }
+
+    // 1c. Keyboard Tab jumps from Plot 0 directly to Plot 1 (1 Tab stop per SVG),
+    //     draws :focus-visible outline in light & dark themes, Escape defaultPrevented open vs closed, Enter/Space reopen
+    await firstMarker.focus();
+    await page.keyboard.press("Tab");
+    for (const theme of THEMES) {
+      await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+      const focusStyle = await page.evaluate(() => {
+        const el = document.activeElement;
+        const plot1 = document.querySelectorAll("#audit-view svg.audit-svg")[1];
+        const cs = el ? getComputedStyle(el) : null;
+        return {
+          inPlot1: Boolean(el && plot1 && plot1.contains(el)),
+          isMarker: Boolean(el && el.matches("circle.audit-marker")),
+          focusVisible: Boolean(el && el.matches(":focus-visible")),
+          outlineStyle: cs?.outlineStyle || "",
+          outlineWidth: parseFloat(cs?.outlineWidth || "0"),
+        };
+      });
+      assert.equal(focusStyle.inPlot1, true, `${theme}: single Tab from plot 0 marker must jump directly to plot 1 marker`);
+      assert.equal(focusStyle.isMarker, true, `${theme}: Tab must focus plot 1 SVG marker`);
+      assert.equal(focusStyle.focusVisible, true, `${theme}: Tabbed SVG marker must match :focus-visible`);
+      assert.notEqual(focusStyle.outlineStyle, "none", `${theme}: .audit-marker:focus-visible must draw an outline`);
+      assert.ok(focusStyle.outlineWidth >= 2, `${theme}: outlineWidth must be >= 2px, got ${focusStyle.outlineWidth}`);
+    }
+    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+
+    const escapeOpenPrevented = await page.evaluate(() => {
+      const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    assert.equal(escapeOpenPrevented, true, "Escape while tooltip is open must call preventDefault()");
+    const afterMarkerEscape = await page.evaluate(() => {
+      const tip = document.querySelector("#floating-tooltip");
+      const active = document.activeElement;
+      return {
+        tipHidden: tip.hidden,
+        describedBy: active?.getAttribute("aria-describedby"),
+        stillOnMarker: Boolean(active && active.matches("circle.audit-marker")),
+      };
+    });
+    assert.equal(afterMarkerEscape.tipHidden, true, "Pressing Escape must dismiss SVG marker tooltip");
+    assert.equal(afterMarkerEscape.describedBy, null, "Dismissing tooltip must clear aria-describedby");
+    assert.equal(afterMarkerEscape.stillOnMarker, true, "Dismissing tooltip must keep focus on SVG marker");
+
+    const escapeClosedPrevented = await page.evaluate(() => {
+      const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    assert.equal(escapeClosedPrevented, false, "Escape while tooltip is already closed must NOT call preventDefault()");
+
+    await page.keyboard.press("Enter");
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip").hidden),
+      false,
+      "Pressing Enter on focused SVG marker after Escape must reopen tooltip",
+    );
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), true);
+    await page.keyboard.press("Space");
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip").hidden),
+      false,
+      "Pressing Space on focused SVG marker after Escape must reopen tooltip",
+    );
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => document.activeElement?.blur());
+
     // Baseline audit (<= 100 rows): summary bar stays visible while Prev/Next buttons stay hidden
     assert.equal(await page.locator("#audit-view .audit-page-bar").isHidden(), false);
     assert.equal(await page.locator("#audit-view .audit-page-btns").isHidden(), true);
@@ -171,11 +350,128 @@ const server = createServer(async (req, res) => {
     const servoRows = await page.locator("#audit-view tbody tr").count();
     assert.equal(servoRows, 3, `expected 3 servo_output_saturated rows, got ${servoRows}`);
 
-    // Second click on active reason bar toggles it off and restores all rows
+    // Offline filtered Safety Audit JSON & CSV downloads (exact 3 filtered rows, flight_ready: false, zero network egress)
+    const auditExportGroupMeta = await page.evaluate(() => {
+      const group = document.querySelector('#audit-view .audit-cli-actions[role="group"]');
+      const status = document.querySelector("#audit-view .audit-action-status");
+      const filterBar = document.querySelector("#audit-view .audit-filter-bar");
+      return {
+        groupAria: group?.getAttribute("aria-label"),
+        hasJsonBtn: Boolean(group?.querySelector("#btn-export-audit-json")),
+        hasCsvBtn: Boolean(group?.querySelector("#btn-export-audit-csv")),
+        notInFilterBar: !filterBar?.querySelector("#btn-export-audit-json"),
+        statusRole: status?.getAttribute("role"),
+        statusLive: status?.getAttribute("aria-live"),
+        statusAtomic: status?.getAttribute("aria-atomic"),
+        statusHiddenAttr: status?.hidden,
+        statusEmptyDisplay: status ? getComputedStyle(status).display : "",
+        statusEmptyMarginTop: status ? getComputedStyle(status).marginTop : "",
+        statusEmptyHeight: status ? status.getBoundingClientRect().height : -1,
+      };
+    });
+    assert.deepEqual(auditExportGroupMeta, {
+      groupAria: "Export filtered decisions",
+      hasJsonBtn: true,
+      hasCsvBtn: true,
+      notInFilterBar: true,
+      statusRole: "status",
+      statusLive: "polite",
+      statusAtomic: "true",
+      statusHiddenAttr: false,
+      statusEmptyDisplay: "block",
+      statusEmptyMarginTop: "0px",
+      statusEmptyHeight: 0,
+    });
+
+    const pageStatusBeforeAuditExport = await page.locator("#audit-status").textContent();
+    const [auditJsonDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-audit-json").click(),
+    ]);
+    assert.equal(
+      await page.evaluate(() => document.activeElement === document.querySelector("#btn-export-audit-json")),
+      true,
+      "Safety Audit JSON export click must retain focus on export button",
+    );
+    assert.equal(auditJsonDl.suggestedFilename(), "audit-example-baseline.filtered-decisions.json");
+    const auditJsonExport = JSON.parse(await readFile(await auditJsonDl.path(), "utf8"));
+    assert.equal(auditJsonExport.schema, "follow-me-safety-audit-filtered-export/1");
+    assert.equal(auditJsonExport.synthetic, true);
+    assert.equal(auditJsonExport.flight_ready, false);
+    assert.equal(auditJsonExport.filtered_decisions_count, 3);
+    assert.equal(auditJsonExport.decisions.length, 3);
+    assert.ok(auditJsonExport.decisions.every((d) => d.reasons.includes("servo_output_saturated")));
+    assert.ok(auditJsonExport.source_escalation && typeof auditJsonExport.source_escalation.kill_latched === "boolean");
+    assert.equal(typeof auditJsonExport.source_totals.clamped_decisions, "number");
+
+    const [auditCsvDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-audit-csv").click(),
+    ]);
+    assert.equal(auditCsvDl.suggestedFilename(), "audit-example-baseline.filtered-decisions.csv");
+    const auditCsvLines = (await readFile(await auditCsvDl.path(), "utf8")).split("\r\n").filter(Boolean);
+    assert.equal(auditCsvLines.length, 4, `expected header + 3 CSV rows, got ${auditCsvLines.length}`);
+    assert.match(auditCsvLines[0], /^seq,timestamp_s,east_m,/);
+    assert.ok(auditCsvLines.slice(1).every((line) => line.includes("servo_output_saturated")));
+    const firstCsvInlineText = await page.locator("#audit-view .audit-action-status").textContent();
+    assert.match(firstCsvInlineText, /Saved audit-example-baseline\.filtered-decisions\.csv locally \(3 decision rows\)\. Nothing was uploaded\./);
+    assert.equal(
+      await page.locator("#audit-status").textContent(),
+      pageStatusBeforeAuditExport,
+      "Scoped inline audit export feedback must NOT clobber #audit-status",
+    );
+
+    // Repeating identical CSV export toggles trailing \u00a0 to force screen-reader re-announcement
+    await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-audit-csv").click(),
+    ]);
+    const repeatCsvInlineText = await page.locator("#audit-view .audit-action-status").textContent();
+    assert.notEqual(repeatCsvInlineText, firstCsvInlineText, "Repeat identical export must toggle trailing NBSP for re-announcement");
+    assert.equal(repeatCsvInlineText.trim(), firstCsvInlineText.trim());
+
+    // URL.createObjectURL error fallback displays inline live-region error WITHOUT clobbering #audit-status
+    const auditErrCheck = await page.evaluate(() => {
+      const origCreate = URL.createObjectURL;
+      try {
+        URL.createObjectURL = () => {
+          throw new Error("simulated blob error");
+        };
+        document.querySelector("#btn-export-audit-json").click();
+        const inline = document.querySelector("#audit-view .audit-action-status");
+        const live = document.querySelector("#audit-status");
+        return {
+          inlineDisplay: getComputedStyle(inline).display,
+          inlineError: inline.classList.contains("error"),
+          inlineText: inline.textContent,
+          liveError: live.classList.contains("error"),
+          liveText: live.textContent,
+        };
+      } finally {
+        URL.createObjectURL = origCreate;
+      }
+    });
+    assert.notEqual(auditErrCheck.inlineDisplay, "none");
+    assert.equal(auditErrCheck.inlineError, true);
+    assert.match(auditErrCheck.inlineText, /Could not export filtered JSON: simulated blob error/);
+    assert.equal(auditErrCheck.liveError, false, "Inline export error must not clobber #audit-status");
+    assert.equal(auditErrCheck.liveText, pageStatusBeforeAuditExport);
+
+    // Second click on active reason bar toggles it off, restores all rows, and clears stale exportStatus without clobbering #audit-status
     await servoBar.click();
     assert.equal(await servoBar.getAttribute("aria-pressed"), "false");
     assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
     assert.equal(await page.locator("#audit-view tbody tr").count(), initialRows);
+    assert.equal(await page.locator("#audit-view .audit-action-status").textContent(), "");
+    const emptyAuditStatusBox = await page.evaluate(() => {
+      const el = document.querySelector("#audit-view .audit-action-status");
+      const cs = getComputedStyle(el);
+      return { display: cs.display, marginTop: cs.marginTop, height: el.getBoundingClientRect().height };
+    });
+    assert.notEqual(emptyAuditStatusBox.display, "none", "Empty live region must remain mounted (display !== none) in accessibility tree");
+    assert.equal(emptyAuditStatusBox.marginTop, "0px", "Empty inline audit exportStatus must collapse margin via :empty CSS rule");
+    assert.equal(emptyAuditStatusBox.height, 0, "Empty inline audit exportStatus must render at 0px height");
+    assert.equal(await page.locator("#audit-status").textContent(), pageStatusBeforeAuditExport, "Clearing inline exportStatus must not clobber #audit-status");
 
     // Selecting "escalated" + incompatible reason renders empty-state message
     await page.locator('#audit-view button[data-filter="escalated"]').click();
@@ -184,6 +480,8 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       "No decisions match the active filter.",
     );
+    assert.equal(await page.locator("#btn-export-audit-json").isDisabled(), true);
+    assert.equal(await page.locator("#btn-export-audit-csv").isDisabled(), true);
 
     // Synced <select> reason filter switches active reason bar & rows
     await page.locator('#audit-view button[data-filter="all"]').click();
@@ -230,7 +528,9 @@ const server = createServer(async (req, res) => {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
-    // 2. Switch to prebuilt Black-Box Inspect (27 message types + all 12 Wave 18-21 telemetry_bounds cards)
+    // 2. Re-render cleanup while tooltip is open + switch to prebuilt Black-Box Inspect (27 message types + all 12 Wave 18-21 telemetry_bounds cards)
+    await page.locator('#audit-view svg.audit-svg circle.audit-marker[tabindex="0"]').first().focus();
+    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), false);
     await page.locator("#btn-ex-inspect").click();
     await page.waitForFunction(() => {
       const txt = document.querySelector("#audit-view")?.textContent || "";
@@ -257,6 +557,11 @@ const server = createServer(async (req, res) => {
         txt.includes("FENCE_ENABLE")
       );
     });
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip").hidden),
+      true,
+      "Re-rendering view while SVG tooltip is open must hide floating tooltip",
+    );
     assert.equal(await page.locator("#btn-ex-inspect").getAttribute("aria-pressed"), "true");
 
     // Inspect Wire & Sig Errors subtitle includes Malformed count
@@ -456,6 +761,8 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       "No decisions match the active filter.",
     );
+    assert.equal(await page.locator("#btn-export-audit-json").isDisabled(), true);
+    assert.equal(await page.locator("#btn-export-audit-csv").isDisabled(), true);
 
     // 4b. Summary-only audit keeps Reason-code breakdown static (no clickable bar buttons)
     const summaryOnlyAudit = JSON.parse(JSON.stringify(baselineObj));
@@ -467,6 +774,58 @@ const server = createServer(async (req, res) => {
     );
     assert.equal(await page.locator("#audit-view button.audit-bar-btn").count(), 0);
     assert.ok((await page.locator("#audit-view li.audit-bar-row").count()) >= 1);
+
+    // 4c. Minimal 1-decision safety audit uses singular "(1 marker focusable)" without Arrow/Home/End claim on both SVGs
+    const singleDecisionAudit = {
+      schema: "follow-me-safety-audit/1",
+      synthetic: true,
+      flight_ready: false,
+      record_decisions: true,
+      max_decision_log: 100,
+      total_decisions: 1,
+      retained_decisions: 1,
+      dropped_decisions: 0,
+      clamped_decisions: 0,
+      passed_decisions: 1,
+      kill_latched_decisions: 0,
+      reason_counts: {},
+      escalation: {
+        kill_latched: false,
+        kill_cause: null,
+        rtl_requested: false,
+        land_requested: false,
+        escalation_attempts: 0,
+        escalation_confirmed: false,
+        escalation_exhausted: false,
+        escalation_last_ack_result: null,
+      },
+      decisions: [
+        {
+          seq: 1,
+          timestamp_s: 0.5,
+          pose_en_m: { east_m: 1.0, north_m: 2.0, heading_deg: 0.0 },
+          altitude_m: 4.5,
+          raw_command: { yaw: 0.0, forward: 0.25, climb: 0.0 },
+          safe_command: { yaw: 0.0, forward: 0.25, climb: 0.0 },
+          clamped: false,
+          kill_latched: false,
+          reasons: [],
+        },
+      ],
+    };
+    await uploadFiles([{ name: "single-decision.json", body: singleDecisionAudit }]);
+    await page.waitForFunction(() =>
+      document.querySelector("#audit-status")?.textContent?.includes("single-decision.json") &&
+      document.querySelectorAll("#audit-view svg.audit-svg").length === 2,
+    );
+    const singleSvgLabels = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("#audit-view svg.audit-svg")).map((el) => el.getAttribute("aria-label") || ""),
+    );
+    assert.equal(singleSvgLabels.length, 2);
+    for (const lbl of singleSvgLabels) {
+      assert.ok(lbl.endsWith("(1 marker focusable)"), `expected "(1 marker focusable)" suffix, got: ${lbl}`);
+      assert.equal(lbl.includes("Arrow, Home, and End keys"), false, `1-marker plot must not claim Arrow/Home/End keys: ${lbl}`);
+    }
 
     // 5. Local inspect upload
     await uploadFiles([{ name: "local-inspect.json", body: inspectObj }]);
@@ -564,7 +923,7 @@ const server = createServer(async (req, res) => {
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 1 of 2 cases\./);
     assert.equal(await page.locator("#audit-view code.audit-case-id").textContent(), "ci_case_beta");
 
-    // Policy Gate passed + searching failed case ID "ci_case_beta" -> 0 of 2 cases
+    // Policy Gate passed + searching failed case ID "ci_case_beta" -> 0 of 2 cases (export buttons disabled)
     await page.locator('#audit-view button[data-gate-filter="passed"]').click();
     await page.locator("#audit-view input.audit-search-input").fill("ci_case_beta");
     assert.match(await page.locator("#audit-view .audit-page-bar").textContent(), /Showing 0 of 2 cases\./);
@@ -572,6 +931,123 @@ const server = createServer(async (req, res) => {
       await page.locator("#audit-view tbody tr td").textContent(),
       "No policy gate cases match the active filter.",
     );
+    assert.equal(await page.locator("#btn-export-gate-json").isDisabled(), true);
+    assert.equal(await page.locator("#btn-export-gate-csv").isDisabled(), true);
+
+    // 7b. Policy Gate filtered JSON & formula-neutralized CSV export on local adversarial case
+    const formulaGate = {
+      schema: "follow-me-blackbox-gate/1",
+      synthetic: true,
+      flight_ready: false,
+      passed: false,
+      total_cases: 2,
+      passed_cases: 1,
+      failed_cases: 1,
+      cases: [
+        {
+          id: "safe_pass_case",
+          passed: true,
+          failures: [],
+          framing_errors: 0,
+          signature_errors: 0,
+          unknown_msgid_count: 0,
+          total_decisions: 2,
+          passed_decisions: 2,
+          clamped_decisions: 0,
+          escalated_decisions: 0,
+          reason_counts: {},
+          baseline_identical: true,
+        },
+        {
+          id: "=cmd_case",
+          passed: false,
+          failures: ["-1+SUM(A1)"],
+          framing_errors: 0,
+          signature_errors: 0,
+          unknown_msgid_count: 0,
+          total_decisions: 2,
+          passed_decisions: 1,
+          clamped_decisions: 1,
+          escalated_decisions: 0,
+          reason_counts: { "+1_reason": 1 },
+          baseline_identical: false,
+        },
+      ],
+    };
+    await uploadFiles([{ name: "triage-gate.json", body: formulaGate }]);
+    await page.waitForFunction(() => document.querySelector("#audit-view")?.textContent?.includes("=cmd_case"));
+    const gateExportGroupMeta = await page.evaluate(() => {
+      const group = document.querySelector('#audit-view .audit-cli-actions[role="group"]');
+      const status = document.querySelector("#audit-view .audit-action-status");
+      const filterBar = document.querySelector("#audit-view .audit-filter-bar");
+      return {
+        groupAria: group?.getAttribute("aria-label"),
+        hasJsonBtn: Boolean(group?.querySelector("#btn-export-gate-json")),
+        hasCsvBtn: Boolean(group?.querySelector("#btn-export-gate-csv")),
+        notInFilterBar: !filterBar?.querySelector("#btn-export-gate-json"),
+        statusRole: status?.getAttribute("role"),
+        statusLive: status?.getAttribute("aria-live"),
+        statusAtomic: status?.getAttribute("aria-atomic"),
+      };
+    });
+    assert.deepEqual(gateExportGroupMeta, {
+      groupAria: "Export filtered policy gate cases",
+      hasJsonBtn: true,
+      hasCsvBtn: true,
+      notInFilterBar: true,
+      statusRole: "status",
+      statusLive: "polite",
+      statusAtomic: "true",
+    });
+
+    const pageStatusBeforeGateExport = await page.locator("#audit-status").textContent();
+    await page.locator('#audit-view button[data-gate-filter="failed"]').click();
+    const [gateJsonDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-gate-json").click(),
+    ]);
+    assert.equal(
+      await page.evaluate(() => document.activeElement === document.querySelector("#btn-export-gate-json")),
+      true,
+      "Policy Gate JSON export click must retain focus on export button",
+    );
+    assert.equal(gateJsonDl.suggestedFilename(), "triage-gate.policy-gate.json");
+    const gateJsonExport = JSON.parse(await readFile(await gateJsonDl.path(), "utf8"));
+    assert.equal(gateJsonExport.schema, "follow-me-blackbox-gate-filtered-export/1");
+    assert.equal(gateJsonExport.synthetic, true);
+    assert.equal(gateJsonExport.flight_ready, false);
+    assert.equal(gateJsonExport.filtered_cases_count, 1);
+    assert.equal(gateJsonExport.cases[0].id, "=cmd_case");
+
+    const [gateCsvDl] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#btn-export-gate-csv").click(),
+    ]);
+    assert.equal(gateCsvDl.suggestedFilename(), "triage-gate.policy-gate.csv");
+    const gateCsvText = await readFile(await gateCsvDl.path(), "utf8");
+    const gateCsvLines = gateCsvText.split("\r\n").filter(Boolean);
+    assert.equal(gateCsvLines.length, 2);
+    assert.ok(gateCsvLines[1].startsWith("'=cmd_case,false,"), `expected formula-neutralized case ID, got: ${gateCsvLines[1]}`);
+    assert.ok(gateCsvLines[1].includes("'+1_reason=1,'-1+SUM(A1)"), `expected formula-neutralized reason/failure, got: ${gateCsvLines[1]}`);
+    assert.equal(
+      await page.locator("#audit-status").textContent(),
+      pageStatusBeforeGateExport,
+      "Scoped inline Policy Gate export feedback must NOT clobber #audit-status",
+    );
+    assert.match(await page.locator("#audit-view .audit-action-status").textContent(), /Saved triage-gate\.policy-gate\.csv locally \(1 case\)\. Nothing was uploaded\./);
+
+    // Changing Policy Gate filter clears stale inline gateExportStatus (collapsing margin/height while staying mounted) without clobbering #audit-status
+    await page.locator('#audit-view button[data-gate-filter="all"]').click();
+    assert.equal(await page.locator("#audit-view .audit-action-status").textContent(), "");
+    const emptyGateStatusBox = await page.evaluate(() => {
+      const el = document.querySelector("#audit-view .audit-action-status");
+      const cs = getComputedStyle(el);
+      return { display: cs.display, marginTop: cs.marginTop, height: el.getBoundingClientRect().height };
+    });
+    assert.notEqual(emptyGateStatusBox.display, "none", "Empty Policy Gate live region must remain mounted (display !== none)");
+    assert.equal(emptyGateStatusBox.marginTop, "0px", "Policy Gate filter change must collapse stale gateExportStatus margin");
+    assert.equal(emptyGateStatusBox.height, 0, "Empty Policy Gate live region must render at 0px height");
+    assert.equal(await page.locator("#audit-status").textContent(), pageStatusBeforeGateExport, "Clearing Policy Gate inline status must not clobber #audit-status");
 
     // 8. Local 2-file compare upload + real Blob download + re-upload round-trip + Copy CLI command
     await uploadFiles([
@@ -716,16 +1192,30 @@ const server = createServer(async (req, res) => {
       const svgs = Array.from(document.querySelectorAll("#audit-view svg.audit-svg"));
       return svgs.map((el) => {
         const circles = Array.from(el.querySelectorAll("circle"));
+        const keyboardMarkers = Array.from(el.querySelectorAll("circle.audit-marker"));
+        const tabZeroCount = el.querySelectorAll('circle.audit-marker[tabindex="0"]').length;
         const polylines = Array.from(el.querySelectorAll("polyline"));
         const hasNaN =
           circles.some((c) => c.getAttribute("cx")?.includes("NaN") || c.getAttribute("cy")?.includes("NaN")) ||
           polylines.some((p) => p.getAttribute("points")?.includes("NaN"));
-        return { circleCount: circles.length, hasNaN };
+        return {
+          circleCount: circles.length,
+          keyboardMarkerCount: keyboardMarkers.length,
+          tabZeroCount,
+          ariaLabel: el.getAttribute("aria-label") || "",
+          hasNaN,
+        };
       });
     });
     assert.equal(svgStats.length, 2);
     for (const st of svgStats) {
       assert.ok(st.circleCount > 0 && st.circleCount <= 600, `expected <= 600 SVG circles, got ${st.circleCount}`);
+      assert.ok(
+        st.keyboardMarkerCount > 0 && st.keyboardMarkerCount <= 24,
+        `expected 1..24 keyboard-focusable SVG markers (MAX_KEYBOARD_MARKERS), got ${st.keyboardMarkerCount}`,
+      );
+      assert.equal(st.tabZeroCount, 1, `big-clamped SVG must still expose exactly 1 roving tabindex="0", got ${st.tabZeroCount}`);
+      assert.match(st.ariaLabel, /24 key markers focusable.*all 900 retained decisions appear in the table below/);
       assert.equal(st.hasNaN, false, "SVG attributes must never contain NaN");
     }
     assert.match(await page.locator("#audit-view").textContent(), /Escalated \(retained\)/);
@@ -1075,6 +1565,18 @@ const server = createServer(async (req, res) => {
       } else if (pageName === "replay.html") {
         // #tick-status must start empty on initial load
         assert.equal(await page.locator("#tick-status").textContent(), "");
+      }
+
+      // Monotonic heading hierarchy (starts at h1; never jumps > +1 level, e.g. h1 -> h3) across all 7 rendered pages
+      const headingLevels = await page.evaluate(() =>
+        Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((el) => Number(el.tagName.slice(1))),
+      );
+      assert.ok(headingLevels.length >= 1 && headingLevels[0] === 1, `${pageName}: expected rendered h1 first, got ${JSON.stringify(headingLevels)}`);
+      for (let hi = 1; hi < headingLevels.length; hi += 1) {
+        assert.ok(
+          headingLevels[hi] <= headingLevels[hi - 1] + 1,
+          `${pageName}: skipped heading level h${headingLevels[hi - 1]} -> h${headingLevels[hi]} in ${JSON.stringify(headingLevels)}`,
+        );
       }
 
       // Skip-link focus visibility and activation moving focus/scroll to #main-content

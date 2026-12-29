@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import * as auditSchema from "../../site/assets/audit-schema.js";
+import * as auditFiles from "../../site/assets/audit-files.js";
 import {
   AUDIT_SCHEMA,
   DIFF_SCHEMA,
+  FILTERED_DECISIONS_EXPORT_SCHEMA,
   FORBIDDEN_KEYS,
   GATE_SCHEMA,
   INSPECT_SCHEMA,
   MAX_AUDIT_FILE_BYTES,
   MAX_JSON_DEPTH,
+  POLICY_GATE_EXPORT_SCHEMA,
   auditDiffDownloadName,
   auditFileSelection,
+  auditFilteredDownloadName,
   classifyAuditPayload,
   compareAuditSummaries,
   computeAltitudeScale,
@@ -25,9 +30,15 @@ import {
   fmtBoundNum,
   formatBlackboxDiffCommand,
   formatTelemetryBoundsSummary,
+  neutralizeCsvFormula,
   parseStrictAuditText,
+  policyGateDownloadName,
   scanStrictJson,
   serializeAuditDiffForExport,
+  serializeFilteredDecisionsCsv,
+  serializeFilteredDecisionsJson,
+  serializePolicyGateCasesCsv,
+  serializePolicyGateCasesJson,
   tallyRetainedReasons,
 } from "../../site/assets/audit-files.js";
 import { sanitizeDownloadStem } from "../../site/assets/common.js";
@@ -1539,4 +1550,477 @@ test("Inspect and Diff filter helpers handle invalid inputs, boundary severities
     filterDecisionDivergences(divergences, { field: "reasons", query: "BOARD_VOLTAGE" }).map((d) => d.index),
     [0],
   );
+});
+
+test("audit-schema.js barrel parity, safe triage download stems, and offline JSON/CSV filtered exports", () => {
+  // 1. Barrel parity: every public schema/scanner/validator export on audit-files.js === audit-schema.js.
+  for (const name of [
+    "AUDIT_SCHEMA",
+    "INSPECT_SCHEMA",
+    "DIFF_SCHEMA",
+    "GATE_SCHEMA",
+    "FILTERED_DECISIONS_EXPORT_SCHEMA",
+    "POLICY_GATE_EXPORT_SCHEMA",
+    "MAX_AUDIT_FILE_BYTES",
+    "MAX_JSON_DEPTH",
+    "FORBIDDEN_KEYS",
+    "ESCALATION_REASONS",
+    "auditFileSelection",
+    "scanStrictJson",
+    "parseStrictAuditText",
+    "validateAudit",
+    "validateAuditDecision",
+    "validateInspect",
+    "validateDiff",
+    "validateGate",
+    "validateGateCase",
+    "classifyAuditPayload",
+  ]) {
+    assert.strictEqual(auditFiles[name], auditSchema[name], `barrel mismatch on ${name}`);
+  }
+
+  // 2. Static JS hygiene across all split audit ES modules (zero innerHTML, zero Wave N jargon).
+  for (const jsRel of [
+    "../../site/assets/audit-schema.js",
+    "../../site/assets/audit-files.js",
+    "../../site/assets/audit-plots.js",
+    "../../site/assets/audit-views.js",
+    "../../site/assets/audit.js",
+  ]) {
+    const src = readFileSync(new URL(jsRel, import.meta.url), "utf8");
+    for (const forbidden of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
+      assert.equal(src.includes(forbidden), false, `${forbidden} found in ${jsRel}`);
+    }
+    assert.equal(/\bWave\s+\d+/i.test(src), false, `Wave N jargon found in ${jsRel}`);
+  }
+
+  // 3. Safe download filenames via sanitizeDownloadStem.
+  assert.equal(auditFilteredDownloadName("data/audit-example-baseline.json", "json"), "audit-example-baseline.filtered-decisions.json");
+  assert.equal(auditFilteredDownloadName("data/audit-example-baseline.json", "csv"), "audit-example-baseline.filtered-decisions.csv");
+  assert.equal(auditFilteredDownloadName("../../etc/CON.json", "csv"), "export-CON.filtered-decisions.csv");
+  assert.equal(auditFilteredDownloadName("", "json"), "safety-audit.filtered-decisions.json");
+  assert.equal(auditFilteredDownloadName(null, "csv"), "safety-audit.filtered-decisions.csv");
+  assert.throws(() => auditFilteredDownloadName("run.json", "xml"), /json.*csv/i);
+
+  assert.equal(policyGateDownloadName("data/audit-example-gate.json", "json"), "audit-example-gate.policy-gate.json");
+  assert.equal(policyGateDownloadName("data/audit-example-gate.json", "csv"), "audit-example-gate.policy-gate.csv");
+  assert.equal(policyGateDownloadName("C:\\temp\\AUX.json", "json"), "export-AUX.policy-gate.json");
+  assert.equal(policyGateDownloadName("", "csv"), "policy-suite.policy-gate.csv");
+  assert.throws(() => policyGateDownloadName("gate.json", "txt"), /json.*csv/i);
+
+  // 4. Formula-injection neutralization across all six trigger characters (=, +, -, @, \t, \r).
+  assert.equal(neutralizeCsvFormula("=cmd|' /C calc'!A0"), "'=cmd|' /C calc'!A0");
+  assert.equal(neutralizeCsvFormula("+1+2"), "'+1+2");
+  assert.equal(neutralizeCsvFormula("-1"), "'-1");
+  assert.equal(neutralizeCsvFormula("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+  assert.equal(neutralizeCsvFormula("\t=1"), "'\t=1");
+  assert.equal(neutralizeCsvFormula("\r=1"), "'\r=1");
+  assert.equal(neutralizeCsvFormula("nominal_reason"), "nominal_reason");
+
+  // 5. serializeFilteredDecisionsJson: valid filtered slice, empty slice, NaN/geo rejection.
+  const audit = makeAudit();
+  const filtered = filterAuditDecisions(audit.decisions, { filter: "clamped" });
+  const jsonText = serializeFilteredDecisionsJson(audit, filtered, { filter: "clamped", reason: "autopilot_non_guided" });
+  const parsedJson = parseStrictAuditText(jsonText);
+  assert.equal(parsedJson.schema, FILTERED_DECISIONS_EXPORT_SCHEMA);
+  assert.equal(parsedJson.source_schema, AUDIT_SCHEMA);
+  assert.equal(parsedJson.synthetic, true);
+  assert.equal(parsedJson.flight_ready, false);
+  assert.deepEqual(parsedJson.filter, { status: "clamped", reason: "autopilot_non_guided" });
+  assert.deepEqual(parsedJson.source_totals, {
+    total_decisions: audit.total_decisions,
+    retained_decisions: audit.retained_decisions,
+    dropped_decisions: audit.dropped_decisions,
+    clamped_decisions: audit.clamped_decisions,
+    passed_decisions: audit.passed_decisions,
+    kill_latched_decisions: audit.kill_latched_decisions,
+  });
+  assert.deepEqual(parsedJson.source_escalation, audit.escalation);
+  assert.equal(parsedJson.filtered_decisions_count, 1);
+  assert.deepEqual(parsedJson.filtered_reason_counts, { autopilot_non_guided: 1 });
+  assert.equal(parsedJson.decisions.length, 1);
+  assert.equal(parsedJson.decisions[0].seq, 2);
+  assert.equal(Object.hasOwn(parsedJson.decisions[0], "escalated"), false);
+
+  // Preserves synthetic: false provenance and accepts filterMeta.status fallback when filter is absent.
+  const preflightAudit = makeAudit({ synthetic: false });
+  const preflightExport = parseStrictAuditText(
+    serializeFilteredDecisionsJson(preflightAudit, filtered, { status: "clamped", reason: "" }),
+  );
+  assert.equal(preflightExport.synthetic, false);
+  assert.equal(preflightExport.flight_ready, false);
+  assert.deepEqual(preflightExport.filter, { status: "clamped", reason: "" });
+  assert.deepEqual(preflightExport.source_escalation, preflightAudit.escalation);
+
+  // Compact JSON fallback when pretty-printed JSON exceeds 16 MB while compact JSON fits,
+  // plus fail-closed rejection when even compact JSON exceeds 16 MB.
+  const prettyOverflowReasons = Array.from({ length: 1_350_000 }, () => "a");
+  const prettyOverflowDecision = makeDecision(1, { clamped: true, reasons: prettyOverflowReasons });
+  const compactJsonText = serializeFilteredDecisionsJson(audit, [prettyOverflowDecision]);
+  assert.equal(compactJsonText.includes("\n  "), false, "expected compact JSON fallback without 2-space pretty indent");
+  assert.ok(Buffer.byteLength(compactJsonText, "utf8") <= auditSchema.MAX_AUDIT_FILE_BYTES);
+  const compactParsed = JSON.parse(compactJsonText);
+  assert.equal(compactParsed.schema, FILTERED_DECISIONS_EXPORT_SCHEMA);
+  assert.equal(compactParsed.decisions[0].reasons.length, 1_350_000);
+
+  const compactOverflowDecision = makeDecision(1, {
+    clamped: true,
+    reasons: ["x".repeat(auditSchema.MAX_AUDIT_FILE_BYTES)],
+  });
+  assert.throws(
+    () => serializeFilteredDecisionsJson(audit, [compactOverflowDecision]),
+    /16 MB export limit/i,
+  );
+
+  // Also accepts normalized classified audit.data (carrying UI-only `.escalated` on decisions).
+  const classifiedAudit = classifyAuditPayload(audit);
+  const fromClassified = parseStrictAuditText(
+    serializeFilteredDecisionsJson(classifiedAudit.data, classifiedAudit.data.decisions.slice(1)),
+  );
+  assert.equal(fromClassified.filtered_decisions_count, 1);
+
+  // Empty filtered list succeeds cleanly.
+  const emptyAuditJson = parseStrictAuditText(serializeFilteredDecisionsJson(audit, []));
+  assert.equal(emptyAuditJson.filtered_decisions_count, 0);
+  assert.deepEqual(emptyAuditJson.decisions, []);
+  assert.equal(emptyAuditJson.flight_ready, false);
+  assert.equal(emptyAuditJson.synthetic, true);
+
+  // Rejects non-finite numbers and forbidden geo/privacy keys fail-closed.
+  const nanDecision = makeDecision(3, { altitude_m: Number.NaN });
+  assert.throws(() => serializeFilteredDecisionsJson(audit, [nanDecision]), /Non-finite/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([nanDecision]), /Non-finite/i);
+  const infDecision = makeDecision(3, { pose_en_m: { east_m: Number.POSITIVE_INFINITY, north_m: 0, heading_deg: 0 } });
+  assert.throws(() => serializeFilteredDecisionsJson(audit, [infDecision]), /Non-finite/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([infDecision]), /Non-finite/i);
+  const geoDecision = { ...makeDecision(3), lat: 26.37 };
+  assert.throws(() => serializeFilteredDecisionsJson(audit, [geoDecision]), /Forbidden geographic\/privacy key/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([geoDecision]), /Forbidden geographic\/privacy key/i);
+  assert.throws(() => serializeFilteredDecisionsJson(audit, filtered, { uid: "abc" }), /Forbidden geographic\/privacy key/i);
+
+  // 6. serializeFilteredDecisionsCsv: RFC 4180 CRLF, negative finite numbers, quoting/newlines, formula neutralization, empty list.
+  const emptyDecisionsCsv = serializeFilteredDecisionsCsv([]);
+  assert.equal(emptyDecisionsCsv.endsWith("\r\n"), true);
+  assert.equal(emptyDecisionsCsv.split("\r\n").filter(Boolean).length, 1);
+
+  const adversarialDecisions = [
+    makeDecision(1, {
+      timestamp_s: -0,
+      pose_en_m: { east_m: -2.5, north_m: 1.25, heading_deg: 0 },
+      raw_command: { yaw: -0.5, forward: 0.25, climb: 0 },
+      safe_command: { yaw: -0.5, forward: 0, climb: 0 },
+      clamped: true,
+      reasons: ["=cmd"],
+    }),
+    makeDecision(2, { clamped: true, reasons: ["+1"] }),
+    makeDecision(3, { clamped: true, reasons: ["-1"] }),
+    makeDecision(4, { clamped: true, reasons: ["@SUM(A1)"] }),
+    makeDecision(5, { clamped: true, reasons: ["\t=1"] }),
+    makeDecision(6, { clamped: true, reasons: ["\r=1"] }),
+    makeDecision(7, { clamped: true, reasons: ['quote,"comma"\nline2'] }),
+    makeDecision(8, { clamped: true, reasons: ["ok", "=cmd|' /C calc'!A0"] }),
+    makeDecision(9, {
+      timestamp_s: null,
+      pose_en_m: { east_m: null, north_m: null, heading_deg: null },
+      altitude_m: null,
+      raw_command: { yaw: null, forward: null, climb: null },
+      safe_command: { yaw: 0, forward: 0, climb: 0 },
+      clamped: false,
+      kill_latched: false,
+      reasons: [],
+    }),
+    makeDecision(10, { clamped: true, kill_latched: false, reasons: ["mission_rtl_requested"] }),
+    makeDecision(11, { clamped: true, kill_latched: true, reasons: ["manual_kill_latched"] }),
+  ];
+  const decCsv = serializeFilteredDecisionsCsv(adversarialDecisions);
+  assert.ok(decCsv.includes("1,0,-2.5,1.25,0,5,-0.5,0.25,0,-0.5,0,0,true,false,clamped,'=cmd\r\n"));
+  assert.ok(decCsv.includes(",'+1\r\n"));
+  assert.ok(decCsv.includes(",'-1\r\n"));
+  assert.ok(decCsv.includes(",'@SUM(A1)\r\n"));
+  assert.ok(decCsv.includes(",\"'\t=1\"\r\n"));
+  assert.ok(decCsv.includes(",\"'\r=1\"\r\n"));
+  assert.ok(decCsv.includes(",\"quote,\"\"comma\"\"\nline2\"\r\n"));
+  assert.ok(decCsv.includes(",\"ok; '=cmd|' /C calc'!A0\"\r\n"));
+  assert.ok(decCsv.includes("9,,,,,,,,,0,0,0,false,false,passed,\r\n"));
+  assert.ok(decCsv.includes(",true,false,escalated,mission_rtl_requested\r\n"));
+  assert.ok(decCsv.includes(",true,true,kill_latched,manual_kill_latched\r\n"));
+
+  // 7. serializePolicyGateCasesJson & serializePolicyGateCasesCsv: formula injection, quoting, empty list, geo/NaN rejection.
+  const gate = {
+    schema: GATE_SCHEMA,
+    synthetic: true,
+    flight_ready: false,
+    passed: false,
+    total_cases: 2,
+    passed_cases: 1,
+    failed_cases: 1,
+    cases: [
+      {
+        id: "=case_formula",
+        passed: true,
+        failures: [],
+        framing_errors: 0,
+        signature_errors: 0,
+        unknown_msgid_count: 0,
+        total_decisions: 4,
+        passed_decisions: 4,
+        clamped_decisions: 0,
+        escalated_decisions: 0,
+        reason_counts: {},
+        baseline_identical: true,
+      },
+      {
+        id: "-case_neg",
+        passed: false,
+        failures: ["+1+2", 'bad,"quote"\nline'],
+        framing_errors: 1,
+        signature_errors: 0,
+        unknown_msgid_count: 0,
+        total_decisions: 4,
+        passed_decisions: 2,
+        clamped_decisions: 2,
+        escalated_decisions: 0,
+        reason_counts: { "@SUM": 2 },
+        baseline_identical: false,
+      },
+    ],
+  };
+  const gateJson = parseStrictAuditText(
+    serializePolicyGateCasesJson(gate, [gate.cases[1]], { status: "failed", query: "neg" }),
+  );
+  assert.equal(gateJson.schema, POLICY_GATE_EXPORT_SCHEMA);
+  assert.equal(gateJson.source_schema, GATE_SCHEMA);
+  assert.equal(gateJson.synthetic, true);
+  assert.equal(gateJson.flight_ready, false);
+  assert.equal(gateJson.filtered_cases_count, 1);
+  assert.equal(gateJson.cases[0].id, "-case_neg");
+
+  const preflightGateJson = parseStrictAuditText(
+    serializePolicyGateCasesJson({ ...gate, synthetic: false }, [gate.cases[0]], { status: "passed", query: "" }),
+  );
+  assert.equal(preflightGateJson.synthetic, false);
+  assert.equal(preflightGateJson.flight_ready, false);
+
+  const emptyGateCsv = serializePolicyGateCasesCsv([]);
+  assert.equal(emptyGateCsv.endsWith("\r\n"), true);
+  assert.equal(emptyGateCsv.split("\r\n").filter(Boolean).length, 1);
+
+  const multiFormulaCase = {
+    id: "case_multi",
+    passed: false,
+    failures: ["ok_fail", "=cmd|calc"],
+    framing_errors: 0,
+    signature_errors: 0,
+    unknown_msgid_count: 0,
+    total_decisions: 2,
+    passed_decisions: 1,
+    clamped_decisions: 1,
+    escalated_decisions: 0,
+    reason_counts: { ok_reason: 1, "=evil": 2, "\u00a0": 2 },
+    baseline_identical: null,
+  };
+  const gateCsv = serializePolicyGateCasesCsv([...gate.cases, multiFormulaCase]);
+  assert.ok(gateCsv.includes("'=case_formula,true,4,4,0,0,0,0,0,true,,\r\n"));
+  assert.ok(gateCsv.includes("'-case_neg,false,4,2,2,0,1,0,0,false,'@SUM=2,\"'+1+2; bad,\"\"quote\"\"\nline\"\r\n"));
+  assert.ok(
+    gateCsv.includes("case_multi,false,2,1,1,0,0,0,0,,\"'=evil=2; ok_reason=1; '\u00a0=2\",\"ok_fail; '=cmd|calc\"\r\n"),
+    `expected whole-pair CSV formula neutralization for whitespace-only key, got:\n${gateCsv}`,
+  );
+
+  // Rejects forbidden geo keys & NaN in Policy Gate exports fail-closed.
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], lon: -80.1 }]), /Forbidden geographic\/privacy key/i);
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], total_decisions: Number.NaN }]), /Non-finite/i);
+  assert.throws(() => serializePolicyGateCasesJson(gate, [{ ...gate.cases[0], time_unix_usec: 1 }]), /Forbidden geographic\/privacy key/i);
+
+  // 8. Export hardening regressions: __proto__ setter bypass, whitespace/newline CSV formula injection,
+  //    exact own keys, gate-case invariants, non-array / flight_ready: true rejections.
+  const protoGeoAudit = makeAudit();
+  Object.defineProperty(protoGeoAudit, "__proto__", {
+    value: { lat: 26.37 },
+    enumerable: true,
+    configurable: true,
+  });
+  assert.throws(() => serializeFilteredDecisionsJson(protoGeoAudit, []), /Forbidden geographic\/privacy key/i);
+
+  const protoUidAudit = makeAudit();
+  Object.defineProperty(protoUidAudit, "__proto__", {
+    value: { uid: "abc" },
+    enumerable: true,
+    configurable: true,
+  });
+  assert.throws(() => serializeFilteredDecisionsJson(protoUidAudit, []), /Forbidden geographic\/privacy key/i);
+
+  const protoExtraAudit = makeAudit();
+  Object.defineProperty(protoExtraAudit, "__proto__", {
+    value: 1,
+    enumerable: true,
+    configurable: true,
+  });
+  assert.throws(() => serializeFilteredDecisionsJson(protoExtraAudit, []), /unexpected/i);
+
+  const protoReasonDecision = makeDecision(2, { clamped: true, reasons: ["__proto__"] });
+  const protoReasonJsonText = serializeFilteredDecisionsJson(audit, [protoReasonDecision]);
+  assert.ok(protoReasonJsonText.includes('"__proto__": 1'), "expected own __proto__ reason count in JSON");
+  const protoReasonParsed = parseStrictAuditText(protoReasonJsonText);
+  assert.equal(Object.hasOwn(protoReasonParsed.filtered_reason_counts, "__proto__"), true);
+  assert.equal(protoReasonParsed.filtered_reason_counts["__proto__"], 1);
+
+  // Leading-whitespace/newline/control formula payloads & fail-closed neutralizeCsvFormula coercion.
+  assert.equal(neutralizeCsvFormula(" =1+1"), "' =1+1");
+  assert.equal(neutralizeCsvFormula("\n=1+1"), "'\n=1+1");
+  assert.equal(neutralizeCsvFormula("\u00A0=1+1"), "'\u00A0=1+1");
+  assert.equal(neutralizeCsvFormula("  +cmd"), "'  +cmd");
+  assert.equal(neutralizeCsvFormula("\x00@SUM(A1)"), "'\x00@SUM(A1)");
+  assert.equal(neutralizeCsvFormula(null), "");
+  assert.equal(neutralizeCsvFormula(undefined), "");
+  assert.equal(neutralizeCsvFormula(-0), "0");
+  assert.equal(neutralizeCsvFormula(42), "42");
+  assert.equal(neutralizeCsvFormula(true), "true");
+  assert.equal(neutralizeCsvFormula(false), "false");
+  for (const badCell of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, {}, Object.create(null), Symbol("x"), () => {}]) {
+    assert.throws(() => neutralizeCsvFormula(badCell), /Cannot export CSV/);
+  }
+
+  // Exact own keys on decisions (reject unexpected keys on decision, pose_en_m, raw_command, bad escalated).
+  assert.throws(() => serializeFilteredDecisionsCsv([{ ...makeDecision(1), extra: 1 }]), /unexpected key/i);
+  assert.throws(() => serializeFilteredDecisionsCsv([{ ...makeDecision(1), escalated: "yes" }]), /escalated must be a boolean/i);
+  assert.throws(
+    () => serializeFilteredDecisionsCsv([makeDecision(1, { pose_en_m: { east_m: 0, north_m: 0, heading_deg: 0, extra: 1 } })]),
+    /unexpected key/i,
+  );
+  assert.throws(
+    () => serializeFilteredDecisionsCsv([makeDecision(1, { raw_command: { yaw: 0, forward: 0, climb: 0, extra: 1 } })]),
+    /unexpected key/i,
+  );
+
+  // Exact own keys and all 4 validateGate invariants on gate cases.
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], extra: 1 }]), /unexpected key/i);
+  assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], failures: ["unexpected"] }]), /contradicts failures length/i);
+  assert.throws(
+    () => serializePolicyGateCasesCsv([{ ...gate.cases[0], passed_decisions: 1, clamped_decisions: 1, total_decisions: 4 }]),
+    /passed_decisions \+ clamped_decisions != total_decisions/i,
+  );
+  assert.throws(
+    () => serializePolicyGateCasesCsv([{ ...gate.cases[0], escalated_decisions: 1, clamped_decisions: 0 }]),
+    /escalated_decisions exceeds clamped_decisions/i,
+  );
+  assert.throws(
+    () => serializePolicyGateCasesCsv([{ ...gate.cases[0], baseline_identical: false, passed: true, failures: [] }]),
+    /baseline_identical is false/i,
+  );
+
+  // flight_ready: true and non-array inputs fail closed.
+  assert.throws(() => serializeFilteredDecisionsJson({ ...audit, flight_ready: true }, []), /flight_ready must be false/i);
+  assert.throws(() => serializeFilteredDecisionsJson(audit, "not-an-array"), /must be an array/i);
+  assert.throws(() => serializeFilteredDecisionsCsv("not-an-array"), /must be an array/i);
+  assert.throws(() => serializePolicyGateCasesJson({ ...gate, flight_ready: true }, []), /flight_ready must be false/i);
+  assert.throws(() => serializePolicyGateCasesJson(gate, null), /must be an array/i);
+  assert.throws(() => serializePolicyGateCasesCsv(null), /must be an array/i);
+});
+
+test("common.js makeTooltip() lifecycle: single keydown listener, aria-describedby token merge, disconnected pruning & destroy()", async () => {
+  const { makeTooltip } = await import("../../site/assets/common.js");
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+
+  function makeMockEl(tag) {
+    const attrs = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      style: {},
+      hidden: false,
+      isConnected: true,
+      textContent: "",
+      get firstChild() {
+        return el.children[0] || null;
+      },
+      appendChild(child) {
+        el.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = el.children.indexOf(child);
+        if (idx >= 0) el.children.splice(idx, 1);
+      },
+      remove() {
+        el.isConnected = false;
+      },
+      setAttribute(k, v) {
+        if (k === "hidden") el.hidden = true;
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        if (k === "hidden") el.hidden = false;
+        attrs.delete(k);
+      },
+      getBoundingClientRect() {
+        return { width: 120, height: 40 };
+      },
+    };
+    return el;
+  }
+
+  const keydownListeners = [];
+  const mockBody = makeMockEl("body");
+  globalThis.document = {
+    body: mockBody,
+    createElement: (tag) => makeMockEl(tag),
+    createTextNode: (t) => ({ nodeValue: String(t) }),
+    addEventListener(type, fn) {
+      if (type === "keydown") keydownListeners.push(fn);
+    },
+  };
+  globalThis.window = { innerWidth: 1024, innerHeight: 768 };
+
+  try {
+    const tip1 = makeTooltip();
+    const tip2 = makeTooltip();
+    assert.equal(keydownListeners.length, 1, "makeTooltip() must attach only one document keydown listener");
+    assert.equal(tip1.element.getAttribute("role"), "tooltip");
+    assert.equal(tip2.element.getAttribute("role"), "tooltip");
+
+    // Preserve pre-existing aria-describedby tokens on trigger across show/hide AND direct show(A) -> show(B) handoff.
+    const triggerA = makeMockEl("circle");
+    triggerA.setAttribute("aria-describedby", "existing-help");
+    const triggerB = makeMockEl("circle");
+    triggerB.setAttribute("aria-describedby", "other-help");
+    tip1.show("Seq #1", [{ value: "Passed", label: "nominal" }], 100, 100, triggerA);
+    assert.equal(tip1.element.hidden, false);
+    assert.equal(triggerA.getAttribute("aria-describedby"), `existing-help ${tip1.id}`);
+
+    // Direct handoff show(A) -> show(B) without intermediate hide() strips tip1.id from triggerA and attaches to triggerB.
+    tip1.show("Seq #1b", [{ value: "Clamped", label: "handoff" }], 110, 110, triggerB);
+    assert.equal(triggerA.getAttribute("aria-describedby"), "existing-help");
+    assert.equal(triggerB.getAttribute("aria-describedby"), `other-help ${tip1.id}`);
+
+    // Escape hides visible connected tooltip and prunes disconnected tooltip from activeTooltips.
+    tip2.show("Seq #2", [{ value: "Clamped", label: "reason" }], 100, 100, null);
+    tip2.element.isConnected = false;
+    keydownListeners[0]({ key: "Escape" });
+    assert.equal(tip1.element.hidden, true);
+    assert.equal(triggerB.getAttribute("aria-describedby"), "other-help");
+    assert.equal(tip2.element.hidden, true);
+
+    // Second-Escape pruning proof: manually unhiding disconnected tip2 and firing Escape again leaves it untouched.
+    tip2.element.hidden = false;
+    keydownListeners[0]({ key: "Escape" });
+    assert.equal(tip2.element.hidden, false, "pruned tooltip must no longer be tracked on subsequent Escape events");
+
+    // Trigger with no prior aria-describedby has attribute cleanly removed on hide/destroy.
+    const triggerC = makeMockEl("circle");
+    tip1.show("Seq #3", [{ value: "Passed", label: "nominal" }], 50, 50, triggerC);
+    assert.equal(triggerC.getAttribute("aria-describedby"), tip1.id);
+    tip1.destroy();
+    assert.equal(tip1.element.hidden, true);
+    assert.equal(tip1.element.isConnected, false);
+    assert.equal(triggerC.getAttribute("aria-describedby"), null);
+    tip2.destroy();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });

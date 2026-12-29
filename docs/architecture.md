@@ -60,6 +60,6 @@ Goal: keep one rider in frame across varied conditions, on a low budget, by comb
 
 ## Out of scope for now
 
-- Real flight, hardware, and PX4. The four-module acyclic `sitl_wire.py` -> `sitl_telemetry.py` & `sitl_transports.py` -> `sitl_bridge.py` byte/state stack and the opt-in pinned ArduPilot SITL harness are tracked and exercised; MAVSDK is not used and the human flight review is open.
+- Real flight, hardware, and PX4. The acyclic four-module `sitl_wire.py` -> `sitl_telemetry.py` & `sitl_transports.py` -> `sitl_bridge.py` byte/state stack, the acyclic four-module `safety_geometry.py` -> `safety_audit.py` & `safety_wind.py` -> `safety_supervisor.py` safety stack (importing `sitl_wire`/`sitl_telemetry` directly without coupling to `sitl_bridge`), the acyclic four-module `blackbox_io.py` -> `blackbox_core.py` -> `blackbox_gate.py` -> `blackbox.py` offline inspection/gating stack, and the opt-in pinned ArduPilot SITL harness are tracked and exercised; MAVSDK is not used and the human flight review is open.
 - Detection and tracking models (the camera source currently consumes already-produced boxes).
 - Any cloud service. Everything runs locally.
