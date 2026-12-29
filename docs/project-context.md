@@ -2,7 +2,7 @@
 
 Read [AGENTS.md](../AGENTS.md) first for the rules, then this page. It is written for any coding agent (Claude Code, Codex, Grok, Cline or another) that picks up this repo with no memory of earlier sessions. It tells you what the project is, what exists, what is only a plan, what the owner wants, and what to avoid.
 
-Facts here are a snapshot dated 2026-12-28; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
+Facts here are a snapshot dated 2026-12-29; price findings retain their own cutoff (2026-10-27). Where a number comes from a generated table, the table is the source of truth, not this page.
 
 ## 1. What this is
 
@@ -257,6 +257,7 @@ PYTHONPATH=src /tmp/sitl-venv/bin/python tools/sitl_bridge_live_harness.py --sce
 node --test "tests/js/*.test.mjs"                     # JavaScript tests (detector, rider, scenario, parts, and all 5 browser workers)
 node tools/detect_bench.mjs _site/assets/vendor        # time the person detector (needs a build made with --vendor)
 python3 tools/detector_recall.py prepare _site/recall-check  # then open it in a browser and run analyse: how far the detector sees
+.venv/bin/pytest -q tests/test_colab_benchmarks.py    # offline pure-stdlib replay of worst-50 Colab MC seeds & licence/schema checks
 PYTHONPATH=src python3 -m follow_me.website            # build the website into _site/
 PYTHONPATH=src python3 -m follow_me.website --render-parts  # with the 3D libraries and rendered parts (needs the network and Node.js)
 PYTHONPATH=src python3 -m follow_me.parts              # list the printable parts and their values
@@ -310,6 +311,7 @@ Start here, then follow the question you have.
 - [simulation.md](simulation.md): the kinematic follow simulation, what it shows and what it does not.
 - [scenarios.md](scenarios.md): the six 3D presets, sandbox controls, mission states, camera separation, limitations and commands.
 - [camera.md](camera.md): the camera source, the person detector, its licence, speed and privacy.
+- [colab-benchmarks.md](colab-benchmarks.md): offline Colab permissive-licence COCO detector bake-off (`YOLOX-Nano`/`Tiny`/`S`, `SSDLite320`, dynamic INT8, crop-zoom) and `150,000`-episode wind/dropout Monte Carlo with pure-stdlib worst-50 replay verification (Decision D56).
 - [safety.md](safety.md): the safety plan that must be met before flight.
 - [sitl-bridge.md](sitl-bridge.md): MAVLink 2 byte layer, message subset, fail-closed adapter behavior, synthetic altitude, and the opt-in pinned SITL harness and its measured pass.
 - [privacy-and-rules.md](privacy-and-rules.md): privacy, consent and the rules to verify.

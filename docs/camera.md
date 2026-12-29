@@ -98,6 +98,10 @@ How to read it:
 
 In the simulation (iteration 38), cropping took a 4 m/s follow at phone accuracy from 36.8 m behind with 4% tracking to 15.7 m with 65% tracking. See [simulation.md](simulation.md).
 
+### Permissive-licence model bake-off & INT8 quantization (2026-12-29, Colab offline)
+
+An offline Colab comparison ([colab-benchmarks.md](colab-benchmarks.md), Decision D56) re-evaluated the exact same seeded 500-photo `COCO val2017` sample (`1,950` people) across six strictly Apache-2.0 / BSD-3-Clause configurations (`YOLOX-Nano` FP32 & dynamic INT8, `YOLOX-Tiny` FP32 & dynamic INT8, `YOLOX-S 640` FP32, and `SSDLite320-MobileNetV3-Large` FP32; zero AGPL/GPL models). It replicated the browser `YOLOX-Nano` curve within `±1%`, confirmed that `YOLOX-Nano` (`3.66 MB`) with `3×` crop-zoom (`59.0%` at `16–24 px`, `52.9%` at `8–12 px`) outperforms whole-frame `YOLOX-S 640` (`47.0%` / `21.8%`) on distant people, showed that naive ONNX dynamic QUInt8 collapses depthwise-separable `YOLOX-Nano` (`53.79% -> 0.15%`) while compressing standard-conv `YOLOX-Tiny` `3.9×` (`20.22 -> 5.16 MB`, retaining `60.10%` recall and extending `>= 50%` whole-frame range to `16.25 m`), and confirmed `SSDLite320` drops to `0.0%–6.1%` in `16–48 px`. Target Raspberry Pi / Pixel 8a latency and real aerial footage remain unmeasured.
+
 ## A check on real photos
 
 In a headless browser, the detector ran on three photos from COCO's validation set, the set its published score comes from:
