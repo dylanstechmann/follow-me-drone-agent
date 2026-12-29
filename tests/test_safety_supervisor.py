@@ -4606,12 +4606,84 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
     assert sg._edge_x_intersect(-1e306, dmax, -1e308, dmax, 1e308) == dmax
     assert sg._edge_x_intersect(0.0, False, -1.0, True, 1.0) is None  # type: ignore[arg-type]
     assert sg._edge_x_intersect(-1e308, dmax, 1e308, 10.0, -1e308) == 10.0
+    # Off-vertex north=0.125 CW/CCW closer-endpoint swap and exact tie-breaker:
+    assert sg._edge_x_intersect(0.125, 1e18, 1e15, 50.0, 0.0) == 175.0
+    assert sg._edge_x_intersect(0.125, 50.0, 0.0, 1e18, 1e15) == 175.0
+    assert sg._edge_x_intersect(0.0, 10.0, 1.0, -10.0, -1.0) == 0.0
+    assert sg._edge_x_intersect(0.0, -10.0, -1.0, 10.0, 1.0) == 0.0
 
     excl_big_cw = ((0.0, -50.0), (0.0, 1e15), (1e18, 1e15), (50.0, 0.0), (50.0, -50.0))
     for poly_orient in (excl_big_cw, tuple(reversed(excl_big_cw))):
-        env_orient = SafetyEnvelope(max_radius_m=100.0, exclusion_polygons_en=(poly_orient,))
+        env_orient = SafetyEnvelope(max_radius_m=300.0, exclusion_polygons_en=(poly_orient,))
         assert env_orient.inside_geofence(25.0, 0.0) is False
+        assert env_orient.inside_geofence(150.0, 0.125) is False
+        assert env_orient.inside_geofence(200.0, 0.125) is True
         assert sg.segment_outside_polygon(10.0, 0.0, 40.0, 0.0, poly_orient) is False
+        # Boundary grazing, step-aware penetration/escape, and reflex-corner tunneling on huge-scale edge:
+        assert sg.point_in_polygon(1050.0, 1.0, poly_orient) is True
+        assert sg.segment_outside_polygon(50.0, 0.0, 2050.0, 2.0, poly_orient) is False
+        assert sg.segment_in_polygon(49.99, -0.001, 55.0, 0.01, poly_orient) is False
+        res_excl = SafetySupervisor(envelope=env_orient).filter(
+            Command(0.0, 1.0, 0.0),
+            Pose(53.0, 0.001, 270.0),
+            5.0,
+            False,
+            dt=1.0,
+            max_speed_mps=3.0,
+        )
+        assert res_excl.clamped is True
+        assert "geofence_exclusion" in res_excl.reasons
+        assert res_excl.command.forward == pytest.approx(2.0 / 3.0, abs=1e-6)
+        env_incl_orient = SafetyEnvelope(max_radius_m=300.0, polygon_en=poly_orient)
+        res_incl = SafetySupervisor(envelope=env_incl_orient).filter(
+            Command(0.0, 1.0, 0.0),
+            Pose(49.0, 0.001, 90.0),
+            5.0,
+            False,
+            dt=1.0,
+            max_speed_mps=3.0,
+        )
+        assert res_incl.clamped is True
+        assert "geofence_polygon" in res_incl.reasons
+        assert res_incl.command.forward == pytest.approx(2.0 / 3.0, abs=1e-6)
+
+    # Exact ldexp scaling & closer-endpoint anchoring in _point_on_segment_checked:
+    poly_left = ((0.0, 0.0), (19900000.0, 40100000.0), (0.0, 40100000.0))
+    assert sg.point_in_polygon(9950000.0, 20050000.0, poly_left) is True
+    assert sg.segment_outside_polygon(0.0, 0.0, 19900000.0, 40100000.0, poly_left) is False
+    assert sg.segment_in_polygon(0.0, 0.0, 19900000.0, 40100000.0, poly_left) is True
+    assert sg._segments_intersect(
+        0.0, 0.0, 16299999.999999998, 31700000.0, 0.0, 2e7, 16299999.999999998, 31700000.0
+    ) is True
+    pinched_poly = (
+        (0.0, 0.0),
+        (16299999.999999998, 31700000.0),
+        (0.0, 2e7),
+        (-1e7, 4e7),
+        (16299999.999999998, 31700000.0),
+        (2e7, 0.0),
+    )
+    with pytest.raises(ValueError, match="simple"):
+        SafetyEnvelope(polygon_en=pinched_poly)
+    val_diag_ovf = math.nextafter(dmax / math.sqrt(2.0), math.inf)
+    assert sg.point_in_polygon(
+        val_diag_ovf, val_diag_ovf, ((0.0, 0.0), (val_diag_ovf, val_diag_ovf), (0.0, val_diag_ovf))
+    ) is True
+
+    # Independent power-of-2 X/Y scaling rejects 1e200 bowties & collinear triangles while accepting excl_tall:
+    bowtie_huge = ((0.0, 0.0), (1e200, 1e200), (2e200, 0.0), (0.0, 1e200))
+    assert sg._is_simple_polygon(bowtie_huge) is False
+    with pytest.raises(ValueError):
+        SafetyEnvelope(polygon_en=bowtie_huge)
+    bowtie_huge_asym = ((0.0, 0.0), (1e200, 2e200), (3e200, 0.0), (0.0, 1e200))
+    assert math.isinf(sg._polygon_area(bowtie_huge_asym))
+    with pytest.raises(ValueError, match="simple"):
+        SafetyEnvelope(polygon_en=bowtie_huge_asym)
+    collinear_huge = ((0.0, 0.0), (1.21e200, 2.19e200), (2.42e200, 4.38e200))
+    assert sg._polygon_area(collinear_huge) == 0.0
+    assert sg._is_simple_polygon(collinear_huge) is False
+    with pytest.raises(ValueError):
+        SafetyEnvelope(polygon_en=collinear_huge)
 
     # 1d. Fail-closed exclusion polarity on CW polygon (including monkeypatched _edge_x_intersect -> None proof),
     #     overflow-safe right-edge boundary detection (excl_155 & excl_tall), split-interval endpoint overflow, & 10**308 ints:
@@ -4630,14 +4702,50 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
     assert sg._max_safe_exclusion_distance(10.0, -1.0, 0.0, 1.0, 2.0, excl_155) == 0.0
     assert sg.segment_outside_polygon(10.0, -1.0, 10.0, 1.0, excl_155) is False
 
-    # Large Python int (10**308) inputs coerce to float cleanly without raising OverflowError:
+    # Large Python int (10**308) inputs coerce to float cleanly across all geometry helpers without OverflowError:
     big_int = 10**308
-    assert sg._max_safe_exclusion_distance(-big_int, 0, 1, 0, big_int, box) == 0.0
-    assert sg._max_safe_polygon_distance(-big_int, 0, 1, 0, big_int, box) == 0.0
-    assert sg._edge_x_intersect(0, -big_int, -big_int, big_int, big_int) == 0.0
-    assert sg.point_in_polygon(0, 0, ((-big_int, -big_int), (big_int, -big_int), (big_int, big_int), (-big_int, big_int))) is True
-
     excl_small = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+    big_int_box = ((-big_int, -big_int), (big_int, -big_int), (big_int, big_int), (-big_int, big_int))
+    assert sg._max_safe_exclusion_distance(big_int, 0, 1, 0, big_int, excl_small) == 0.0
+    assert sg._max_safe_polygon_distance(-big_int, 0, 1, 0, big_int, big_int_box) == 0.0
+    assert sg._edge_x_intersect(0, -big_int, -big_int, big_int, big_int) == 0.0
+    assert sg.point_in_polygon(0, 0, big_int_box) is True
+    assert sg.segment_outside_polygon(-big_int, 20, big_int, 20, box) is False
+    assert sg.segment_in_polygon(-big_int, 0, big_int, 0, big_int_box) is False
+    assert sg._max_safe_circle_distance(-big_int, 0, 1, 0, (big_int, 0), big_int) == 0.0
+    env_big_int = SafetyEnvelope(max_radius_m=big_int, home_en=(big_int, 0))
+    assert isinstance(env_big_int.max_radius_m, float)
+    assert isinstance(env_big_int.home_en[0], float) and isinstance(env_big_int.home_en[1], float)
+    assert env_big_int.inside_geofence(-big_int, 0) is False
+    clamped_speed_big = sg._clamp_default_envelope(
+        SafetyEnvelope(),
+        yaw=0,
+        forward=1,
+        climb=0,
+        east=0,
+        north=0,
+        heading_deg=0,
+        altitude_m=5,
+        dt=big_int,
+        max_speed_mps=big_int,
+    )
+    assert clamped_speed_big is not None
+    assert clamped_speed_big[1] == 0.0 and "geofence_radius" in clamped_speed_big[3]
+    clamped_climb_big = sg._clamp_default_envelope(
+        SafetyEnvelope(),
+        yaw=0,
+        forward=0,
+        climb=1,
+        east=0,
+        north=0,
+        heading_deg=0,
+        altitude_m=5,
+        dt=big_int,
+        max_climb_mps=big_int,
+    )
+    assert clamped_climb_big is not None
+    assert clamped_climb_big[2] == 0.0 and "altitude_ceiling" in clamped_climb_big[3]
+
     assert sg._max_safe_exclusion_distance(1.5e308, 0.25, 1.0, 0.0, 1e308, excl_small) == 0.0
     # Endpoint overflow where midpoint mx=1.75e308 is finite while endpoint ex=2.0e308 == inf:
     assert math.isfinite(1.5e308 + 0.25e308) and math.isinf(1.5e308 + 0.5e308)
