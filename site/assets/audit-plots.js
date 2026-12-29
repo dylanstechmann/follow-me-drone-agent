@@ -351,7 +351,10 @@ function bindMarkerInteraction(dot, tooltip, { title, rows, focusable, focusMark
           ev.preventDefault();
           tooltip.hide();
         }
-      } else if (ev.key === "Enter" || ev.key === " ") {
+        return;
+      }
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
         showAtMarker();
       } else if (
@@ -545,9 +548,13 @@ export function drawLocalEnPlot(container, decisions, tooltip) {
     });
   }
   if (focusMarkers.length > 0) {
-    const markerHint = focusMarkers.length < valid.length
-      ? `${focusMarkers.length} key markers focusable with Arrow, Home, and End keys; all ${valid.length} retained decisions appear in the table below`
-      : `${focusMarkers.length} markers focusable with Arrow, Home, and End keys`;
+    const markerHint = focusMarkers.length === 1
+      ? focusMarkers.length < valid.length
+        ? `1 marker focusable; all ${valid.length} retained decisions appear in the table below`
+        : "1 marker focusable"
+      : focusMarkers.length < valid.length
+        ? `${focusMarkers.length} key markers focusable with Arrow, Home, and End keys; all ${valid.length} retained decisions appear in the table below`
+        : `${focusMarkers.length} markers focusable with Arrow, Home, and End keys`;
     rootSvg.setAttribute(
       "aria-label",
       `Top-down local East-North trajectory of safety supervisor decisions (${markerHint})`,
@@ -708,9 +715,13 @@ export function drawAltitudePlot(container, decisions, tooltip) {
     });
   }
   if (focusMarkers.length > 0) {
-    const markerHint = focusMarkers.length < valid.length
-      ? `${focusMarkers.length} key markers focusable with Arrow, Home, and End keys; all ${valid.length} retained decisions appear in the table below`
-      : `${focusMarkers.length} markers focusable with Arrow, Home, and End keys`;
+    const markerHint = focusMarkers.length === 1
+      ? focusMarkers.length < valid.length
+        ? `1 marker focusable; all ${valid.length} retained decisions appear in the table below`
+        : "1 marker focusable"
+      : focusMarkers.length < valid.length
+        ? `${focusMarkers.length} key markers focusable with Arrow, Home, and End keys; all ${valid.length} retained decisions appear in the table below`
+        : `${focusMarkers.length} markers focusable with Arrow, Home, and End keys`;
     rootSvg.setAttribute(
       "aria-label",
       `Local altitude profile across safety supervisor decisions (${markerHint})`,

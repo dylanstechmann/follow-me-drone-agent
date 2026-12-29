@@ -224,6 +224,12 @@ const server = createServer(async (req, res) => {
       assert.equal(s0.activeIdx, 0, `plot ${plotIdx}: expected initial active marker 0`);
       assert.equal(s0.tabZeroCount, 1);
 
+      // Modifier-chord guard: Alt+ArrowRight must NOT move roving focus or intercept browser shortcuts
+      await page.keyboard.press("Alt+ArrowRight");
+      const sAlt = await getPlotState(plotIdx);
+      assert.equal(sAlt.activeIdx, 0, `plot ${plotIdx}: Alt+ArrowRight must not hijack browser navigation or move marker focus`);
+      assert.equal(sAlt.tabZeroIdx, 0);
+
       await page.keyboard.press("ArrowRight");
       const s1 = await getPlotState(plotIdx);
       assert.equal(s1.activeIdx, 1, `plot ${plotIdx}: ArrowRight must move focus to marker 1`);
@@ -359,6 +365,8 @@ const server = createServer(async (req, res) => {
         statusAtomic: status?.getAttribute("aria-atomic"),
         statusHiddenAttr: status?.hidden,
         statusEmptyDisplay: status ? getComputedStyle(status).display : "",
+        statusEmptyMarginTop: status ? getComputedStyle(status).marginTop : "",
+        statusEmptyHeight: status ? status.getBoundingClientRect().height : -1,
       };
     });
     assert.deepEqual(auditExportGroupMeta, {
@@ -370,7 +378,9 @@ const server = createServer(async (req, res) => {
       statusLive: "polite",
       statusAtomic: "true",
       statusHiddenAttr: false,
-      statusEmptyDisplay: "none",
+      statusEmptyDisplay: "block",
+      statusEmptyMarginTop: "0px",
+      statusEmptyHeight: 0,
     });
 
     const pageStatusBeforeAuditExport = await page.locator("#audit-status").textContent();
@@ -453,11 +463,14 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#audit-view select.audit-reason-select").inputValue(), "");
     assert.equal(await page.locator("#audit-view tbody tr").count(), initialRows);
     assert.equal(await page.locator("#audit-view .audit-action-status").textContent(), "");
-    assert.equal(
-      await page.evaluate(() => getComputedStyle(document.querySelector("#audit-view .audit-action-status")).display),
-      "none",
-      "Empty inline audit exportStatus must collapse via :empty CSS rule",
-    );
+    const emptyAuditStatusBox = await page.evaluate(() => {
+      const el = document.querySelector("#audit-view .audit-action-status");
+      const cs = getComputedStyle(el);
+      return { display: cs.display, marginTop: cs.marginTop, height: el.getBoundingClientRect().height };
+    });
+    assert.notEqual(emptyAuditStatusBox.display, "none", "Empty live region must remain mounted (display !== none) in accessibility tree");
+    assert.equal(emptyAuditStatusBox.marginTop, "0px", "Empty inline audit exportStatus must collapse margin via :empty CSS rule");
+    assert.equal(emptyAuditStatusBox.height, 0, "Empty inline audit exportStatus must render at 0px height");
     assert.equal(await page.locator("#audit-status").textContent(), pageStatusBeforeAuditExport, "Clearing inline exportStatus must not clobber #audit-status");
 
     // Selecting "escalated" + incompatible reason renders empty-state message
@@ -971,14 +984,17 @@ const server = createServer(async (req, res) => {
     );
     assert.match(await page.locator("#audit-view .audit-action-status").textContent(), /Saved triage-gate\.policy-gate\.csv locally \(1 case\)\. Nothing was uploaded\./);
 
-    // Changing Policy Gate filter clears stale inline gateExportStatus (collapsing via :empty) without clobbering #audit-status
+    // Changing Policy Gate filter clears stale inline gateExportStatus (collapsing margin/height while staying mounted) without clobbering #audit-status
     await page.locator('#audit-view button[data-gate-filter="all"]').click();
     assert.equal(await page.locator("#audit-view .audit-action-status").textContent(), "");
-    assert.equal(
-      await page.evaluate(() => getComputedStyle(document.querySelector("#audit-view .audit-action-status")).display),
-      "none",
-      "Policy Gate filter change must clear & collapse stale gateExportStatus",
-    );
+    const emptyGateStatusBox = await page.evaluate(() => {
+      const el = document.querySelector("#audit-view .audit-action-status");
+      const cs = getComputedStyle(el);
+      return { display: cs.display, marginTop: cs.marginTop, height: el.getBoundingClientRect().height };
+    });
+    assert.notEqual(emptyGateStatusBox.display, "none", "Empty Policy Gate live region must remain mounted (display !== none)");
+    assert.equal(emptyGateStatusBox.marginTop, "0px", "Policy Gate filter change must collapse stale gateExportStatus margin");
+    assert.equal(emptyGateStatusBox.height, 0, "Empty Policy Gate live region must render at 0px height");
     assert.equal(await page.locator("#audit-status").textContent(), pageStatusBeforeGateExport, "Clearing Policy Gate inline status must not clobber #audit-status");
 
     // 8. Local 2-file compare upload + real Blob download + re-upload round-trip + Copy CLI command

@@ -1263,7 +1263,7 @@ class SafetySupervisor:
         ground_clearance_stale: bool,
     ) -> tuple[Command, tuple[str, ...]]:
         edge_tol = _safety_geometry._EDGE_TOL
-        yaw, forward, climb, ux, uy, reasons = _safety_geometry._prepare_clamped_command(
+        prepared = _safety_geometry._prepare_clamped_command(
             command.yaw,
             command.forward,
             command.climb,
@@ -1271,6 +1271,9 @@ class SafetySupervisor:
             dt=dt,
             max_yaw_rate_dps=max_yaw_rate_dps,
         )
+        if prepared is None:
+            return Command(0.0, 0.0, 0.0), ("non_finite_input",)
+        yaw, forward, climb, ux, uy, reasons = prepared
 
         env = self.envelope
         step_aware_horiz = dt is not None and max_speed_mps is not None

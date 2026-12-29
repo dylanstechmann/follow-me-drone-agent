@@ -869,6 +869,7 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
     assert ".skip-link:focus-visible" in style_css
     assert ".file-btn:focus-within" in style_css
     assert ".table-wrap:focus-visible" in style_css
+    assert ".audit-action-status:empty { margin: 0; }" in style_css
     assert "@media (prefers-reduced-motion: reduce)" in style_css
 
     # 5. Heading hierarchy monotonicity across all 7 static HTML pages (incl. costs.html, replay.html, & camera.js)
@@ -884,6 +885,8 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
     camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
     camera_heading_levels = [int(lvl) for lvl in re.findall(r'\bh\(\s*["\']h([1-6])["\']', camera_js)]
     assert camera_heading_levels and set(camera_heading_levels) == {2}
+    audit_views_js = (site / "assets" / "audit-views.js").read_text(encoding="utf-8")
+    assert len(re.findall(r'h\(\s*["\']h2["\']\s*,\s*\{\s*class:\s*["\']chart-title["\']\s*\}', audit_views_js)) == 2
 
     # 6. Tooltip role uses role="tooltip" instead of noisy role="status"
     common_js = (site / "assets" / "common.js").read_text(encoding="utf-8")

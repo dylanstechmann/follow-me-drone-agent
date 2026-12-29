@@ -184,6 +184,30 @@ def _ray_polygon_splits(
     return unique
 
 
+def _edge_x_intersect(
+    north: float, x1: float, y1: float, x2: float, y2: float
+) -> float | None:
+    """Compute horizontal ray-crossing x-coordinate, falling back to half-scaling on overflow."""
+    dy = y2 - y1
+    num = north - y1
+    dx = x2 - x1
+    if math.isfinite(dy) and math.isfinite(num) and math.isfinite(dx):
+        if dy == 0.0:
+            return None
+        t = num / dy
+        x_intersect = x1 + t * dx
+    else:
+        half_dy = 0.5 * y2 - 0.5 * y1
+        half_num = 0.5 * north - 0.5 * y1
+        if not (math.isfinite(half_dy) and math.isfinite(half_num)) or half_dy == 0.0:
+            return None
+        t = half_num / half_dy
+        x_intersect = (1.0 - t) * x1 + t * x2
+    if not (math.isfinite(t) and math.isfinite(x_intersect)):
+        return None
+    return x_intersect
+
+
 def _max_safe_polygon_distance(
     ax: float,
     ay: float,
@@ -196,7 +220,10 @@ def _max_safe_polygon_distance(
     if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)) or max_dist < 0.0:
         return 0.0
     if max_dist <= _EDGE_TOL:
-        return max_dist if point_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon) else 0.0
+        ex, ey = ax + max_dist * ux, ay + max_dist * uy
+        if not (math.isfinite(ex) and math.isfinite(ey)):
+            return 0.0
+        return max_dist if point_in_polygon(ex, ey, polygon) else 0.0
     unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
     if unique is None:
         return 0.0
@@ -205,7 +232,10 @@ def _max_safe_polygon_distance(
         mid = s0 + 0.5 * (s1 - s0)
         if not math.isfinite(mid):
             return 0.0
-        if point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
+        mx, my = ax + mid * ux, ay + mid * uy
+        if not (math.isfinite(mx) and math.isfinite(my)):
+            return 0.0
+        if point_in_polygon(mx, my, polygon):
             safe = s1
         else:
             break
@@ -215,9 +245,12 @@ def _max_safe_polygon_distance(
 def _point_strictly_in_polygon(
     east: float, north: float, polygon: tuple[tuple[float, float], ...]
 ) -> bool:
-    """Return True iff (east, north) lies strictly inside polygon (excluding edges/vertices)."""
+    """Return True iff (east, north) lies strictly inside polygon (excluding edges/vertices).
+
+    Fails closed as excluded (`True`) when inputs or crossing intermediates are non-finite.
+    """
     if not (_is_finite_number(east) and _is_finite_number(north)):
-        return False
+        return True
     inside = False
     n = len(polygon)
     for i in range(n):
@@ -226,15 +259,9 @@ def _point_strictly_in_polygon(
         if _point_on_segment(east, north, x1, y1, x2, y2):
             return False
         if (y1 > north) != (y2 > north):
-            dy = y2 - y1
-            num = north - y1
-            dx = x2 - x1
-            if not (math.isfinite(dy) and math.isfinite(num) and math.isfinite(dx)) or dy == 0.0:
-                return False
-            t = num / dy
-            x_intersect = x1 + t * dx
-            if not (math.isfinite(t) and math.isfinite(x_intersect)):
-                return False
+            x_intersect = _edge_x_intersect(north, x1, y1, x2, y2)
+            if x_intersect is None:
+                return True
             if east < x_intersect:
                 inside = not inside
     return inside
@@ -254,11 +281,10 @@ def _max_safe_exclusion_distance(
     if _point_strictly_in_polygon(ax, ay, polygon):
         return 0.0
     if max_dist <= _EDGE_TOL:
-        return (
-            0.0
-            if _point_strictly_in_polygon(ax + max_dist * ux, ay + max_dist * uy, polygon)
-            else max_dist
-        )
+        ex, ey = ax + max_dist * ux, ay + max_dist * uy
+        if not (math.isfinite(ex) and math.isfinite(ey)):
+            return 0.0
+        return 0.0 if _point_strictly_in_polygon(ex, ey, polygon) else max_dist
     unique = _ray_polygon_splits(ax, ay, ux, uy, max_dist, polygon)
     if unique is None:
         return 0.0
@@ -267,7 +293,10 @@ def _max_safe_exclusion_distance(
         mid = s0 + 0.5 * (s1 - s0)
         if not math.isfinite(mid):
             return 0.0
-        if not point_in_polygon(ax + mid * ux, ay + mid * uy, polygon):
+        mx, my = ax + mid * ux, ay + mid * uy
+        if not (math.isfinite(mx) and math.isfinite(my)):
+            return 0.0
+        if not point_in_polygon(mx, my, polygon):
             safe = s1
         else:
             break
@@ -369,14 +398,8 @@ def point_in_polygon(
         if _point_on_segment(east, north, x1, y1, x2, y2):
             return True
         if (y1 > north) != (y2 > north):
-            dy = y2 - y1
-            num = north - y1
-            dx = x2 - x1
-            if not (math.isfinite(dy) and math.isfinite(num) and math.isfinite(dx)) or dy == 0.0:
-                return False
-            t = num / dy
-            x_intersect = x1 + t * dx
-            if not (math.isfinite(t) and math.isfinite(x_intersect)):
+            x_intersect = _edge_x_intersect(north, x1, y1, x2, y2)
+            if x_intersect is None:
                 return False
             if east < x_intersect:
                 inside = not inside
@@ -624,8 +647,11 @@ def _prepare_clamped_command(
     *,
     dt: float | None,
     max_yaw_rate_dps: float | None,
-) -> tuple[float, float, float, float, float, list[str]]:
-    """Clamp normalized axes to [-1, 1] and project the signed horizontal unit ray (ux, uy)."""
+) -> tuple[float, float, float, float, float, list[str]] | None:
+    """Clamp normalized axes to [-1, 1] and project the signed horizontal unit ray (ux, uy).
+
+    Returns `None` if heading projection overflows to a non-finite angle.
+    """
     reasons: list[str] = []
     yaw_c = max(-1.0, min(1.0, float(yaw)))
     forward_c = max(-1.0, min(1.0, float(forward)))
@@ -637,7 +663,11 @@ def _prepare_clamped_command(
         if dt is not None and max_yaw_rate_dps is not None
         else heading_deg
     )
+    if not math.isfinite(move_heading_deg):
+        return None
     h = math.radians(move_heading_deg)
+    if not math.isfinite(h):
+        return None
     sign = 1.0 if forward_c > 0.0 else (-1.0 if forward_c < 0.0 else 0.0)
     ux = sign * math.sin(h)
     uy = sign * math.cos(h)
@@ -662,8 +692,8 @@ def _clamp_default_envelope(
 ) -> tuple[float, float, float, tuple[str, ...]] | None:
     """Validate finite inputs & step limits and clamp (yaw, forward, climb) against `env`.
 
-    Returns `None` when any numeric input or optional limit is non-finite (caller emits
-    `non_finite_input`); raises `ValueError` if any supplied step limit is non-positive.
+    Returns `None` when any numeric input, optional limit, or projected heading is non-finite
+    (caller emits `non_finite_input`); raises `ValueError` if any supplied step limit is non-positive.
     """
     numeric_values = (yaw, forward, climb, east, north, heading_deg, altitude_m)
     optional_limits = (dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
@@ -672,9 +702,12 @@ def _clamp_default_envelope(
     ):
         return None
     _validate_step_limits(dt, max_speed_mps, max_climb_mps, max_yaw_rate_dps)
-    yaw_c, forward_c, climb_c, ux, uy, reasons = _prepare_clamped_command(
+    prepared = _prepare_clamped_command(
         yaw, forward, climb, heading_deg, dt=dt, max_yaw_rate_dps=max_yaw_rate_dps
     )
+    if prepared is None:
+        return None
+    yaw_c, forward_c, climb_c, ux, uy, reasons = prepared
     forward_c, horiz_reasons = _clamp_horizontal_geofence(
         env,
         east,

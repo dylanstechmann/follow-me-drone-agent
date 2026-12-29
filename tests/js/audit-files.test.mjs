@@ -1816,13 +1816,16 @@ test("audit-schema.js barrel parity, safe triage download stems, and offline JSO
     passed_decisions: 1,
     clamped_decisions: 1,
     escalated_decisions: 0,
-    reason_counts: { ok_reason: 1, "=evil": 2 },
+    reason_counts: { ok_reason: 1, "=evil": 2, "\u00a0": 2 },
     baseline_identical: null,
   };
   const gateCsv = serializePolicyGateCasesCsv([...gate.cases, multiFormulaCase]);
   assert.ok(gateCsv.includes("'=case_formula,true,4,4,0,0,0,0,0,true,,\r\n"));
   assert.ok(gateCsv.includes("'-case_neg,false,4,2,2,0,1,0,0,false,'@SUM=2,\"'+1+2; bad,\"\"quote\"\"\nline\"\r\n"));
-  assert.ok(gateCsv.includes("case_multi,false,2,1,1,0,0,0,0,,\"'=evil=2; ok_reason=1\",\"ok_fail; '=cmd|calc\"\r\n"));
+  assert.ok(
+    gateCsv.includes("case_multi,false,2,1,1,0,0,0,0,,\"'=evil=2; ok_reason=1; '\u00a0=2\",\"ok_fail; '=cmd|calc\"\r\n"),
+    `expected whole-pair CSV formula neutralization for whitespace-only key, got:\n${gateCsv}`,
+  );
 
   // Rejects forbidden geo keys & NaN in Policy Gate exports fail-closed.
   assert.throws(() => serializePolicyGateCasesCsv([{ ...gate.cases[0], lon: -80.1 }]), /Forbidden geographic\/privacy key/i);

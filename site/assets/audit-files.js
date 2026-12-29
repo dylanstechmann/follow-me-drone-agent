@@ -967,7 +967,7 @@ export function serializePolicyGateCasesCsv(filteredCases) {
     const c = validateGateCase(raw, i, { clone: false, labelPrefix: "filteredCases" });
     const reasonsText = Object.keys(c.reason_counts)
       .sort()
-      .map((k) => `${neutralizeCsvFormula(k)}=${c.reason_counts[k]}`)
+      .map((k) => neutralizeCsvFormula(`${k}=${c.reason_counts[k]}`))
       .join("; ");
     const failuresText = c.failures.map((f) => neutralizeCsvFormula(f)).join("; ");
     const baselineStr = c.baseline_identical === null ? "" : c.baseline_identical ? "true" : "false";

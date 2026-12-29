@@ -4550,32 +4550,64 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
         assert sup_mod.segment_outside_polygon(bad, 20.0, 1.0, 20.0, box) is False  # type: ignore[arg-type]
 
     # Overflowing finite segments fail closed in both segment helpers:
-    # segment_in_polygon uses interior endpoints inside huge_box so it exercises the distance overflow guard.
+    # segment_in_polygon uses diagonal interior endpoints inside huge_box (hypot == inf)
+    # so it directly exercises the distance overflow guard.
     huge_box = ((-8e307, -8e307), (8e307, -8e307), (8e307, 8e307), (-8e307, 8e307))
-    assert sup_mod.point_in_polygon(-6e307, 0.0, huge_box) is True
-    assert sup_mod.point_in_polygon(6e307, 0.0, huge_box) is True
-    assert sup_mod.segment_in_polygon(-6e307, 0.0, 6e307, 0.0, huge_box) is False
+    assert sup_mod.point_in_polygon(-7e307, -7e307, huge_box) is True
+    assert sup_mod.point_in_polygon(7e307, 7e307, huge_box) is True
+    assert math.isinf(math.hypot(7e307 - (-7e307), 7e307 - (-7e307)))
+    assert sup_mod.segment_in_polygon(-7e307, -7e307, 7e307, 7e307, huge_box) is False
     assert sup_mod.segment_outside_polygon(-1e308, 0.0, 1e308, 0.0, box) is False
     assert sup_mod.segment_outside_polygon(-1e308, 20.0, 1e308, 20.0, box) is False
     assert env.inside_radius(1e308, 1e308) is False
 
     # Intermediate float-overflow hardening regressions:
-    # 1. _ray_polygon_splits returns None (and polygon/exclusion distance helpers fail closed to 0.0) on huge edges.
+    # 1. _ray_polygon_splits returns None (and polygon/exclusion distance helpers fail closed to 0.0) on huge edges,
+    #    starting strictly outside huge_poly for _max_safe_exclusion_distance so it reaches _ray_polygon_splits.
     from follow_me import safety_geometry as sg
 
     huge_poly = ((-1e307, -1e307), (5e306, -1e307), (5e306, 1e307), (-1e307, 1e307))
     assert sg._ray_polygon_splits(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) is None
     assert sg._max_safe_polygon_distance(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) == 0.0
-    assert sg._max_safe_exclusion_distance(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) == 0.0
+    assert sg._point_strictly_in_polygon(-1.2e307, 0.0, huge_poly) is False
+    assert sg._max_safe_exclusion_distance(-1.2e307, 0.0, 1.0, 0.0, 5e306, huge_poly) == 0.0
+
+    # 1b. Fail-closed exclusion polarity:
+    #     - tall exclusion polygon with overflowing dy uses half-scaling so interior (5, 0) is excluded (inside_geofence False)
+    #     - midpoint overflow (mx == inf) at (1.5e308, 0.25) fails closed to 0.0 in _max_safe_exclusion_distance
+    excl_tall = ((0.0, -1e308), (10.0, -1e308), (10.0, 1e308), (0.0, 1e308))
+    env_excl_tall = SafetyEnvelope(max_radius_m=50.0, exclusion_polygons_en=(excl_tall,))
+    assert sg._point_strictly_in_polygon(5.0, 0.0, excl_tall) is True
+    assert env_excl_tall.inside_geofence(5.0, 0.0) is False
+    assert sg._point_strictly_in_polygon(float("nan"), 0.0, box) is True
+    excl_small = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+    assert sg._max_safe_exclusion_distance(1.5e308, 0.25, 1.0, 0.0, 1e308, excl_small) == 0.0
 
     # 2. _max_safe_circle_distance normalizes by max_radius_m so 1e155 avoids squaring overflow.
     big_circle_dist = sg._max_safe_circle_distance(5e154, 0.0, 1.0, 0.0, (0.0, 0.0), 1e155)
     assert math.isfinite(big_circle_dist) and big_circle_dist == pytest.approx(5e154, rel=1e-9)
 
-    # 3. Slanted point_in_polygon at 1e200 / 1e250 avoids (north - y1) * (x2 - x1) overflow.
+    # 3. Slanted point_in_polygon and _point_strictly_in_polygon at off-vertex north=1.5e200 avoid (north - y1) * (x2 - x1) overflow.
     slanted_huge = ((0.0, 0.0), (1e250, 1e200), (0.0, 2e200))
-    assert sg.point_in_polygon(1e249, 1e200, slanted_huge) is True
-    assert sg.point_in_polygon(2e250, 1e200, slanted_huge) is False
+    assert sg.point_in_polygon(1e249, 1.5e200, slanted_huge) is True
+    assert sg.point_in_polygon(6e249, 1.5e200, slanted_huge) is False
+    assert sg._point_strictly_in_polygon(1e249, 1.5e200, slanted_huge) is True
+    assert sg._point_strictly_in_polygon(6e249, 1.5e200, slanted_huge) is False
+
+    # 4. Heading projection overflow (dt=1e200, max_yaw_rate_dps=1e200) fails closed to non_finite_input
+    #    in both SafetySupervisor and _DefaultWindSupervisor rather than raising math domain error.
+    for sup_inst in (SafetySupervisor(), safety_wind._DefaultWindSupervisor()):
+        res_ovf = sup_inst.filter(
+            Command(1.0, 0.5, 0.0),
+            Pose(0.0, 0.0, 0.0),
+            5.0,
+            False,
+            dt=1e200,
+            max_yaw_rate_dps=1e200,
+        )
+        assert res_ovf.command == Command(0.0, 0.0, 0.0)
+        assert res_ovf.clamped is True
+        assert res_ovf.reasons == ("non_finite_input",)
 
     # SafetyEnvelope rejects non-tuple home_en (e.g. list).
     with pytest.raises(ValueError, match="home_en"):
