@@ -5,9 +5,9 @@
 import { clear, fetchJSON, fixed, h, ImportRace, initPage, makeTooltip, MODES, modeInfo, niceMax, percent, signed, sourceInfo, svg } from "./common.js";
 
 import {
-  WHOLE_FRAME_ONLY_DETECTORS,
   buildSimOptions,
   formatRecordingCommand,
+  isWholeFrameOnlyDetector,
   replayFileKind,
   traceDownloadName,
   traceProblem,
@@ -240,7 +240,7 @@ function syncCameraOptions() {
     if (!on) els.optCameraDetector.value = "";
   }
   const detector = els.optCameraDetector ? els.optCameraDetector.value : "";
-  const wholeOnly = WHOLE_FRAME_ONLY_DETECTORS.has(detector);
+  const wholeOnly = isWholeFrameOnlyDetector(detector);
   const cropAllowed = on && !wholeOnly;
   els.optCameraCrop.disabled = !cropAllowed;
   if (!cropAllowed) els.optCameraCrop.checked = false;

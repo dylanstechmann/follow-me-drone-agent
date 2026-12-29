@@ -182,7 +182,7 @@ const server = createServer(async (req, res) => {
     assert.notEqual(maxDroneOut, beforeDroneOut, "moving #drone-slider to max must update #drone-out");
     assert.ok((await page.locator("#drone-kpis").textContent()).includes(maxDroneOut));
 
-    // 5. #drone-chart pointermove shows role="tooltip", click selects count near left edge, pointerleave hides tooltip.
+    // 5. #drone-chart pointermove shows role="tooltip", pointerleave hides it, and click selects count without orphaning the tooltip.
     const hitRect = page.locator("#drone-chart rect").last();
     await hitRect.scrollIntoViewIfNeeded();
     const box = await hitRect.boundingBox();
@@ -195,12 +195,15 @@ const server = createServer(async (req, res) => {
     assert.equal(tipVisible.hidden, false, "hovering #drone-chart must show tooltip");
     assert.equal(tipVisible.role, "tooltip");
     assert.match(tipVisible.text, /drone/);
+    await page.mouse.move(1, 1);
+    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), true, "leaving #drone-chart must hide tooltip");
+    await page.mouse.move(box.x + 4, box.y + box.height / 2);
+    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), false, "re-entering #drone-chart must show tooltip");
     await page.mouse.click(box.x + 4, box.y + box.height / 2);
     const afterChartClickOut = await page.locator("#drone-out").textContent();
     assert.equal(afterChartClickOut, "1", "clicking left side of #drone-chart must select 1 drone");
     assert.equal(await page.locator("#drone-slider").inputValue(), "0");
-    await page.mouse.move(1, 1);
-    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), true);
+    assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), true, "clicking #drone-chart must not orphan tooltip across re-render");
 
     // 6. #price-search, #price-status, and #price-fresh filters narrow #price-table and recover cleanly.
     await page.locator("#price-status").selectOption("placeholder");
@@ -214,7 +217,10 @@ const server = createServer(async (req, res) => {
     assert.ok(freshRows > 0 && freshRows < initial.priceRows, `expected filtered fresh rows, got ${freshRows}/${initial.priceRows}`);
     await page.locator("#price-search").fill("motor");
     const freshMotorRows = await page.locator("#price-table tbody tr").count();
-    assert.ok(freshMotorRows <= freshRows);
+    assert.ok(
+      freshMotorRows > 0 && freshMotorRows < freshRows,
+      `expected fresh+"motor" rows in (0, ${freshRows}), got ${freshMotorRows}`,
+    );
     await page.locator("#price-search").fill("zzz-no-matching-part-999");
     assert.equal(await page.locator("#price-table tbody tr").count(), 0);
     await page.locator("#price-search").fill("");

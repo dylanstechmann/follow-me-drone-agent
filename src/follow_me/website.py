@@ -340,9 +340,9 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
 
     return {
         "schema": "follow-me-site-colab-benchmarks/1",
-        "synthetic_research_only": bool(bakeoff["synthetic_research_only"] and mc["synthetic_research_only"]),
-        "flight_ready": bool(bakeoff["flight_ready"] or mc["flight_ready"]),
-        "owner_review_performed": bool(bakeoff["owner_review_performed"] or mc["owner_review_performed"]),
+        "synthetic_research_only": bool(bakeoff["synthetic_research_only"] or mc["synthetic_research_only"]),
+        "flight_ready": bool(bakeoff["flight_ready"] and mc["flight_ready"]),
+        "owner_review_performed": bool(bakeoff["owner_review_performed"] and mc["owner_review_performed"]),
         "disclaimer": (
             "Offline pre-flight research benchmarks (agent-run; owner review pending). "
             "Detector recall comes from public COCO val2017 photos (Apache-2.0 / BSD-3-Clause models only) "

@@ -956,3 +956,32 @@ def test_colab_benchmarks_data_and_camera_showcase_section(site):
     camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
     assert "data/colab-benchmarks.json" in camera_js
     assert "innerHTML" not in camera_js
+
+
+def test_colab_benchmarks_data_missing_files_and_fail_closed_flags(tmp_path):
+    from follow_me.website import ROOT
+
+    # Missing either or both source benchmark files returns None cleanly.
+    assert colab_benchmarks_data(tmp_path) is None
+    bench_dir = tmp_path / "docs" / "benchmarks"
+    bench_dir.mkdir(parents=True)
+    bakeoff_src = json.loads((ROOT / "docs" / "benchmarks" / "colab-detector-bakeoff.json").read_text(encoding="utf-8"))
+    mc_src = json.loads((ROOT / "docs" / "benchmarks" / "colab-wind-dropout-mc.json").read_text(encoding="utf-8"))
+
+    (bench_dir / "colab-detector-bakeoff.json").write_text(json.dumps(bakeoff_src), encoding="utf-8")
+    assert colab_benchmarks_data(tmp_path) is None
+
+    # Fail-closed aggregation: a single True owner_review_performed or flight_ready cannot promote the bundle,
+    # and a single True synthetic_research_only keeps the combined artifact synthetic-only.
+    bakeoff_mut = dict(bakeoff_src)
+    bakeoff_mut["owner_review_performed"] = True
+    bakeoff_mut["flight_ready"] = True
+    bakeoff_mut["synthetic_research_only"] = False
+    (bench_dir / "colab-detector-bakeoff.json").write_text(json.dumps(bakeoff_mut), encoding="utf-8")
+    (bench_dir / "colab-wind-dropout-mc.json").write_text(json.dumps(mc_src), encoding="utf-8")
+
+    combined = colab_benchmarks_data(tmp_path)
+    assert combined is not None
+    assert combined["owner_review_performed"] is False
+    assert combined["flight_ready"] is False
+    assert combined["synthetic_research_only"] is True

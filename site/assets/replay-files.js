@@ -84,7 +84,12 @@ export const DETECTOR_PROFILES = Object.freeze([
   "yolox_nano", "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320",
 ]);
 const DETECTOR_PROFILE_SET = new Set(DETECTOR_PROFILES);
-export const WHOLE_FRAME_ONLY_DETECTORS = new Set(["yolox_tiny_int8", "ssdlite320"]);
+export const WHOLE_FRAME_ONLY_DETECTORS = Object.freeze(["yolox_tiny_int8", "ssdlite320"]);
+const WHOLE_FRAME_ONLY_DETECTOR_SET = new Set(WHOLE_FRAME_ONLY_DETECTORS);
+
+export function isWholeFrameOnlyDetector(name) {
+  return typeof name === "string" && WHOLE_FRAME_ONLY_DETECTOR_SET.has(name);
+}
 
 function parseBoundedSigned(raw, min, max, label) {
   const text = String(raw ?? "").trim();
@@ -114,7 +119,7 @@ export function buildSimOptions({
       if (!DETECTOR_PROFILE_SET.has(detector)) {
         return { options: null, error: "Unknown camera detector profile." };
       }
-      if (cameraCrop && WHOLE_FRAME_ONLY_DETECTORS.has(detector)) {
+      if (cameraCrop && WHOLE_FRAME_ONLY_DETECTOR_SET.has(detector)) {
         return { options: null, error: `Crop is not available for ${detector} (whole-frame curve only).` };
       }
       options.camera_detector = detector;
@@ -163,10 +168,13 @@ export function formatRecordingCommand(options = null) {
     if (options.follow_filtered === true) flags.push("--follow-filtered");
     if (options.camera === true) {
       flags.push("--camera");
-      if (typeof options.camera_detector === "string" && DETECTOR_PROFILE_SET.has(options.camera_detector)) {
+      const validDetector = typeof options.camera_detector === "string" && DETECTOR_PROFILE_SET.has(options.camera_detector);
+      if (validDetector) {
         flags.push("--camera-detector", options.camera_detector);
       }
-      if (options.camera_crop === true) flags.push("--camera-crop");
+      if (options.camera_crop === true && !(validDetector && WHOLE_FRAME_ONLY_DETECTOR_SET.has(options.camera_detector))) {
+        flags.push("--camera-crop");
+      }
     }
     if (typeof options.close_approach_camera_gate_m === "number" &&
         Number.isFinite(options.close_approach_camera_gate_m) &&
@@ -209,7 +217,7 @@ function settingsProblem(settings) {
     const badDetector = cam.detector !== undefined &&
       (typeof cam.detector !== "string" || !DETECTOR_PROFILE_SET.has(cam.detector));
     const badDetectorCrop = cam.crop === true && typeof cam.detector === "string" &&
-      WHOLE_FRAME_ONLY_DETECTORS.has(cam.detector);
+      WHOLE_FRAME_ONLY_DETECTOR_SET.has(cam.detector);
     if (!plainObject(cam) || typeof cam.simulated !== "boolean" ||
         (cam.crop !== undefined && typeof cam.crop !== "boolean") ||
         badDetector || badDetectorCrop) {

@@ -617,3 +617,14 @@ def test_camera_for_profile_and_post_init_reject_invalid_profiles_and_unsupporte
             Camera.for_profile(whole_only, crop=True)
         with pytest.raises(ValueError, match="no measured crop_recall"):
             Camera(crop=True, detector_profile=whole_only)
+
+    # Direct Camera(detector_profile=...) with mismatched default recall curves must fail loudly,
+    # while dataclasses.replace on Camera.for_profile(...) with matching curves remains valid.
+    import dataclasses
+    for profile_name in ("yolox_nano", "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320"):
+        with pytest.raises(ValueError, match="requires matching recall/crop_recall curves"):
+            Camera(detector_profile=profile_name)
+    replaced = dataclasses.replace(Camera.for_profile("yolox_s"), crop=True, seed=5)
+    assert replaced.detector_profile == "yolox_s"
+    assert replaced.crop is True
+    assert replaced.seed == 5

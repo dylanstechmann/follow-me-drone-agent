@@ -224,9 +224,16 @@ class Camera:
                     f"unknown detector_profile {self.detector_profile!r}; "
                     f"expected one of {', '.join(sorted(DETECTOR_PROFILES))}"
                 )
-            if self.crop and DETECTOR_PROFILES[self.detector_profile].crop_recall is None:
+            profile = DETECTOR_PROFILES[self.detector_profile]
+            if self.crop and profile.crop_recall is None:
                 raise ValueError(
                     f"detector profile {self.detector_profile!r} has no measured crop_recall curve"
+                )
+            expected_crop = profile.crop_recall if profile.crop_recall is not None else profile.recall
+            if self.recall != profile.recall or self.crop_recall != expected_crop:
+                raise ValueError(
+                    f"detector_profile {self.detector_profile!r} requires matching recall/crop_recall curves; "
+                    f"use Camera.for_profile({self.detector_profile!r})"
                 )
 
     @classmethod

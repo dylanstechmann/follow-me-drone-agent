@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  DETECTOR_PROFILES,
+  WHOLE_FRAME_ONLY_DETECTORS,
   buildSimOptions,
   formatRecordingCommand,
+  isWholeFrameOnlyDetector,
   replayFileKind,
   traceDownloadName,
   traceProblem,
@@ -384,6 +387,14 @@ test("traceProblem validates optional settings.camera, settings.gnss_noise, and 
 });
 
 test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDetector profiles", () => {
+  assert.equal(Object.isFrozen(DETECTOR_PROFILES), true);
+  assert.equal(Object.isFrozen(WHOLE_FRAME_ONLY_DETECTORS), true);
+  assert.equal(isWholeFrameOnlyDetector("yolox_tiny_int8"), true);
+  assert.equal(isWholeFrameOnlyDetector("ssdlite320"), true);
+  assert.equal(isWholeFrameOnlyDetector("yolox_tiny"), false);
+  assert.equal(isWholeFrameOnlyDetector("__proto__"), false);
+  assert.equal(isWholeFrameOnlyDetector(null), false);
+
   // Default empty detector omitted; ignored when camera is off.
   assert.deepEqual(buildSimOptions({ camera: false, cameraDetector: "yolox_tiny" }), { options: null, error: null });
   assert.deepEqual(buildSimOptions({ camera: true, cameraDetector: "" }), { options: { camera: true }, error: null });
@@ -411,7 +422,8 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
     assert.match(res.error, /Crop is not available/i, wholeOnly);
   }
 
-  // formatRecordingCommand emits --camera-detector only when valid & camera=true.
+  // formatRecordingCommand emits --camera-detector only when valid & camera=true,
+  // and never emits --camera-crop alongside a whole-frame-only profile.
   assert.equal(
     formatRecordingCommand({ camera: true, camera_detector: "yolox_tiny", camera_crop: true }),
     "PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector yolox_tiny --camera-crop RECORDING.gpx > recording.trace.json",
@@ -420,6 +432,13 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
     formatRecordingCommand({ camera: true, camera_detector: "ssdlite320" }),
     "PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector ssdlite320 RECORDING.gpx > recording.trace.json",
   );
+  for (const wholeOnly of ["yolox_tiny_int8", "ssdlite320"]) {
+    assert.equal(
+      formatRecordingCommand({ camera: true, camera_detector: wholeOnly, camera_crop: true }),
+      `PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector ${wholeOnly} RECORDING.gpx > recording.trace.json`,
+      wholeOnly,
+    );
+  }
   assert.equal(
     formatRecordingCommand({ camera: true, camera_detector: "unknown" }),
     "PYTHONPATH=src python3 -m follow_me.recording --json --camera RECORDING.gpx > recording.trace.json",
