@@ -1,0 +1,268 @@
+"""Pure-stdlib verification tests for Colab benchmark artifacts and replay oracle.
+
+SYNTHETIC / PRE-FLIGHT ONLY — NEVER FLIGHT-READY.
+Zero third-party dependencies (runs in default offline pytest). Verifies:
+1. ``tools/colab/mc_scenarios.py`` and every module under ``src/follow_me/``
+   import only Python stdlib + ``follow_me.*`` (AST allowlist check).
+2. ``tools/colab/wind_dropout_mc.py`` and ``tools/colab/detector_bakeoff.py``
+   parse cleanly without requiring third-party ML libraries at test time.
+3. Schema, non-authorization flags, licence hygiene (Apache-2.0 / BSD-3-Clause
+   only), per-model pinned YOLOX ONNX SHA-256 & ``website.py`` SHA-512 parity,
+   privacy/path hygiene, machine-precision vectorized-vs-stdlib parity audit,
+   and exact pure-stdlib worst-50 replay fidelity of
+   ``docs/benchmarks/colab-wind-dropout-mc.json`` and
+   ``docs/benchmarks/colab-detector-bakeoff.json``.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import math
+from pathlib import Path
+import sys
+
+import pytest
+
+from follow_me import website
+
+ROOT = Path(__file__).resolve().parents[1]
+COLAB_DIR = ROOT / "tools" / "colab"
+MC_SCENARIOS_PATH = COLAB_DIR / "mc_scenarios.py"
+WIND_MC_PATH = COLAB_DIR / "wind_dropout_mc.py"
+BAKEOFF_PATH = COLAB_DIR / "detector_bakeoff.py"
+MC_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-wind-dropout-mc.json"
+BAKEOFF_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-detector-bakeoff.json"
+PERMISSIVE_LICENSES = frozenset({"Apache-2.0", "BSD-3-Clause", "MIT"})
+
+
+@pytest.fixture(scope="module")
+def mcs():
+    """Load ``tools/colab/mc_scenarios.py`` once and clean ``sys.modules`` on teardown."""
+    mod_name = "_follow_me_test_colab_mc_scenarios"
+    prev = sys.modules.get(mod_name)
+    spec = importlib.util.spec_from_file_location(mod_name, MC_SCENARIOS_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        yield mod
+    finally:
+        if prev is None:
+            sys.modules.pop(mod_name, None)
+        else:
+            sys.modules[mod_name] = prev
+
+
+def _assert_stdlib_only_imports(py_path: Path) -> None:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    stdlib = sys.stdlib_module_names
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                assert top in stdlib or top == "follow_me", (
+                    f"{py_path.relative_to(ROOT)} imports non-stdlib module {alias.name!r}"
+                )
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            top = node.module.split(".", 1)[0]
+            assert top in stdlib or top == "follow_me", (
+                f"{py_path.relative_to(ROOT)} imports from non-stdlib module {node.module!r}"
+            )
+
+
+def _extract_yolox_models_literal() -> dict[str, dict[str, object]]:
+    tree = ast.parse(BAKEOFF_PATH.read_text(encoding="utf-8"), filename=str(BAKEOFF_PATH))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "YOLOX_MODELS":
+                    val = ast.literal_eval(node.value)
+                    assert isinstance(val, dict)
+                    return val
+    raise AssertionError("YOLOX_MODELS dict not found in tools/colab/detector_bakeoff.py")
+
+
+def test_colab_scripts_isolation_and_stdlib_allowlist() -> None:
+    """Verify ``mc_scenarios.py`` and all ``src/follow_me/**/*.py`` stay pure stdlib."""
+    _assert_stdlib_only_imports(MC_SCENARIOS_PATH)
+    for script in (WIND_MC_PATH, BAKEOFF_PATH):
+        ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+
+    src_files = sorted((ROOT / "src" / "follow_me").rglob("*.py"))
+    assert src_files, "Expected Python modules under src/follow_me/"
+    for py_path in src_files:
+        _assert_stdlib_only_imports(py_path)
+
+
+def test_mc_scenarios_deterministic_stdlib_replay(mcs) -> None:
+    sp0 = mcs.sample_episode_spec(0)
+    assert sp0 == mcs.sample_episode_spec(0)
+    assert 2.0 <= sp0.rider_speed_mps <= 6.5
+    assert 0.0 <= sp0.peak_wind_mps <= 20.0
+
+    fixes = mcs.build_fixes(sp0)
+    assert fixes[0].t == 0.0
+    assert fixes[-1].t == mcs.DURATION_S
+    assert all(b.t > a.t for a, b in zip(fixes, fixes[1:]))
+
+    r1 = mcs.replay_seed_stdlib(0)
+    r2 = mcs.replay_seed_stdlib(0)
+    assert r1 == r2
+    assert r1["total_ticks"] == mcs.NUM_TICKS
+    assert r1["max_horiz_dist_m"] >= r1["min_horiz_dist_m"] >= 0.0
+
+    with pytest.raises(ValueError):
+        mcs.sample_episode_spec(-1)
+    with pytest.raises(ValueError):
+        mcs.sample_episode_spec(True)
+
+
+def test_colab_wind_dropout_mc_scorecard_and_exact_worst50_replay(mcs) -> None:
+    assert MC_JSON_PATH.is_file(), f"Missing {MC_JSON_PATH}"
+    raw = MC_JSON_PATH.read_text(encoding="utf-8")
+    assert "/workspace/" not in raw
+    assert "@" not in raw
+    data = json.loads(raw)
+
+    assert data["schema"] == "follow-me-colab-wind-dropout-mc/1"
+    assert data["synthetic_research_only"] is True
+    assert data["flight_ready"] is False
+    assert data["owner_review_performed"] is False
+    assert data["config"]["episodes"] == 50_000
+    assert data["config"]["total_episodes"] == 150_000
+    assert data["config"]["baseline_controller"]["feed_forward"] is True
+
+    wind_bins = data["wind_regime_breakdown"]
+    assert [row["peak_wind_bin_mps"] for row in wind_bins] == ["0-5", "5-10", "10-15", "15-20"]
+    assert sum(row["episodes"] for row in wind_bins) == 50_000
+
+    grid = data["controller_pareto_grid"]
+    assert len(grid) == 20
+    assert len({(row["gain"], row["margin_sigmas"]) for row in grid}) == 20
+    for row in grid:
+        for k in (
+            "mean_horiz_dist_m",
+            "p95_max_horiz_dist_m",
+            "p05_min_horiz_dist_m",
+            "close_approach_lt_2m_pct",
+            "mean_clamped_ticks",
+            "any_breach_pct",
+        ):
+            assert math.isfinite(row[k]) and row[k] >= 0.0
+
+    # Verify exact float64 vectorized-vs-stdlib 25-seed parity audit
+    parity = data["stdlib_parity_audit"]
+    assert parity["sample_count"] == 25
+    assert len(parity["rows"]) == 25
+    assert parity["max_abs_diff_max_hd_m"] <= 1e-3
+    assert parity["max_abs_diff_clamped_ticks"] == 0
+    for row in parity["rows"]:
+        assert row["abs_diff_max_hd_m"] <= 1e-3
+        assert row["vectorized_clamped_ticks"] == row["stdlib_clamped_ticks"]
+        assert abs(row["vectorized_max_horiz_dist_m"] - row["stdlib_max_horiz_dist_m"]) <= 1e-3
+        assert abs(row["vectorized_max_home_dist_m"] - row["stdlib_max_home_dist_m"]) <= 1e-3
+
+    worst = data["worst_stdlib_replays"]
+    assert len(worst) == 50
+    assert [row["rank"] for row in worst] == list(range(1, 51))
+    assert len({row["seed"] for row in worst}) == 50
+    scores = [row["vectorized_stress_score"] for row in worst]
+    assert scores == sorted(scores, reverse=True)
+
+    # Replay ALL 50 worst stress seeds verbatim through pure-stdlib simulate_3d_wind
+    for row in worst:
+        replayed = mcs.replay_seed_stdlib(int(row["seed"]))
+        assert abs(row["vectorized_max_horiz_dist_m"] - row["max_horiz_dist_m"]) <= 1e-3
+        for key in (
+            "peak_wind_mps",
+            "drop_duration_s",
+            "accuracy_m",
+            "rider_speed_mps",
+            "turn_angle_deg",
+            "max_horiz_dist_m",
+            "mean_horiz_dist_m",
+            "min_horiz_dist_m",
+            "final_horiz_dist_m",
+            "max_alt_err_m",
+            "min_altitude_m",
+            "max_altitude_m",
+            "max_home_dist_m",
+            "clamped_ticks",
+            "envelope_breach_ticks",
+            "dropout_ticks",
+            "total_ticks",
+            "clamp_reasons",
+        ):
+            assert replayed[key] == row[key], (
+                f"seed={row['seed']} mismatch on {key}: expected {row[key]!r}, got {replayed[key]!r}"
+            )
+
+
+def test_colab_detector_bakeoff_scorecard_schema_and_permissive_licences() -> None:
+    assert BAKEOFF_JSON_PATH.is_file(), f"Missing {BAKEOFF_JSON_PATH}"
+    raw = BAKEOFF_JSON_PATH.read_text(encoding="utf-8")
+    assert "/workspace/" not in raw
+    assert "@" not in raw
+    data = json.loads(raw)
+
+    assert data["schema"] == "follow-me-colab-detector-bakeoff/1"
+    assert data["synthetic_research_only"] is True
+    assert data["flight_ready"] is False
+    assert data["owner_review_performed"] is False
+
+    ds = data["dataset"]
+    assert ds["photo_count"] == 500
+    assert ds["person_count_all"] == 1950
+    assert ds["person_count_clear_ge10kp"] == 755
+    assert len(ds["manifest_sha256"]) == 64
+
+    models = data["models"]
+    expected_keys = {
+        "yolox_nano_fp32",
+        "yolox_nano_int8_dyn",
+        "yolox_tiny_fp32",
+        "yolox_tiny_int8_dyn",
+        "yolox_s_fp32",
+        "ssdlite320_mobilenet_v3_large_fp32",
+    }
+    assert expected_keys == set(models.keys())
+
+    # AST-extract YOLOX_MODELS and verify per-key SHA-256 and website.py SHA-512 parity
+    yolox_specs = _extract_yolox_models_literal()
+    expected_nano_sha512 = website.VENDOR["yolox-nano"]["integrity"].removeprefix("sha512-")
+    assert yolox_specs["yolox_nano"]["expected_sha512_b64"] == expected_nano_sha512
+    for base_key in ("yolox_nano", "yolox_tiny", "yolox_s"):
+        pinned_sha = yolox_specs[base_key]["expected_sha256"]
+        assert isinstance(pinned_sha, str) and len(pinned_sha) == 64
+        assert models[f"{base_key}_fp32"]["model_sha256"] == pinned_sha
+
+    for name, entry in models.items():
+        assert entry["license"] in PERMISSIVE_LICENSES, f"{name} has non-permissive license {entry['license']}"
+        assert "gpl" not in entry["license"].lower()
+        assert "ultralytics" not in str(entry.get("display_name", "")).lower()
+        wf = entry["whole_frame"]
+        for th in ("0.25", "0.35", "0.50"):
+            assert th in wf
+            bins = wf[th]["bins"]
+            assert len(bins) == 10
+            assert sum(b["all_total"] for b in bins) == 1950
+            assert sum(b["clear_total"] for b in bins) == 755
+            for b in bins:
+                assert b["all_recall"] == round(b["all_found"] / b["all_total"], 4)
+                if b["clear_total"] > 0:
+                    assert b["clear_recall"] == round(b["clear_found"] / b["clear_total"], 4)
+            assert 0.0 <= wf[th]["overall_all_recall"] <= 1.0
+            assert wf[th]["wrong_per_photo"] >= 0.0
+
+    # Verify crop-zoom recall is measured for all 3 YOLOX FP32 models and beats whole-frame
+    for key in ("yolox_nano_fp32", "yolox_tiny_fp32", "yolox_s_fp32"):
+        assert "crop_zoom_035" in models[key]
+        cbins = models[key]["crop_zoom_035"]["bins"]
+        assert len(cbins) == 10
+        assert sum(b["crop_total"] for b in cbins) == 1950
+        for b in cbins:
+            assert b["crop_recall"] == round(b["crop_found"] / b["crop_total"], 4)
+        assert models[key]["crop_zoom_035"]["overall_crop_recall"] > models[key]["whole_frame"]["0.35"]["overall_all_recall"]

@@ -23,7 +23,7 @@ From [parts-catalog.md](parts-catalog.md). The retail tag (pass 0) is about $32 
 
 With retail tags, tier 2 exceeds the whole $100 budget at the high end. With made tags it fits, just. Tier 3 is outside the budget until it is priced.
 
-The Pixel 8a is not a rider companion. It is a drone computer candidate (pass 4). The owner's existing phone is the rider's companion.
+The Pixel 8a is not a rider companion. It is a drone computer candidate (pass 4). The owner's existing phone is the rider's companion. For offline Apache-2.0 / BSD-3-Clause detector size-versus-range trade-offs informing Pi-class vs stronger SBC/phone drone-computer budgets (still unmeasured on target hardware), see [colab-benchmarks.md](colab-benchmarks.md).
 
 ## Earning a place
 

@@ -1,0 +1,611 @@
+"""Colab GPU permissive-licence COCO val2017 person-detector recall bake-off.
+
+SYNTHETIC / OFFLINE RESEARCH ONLY — NEVER FLIGHT-READY.
+Standalone Colab benchmark runner (NOT imported by ``src/follow_me/``; keeps
+``pyproject.toml`` core ``dependencies = []``). Benchmarks strictly permissive
+open-licence detectors (Apache-2.0 / BSD-3-Clause; zero AGPL/GPL models per
+``docs/camera.md``) on the EXACT seeded 500-photo COCO ``val2017`` person sample
+(``seed=2026``, 1,950 non-crowd people) defined by ``tools/detector_recall.py``.
+
+Photos and ONNX weights stay strictly on ephemeral Colab ``/content`` disk and
+are NEVER committed to git. Only the compact JSON recall-by-pixel-height
+scorecard is downloaded into ``docs/benchmarks/colab-detector-bakeoff.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import platform
+import statistics
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import onnxruntime as ort
+from onnxruntime.quantization import QuantType, quantize_dynamic
+from PIL import Image
+import torch
+import torchvision
+
+BAKEOFF_SCHEMA = "follow-me-colab-detector-bakeoff/1"
+PAD = 114
+CROP_TIMES = 3.0
+CROP_MIN = 160.0
+EVAL_INPUT_REF = 416  # 416-equivalent height bins matching tools/detector_recall.py
+HFOV_DEG = 70.0
+BINS = [0, 8, 12, 16, 24, 32, 48, 64, 96, 128, 10_000]
+CLEAR = 10
+THRESHOLDS = (0.25, 0.35, 0.5)
+STRIDES = (8, 16, 32)
+PERSON_CLS = 0
+NMS_IOU = 0.45
+MIN_KEEP_SCORE = 0.05
+
+# Official Megvii YOLOX 0.1.1rc0 Apache-2.0 ONNX exports.
+# yolox_nano.onnx SHA-512 matches src/follow_me/website.py VENDOR["yolox-nano"]["integrity"].
+YOLOX_MODELS = {
+    "yolox_nano": {
+        "display_name": "YOLOX-Nano (Apache-2.0, 0.91M)",
+        "license": "Apache-2.0",
+        "params_m": 0.91,
+        "input_size": 416,
+        "url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx",
+        "expected_sha512_b64": "9p7CLs2vOmfVyQ6OY1mdigX52NusRiEUopIWL7sUJm4xurLQIl3UGU9dyJ8rSrCe1mIj+ZOVEAbPK9ZTT4mKxg==",
+        "expected_sha256": "c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d",
+        "run_crop": True,
+        "run_int8": True,
+    },
+    "yolox_tiny": {
+        "display_name": "YOLOX-Tiny (Apache-2.0, 5.06M)",
+        "license": "Apache-2.0",
+        "params_m": 5.06,
+        "input_size": 416,
+        "url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx",
+        "expected_sha512_b64": None,
+        "expected_sha256": "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
+        "run_crop": True,
+        "run_int8": True,
+    },
+    "yolox_s": {
+        "display_name": "YOLOX-S (Apache-2.0, 9.0M)",
+        "license": "Apache-2.0",
+        "params_m": 9.0,
+        "input_size": 640,
+        "url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx",
+        "expected_sha512_b64": None,
+        "expected_sha256": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
+        "run_crop": True,
+        "run_int8": False,
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha512_b64_file(path: Path) -> str:
+    h = hashlib.sha512()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return base64.b64encode(h.digest()).decode("ascii")
+
+
+def download_file(url: str, dst: Path) -> Path:
+    if not url.startswith("https://"):
+        raise ValueError(f"Only https:// URLs are permitted, got: {url!r}")
+    if not dst.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.part")
+        try:
+            with urllib.request.urlopen(url, timeout=300) as r, tmp.open("wb") as f:
+                while True:
+                    buf = r.read(1 << 20)
+                    if not buf:
+                        break
+                    f.write(buf)
+            os.replace(tmp, dst)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    return dst
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(f"--out points to a directory: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.part")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _describe_host_device() -> str:
+    if torch.cuda.is_available():
+        return torch.cuda.get_device_name(0)
+    cpus = os.cpu_count() or 1
+    if os.environ.get("COLAB_RELEASE_TAG") or Path("/content").is_dir():
+        return f"none (Colab CPU High-RAM, {cpus} vCPU)"
+    return f"none (CPU, {cpus} vCPU)"
+
+
+def iou(a: list[float], b: list[float]) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[0] + a[2], b[0] + b[2]), min(a[1] + a[3], b[1] + b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    denom = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / denom if inter > 0.0 and denom > 0.0 else 0.0
+
+
+def inside_share(a: list[float], b: list[float]) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[0] + a[2], b[0] + b[2]), min(a[1] + a[3], b[1] + b[3])
+    area = a[2] * a[3]
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1) / area if area > 0.0 else 0.0
+
+
+def make_yolox_grids(size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    xs, ys, ss = [], [], []
+    for stride in STRIDES:
+        n = size // stride
+        gx, gy = np.meshgrid(np.arange(n, dtype=np.float32), np.arange(n, dtype=np.float32))
+        xs.append(gx.reshape(-1))
+        ys.append(gy.reshape(-1))
+        ss.append(np.full(n * n, stride, dtype=np.float32))
+    return np.concatenate(xs), np.concatenate(ys), np.concatenate(ss)
+
+
+def decode_yolox_person(
+    rows: np.ndarray,
+    gx: np.ndarray,
+    gy: np.ndarray,
+    strides: np.ndarray,
+    scale: float,
+    x0: float = 0.0,
+    y0: float = 0.0,
+    threshold: float = MIN_KEEP_SCORE,
+) -> list[list[float]]:
+    """Vectorized YOLOX decode + NMS matching site/assets/detector.js exactly."""
+    arr = rows.reshape(-1, rows.shape[-1])
+    scores = arr[:, 4] * arr[:, 5 + PERSON_CLS]
+    mask = scores >= threshold
+    if not np.any(mask):
+        return []
+    sub = arr[mask]
+    sc = scores[mask]
+    gxm, gym, sm = gx[mask], gy[mask], strides[mask]
+    cx = (sub[:, 0] + gxm) * sm
+    cy = (sub[:, 1] + gym) * sm
+    w = np.exp(np.clip(sub[:, 2], -20.0, 20.0)) * sm
+    h = np.exp(np.clip(sub[:, 3], -20.0, 20.0)) * sm
+    x = cx - 0.5 * w
+    y = cy - 0.5 * h
+
+    order = np.argsort(-sc)
+    kept: list[list[float]] = []
+    for idx in order:
+        cand = [float(x[idx]), float(y[idx]), float(w[idx]), float(h[idx]), float(sc[idx])]
+        if all(iou(k, cand) < NMS_IOU for k in kept):
+            kept.append(cand)
+    return [[b[0] / scale + x0, b[1] / scale + y0, b[2] / scale, b[3] / scale, b[4]] for b in kept]
+
+
+def letterbox_bgr(img: Image.Image, size: int, x0: float = 0.0, y0: float = 0.0, side: float | None = None) -> tuple[np.ndarray, float]:
+    """Top-left letterbox crop/frame onto PAD=114 square, returning (1, 3, size, size) float32 BGR."""
+    w, h = img.size
+    if side is None:
+        side = float(max(w, h))
+        scale = size / side
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = img.resize((nw, nh), Image.BILINEAR)
+        canvas = np.full((size, size, 3), PAD, dtype=np.uint8)
+        arr = np.asarray(resized, dtype=np.uint8)
+        canvas[:nh, :nw, :] = arr[:size, :size, :]
+    else:
+        ix0 = max(0, int(round(x0)))
+        iy0 = max(0, int(round(y0)))
+        iside = max(1, int(round(side)))
+        crop = img.crop((ix0, iy0, min(w, ix0 + iside), min(h, iy0 + iside)))
+        scale = size / side
+        cw, ch = crop.size
+        nw = max(1, min(size, int(round(cw * scale))))
+        nh = max(1, min(size, int(round(ch * scale))))
+        resized = crop.resize((nw, nh), Image.BILINEAR)
+        canvas = np.full((size, size, 3), PAD, dtype=np.uint8)
+        arr = np.asarray(resized, dtype=np.uint8)
+        canvas[:nh, :nw, :] = arr[:nh, :nw, :]
+    # RGB -> BGR planes, raw 0..255 float32
+    bgr = canvas[:, :, ::-1].astype(np.float32)
+    chw = np.transpose(bgr, (2, 0, 1))[None, :, :, :]
+    return np.ascontiguousarray(chw), scale
+
+
+def score_whole_predictions(manifest: list[dict], predictions: dict[str, list[list[float]]]) -> dict[str, object]:
+    """Exact replica of tools/detector_recall.py recall_by_height across THRESHOLDS."""
+    vfov = 2.0 * math.atan(math.tan(math.radians(HFOV_DEG) / 2.0) * 3.0 / 4.0)
+    k_px_m = EVAL_INPUT_REF * 3.0 / 4.0 * 1.75 / (2.0 * math.tan(vfov / 2.0))
+    out: dict[str, object] = {}
+    for threshold in THRESHOLDS:
+        cells: dict[tuple[str, int], list[int]] = {}
+        wrong = 0
+        for item in manifest:
+            scale = EVAL_INPUT_REF / max(item["width"], item["height"])
+            people = item["people"]
+            matched = [False] * len(people)
+            preds = sorted(
+                (b for b in predictions[item["file"]] if b[4] >= threshold),
+                key=lambda b: -b[4],
+            )
+            for p in preds:
+                best, best_iou = None, 0.5
+                for i, g in enumerate(people):
+                    if not matched[i]:
+                        ov = iou(p, g)
+                        if ov >= best_iou:
+                            best, best_iou = i, ov
+                if best is not None:
+                    matched[best] = True
+                elif not any(inside_share(p, c) >= 0.5 for c in item["crowd"]):
+                    wrong += 1
+            for g, m in zip(people, matched):
+                h_px = g[3] * scale
+                b = next(i for i in range(len(BINS) - 1) if BINS[i] <= h_px < BINS[i + 1])
+                for group in ("all", "clear") if g[4] >= CLEAR else ("all",):
+                    cell = cells.setdefault((group, b), [0, 0])
+                    cell[0] += int(m)
+                    cell[1] += 1
+
+        bins_summary = []
+        total_found = 0
+        total_people = 0
+        max_dist_50_m = 0.0
+        for b in range(len(BINS) - 1):
+            lo, hi = BINS[b], BINS[b + 1]
+            all_c = cells.get(("all", b), [0, 0])
+            clr_c = cells.get(("clear", b), [0, 0])
+            total_found += all_c[0]
+            total_people += all_c[1]
+            all_r = all_c[0] / all_c[1] if all_c[1] else None
+            clr_r = clr_c[0] / clr_c[1] if clr_c[1] else None
+            if all_r is not None and all_r >= 0.5 and lo > 0:
+                max_dist_50_m = max(max_dist_50_m, k_px_m / lo)
+            bins_summary.append({
+                "height_px_bin": f"{lo}-{hi if hi < 1000 else 'inf'}",
+                "distance_m_70deg": (
+                    f"under {k_px_m / lo:.1f}" if hi > 1000
+                    else (f"over {k_px_m / hi:.1f}" if lo == 0 else f"{k_px_m / hi:.1f}-{k_px_m / lo:.1f}")
+                ),
+                "all_found": all_c[0],
+                "all_total": all_c[1],
+                "all_recall": round(all_r, 4) if all_r is not None else None,
+                "clear_found": clr_c[0],
+                "clear_total": clr_c[1],
+                "clear_recall": round(clr_r, 4) if clr_r is not None else None,
+            })
+        out[f"{threshold:.2f}"] = {
+            "wrong_per_photo": round(wrong / len(manifest), 4),
+            "overall_all_recall": round(total_found / total_people, 4) if total_people else 0.0,
+            "max_distance_50pct_recall_m": round(max_dist_50_m, 2),
+            "bins": bins_summary,
+        }
+    return out
+
+
+def score_crop_predictions(manifest: list[dict], crop_preds: list[dict], threshold: float = 0.35) -> dict[str, object]:
+    """Exact replica of tools/detector_recall.py crop_gain."""
+    by_file = {m["file"]: m for m in manifest}
+    found: dict[int, list[int]] = {}
+    for entry in crop_preds:
+        item = by_file[entry["file"]]
+        person = item["people"][entry["person"]]
+        hit = any(iou(b, person) >= 0.5 for b in entry["boxes"] if b[4] >= threshold)
+        h_px = person[3] * EVAL_INPUT_REF / max(item["width"], item["height"])
+        b = next(i for i in range(len(BINS) - 1) if BINS[i] <= h_px < BINS[i + 1])
+        cell = found.setdefault(b, [0, 0])
+        cell[0] += int(hit)
+        cell[1] += 1
+    bins_out = []
+    tot_f, tot_n = 0, 0
+    for b in range(len(BINS) - 1):
+        lo, hi = BINS[b], BINS[b + 1]
+        c = found.get(b, [0, 0])
+        tot_f += c[0]
+        tot_n += c[1]
+        bins_out.append({
+            "height_px_bin": f"{lo}-{hi if hi < 1000 else 'inf'}",
+            "crop_found": c[0],
+            "crop_total": c[1],
+            "crop_recall": round(c[0] / c[1], 4) if c[1] else None,
+        })
+    return {
+        "threshold": threshold,
+        "overall_crop_recall": round(tot_f / tot_n, 4) if tot_n else 0.0,
+        "bins": bins_out,
+    }
+
+
+def make_ort_session(model_path: Path, use_cuda: bool, *, threads: int | None = None) -> tuple[ort.InferenceSession, str]:
+    opts = ort.SessionOptions()
+    if not use_cuda and threads is not None:
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+    avail = ort.get_available_providers()
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if (use_cuda and "CUDAExecutionProvider" in avail) else ["CPUExecutionProvider"]
+    sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
+    return sess, sess.get_providers()[0]
+
+
+def benchmark_yolox(
+    model_path: Path,
+    size: int,
+    manifest: list[dict],
+    data_dir: Path,
+    *,
+    run_crop: bool,
+    use_cuda: bool,
+    latency_samples: int = 40,
+) -> dict[str, object]:
+    gx, gy, strides = make_yolox_grids(size)
+    eval_threads = min(8, os.cpu_count() or 4)
+    sess, active_ep = make_ort_session(model_path, use_cuda=use_cuda, threads=eval_threads)
+    inp_name = sess.get_inputs()[0].name
+    out_name = sess.get_outputs()[0].name
+
+    # Whole-photo pass
+    whole_preds: dict[str, list[list[float]]] = {}
+    times_ms: list[float] = []
+    for item in manifest:
+        with Image.open(data_dir / item["file"]) as im:
+            rgb = im.convert("RGB")
+            tensor, scale = letterbox_bgr(rgb, size)
+        t0 = time.perf_counter()
+        out = sess.run([out_name], {inp_name: tensor})[0]
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+        whole_preds[item["file"]] = decode_yolox_person(out[0], gx, gy, strides, scale)
+
+    # Also measure 1-thread CPU median latency on a 40-image sample for edge budgeting
+    cpu_sess, _ = make_ort_session(model_path, use_cuda=False, threads=1)
+    cpu_times_ms: list[float] = []
+    for item in manifest[:latency_samples]:
+        with Image.open(data_dir / item["file"]) as im:
+            tensor, _ = letterbox_bgr(im.convert("RGB"), size)
+        t0 = time.perf_counter()
+        cpu_sess.run([out_name], {inp_name: tensor})
+        cpu_times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    result: dict[str, object] = {
+        "input_size": size,
+        "model_bytes": model_path.stat().st_size,
+        "model_sha256": sha256_file(model_path),
+        "inference_provider": active_ep,
+        "median_inference_ms": round(statistics.median(times_ms), 3),
+        "median_cpu_1t_ms": round(statistics.median(cpu_times_ms), 3),
+        "whole_frame": score_whole_predictions(manifest, whole_preds),
+    }
+
+    if run_crop:
+        crop_preds: list[dict] = []
+        for item in manifest:
+            with Image.open(data_dir / item["file"]) as im:
+                rgb = im.convert("RGB")
+                iw, ih = rgb.size
+                for k, (x, y, w, h, _kp) in enumerate(item["people"]):
+                    side = min(max(CROP_TIMES * h, CROP_MIN), iw, ih)
+                    x0 = min(max(x + w / 2.0 - side / 2.0, 0.0), iw - side)
+                    y0 = min(max(y + h / 2.0 - side / 2.0, 0.0), ih - side)
+                    tensor, scale = letterbox_bgr(rgb, size, x0=x0, y0=y0, side=side)
+                    out = sess.run([out_name], {inp_name: tensor})[0]
+                    boxes = decode_yolox_person(out[0], gx, gy, strides, scale, x0=x0, y0=y0)
+                    crop_preds.append({"file": item["file"], "person": k, "boxes": boxes})
+        result["crop_zoom_035"] = score_crop_predictions(manifest, crop_preds, threshold=0.35)
+
+    return result
+
+
+@torch.no_grad()
+def benchmark_ssdlite(manifest: list[dict], data_dir: Path, latency_samples: int = 40) -> dict[str, object]:
+    """Benchmark torchvision ssdlite320_mobilenet_v3_large (BSD-3-Clause) on CUDA/CPU."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    weights = torchvision.models.detection.SSDLite320_MobileNet_V3_Large_Weights.DEFAULT
+    model = torchvision.models.detection.ssdlite320_mobilenet_v3_large(
+        weights=weights, box_score_thresh=MIN_KEEP_SCORE
+    ).to(device).eval()
+
+    # Warmup
+    dummy = [torch.zeros(3, 320, 320, device=device)]
+    model(dummy)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    whole_preds: dict[str, list[list[float]]] = {}
+    times_ms: list[float] = []
+    for item in manifest:
+        with Image.open(data_dir / item["file"]) as im:
+            rgb = im.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.float32) / 255.0
+            t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1))).to(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        out = model([t_in])[0]
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+        labels = out["labels"].cpu().numpy()
+        scores = out["scores"].cpu().numpy()
+        boxes = out["boxes"].cpu().numpy()
+        # COCO person label in torchvision detection is 1
+        mask = (labels == 1) & (scores >= MIN_KEEP_SCORE)
+        pboxes = []
+        for b, s in zip(boxes[mask], scores[mask]):
+            x1, y1, x2, y2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+            pboxes.append([x1, y1, x2 - x1, y2 - y1, float(s)])
+        whole_preds[item["file"]] = pboxes
+
+    # 1-thread CPU latency sample
+    prev_threads = torch.get_num_threads()
+    cpu_times_ms: list[float] = []
+    try:
+        torch.set_num_threads(1)
+        model_cpu = model.to("cpu").eval()
+        for item in manifest[:latency_samples]:
+            with Image.open(data_dir / item["file"]) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+                t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1)))
+            t0 = time.perf_counter()
+            model_cpu([t_in])
+            cpu_times_ms.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+    param_bytes = sum(p.numel() * p.element_size() for p in model_cpu.parameters())
+    return {
+        "display_name": "SSDLite320-MobileNetV3-Large (BSD-3-Clause, 3.4M)",
+        "license": "BSD-3-Clause",
+        "params_m": round(sum(p.numel() for p in model_cpu.parameters()) / 1e6, 2),
+        "input_size": 320,
+        "model_bytes_fp32_params": param_bytes,
+        "inference_provider": f"torch-{device}",
+        "median_inference_ms": round(statistics.median(times_ms), 3),
+        "median_cpu_1t_ms": round(statistics.median(cpu_times_ms), 3),
+        "whole_frame": score_whole_predictions(manifest, whole_preds),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Colab COCO val2017 permissive-licence detector bake-off.")
+    parser.add_argument("--data-dir", type=Path, required=True, help="Prepared detector_recall folder (manifest.json + images/)")
+    parser.add_argument("--weights-dir", type=Path, required=True, help="Ephemeral weights cache dir")
+    parser.add_argument("--out", type=Path, required=True, help="Compact JSON scorecard output path")
+    args = parser.parse_args()
+    if args.out.exists() and args.out.is_dir():
+        parser.error(f"--out points to an existing directory: {args.out}")
+
+    t0 = time.perf_counter()
+    manifest_path = args.data_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, list) or not manifest:
+        raise ValueError(f"Expected non-empty manifest list in {manifest_path}")
+    total_people = sum(len(m["people"]) for m in manifest)
+    clear_people = sum(sum(1 for p in m["people"] if p[4] >= CLEAR) for m in manifest)
+    manifest_sha256 = sha256_file(manifest_path)
+    print(f"[bakeoff] loaded {len(manifest)} COCO val2017 photos ({total_people} people, {clear_people} clear)")
+
+    use_cuda_ort = "CUDAExecutionProvider" in ort.get_available_providers()
+    models_out: dict[str, object] = {}
+
+    for key, spec in YOLOX_MODELS.items():
+        onnx_path = download_file(spec["url"], args.weights_dir / f"{key}.onnx")
+        if spec["expected_sha512_b64"]:
+            got_512 = sha512_b64_file(onnx_path)
+            if got_512 != spec["expected_sha512_b64"]:
+                raise RuntimeError(f"SHA-512 mismatch for {key}: got {got_512}")
+        if spec.get("expected_sha256"):
+            got_256 = sha256_file(onnx_path)
+            if got_256 != spec["expected_sha256"]:
+                raise RuntimeError(f"SHA-256 mismatch for {key}: got {got_256}")
+        print(f"[bakeoff] running {key} FP32 (size={spec['input_size']}, crop={spec['run_crop']})...")
+        fp32_res = benchmark_yolox(
+            onnx_path, spec["input_size"], manifest, args.data_dir,
+            run_crop=spec["run_crop"], use_cuda=use_cuda_ort,
+        )
+        fp32_res["display_name"] = spec["display_name"]
+        fp32_res["license"] = spec["license"]
+        fp32_res["params_m"] = spec["params_m"]
+        fp32_res["precision"] = "FP32"
+        models_out[f"{key}_fp32"] = fp32_res
+
+        if spec["run_int8"]:
+            int8_path = args.weights_dir / f"{key}_int8_dyn.onnx"
+            if not int8_path.is_file():
+                tmp_int8 = int8_path.with_name(f".{int8_path.name}.{os.getpid()}.part")
+                try:
+                    quantize_dynamic(str(onnx_path), str(tmp_int8), weight_type=QuantType.QUInt8)
+                    os.replace(tmp_int8, int8_path)
+                except BaseException:
+                    try:
+                        tmp_int8.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            print(f"[bakeoff] running {key} dynamic INT8 (CPU)...")
+            int8_res = benchmark_yolox(
+                int8_path, spec["input_size"], manifest, args.data_dir,
+                run_crop=False, use_cuda=False,
+            )
+            int8_res["display_name"] = f"{spec['display_name']} [ONNX Dynamic INT8]"
+            int8_res["license"] = spec["license"]
+            int8_res["params_m"] = spec["params_m"]
+            int8_res["precision"] = "INT8_dynamic"
+            models_out[f"{key}_int8_dyn"] = int8_res
+
+    print("[bakeoff] running torchvision ssdlite320_mobilenet_v3_large (BSD-3-Clause)...")
+    ssd_res = benchmark_ssdlite(manifest, args.data_dir)
+    ssd_res["precision"] = "FP32"
+    models_out["ssdlite320_mobilenet_v3_large_fp32"] = ssd_res
+
+    payload = {
+        "schema": BAKEOFF_SCHEMA,
+        "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "synthetic_research_only": True,
+        "flight_ready": False,
+        "owner_review_performed": False,
+        "privacy_and_licence_note": (
+            "Evaluated offline on public COCO val2017 photos (CC BY 4.0 annotations; Flickr images stayed on "
+            "ephemeral Colab disk and are never committed). Strictly Apache-2.0 / BSD-3-Clause models "
+            "(zero AGPL/GPL models per docs/camera.md). Never tracks non-consenting people or authorizes flight."
+        ),
+        "dataset": {
+            "source": "COCO val2017 person_keypoints_val2017.json (seed=2026 via tools/detector_recall.py)",
+            "photo_count": len(manifest),
+            "person_count_all": total_people,
+            "person_count_clear_ge10kp": clear_people,
+            "manifest_sha256": manifest_sha256,
+            "eval_reference_input_px": EVAL_INPUT_REF,
+            "eval_hfov_deg": HFOV_DEG,
+        },
+        "environment": {
+            "python": platform.python_version(),
+            "cpu_count": os.cpu_count() or 1,
+            "torch": torch.__version__,
+            "torchvision": torchvision.__version__,
+            "onnxruntime": ort.__version__,
+            "ort_providers": ort.get_available_providers(),
+            "gpu_name": _describe_host_device(),
+        },
+        "total_wall_s": round(time.perf_counter() - t0, 2),
+        "models": models_out,
+    }
+
+    encoded = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+    _atomic_write_bytes(args.out, encoded)
+    print(f"[bakeoff] wrote {args.out} ({len(encoded)} bytes, sha256={hashlib.sha256(encoded).hexdigest()})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
