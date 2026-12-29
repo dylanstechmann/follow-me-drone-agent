@@ -187,25 +187,64 @@ def _ray_polygon_splits(
 def _edge_x_intersect(
     north: float, x1: float, y1: float, x2: float, y2: float
 ) -> float | None:
-    """Compute horizontal ray-crossing x-coordinate, falling back to half-scaling on overflow."""
+    """Compute horizontal ray-crossing x-coordinate with decoupled overflow fallbacks."""
+    if not all(_is_finite_number(v) for v in (north, x1, y1, x2, y2)):
+        return None
     dy = y2 - y1
     num = north - y1
-    dx = x2 - x1
-    if math.isfinite(dy) and math.isfinite(num) and math.isfinite(dx):
+    if math.isfinite(dy) and math.isfinite(num):
         if dy == 0.0:
             return None
         t = num / dy
-        x_intersect = x1 + t * dx
     else:
         half_dy = 0.5 * y2 - 0.5 * y1
         half_num = 0.5 * north - 0.5 * y1
         if not (math.isfinite(half_dy) and math.isfinite(half_num)) or half_dy == 0.0:
             return None
         t = half_num / half_dy
-        x_intersect = (1.0 - t) * x1 + t * x2
-    if not (math.isfinite(t) and math.isfinite(x_intersect)):
+    if not math.isfinite(t):
         return None
-    return x_intersect
+    dx = x2 - x1
+    if math.isfinite(dx):
+        x_intersect = x1 + t * dx
+        if math.isfinite(x_intersect):
+            return x_intersect
+    x_intersect = (1.0 - t) * x1 + t * x2
+    return x_intersect if math.isfinite(x_intersect) else None
+
+
+def _point_in_polygon_impl(
+    east: float,
+    north: float,
+    polygon: tuple[tuple[float, float], ...],
+    *,
+    on_boundary: bool,
+    on_error: bool,
+) -> bool:
+    """Shared ray-casting membership helper with configurable boundary and error polarity."""
+    if not (_is_finite_number(east) and _is_finite_number(north)):
+        return on_error
+    inside = False
+    n = len(polygon)
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        if not (
+            _is_finite_number(x1)
+            and _is_finite_number(y1)
+            and _is_finite_number(x2)
+            and _is_finite_number(y2)
+        ):
+            return on_error
+        if _point_on_segment(east, north, x1, y1, x2, y2):
+            return on_boundary
+        if (y1 > north) != (y2 > north):
+            x_intersect = _edge_x_intersect(north, x1, y1, x2, y2)
+            if x_intersect is None:
+                return on_error
+            if east < x_intersect:
+                inside = not inside
+    return inside
 
 
 def _max_safe_polygon_distance(
@@ -233,7 +272,13 @@ def _max_safe_polygon_distance(
         if not math.isfinite(mid):
             return 0.0
         mx, my = ax + mid * ux, ay + mid * uy
-        if not (math.isfinite(mx) and math.isfinite(my)):
+        ex, ey = ax + s1 * ux, ay + s1 * uy
+        if not (
+            math.isfinite(mx)
+            and math.isfinite(my)
+            and math.isfinite(ex)
+            and math.isfinite(ey)
+        ):
             return 0.0
         if point_in_polygon(mx, my, polygon):
             safe = s1
@@ -249,22 +294,7 @@ def _point_strictly_in_polygon(
 
     Fails closed as excluded (`True`) when inputs or crossing intermediates are non-finite.
     """
-    if not (_is_finite_number(east) and _is_finite_number(north)):
-        return True
-    inside = False
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        if _point_on_segment(east, north, x1, y1, x2, y2):
-            return False
-        if (y1 > north) != (y2 > north):
-            x_intersect = _edge_x_intersect(north, x1, y1, x2, y2)
-            if x_intersect is None:
-                return True
-            if east < x_intersect:
-                inside = not inside
-    return inside
+    return _point_in_polygon_impl(east, north, polygon, on_boundary=False, on_error=True)
 
 
 def _max_safe_exclusion_distance(
@@ -294,9 +324,15 @@ def _max_safe_exclusion_distance(
         if not math.isfinite(mid):
             return 0.0
         mx, my = ax + mid * ux, ay + mid * uy
-        if not (math.isfinite(mx) and math.isfinite(my)):
+        ex, ey = ax + s1 * ux, ay + s1 * uy
+        if not (
+            math.isfinite(mx)
+            and math.isfinite(my)
+            and math.isfinite(ex)
+            and math.isfinite(ey)
+        ):
             return 0.0
-        if not point_in_polygon(mx, my, polygon):
+        if not _point_in_polygon_impl(mx, my, polygon, on_boundary=True, on_error=True):
             safe = s1
         else:
             break
@@ -388,22 +424,7 @@ def point_in_polygon(
     east: float, north: float, polygon: tuple[tuple[float, float], ...]
 ) -> bool:
     """Return True if (east, north) lies inside or on the boundary of a simple polygon."""
-    if not (_is_finite_number(east) and _is_finite_number(north)):
-        return False
-    inside = False
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        if _point_on_segment(east, north, x1, y1, x2, y2):
-            return True
-        if (y1 > north) != (y2 > north):
-            x_intersect = _edge_x_intersect(north, x1, y1, x2, y2)
-            if x_intersect is None:
-                return False
-            if east < x_intersect:
-                inside = not inside
-    return inside
+    return _point_in_polygon_impl(east, north, polygon, on_boundary=True, on_error=False)
 
 
 def _validate_polygon(polygon: tuple[tuple[float, float], ...], name: str) -> None:

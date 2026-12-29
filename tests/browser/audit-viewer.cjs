@@ -775,6 +775,58 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#audit-view button.audit-bar-btn").count(), 0);
     assert.ok((await page.locator("#audit-view li.audit-bar-row").count()) >= 1);
 
+    // 4c. Minimal 1-decision safety audit uses singular "(1 marker focusable)" without Arrow/Home/End claim on both SVGs
+    const singleDecisionAudit = {
+      schema: "follow-me-safety-audit/1",
+      synthetic: true,
+      flight_ready: false,
+      record_decisions: true,
+      max_decision_log: 100,
+      total_decisions: 1,
+      retained_decisions: 1,
+      dropped_decisions: 0,
+      clamped_decisions: 0,
+      passed_decisions: 1,
+      kill_latched_decisions: 0,
+      reason_counts: {},
+      escalation: {
+        kill_latched: false,
+        kill_cause: null,
+        rtl_requested: false,
+        land_requested: false,
+        escalation_attempts: 0,
+        escalation_confirmed: false,
+        escalation_exhausted: false,
+        escalation_last_ack_result: null,
+      },
+      decisions: [
+        {
+          seq: 1,
+          timestamp_s: 0.5,
+          pose_en_m: { east_m: 1.0, north_m: 2.0, heading_deg: 0.0 },
+          altitude_m: 4.5,
+          raw_command: { yaw: 0.0, forward: 0.25, climb: 0.0 },
+          safe_command: { yaw: 0.0, forward: 0.25, climb: 0.0 },
+          clamped: false,
+          kill_latched: false,
+          reasons: [],
+        },
+      ],
+    };
+    await uploadFiles([{ name: "single-decision.json", body: singleDecisionAudit }]);
+    await page.waitForFunction(() =>
+      document.querySelector("#audit-status")?.textContent?.includes("single-decision.json") &&
+      document.querySelectorAll("#audit-view svg.audit-svg").length === 2,
+    );
+    const singleSvgLabels = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("#audit-view svg.audit-svg")).map((el) => el.getAttribute("aria-label") || ""),
+    );
+    assert.equal(singleSvgLabels.length, 2);
+    for (const lbl of singleSvgLabels) {
+      assert.ok(lbl.endsWith("(1 marker focusable)"), `expected "(1 marker focusable)" suffix, got: ${lbl}`);
+      assert.equal(lbl.includes("Arrow, Home, and End keys"), false, `1-marker plot must not claim Arrow/Home/End keys: ${lbl}`);
+    }
+
     // 5. Local inspect upload
     await uploadFiles([{ name: "local-inspect.json", body: inspectObj }]);
     await page.waitForFunction(() =>

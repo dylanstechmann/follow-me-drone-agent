@@ -4563,25 +4563,61 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
 
     # Intermediate float-overflow hardening regressions:
     # 1. _ray_polygon_splits returns None (and polygon/exclusion distance helpers fail closed to 0.0) on huge edges,
-    #    starting strictly outside huge_poly for _max_safe_exclusion_distance so it reaches _ray_polygon_splits.
+    #    starting strictly outside huge_poly with max_dist=3e306 so unsplit midpoint -1.05e307 stays outside huge_poly.
     from follow_me import safety_geometry as sg
 
     huge_poly = ((-1e307, -1e307), (5e306, -1e307), (5e306, 1e307), (-1e307, 1e307))
     assert sg._ray_polygon_splits(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) is None
     assert sg._max_safe_polygon_distance(-1e307, 0.0, 1.0, 0.0, 5e306, huge_poly) == 0.0
     assert sg._point_strictly_in_polygon(-1.2e307, 0.0, huge_poly) is False
-    assert sg._max_safe_exclusion_distance(-1.2e307, 0.0, 1.0, 0.0, 5e306, huge_poly) == 0.0
+    assert sg.point_in_polygon(-1.05e307, 0.0, huge_poly) is False
+    assert sg._max_safe_exclusion_distance(-1.2e307, 0.0, 1.0, 0.0, 3e306, huge_poly) == 0.0
 
-    # 1b. Fail-closed exclusion polarity:
-    #     - tall exclusion polygon with overflowing dy uses half-scaling so interior (5, 0) is excluded (inside_geofence False)
-    #     - midpoint overflow (mx == inf) at (1.5e308, 0.25) fails closed to 0.0 in _max_safe_exclusion_distance
+    # 1b. Separate half-scaling and on_error=True on excl_tall + non-finite vertex polygons:
     excl_tall = ((0.0, -1e308), (10.0, -1e308), (10.0, 1e308), (0.0, 1e308))
     env_excl_tall = SafetyEnvelope(max_radius_m=50.0, exclusion_polygons_en=(excl_tall,))
     assert sg._point_strictly_in_polygon(5.0, 0.0, excl_tall) is True
     assert env_excl_tall.inside_geofence(5.0, 0.0) is False
+    assert sg._point_strictly_in_polygon(-5.0, 0.0, excl_tall) is False
+    assert env_excl_tall.inside_geofence(-5.0, 0.0) is True
+    assert sg.point_in_polygon(5.0, 0.0, excl_tall) is True
     assert sg._point_strictly_in_polygon(float("nan"), 0.0, box) is True
+    non_finite_poly = ((0.0, -1.0), (float("inf"), -1.0), (1.0, 1.0))
+    assert sg._point_strictly_in_polygon(0.5, 0.0, non_finite_poly) is True
+    assert sg._point_in_polygon_impl(0.5, 0.0, non_finite_poly, on_boundary=True, on_error=True) is True
+    assert sg._max_safe_exclusion_distance(-2.0, 0.0, 1.0, 0.0, 1.0, non_finite_poly) == 0.0
+
+    # 1c. Decoupled _edge_x_intersect regressions (finite-dx DBL_MAX overflow, subnormal-y with overflowing dx, vertical DBL_MAX):
+    import sys
+
+    dmax = sys.float_info.max
+    assert sg._edge_x_intersect(0.0, 3e307, 0.1, dmax, 0.0) == dmax
+    assert sg._edge_x_intersect(0.0, -1e308, 0.0, 1e308, 5e-324) == -1e308
+    assert sg._edge_x_intersect(-1e306, dmax, -1e308, dmax, 1e308) == dmax
+
+    # 1d. Fail-closed exclusion polarity on CW polygon with DBL_MAX vertex + split-interval endpoint (ex, ey) overflow:
+    excl_cw = ((0.0, -0.1), (0.0, 0.1), (3e307, 0.1), (dmax, 0.0), (10.0, -0.1))
+    assert sg.segment_outside_polygon(1.0, -0.2, 1.0, 0.2, excl_cw) is False
+    assert sg._max_safe_exclusion_distance(1.0, -0.2, 0.0, 1.0, 0.4, excl_cw) <= 0.1 + 1e-9
+
     excl_small = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
     assert sg._max_safe_exclusion_distance(1.5e308, 0.25, 1.0, 0.0, 1e308, excl_small) == 0.0
+    # Endpoint overflow where midpoint mx=1.75e308 is finite while endpoint ex=2.0e308 == inf:
+    assert math.isfinite(1.5e308 + 0.25e308) and math.isinf(1.5e308 + 0.5e308)
+    assert sg._max_safe_exclusion_distance(1.5e308, 0.25, 1.0, 0.0, 0.5e308, excl_small) == 0.0
+
+    # Matching _max_safe_polygon_distance endpoint-overflow case where mx == dmax is finite inside poly while ex == inf:
+    poly_dmax = ((1.0e308, -1.0), (dmax, -1.0), (dmax, 1.0), (1.0e308, 1.0))
+    ax_dmax = 1.0e308
+    max_d_dmax = math.nextafter(dmax - ax_dmax, math.inf)
+    splits_dmax = sg._ray_polygon_splits(ax_dmax, 0.0, 1.0, 0.0, max_d_dmax, poly_dmax)
+    assert splits_dmax is not None and len(splits_dmax) >= 2
+    s0_last, s1_last = splits_dmax[-2], splits_dmax[-1]
+    mx_last = ax_dmax + (s0_last + 0.5 * (s1_last - s0_last))
+    ex_last = ax_dmax + s1_last
+    assert math.isfinite(mx_last) and sg.point_in_polygon(mx_last, 0.0, poly_dmax) is True
+    assert math.isinf(ex_last)
+    assert sg._max_safe_polygon_distance(ax_dmax, 0.0, 1.0, 0.0, max_d_dmax, poly_dmax) == 0.0
 
     # 2. _max_safe_circle_distance normalizes by max_radius_m so 1e155 avoids squaring overflow.
     big_circle_dist = sg._max_safe_circle_distance(5e154, 0.0, 1.0, 0.0, (0.0, 0.0), 1e155)
