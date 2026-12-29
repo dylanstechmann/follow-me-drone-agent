@@ -105,15 +105,51 @@ def sha512_b64_file(path: Path) -> str:
 
 
 def download_file(url: str, dst: Path) -> Path:
+    if not url.startswith("https://"):
+        raise ValueError(f"Only https:// URLs are permitted, got: {url!r}")
     if not dst.is_file():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(url, timeout=300) as r, dst.open("wb") as f:
-            while True:
-                buf = r.read(1 << 20)
-                if not buf:
-                    break
-                f.write(buf)
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.part")
+        try:
+            with urllib.request.urlopen(url, timeout=300) as r, tmp.open("wb") as f:
+                while True:
+                    buf = r.read(1 << 20)
+                    if not buf:
+                        break
+                    f.write(buf)
+            os.replace(tmp, dst)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return dst
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(f"--out points to a directory: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.part")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _describe_host_device() -> str:
+    if torch.cuda.is_available():
+        return torch.cuda.get_device_name(0)
+    cpus = os.cpu_count() or 1
+    if os.environ.get("COLAB_RELEASE_TAG") or Path("/content").is_dir():
+        return f"none (Colab CPU High-RAM, {cpus} vCPU)"
+    return f"none (CPU, {cpus} vCPU)"
 
 
 def iou(a: list[float], b: list[float]) -> float:
@@ -432,17 +468,19 @@ def benchmark_ssdlite(manifest: list[dict], data_dir: Path, latency_samples: int
 
     # 1-thread CPU latency sample
     prev_threads = torch.get_num_threads()
-    torch.set_num_threads(1)
-    model_cpu = model.to("cpu").eval()
     cpu_times_ms: list[float] = []
-    for item in manifest[:latency_samples]:
-        with Image.open(data_dir / item["file"]) as im:
-            arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
-            t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1)))
-        t0 = time.perf_counter()
-        model_cpu([t_in])
-        cpu_times_ms.append((time.perf_counter() - t0) * 1000.0)
-    torch.set_num_threads(prev_threads)
+    try:
+        torch.set_num_threads(1)
+        model_cpu = model.to("cpu").eval()
+        for item in manifest[:latency_samples]:
+            with Image.open(data_dir / item["file"]) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+                t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1)))
+            t0 = time.perf_counter()
+            model_cpu([t_in])
+            cpu_times_ms.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        torch.set_num_threads(prev_threads)
 
     param_bytes = sum(p.numel() * p.element_size() for p in model_cpu.parameters())
     return {
@@ -464,10 +502,14 @@ def main() -> int:
     parser.add_argument("--weights-dir", type=Path, required=True, help="Ephemeral weights cache dir")
     parser.add_argument("--out", type=Path, required=True, help="Compact JSON scorecard output path")
     args = parser.parse_args()
+    if args.out.exists() and args.out.is_dir():
+        parser.error(f"--out points to an existing directory: {args.out}")
 
     t0 = time.perf_counter()
     manifest_path = args.data_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, list) or not manifest:
+        raise ValueError(f"Expected non-empty manifest list in {manifest_path}")
     total_people = sum(len(m["people"]) for m in manifest)
     clear_people = sum(sum(1 for p in m["people"] if p[4] >= CLEAR) for m in manifest)
     manifest_sha256 = sha256_file(manifest_path)
@@ -500,7 +542,16 @@ def main() -> int:
         if spec["run_int8"]:
             int8_path = args.weights_dir / f"{key}_int8_dyn.onnx"
             if not int8_path.is_file():
-                quantize_dynamic(str(onnx_path), str(int8_path), weight_type=QuantType.QUInt8)
+                tmp_int8 = int8_path.with_name(f".{int8_path.name}.{os.getpid()}.part")
+                try:
+                    quantize_dynamic(str(onnx_path), str(tmp_int8), weight_type=QuantType.QUInt8)
+                    os.replace(tmp_int8, int8_path)
+                except BaseException:
+                    try:
+                        tmp_int8.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
             print(f"[bakeoff] running {key} dynamic INT8 (CPU)...")
             int8_res = benchmark_yolox(
                 int8_path, spec["input_size"], manifest, args.data_dir,
@@ -544,15 +595,14 @@ def main() -> int:
             "torchvision": torchvision.__version__,
             "onnxruntime": ort.__version__,
             "ort_providers": ort.get_available_providers(),
-            "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none (Colab CPU High-RAM)",
+            "gpu_name": _describe_host_device(),
         },
         "total_wall_s": round(time.perf_counter() - t0, 2),
         "models": models_out,
     }
 
     encoded = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8") + b"\n"
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(encoded)
+    _atomic_write_bytes(args.out, encoded)
     print(f"[bakeoff] wrote {args.out} ({len(encoded)} bytes, sha256={hashlib.sha256(encoded).hexdigest()})")
     return 0
 
