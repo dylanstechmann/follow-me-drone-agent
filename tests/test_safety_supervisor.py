@@ -4573,7 +4573,7 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
     assert sg.point_in_polygon(-1.05e307, 0.0, huge_poly) is False
     assert sg._max_safe_exclusion_distance(-1.2e307, 0.0, 1.0, 0.0, 3e306, huge_poly) == 0.0
 
-    # 1b. Separate half-scaling and on_error=True on excl_tall + non-finite vertex polygons:
+    # 1b. Separate half-scaling and on_error=True on excl_tall + non-finite vertex polygons (straddling, non-straddling, and finite-edge-first):
     excl_tall = ((0.0, -1e308), (10.0, -1e308), (10.0, 1e308), (0.0, 1e308))
     env_excl_tall = SafetyEnvelope(max_radius_m=50.0, exclusion_polygons_en=(excl_tall,))
     assert sg._point_strictly_in_polygon(5.0, 0.0, excl_tall) is True
@@ -4586,19 +4586,56 @@ def test_safety_geometry_and_wind_fail_closed_and_facade_propagation(
     assert sg._point_strictly_in_polygon(0.5, 0.0, non_finite_poly) is True
     assert sg._point_in_polygon_impl(0.5, 0.0, non_finite_poly, on_boundary=True, on_error=True) is True
     assert sg._max_safe_exclusion_distance(-2.0, 0.0, 1.0, 0.0, 1.0, non_finite_poly) == 0.0
+    # Non-straddling queries on non-finite-vertex polygons still fail closed via pre-pass vertex validation:
+    assert sg._point_strictly_in_polygon(0.5, 5.0, non_finite_poly) is True
+    assert sg._point_in_polygon_impl(0.5, 5.0, non_finite_poly, on_boundary=True, on_error=True) is True
+    assert sg.point_in_polygon(1.0, 0.0, ((0.0, -1.0), (10.0, -1.0), (10.0, 1.0), (float("inf"), 2.0), (0.0, 1.0))) is False
+    # Finite edge 0 before a NaN vertex later in polygon never short-circuits to on_boundary:
+    finite_then_nan = ((0.0, 0.0), (10.0, 0.0), (float("nan"), 10.0))
+    assert sg.point_in_polygon(5.0, 0.0, finite_then_nan) is False
+    assert sg._point_strictly_in_polygon(5.0, 0.0, finite_then_nan) is True
+    assert sg._max_safe_exclusion_distance(5.0, 0.0, 1.0, 0.0, 1e-12, finite_then_nan) == 0.0
 
-    # 1c. Decoupled _edge_x_intersect regressions (finite-dx DBL_MAX overflow, subnormal-y with overflowing dx, vertical DBL_MAX):
+    # 1c. Decoupled symmetric _edge_x_intersect regressions (finite-dx DBL_MAX, subnormal-y with overflowing dx,
+    #     vertical DBL_MAX, bool rejection, and CW/CCW cancellation immunity):
     import sys
 
     dmax = sys.float_info.max
     assert sg._edge_x_intersect(0.0, 3e307, 0.1, dmax, 0.0) == dmax
     assert sg._edge_x_intersect(0.0, -1e308, 0.0, 1e308, 5e-324) == -1e308
     assert sg._edge_x_intersect(-1e306, dmax, -1e308, dmax, 1e308) == dmax
+    assert sg._edge_x_intersect(0.0, False, -1.0, True, 1.0) is None  # type: ignore[arg-type]
+    assert sg._edge_x_intersect(-1e308, dmax, 1e308, 10.0, -1e308) == 10.0
 
-    # 1d. Fail-closed exclusion polarity on CW polygon with DBL_MAX vertex + split-interval endpoint (ex, ey) overflow:
+    excl_big_cw = ((0.0, -50.0), (0.0, 1e15), (1e18, 1e15), (50.0, 0.0), (50.0, -50.0))
+    for poly_orient in (excl_big_cw, tuple(reversed(excl_big_cw))):
+        env_orient = SafetyEnvelope(max_radius_m=100.0, exclusion_polygons_en=(poly_orient,))
+        assert env_orient.inside_geofence(25.0, 0.0) is False
+        assert sg.segment_outside_polygon(10.0, 0.0, 40.0, 0.0, poly_orient) is False
+
+    # 1d. Fail-closed exclusion polarity on CW polygon (including monkeypatched _edge_x_intersect -> None proof),
+    #     overflow-safe right-edge boundary detection (excl_155 & excl_tall), split-interval endpoint overflow, & 10**308 ints:
     excl_cw = ((0.0, -0.1), (0.0, 0.1), (3e307, 0.1), (dmax, 0.0), (10.0, -0.1))
     assert sg.segment_outside_polygon(1.0, -0.2, 1.0, 0.2, excl_cw) is False
     assert sg._max_safe_exclusion_distance(1.0, -0.2, 0.0, 1.0, 0.4, excl_cw) <= 0.1 + 1e-9
+    with monkeypatch.context() as mp:
+        mp.setattr(sg, "_edge_x_intersect", lambda *args: None)
+        assert sg._max_safe_exclusion_distance(1.0, -0.2, 0.0, 1.0, 0.4, excl_cw) <= 0.1 + 1e-9
+        assert sg.segment_outside_polygon(1.0, -0.2, 1.0, 0.2, excl_cw) is False
+
+    excl_155 = ((0.0, -1e155), (10.0, -1e155), (10.0, 1e155), (0.0, 1e155))
+    for tall_p in (excl_155, excl_tall):
+        assert sg.point_in_polygon(10.0, 0.0, tall_p) is True
+        assert sg._point_in_polygon_impl(10.0, 0.0, tall_p, on_boundary=True, on_error=True) is True
+    assert sg._max_safe_exclusion_distance(10.0, -1.0, 0.0, 1.0, 2.0, excl_155) == 0.0
+    assert sg.segment_outside_polygon(10.0, -1.0, 10.0, 1.0, excl_155) is False
+
+    # Large Python int (10**308) inputs coerce to float cleanly without raising OverflowError:
+    big_int = 10**308
+    assert sg._max_safe_exclusion_distance(-big_int, 0, 1, 0, big_int, box) == 0.0
+    assert sg._max_safe_polygon_distance(-big_int, 0, 1, 0, big_int, box) == 0.0
+    assert sg._edge_x_intersect(0, -big_int, -big_int, big_int, big_int) == 0.0
+    assert sg.point_in_polygon(0, 0, ((-big_int, -big_int), (big_int, -big_int), (big_int, big_int), (-big_int, big_int))) is True
 
     excl_small = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
     assert sg._max_safe_exclusion_distance(1.5e308, 0.25, 1.0, 0.0, 1e308, excl_small) == 0.0

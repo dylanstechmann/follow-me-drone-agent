@@ -54,21 +54,85 @@ def _check_finite_positive(value: float, name: str) -> float:
     return out
 
 
+def _point_on_segment_checked(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    tol: float = _EDGE_TOL,
+) -> bool | None:
+    """Return True if (px, py) lies within `tol` of closed segment AB, False if outside, or None on overflow/non-finite."""
+    if not all(_is_finite_number(v) for v in (px, py, ax, ay, bx, by, tol)):
+        return None
+    px, py = float(px), float(py)
+    ax, ay = float(ax), float(ay)
+    bx, by = float(bx), float(by)
+    eps = float(tol)
+    if eps < 0.0:
+        return None
+
+    # Fast overflow-safe axis-aligned bounding-box reject.
+    min_x, max_x = (ax, bx) if ax <= bx else (bx, ax)
+    min_y, max_y = (ay, by) if ay <= by else (by, ay)
+    if (
+        (px < min_x and (min_x - px) > eps)
+        or (px > max_x and (px - max_x) > eps)
+        or (py < min_y and (min_y - py) > eps)
+        or (py > max_y and (py - max_y) > eps)
+    ):
+        return False
+
+    dx = bx - ax
+    dy = by - ay
+    px_a = px - ax
+    py_a = py - ay
+    eps_s = eps
+    if not (
+        math.isfinite(dx)
+        and math.isfinite(dy)
+        and math.isfinite(px_a)
+        and math.isfinite(py_a)
+    ):
+        dx = 0.5 * bx - 0.5 * ax
+        dy = 0.5 * by - 0.5 * ay
+        px_a = 0.5 * px - 0.5 * ax
+        py_a = 0.5 * py - 0.5 * ay
+        eps_s = 0.5 * eps
+        if not (
+            math.isfinite(dx)
+            and math.isfinite(dy)
+            and math.isfinite(px_a)
+            and math.isfinite(py_a)
+        ):
+            return None
+    seg_len = math.hypot(dx, dy)
+    if not math.isfinite(seg_len):
+        dx *= 0.5
+        dy *= 0.5
+        px_a *= 0.5
+        py_a *= 0.5
+        eps_s *= 0.5
+        seg_len = math.hypot(dx, dy)
+        if not math.isfinite(seg_len):
+            return None
+    if seg_len <= eps_s:
+        d = math.hypot(px_a, py_a)
+        return None if not math.isfinite(d) else d <= eps_s
+    tx = dx / seg_len
+    ty = dy / seg_len
+    perp = abs(px_a * ty - py_a * tx)
+    proj = px_a * tx + py_a * ty
+    if not (math.isfinite(perp) and math.isfinite(proj)):
+        return None
+    return perp <= eps_s and -eps_s <= proj <= seg_len + eps_s
+
+
 def _point_on_segment(
     px: float, py: float, ax: float, ay: float, bx: float, by: float, tol: float = _EDGE_TOL
 ) -> bool:
-    cross = (px - ax) * (by - ay) - (py - ay) * (bx - ax)
-    seg_len = math.hypot(bx - ax, by - ay)
-    if not (math.isfinite(cross) and math.isfinite(seg_len)):
-        return False
-    if seg_len <= tol:
-        return math.hypot(px - ax, py - ay) <= tol
-    if abs(cross) > tol * seg_len:
-        return False
-    dot = (px - ax) * (bx - ax) + (py - ay) * (by - ay)
-    if not math.isfinite(dot):
-        return False
-    return -tol * seg_len <= dot <= seg_len * seg_len + tol * seg_len
+    return _point_on_segment_checked(px, py, ax, ay, bx, by, tol=tol) is True
 
 
 def _polygon_area(polygon: tuple[tuple[float, float], ...]) -> float:
@@ -139,11 +203,22 @@ def _ray_polygon_splits(
     max_dist: float,
     polygon: tuple[tuple[float, float], ...],
 ) -> list[float] | None:
+    if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)):
+        return None
+    ax, ay, ux, uy, max_dist = float(ax), float(ay), float(ux), float(uy), float(max_dist)
     splits = [0.0, max_dist]
     n = len(polygon)
     for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
+        rx1, ry1 = polygon[i]
+        rx2, ry2 = polygon[(i + 1) % n]
+        if not (
+            _is_finite_number(rx1)
+            and _is_finite_number(ry1)
+            and _is_finite_number(rx2)
+            and _is_finite_number(ry2)
+        ):
+            return None
+        x1, y1, x2, y2 = float(rx1), float(ry1), float(rx2), float(ry2)
         ex, ey = x2 - x1, y2 - y1
         qx, qy = x1 - ax, y1 - ay
         edge_len = math.hypot(ex, ey)
@@ -187,9 +262,19 @@ def _ray_polygon_splits(
 def _edge_x_intersect(
     north: float, x1: float, y1: float, x2: float, y2: float
 ) -> float | None:
-    """Compute horizontal ray-crossing x-coordinate with decoupled overflow fallbacks."""
+    """Compute horizontal ray-crossing x-coordinate symmetrically without cancellation or overflow."""
     if not all(_is_finite_number(v) for v in (north, x1, y1, x2, y2)):
         return None
+    north, x1, y1, x2, y2 = float(north), float(x1), float(y1), float(x2), float(y2)
+    d1 = abs(north - y1)
+    d2 = abs(north - y2)
+    if not (math.isfinite(d1) and math.isfinite(d2)):
+        d1 = abs(0.5 * north - 0.5 * y1)
+        d2 = abs(0.5 * north - 0.5 * y2)
+        if not (math.isfinite(d1) and math.isfinite(d2)):
+            return None
+    if d2 < d1 or (d2 == d1 and (y2, x2) < (y1, x1)):
+        x1, y1, x2, y2 = x2, y2, x1, y1
     dy = y2 - y1
     num = north - y1
     if math.isfinite(dy) and math.isfinite(num):
@@ -204,6 +289,10 @@ def _edge_x_intersect(
         t = half_num / half_dy
     if not math.isfinite(t):
         return None
+    if x1 == x2 or t == 0.0:
+        return x1
+    if t == 1.0:
+        return x2
     dx = x2 - x1
     if math.isfinite(dx):
         x_intersect = x1 + t * dx
@@ -224,25 +313,30 @@ def _point_in_polygon_impl(
     """Shared ray-casting membership helper with configurable boundary and error polarity."""
     if not (_is_finite_number(east) and _is_finite_number(north)):
         return on_error
-    inside = False
-    n = len(polygon)
-    for i in range(n):
-        x1, y1 = polygon[i]
-        x2, y2 = polygon[(i + 1) % n]
-        if not (
-            _is_finite_number(x1)
-            and _is_finite_number(y1)
-            and _is_finite_number(x2)
-            and _is_finite_number(y2)
-        ):
+    east_f = float(east)
+    north_f = float(north)
+    verts_list: list[tuple[float, float]] = []
+    for vertex in polygon:
+        vx, vy = vertex
+        if not (_is_finite_number(vx) and _is_finite_number(vy)):
             return on_error
-        if _point_on_segment(east, north, x1, y1, x2, y2):
+        verts_list.append((float(vx), float(vy)))
+    verts = tuple(verts_list)
+    inside = False
+    n = len(verts)
+    for i in range(n):
+        x1, y1 = verts[i]
+        x2, y2 = verts[(i + 1) % n]
+        on_seg = _point_on_segment_checked(east_f, north_f, x1, y1, x2, y2)
+        if on_seg is None:
+            return on_error
+        if on_seg:
             return on_boundary
-        if (y1 > north) != (y2 > north):
-            x_intersect = _edge_x_intersect(north, x1, y1, x2, y2)
+        if (y1 > north_f) != (y2 > north_f):
+            x_intersect = _edge_x_intersect(north_f, x1, y1, x2, y2)
             if x_intersect is None:
                 return on_error
-            if east < x_intersect:
+            if east_f < x_intersect:
                 inside = not inside
     return inside
 
@@ -256,7 +350,10 @@ def _max_safe_polygon_distance(
     polygon: tuple[tuple[float, float], ...],
 ) -> float:
     """Maximum distance s in [0, max_dist] along ray A + s*u staying entirely inside polygon."""
-    if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)) or max_dist < 0.0:
+    if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)):
+        return 0.0
+    ax, ay, ux, uy, max_dist = float(ax), float(ay), float(ux), float(uy), float(max_dist)
+    if max_dist < 0.0:
         return 0.0
     if max_dist <= _EDGE_TOL:
         ex, ey = ax + max_dist * ux, ay + max_dist * uy
@@ -268,11 +365,12 @@ def _max_safe_polygon_distance(
         return 0.0
     safe = 0.0
     for s0, s1 in zip(unique, unique[1:]):
-        mid = s0 + 0.5 * (s1 - s0)
+        s0_f, s1_f = float(s0), float(s1)
+        mid = s0_f + 0.5 * (s1_f - s0_f)
         if not math.isfinite(mid):
             return 0.0
         mx, my = ax + mid * ux, ay + mid * uy
-        ex, ey = ax + s1 * ux, ay + s1 * uy
+        ex, ey = ax + s1_f * ux, ay + s1_f * uy
         if not (
             math.isfinite(mx)
             and math.isfinite(my)
@@ -281,7 +379,7 @@ def _max_safe_polygon_distance(
         ):
             return 0.0
         if point_in_polygon(mx, my, polygon):
-            safe = s1
+            safe = s1_f
         else:
             break
     return safe
@@ -306,7 +404,10 @@ def _max_safe_exclusion_distance(
     polygon: tuple[tuple[float, float], ...],
 ) -> float:
     """Maximum distance s in [0, max_dist] along ray A + s*u staying outside exclusion polygon."""
-    if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)) or max_dist < 0.0:
+    if not all(_is_finite_number(v) for v in (ax, ay, ux, uy, max_dist)):
+        return 0.0
+    ax, ay, ux, uy, max_dist = float(ax), float(ay), float(ux), float(uy), float(max_dist)
+    if max_dist < 0.0:
         return 0.0
     if _point_strictly_in_polygon(ax, ay, polygon):
         return 0.0
@@ -320,11 +421,12 @@ def _max_safe_exclusion_distance(
         return 0.0
     safe = 0.0
     for s0, s1 in zip(unique, unique[1:]):
-        mid = s0 + 0.5 * (s1 - s0)
+        s0_f, s1_f = float(s0), float(s1)
+        mid = s0_f + 0.5 * (s1_f - s0_f)
         if not math.isfinite(mid):
             return 0.0
         mx, my = ax + mid * ux, ay + mid * uy
-        ex, ey = ax + s1 * ux, ay + s1 * uy
+        ex, ey = ax + s1_f * ux, ay + s1_f * uy
         if not (
             math.isfinite(mx)
             and math.isfinite(my)
@@ -333,7 +435,7 @@ def _max_safe_exclusion_distance(
         ):
             return 0.0
         if not _point_in_polygon_impl(mx, my, polygon, on_boundary=True, on_error=True):
-            safe = s1
+            safe = s1_f
         else:
             break
     return safe
@@ -349,6 +451,7 @@ def segment_outside_polygon(
     """Return True if segment AB never enters the interior or grazes along an edge of polygon."""
     if not all(_is_finite_number(v) for v in (ax, ay, bx, by)):
         return False
+    ax, ay, bx, by = float(ax), float(ay), float(bx), float(by)
     if _point_strictly_in_polygon(ax, ay, polygon) or _point_strictly_in_polygon(bx, by, polygon):
         return False
     dist = math.hypot(bx - ax, by - ay)
@@ -370,6 +473,7 @@ def segment_in_polygon(
     """Return True if the entire closed segment AB lies inside or on the boundary of polygon."""
     if not all(_is_finite_number(v) for v in (ax, ay, bx, by)):
         return False
+    ax, ay, bx, by = float(ax), float(ay), float(bx), float(by)
     if not (point_in_polygon(ax, ay, polygon) and point_in_polygon(bx, by, polygon)):
         return False
     dist = math.hypot(bx - ax, by - ay)
