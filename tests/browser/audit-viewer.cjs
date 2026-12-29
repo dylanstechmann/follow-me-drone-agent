@@ -1557,6 +1557,25 @@ const server = createServer(async (req, res) => {
         await page.waitForFunction(() => document.querySelectorAll("#tick-table tbody tr").length > 0);
       } else if (pageName === "parts.html") {
         await page.waitForFunction(() => document.querySelectorAll("#part-tabs .part-tab-btn").length > 0);
+      } else if (pageName === "camera.html") {
+        await page.waitForFunction(() => document.querySelectorAll("#colab-detector-table tbody tr").length === 6);
+        const camTableWrap = await page.evaluate(() => {
+          const wrap = document.querySelector("#colab-benchmarks-section .table-wrap");
+          return {
+            exists: Boolean(wrap),
+            tabindex: wrap?.getAttribute("tabindex"),
+            role: wrap?.getAttribute("role"),
+            ariaLabelledBy: wrap?.getAttribute("aria-labelledby"),
+            rows: document.querySelectorAll("#colab-detector-table tbody tr").length,
+          };
+        });
+        assert.deepEqual(camTableWrap, {
+          exists: true,
+          tabindex: "0",
+          role: "region",
+          ariaLabelledBy: "colab-benchmarks-title",
+          rows: 6,
+        });
       }
 
       if (pageName === "costs.html") {

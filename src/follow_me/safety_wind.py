@@ -216,19 +216,25 @@ def simulate_3d_wind(
     rider_altitude_m: float = 0.0,
     target_altitude_offset_m: float = 3.0,
     kill_at_s: float | None = None,
+    altitude_hold_gain_per_m: float | None = None,
 ) -> list[Sim3DTick]:
     """Run an isolated 3D climb + constant/gust wind kinematic verification rollout.
 
-    Combines the council's horizontal follow command with FollowController's vertical
-    framing climb loop, filters every command through `supervisor` (when `supervisor`
-    is `None`, uses the default envelope/kill-latch supervisor sharing
-    `safety_geometry`'s clamping core with `SafetySupervisor` without loading
-    `sitl_*`), and advances a 3D point-mass drone under synthetic constant/gust wind
-    disturbances.
+    Combines the council's horizontal follow command with either FollowController's
+    vertical framing climb loop (default, `altitude_hold_gain_per_m=None`) or an
+    opt-in metric baro/AGL altitude-hold proportional loop (`altitude_hold_gain_per_m > 0`),
+    filters every command through `supervisor` (when `supervisor` is `None`, uses
+    the default envelope/kill-latch supervisor sharing `safety_geometry`'s clamping
+    core with `SafetySupervisor` without loading `sitl_*`), and advances a 3D
+    point-mass drone under synthetic constant/gust wind disturbances.
     """
     _safety_geometry._check_finite_positive(dt, "dt")
     _safety_geometry._check_finite(rider_altitude_m, "rider_altitude_m")
     _safety_geometry._check_finite_positive(target_altitude_offset_m, "target_altitude_offset_m")
+    if altitude_hold_gain_per_m is not None:
+        _safety_geometry._check_finite_positive(
+            altitude_hold_gain_per_m, "altitude_hold_gain_per_m"
+        )
     if len(fixes) < 2:
         raise ValueError("need at least two fixes")
     for fix in fixes:
@@ -273,17 +279,23 @@ def simulate_3d_wind(
 
         result = council.tick(readings, Conditions(), now=t, pose=drone.pose)
 
-        # Compute climb command through FollowController's vertical framing law when tracking.
-        climb_cmd = result.command.climb
-        if result.estimate is not None and result.gain_scale > 0.0:
-            horiz_range = max(result.estimate.range, 1.0)
-            # Drone above desired altitude -> target sits below center (cy > 0.5) -> descend (climb < 0).
-            cy = 0.5 + math.atan2(drone.altitude_m - desired_alt, horiz_range) / council.vfov_rad
-            cy = max(0.0, min(1.0, cy))
-            vert_cmd = council.controller.update(
-                Detection(cx=0.5, cy=cy, height=council.controller.target_height)
-            )
-            climb_cmd = vert_cmd.climb * result.gain_scale
+        if altitude_hold_gain_per_m is not None:
+            # Opt-in metric altitude hold (baro/AGL loop) independent of horizontal range
+            # and GNSS dropout state; supervisor clamps and manual_kill still outrank it.
+            alt_err_cmd = float(altitude_hold_gain_per_m) * (desired_alt - drone.altitude_m)
+            climb_cmd = max(-1.0, min(1.0, alt_err_cmd)) if math.isfinite(alt_err_cmd) else 0.0
+        else:
+            # Compute climb command through FollowController's vertical framing law when tracking.
+            climb_cmd = result.command.climb
+            if result.estimate is not None and result.gain_scale > 0.0:
+                horiz_range = max(result.estimate.range, 1.0)
+                # Drone above desired altitude -> target sits below center (cy > 0.5) -> descend (climb < 0).
+                cy = 0.5 + math.atan2(drone.altitude_m - desired_alt, horiz_range) / council.vfov_rad
+                cy = max(0.0, min(1.0, cy))
+                vert_cmd = council.controller.update(
+                    Detection(cx=0.5, cy=cy, height=council.controller.target_height)
+                )
+                climb_cmd = vert_cmd.climb * result.gain_scale
 
         raw_cmd = Command(yaw=result.command.yaw, forward=result.command.forward, climb=climb_cmd)
         manual_kill = kill_at_s is not None and t >= kill_at_s - eps

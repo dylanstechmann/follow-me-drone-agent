@@ -129,6 +129,8 @@ const server = createServer(async (req, res) => {
       open: document.querySelector("#sim-options").open,
       follow: document.querySelector("#opt-follow-filtered").checked,
       camera: document.querySelector("#opt-camera").checked,
+      cameraDetector: document.querySelector("#opt-camera-detector").value,
+      cameraDetectorDisabled: document.querySelector("#opt-camera-detector").disabled,
       cameraCrop: document.querySelector("#opt-camera-crop").checked,
       cameraCropDisabled: document.querySelector("#opt-camera-crop").disabled,
       gate: document.querySelector("#opt-camera-gate").value,
@@ -140,8 +142,9 @@ const server = createServer(async (req, res) => {
       biasNorth: document.querySelector("#opt-bias-north").value,
     }));
     const defaultOptions = {
-      open: false, follow: false, camera: false, cameraCrop: false, cameraCropDisabled: true,
-      gate: "", gateDisabled: true, ble: false, tof: false, noiseM: "", biasEast: "", biasNorth: "",
+      open: false, follow: false, camera: false, cameraDetector: "", cameraDetectorDisabled: true,
+      cameraCrop: false, cameraCropDisabled: true, gate: "", gateDisabled: true,
+      ble: false, tof: false, noiseM: "", biasEast: "", biasNorth: "",
     };
     const upload = async (selector, name, data, mimeType) => page.locator(selector).setInputFiles({
       name, mimeType, buffer: Buffer.from(data),
@@ -152,13 +155,27 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#download-trace").isDisabled(), false, "Download button must enable once a trace loads");
     assert.deepEqual(await optionState(), defaultOptions, "Simulation options must start collapsed and off");
     await page.locator("#sim-options > summary").click();
+    assert.equal(await page.locator("#opt-camera-detector").isDisabled(), true);
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
     assert.equal(await page.locator("#opt-camera-gate").isDisabled(), true);
     await page.locator("#opt-camera").check();
+    assert.equal(await page.locator("#opt-camera-detector").isDisabled(), false);
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), false);
     assert.equal(await page.locator("#opt-camera-gate").isDisabled(), false);
     await page.locator("#opt-camera-crop").check();
+    // Selecting a whole-frame-only profile auto-unchecks and disables crop.
+    await page.locator("#opt-camera-detector").selectOption("yolox_tiny_int8");
+    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
+    assert.equal(await page.locator("#opt-camera-crop").isChecked(), false);
+    assert.match(await page.locator("#opt-camera-gate-note").textContent(), /yolox_tiny_int8.*whole-frame/i);
+    await page.locator("#opt-camera-detector").selectOption("ssdlite320");
+    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
+    await page.locator("#opt-camera-detector").selectOption("yolox_tiny");
+    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), false);
+    await page.locator("#opt-camera-crop").check();
     await page.locator("#opt-camera").uncheck();
+    assert.equal(await page.locator("#opt-camera-detector").isDisabled(), true);
+    assert.equal(await page.locator("#opt-camera-detector").inputValue(), "");
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
     assert.equal(await page.locator("#opt-camera-crop").isChecked(), false);
     assert.equal(await page.locator("#opt-camera-gate").isDisabled(), true);
@@ -233,6 +250,7 @@ const server = createServer(async (req, res) => {
     await page.locator("#sim-options > summary").click();
     await page.locator("#opt-follow-filtered").check();
     await page.locator("#opt-camera").check();
+    await page.locator("#opt-camera-detector").selectOption("yolox_s");
     await page.locator("#opt-camera-crop").check();
     await page.locator("#opt-camera-gate").fill("5");
     assert.deepEqual(
@@ -308,11 +326,12 @@ const server = createServer(async (req, res) => {
     await forget();
     assert.deepEqual(await optionState(), defaultOptions, "Forget after a finished run must reset the options");
 
-    // Wave 9 E2E: crop + BLE + synthetic GNSS east bias (+15 m) triggers range discrepancy,
-    // downloads locally as .trace.json with zero network requests, and re-imports cleanly.
+    // Wave 9 + Wave 28 E2E: detector profile (yolox_tiny) + crop + BLE + synthetic GNSS east bias (+15 m)
+    // triggers range discrepancy, renders Detector badge, downloads locally as .trace.json, and re-imports cleanly.
     const finishedBeforeCrop = workerEvents.filter((event) => event === "finished").length;
     await page.locator("#sim-options > summary").click();
     await page.locator("#opt-camera").check();
+    await page.locator("#opt-camera-detector").selectOption("yolox_tiny");
     await page.locator("#opt-camera-crop").check();
     await page.locator("#opt-ble").check();
     await page.locator("#opt-bias-east").fill("15");
@@ -321,8 +340,8 @@ const server = createServer(async (req, res) => {
     assert.equal(workerEvents.filter((event) => event === "finished").length, finishedBeforeCrop + 1);
     await page.waitForFunction(() => document.querySelector("#tick-panel .range-check"), null, { timeout: 5000 });
     const cropPills = await page.locator("#tick-panel .settings-badges .badge").allTextContents();
-    for (const pill of ["Simulated camera (crop)", "Synthetic BLE", "GNSS bias +15.0 E, +0.0 N m"]) {
-      assert.ok(cropPills.includes(pill), `missing Wave 9 pill: ${pill} in ${cropPills}`);
+    for (const pill of ["Simulated camera (crop)", "Detector: YOLOX-Tiny FP32", "Synthetic BLE", "GNSS bias +15.0 E, +0.0 N m"]) {
+      assert.ok(cropPills.includes(pill), `missing Wave 9/28 pill: ${pill} in ${cropPills}`);
     }
     const rangePanelText = await page.locator("#tick-panel .range-check").textContent();
     assert.match(rangePanelText, /Consistent: no — variance inflated/);
@@ -343,6 +362,7 @@ const server = createServer(async (req, res) => {
     const downloadedTrace = JSON.parse(downloadedBytes);
     assert.equal(downloadedTrace.format, "follow-me-trace/1");
     assert.equal(downloadedTrace.settings.camera.crop, true);
+    assert.equal(downloadedTrace.settings.camera.detector, "yolox_tiny");
     assert.deepEqual(downloadedTrace.settings.gnss_bias_en, [15, 0]);
     assert.deepEqual(bad, [], "Local trace export must make zero unexpected requests");
 
@@ -350,7 +370,7 @@ const server = createServer(async (req, res) => {
     await upload("#file-input", suggested, downloadedBytes, "application/json");
     await page.waitForFunction(() => document.querySelectorAll("#log-select option").length === 6, null, { timeout: 10000 });
     const reimportedPills = await page.locator("#tick-panel .settings-badges .badge").allTextContents();
-    for (const pill of ["Simulated camera (crop)", "Synthetic BLE", "GNSS bias +15.0 E, +0.0 N m"]) {
+    for (const pill of ["Simulated camera (crop)", "Detector: YOLOX-Tiny FP32", "Synthetic BLE", "GNSS bias +15.0 E, +0.0 N m"]) {
       assert.ok(reimportedPills.includes(pill), `missing re-imported pill: ${pill} in ${reimportedPills}`);
     }
     await forget();

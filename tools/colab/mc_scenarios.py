@@ -174,6 +174,7 @@ def replay_seed_stdlib(
     max_radius_m: float = DEFAULT_MAX_RADIUS_M,
     min_altitude_m: float = DEFAULT_MIN_ALT_M,
     max_altitude_m: float = DEFAULT_MAX_ALT_M,
+    altitude_hold_gain_per_m: float | None = None,
 ) -> dict[str, object]:
     """Replay ``seed`` deterministically through pure-stdlib ``simulate_3d_wind`` + ``SafetySupervisor``."""
     spec = sample_episode_spec(seed)
@@ -215,6 +216,7 @@ def replay_seed_stdlib(
         start=start,
         rider_altitude_m=0.0,
         target_altitude_offset_m=DEFAULT_TARGET_ALT_M,
+        altitude_hold_gain_per_m=altitude_hold_gain_per_m,
     )
 
     horiz_dists: list[float] = []

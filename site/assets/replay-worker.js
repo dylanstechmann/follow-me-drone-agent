@@ -4,9 +4,13 @@
 import { errorText, loadPython } from "./python.js";
 
 const OPTION_KEYS = new Set([
-  "follow_filtered", "close_approach_camera_gate_m", "camera", "camera_crop",
+  "follow_filtered", "close_approach_camera_gate_m", "camera", "camera_crop", "camera_detector",
   "range_sensor", "noise_m", "seed", "gnss_bias_en",
 ]);
+const DETECTOR_PROFILES = new Set([
+  "yolox_nano", "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320",
+]);
+const WHOLE_FRAME_ONLY_DETECTORS = new Set(["yolox_tiny_int8", "ssdlite320"]);
 const RANGE_SENSOR_KEYS = new Set(["ble", "tof", "ble_noise_db", "tof_noise_m", "seed"]);
 const MAX_RANGE_NOISE = 100;
 const MAX_GNSS_NOISE_M = 100;
@@ -116,6 +120,19 @@ export function serializeWorkerOptions(options) {
   }
   if (clean.camera_crop === true && clean.camera !== true) {
     throw new Error("Simulation options camera_crop requires camera to be true.");
+  }
+  if (Object.hasOwn(options, "camera_detector")) {
+    const detector = options.camera_detector;
+    if (typeof detector !== "string" || !DETECTOR_PROFILES.has(detector)) {
+      throw new Error("Simulation options camera_detector must be a known permissive detector profile.");
+    }
+    if (clean.camera !== true) {
+      throw new Error("Simulation options camera_detector requires camera to be true.");
+    }
+    if (clean.camera_crop === true && WHOLE_FRAME_ONLY_DETECTORS.has(detector)) {
+      throw new Error(`Simulation options camera_crop is not supported with camera_detector ${detector}.`);
+    }
+    clean.camera_detector = detector;
   }
   if (Object.hasOwn(options, "close_approach_camera_gate_m")) {
     const gate = options.close_approach_camera_gate_m;

@@ -543,3 +543,77 @@ def test_trace_track_preserves_submillimeter_nonzero_disturbance():
     tr = trace_track(fixes, noise_m=0.0001, seed=3, gnss_bias_en=(0.0001, -0.0002))
     assert tr["settings"]["gnss_noise"] == {"sigma_m": 0.0001, "seed": 3, "synthetic": True}
     assert tr["settings"]["gnss_bias_en"] == [0.0001, -0.0002]
+
+
+def test_detector_profiles_and_camera_for_profile_behavior():
+    from follow_me.sim import DETECTOR_PROFILES, Camera, DetectorProfile
+
+    assert set(DETECTOR_PROFILES) == {
+        "yolox_nano", "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320",
+    }
+    for name, prof in DETECTOR_PROFILES.items():
+        assert isinstance(prof, DetectorProfile)
+        assert prof.name == name
+        assert len(prof.recall) == 10
+        assert prof.license in ("Apache-2.0", "BSD-3-Clause")
+
+    # Default Camera() omits detector_profile and preserves exact settings keys.
+    fixes = moving(3.0, seconds=10.0)
+    default_cam = trace_track(fixes, camera=Camera())
+    assert default_cam["settings"]["camera"] == {"simulated": True}
+    assert "detector" not in default_cam["settings"]["camera"]
+
+    # Named profiles emit settings.camera.detector and support kwargs like seed.
+    tiny_crop = Camera.for_profile("yolox_tiny", crop=True, seed=9)
+    assert tiny_crop.detector_profile == "yolox_tiny"
+    assert tiny_crop.crop is True
+    assert tiny_crop.seed == 9
+    tr_tiny = trace_track(fixes, camera=tiny_crop)
+    assert tr_tiny["settings"]["camera"] == {"simulated": True, "crop": True, "detector": "yolox_tiny"}
+
+    int8_whole = Camera.for_profile("yolox_tiny_int8")
+    assert int8_whole.detector_profile == "yolox_tiny_int8"
+    assert int8_whole.crop is False
+    tr_int8 = trace_track(fixes, camera=int8_whole)
+    assert tr_int8["settings"]["camera"] == {"simulated": True, "detector": "yolox_tiny_int8"}
+
+    # At 25 m standing separation (frozen drone), YOLOX-S 640 sees the rider far more often than SSDLite320.
+    far_fixes = standing(0.0, 25.0, seconds=120.0)
+    start = DroneState(0.0, 0.0, 0.0)
+    frozen = Limits(max_speed_mps=0.0)
+    c_s = Council(**P_ONLY)
+    c_ssd = Council(**P_ONLY)
+    s_share = summarize(
+        simulate(far_fixes, council=c_s, limits=frozen, start=start, camera=Camera.for_profile("yolox_s", seed=1)),
+        c_s, 0.5,
+    )["camera_share"]
+    ssd_share = summarize(
+        simulate(far_fixes, council=c_ssd, limits=frozen, start=start, camera=Camera.for_profile("ssdlite320", seed=1)),
+        c_ssd, 0.5,
+    )["camera_share"]
+    assert s_share > ssd_share + 0.35
+
+
+def test_camera_for_profile_and_post_init_reject_invalid_profiles_and_unsupported_crop():
+    from follow_me.sim import Camera
+
+    class _StrSub(str):
+        pass
+
+    for bad_name in ("", "unknown", "yolov8n", 123, True, _StrSub("yolox_nano")):
+        with pytest.raises(ValueError, match="unknown detector profile"):
+            Camera.for_profile(bad_name)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="unknown detector_profile"):
+            Camera(detector_profile=bad_name)  # type: ignore[arg-type]
+
+    for bad_crop in (1, "yes", None):
+        with pytest.raises(ValueError, match="crop must be a boolean"):
+            Camera.for_profile("yolox_nano", crop=bad_crop)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="crop must be a boolean"):
+            Camera(crop=bad_crop)  # type: ignore[arg-type]
+
+    for whole_only in ("yolox_tiny_int8", "ssdlite320"):
+        with pytest.raises(ValueError, match="no measured crop_recall"):
+            Camera.for_profile(whole_only, crop=True)
+        with pytest.raises(ValueError, match="no measured crop_recall"):
+            Camera(crop=True, detector_profile=whole_only)

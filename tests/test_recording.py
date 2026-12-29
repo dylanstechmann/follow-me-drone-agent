@@ -577,3 +577,72 @@ def test_main_cli_bad_paths_and_help_never_raise_system_exit(tmp_path, capsys):
     rc_help = recording.main(["recording", "--help"])
     assert type(rc_help) is int and rc_help == 0
     assert "follow_me.recording" in capsys.readouterr().out
+
+
+# --- Wave 28: Permissive detector profiles (--camera-detector) ---------------------
+
+def test_run_gpx_and_cli_support_camera_detector_profiles(tmp_path, capsys):
+    text = noisy_walk(seconds=40, sigma=0.0, reported=1.5)
+    path = tmp_path / "ride.gpx"
+    path.write_text(text, encoding="utf-8")
+
+    # Default camera=True without camera_detector stays byte-identical (no "detector" key).
+    plain_cam = run_gpx(text, camera=True)
+    assert plain_cam["settings"]["camera"] == {"simulated": True}
+    assert "options: camera" in summary_lines(plain_cam)
+
+    # Named detector with crop.
+    tr_tiny = run_gpx(text, camera=True, camera_detector="yolox_tiny", camera_crop=True)
+    assert tr_tiny["settings"]["camera"] == {"simulated": True, "crop": True, "detector": "yolox_tiny"}
+    assert "camera (yolox_tiny, crop)" in "\n".join(summary_lines(tr_tiny))
+
+    # Named whole-frame detector without crop.
+    tr_int8 = run_gpx(text, camera=True, camera_detector="yolox_tiny_int8")
+    assert tr_int8["settings"]["camera"] == {"simulated": True, "detector": "yolox_tiny_int8"}
+    assert "camera (yolox_tiny_int8)" in "\n".join(summary_lines(tr_int8))
+
+    # CLI parity for --camera-detector + --camera-crop.
+    rc = recording.main([
+        "recording", "--json", "--camera", "--camera-detector", "yolox_tiny", "--camera-crop", str(path),
+    ])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == tr_tiny
+
+    rc_sum = recording.main([
+        "recording", "--camera", "--camera-detector", "yolox_tiny_int8", str(path),
+    ])
+    assert rc_sum == 0
+    assert "camera (yolox_tiny_int8)" in capsys.readouterr().out
+
+
+class _StrSub(str):
+    pass
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"camera": True, "camera_detector": ""}, "camera_detector must be one of"),
+    ({"camera": True, "camera_detector": "yolov8n"}, "camera_detector must be one of"),
+    ({"camera": True, "camera_detector": 123}, "camera_detector must be one of"),
+    ({"camera": True, "camera_detector": True}, "camera_detector must be one of"),
+    ({"camera": True, "camera_detector": _StrSub("yolox_nano")}, "camera_detector must be one of"),
+    ({"camera": False, "camera_detector": "yolox_tiny"}, "camera_detector requires camera=True"),
+    ({"camera": True, "camera_detector": "yolox_tiny_int8", "camera_crop": True}, "camera_crop is not supported"),
+    ({"camera": True, "camera_detector": "ssdlite320", "camera_crop": True}, "camera_crop is not supported"),
+])
+def test_run_gpx_rejects_invalid_camera_detector_combinations(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        run_gpx(walk(seconds=10), **kwargs)
+
+
+@pytest.mark.parametrize("extra_args, err_match", [
+    (["--camera-detector", "yolox_tiny"], "--camera-detector requires --camera"),
+    (["--camera", "--camera-detector", "yolox_tiny_int8", "--camera-crop"], "--camera-crop is not supported"),
+    (["--camera", "--camera-detector", "ssdlite320", "--camera-crop"], "--camera-crop is not supported"),
+    (["--camera", "--camera-detector", "unknown_model"], "invalid choice"),
+])
+def test_main_cli_rejects_bad_camera_detector_flags_with_exit_2(tmp_path, capsys, extra_args, err_match):
+    path = tmp_path / "walk.gpx"
+    path.write_text(walk(seconds=10), encoding="utf-8")
+    rc = recording.main(["recording", *extra_args, str(path)])
+    assert type(rc) is int and rc == 2
+    assert err_match in capsys.readouterr().err

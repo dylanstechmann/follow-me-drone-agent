@@ -80,6 +80,11 @@ const GATE_TEXT = /^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const SIGNED_NUMBER_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const MAX_GNSS_NOISE_M = 100;
 const MAX_GNSS_BIAS_M = 500;
+export const DETECTOR_PROFILES = Object.freeze([
+  "yolox_nano", "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320",
+]);
+const DETECTOR_PROFILE_SET = new Set(DETECTOR_PROFILES);
+export const WHOLE_FRAME_ONLY_DETECTORS = new Set(["yolox_tiny_int8", "ssdlite320"]);
 
 function parseBoundedSigned(raw, min, max, label) {
   const text = String(raw ?? "").trim();
@@ -95,15 +100,25 @@ function parseBoundedSigned(raw, min, max, label) {
 }
 
 // Turn the Simulation options controls into run_gpx keyword options (or say why not).
-// Camera crop and the close-approach gate only count while the simulated camera is on.
+// Detector profile, camera crop, and the close-approach gate only count while the simulated camera is on.
 export function buildSimOptions({
-  followFiltered, camera, cameraCrop, cameraGateText, ble, tof,
+  followFiltered, camera, cameraDetector = "", cameraCrop, cameraGateText, ble, tof,
   noiseMText, biasEastText, biasNorthText,
 } = {}) {
   const options = {};
   if (followFiltered) options.follow_filtered = true;
   if (camera) {
     options.camera = true;
+    const detector = String(cameraDetector ?? "").trim();
+    if (detector) {
+      if (!DETECTOR_PROFILE_SET.has(detector)) {
+        return { options: null, error: "Unknown camera detector profile." };
+      }
+      if (cameraCrop && WHOLE_FRAME_ONLY_DETECTORS.has(detector)) {
+        return { options: null, error: `Crop is not available for ${detector} (whole-frame curve only).` };
+      }
+      options.camera_detector = detector;
+    }
     if (cameraCrop) options.camera_crop = true;
     const text = String(cameraGateText ?? "").trim();
     if (text) {
@@ -148,6 +163,9 @@ export function formatRecordingCommand(options = null) {
     if (options.follow_filtered === true) flags.push("--follow-filtered");
     if (options.camera === true) {
       flags.push("--camera");
+      if (typeof options.camera_detector === "string" && DETECTOR_PROFILE_SET.has(options.camera_detector)) {
+        flags.push("--camera-detector", options.camera_detector);
+      }
       if (options.camera_crop === true) flags.push("--camera-crop");
     }
     if (typeof options.close_approach_camera_gate_m === "number" &&
@@ -187,8 +205,14 @@ export function formatRecordingCommand(options = null) {
 function settingsProblem(settings) {
   if (!plainObject(settings)) return "This trace's settings must be an object.";
   if (settings.camera != null) {
-    if (!plainObject(settings.camera) || typeof settings.camera.simulated !== "boolean" ||
-        (settings.camera.crop !== undefined && typeof settings.camera.crop !== "boolean")) {
+    const cam = settings.camera;
+    const badDetector = cam.detector !== undefined &&
+      (typeof cam.detector !== "string" || !DETECTOR_PROFILE_SET.has(cam.detector));
+    const badDetectorCrop = cam.crop === true && typeof cam.detector === "string" &&
+      WHOLE_FRAME_ONLY_DETECTORS.has(cam.detector);
+    if (!plainObject(cam) || typeof cam.simulated !== "boolean" ||
+        (cam.crop !== undefined && typeof cam.crop !== "boolean") ||
+        badDetector || badDetectorCrop) {
       return "This trace has invalid camera settings.";
     }
   }

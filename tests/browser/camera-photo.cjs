@@ -203,9 +203,17 @@ const server = createServer(async (req, res) => {
     });
     page.on("websocket", (socket) => bad.push(["WebSocket", socket.url()]));
 
-    // 1. Load camera.html and confirm vendored js-aruco2 rendered the marker SVG.
+    // 1. Load camera.html and confirm vendored js-aruco2 rendered the marker SVG and benchmark table loaded 6 rows.
     await page.goto(`${base}/camera.html`);
-    await page.waitForFunction(() => Boolean(document.querySelector("#marker svg rect")));
+    await page.waitForFunction(() =>
+      Boolean(document.querySelector("#marker svg rect")) &&
+      document.querySelectorAll("#colab-detector-table tbody tr").length === 6,
+    );
+    const benchText = await page.locator("#colab-benchmarks-section").textContent();
+    assert.match(benchText, /YOLOX-Nano/);
+    assert.match(benchText, /YOLOX-Tiny/);
+    assert.match(benchText, /SSDLite320/);
+    assert.match(benchText, /BSD-3-Clause/);
     assert.equal(await page.locator("#start").isDisabled(), false);
     assert.equal(await page.locator("#stop").isDisabled(), true);
     assert.equal(await page.locator("#photo").isDisabled(), false);
@@ -357,7 +365,12 @@ const server = createServer(async (req, res) => {
     await noVendorPage.goto(`${base}/no-vendor/camera.html`);
     await noVendorPage.waitForFunction(() => {
       const status = document.querySelector("#status");
-      return Boolean(status && status.classList.contains("error") && /no detector/i.test(status.textContent));
+      return Boolean(
+        status &&
+        status.classList.contains("error") &&
+        /no detector/i.test(status.textContent) &&
+        document.querySelectorAll("#colab-detector-table tbody tr").length === 6,
+      );
     });
     const disabledState = await noVendorPage.evaluate(() => {
       const fileBtn = document.querySelector("#photo").closest(".file-btn");

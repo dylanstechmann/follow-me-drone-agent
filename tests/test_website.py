@@ -19,8 +19,9 @@ from follow_me.council import Council
 from follow_me.sim import EXAMPLE_NOTE, Camera, example_track, trace_track
 from follow_me.scenario import PRESET_IDS, trace_scenario
 from follow_me.website import (
-    MARKER, PY_MODULES, VENDOR, audit_examples_data, build, check_integrity, costs_data, fetch_vendor, main,
-    markdown_section, replay_data, scenario_catalog, scenario_data, sim_example_data, spc_summary_data,
+    MARKER, PY_MODULES, VENDOR, audit_examples_data, build, check_integrity, colab_benchmarks_data,
+    costs_data, fetch_vendor, main, markdown_section, replay_data, scenario_catalog, scenario_data,
+    sim_example_data, spc_summary_data,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -50,6 +51,7 @@ class _Links(HTMLParser):
 
 def test_site_builds_every_page_and_its_data(site):
     for name in (*PAGES, "assets/style.css", "assets/common.js", "data/costs.json",
+                 "data/colab-benchmarks.json",
                  "data/replay-example.json", "data/replay.example.json", "data/sim-example.json",
                  "data/audit-example-inspect.json", "data/audit-example-baseline.json",
                  "data/audit-example-diff.json", "data/audit-example-gate.json",
@@ -404,9 +406,13 @@ def test_replay_page_offers_collapsed_off_by_default_simulation_options(site):
     page = (site / "replay.html").read_text(encoding="utf-8")
     details = re.search(r'<details id="sim-options"[^>]*>', page)
     assert details and " open" not in details.group(0)
-    for control in ("opt-follow-filtered", "opt-camera", "opt-camera-gate", "opt-ble", "opt-tof"):
+    for control in ("opt-follow-filtered", "opt-camera", "opt-camera-detector", "opt-camera-gate", "opt-ble", "opt-tof"):
         assert f'id="{control}"' in page and f'<label for="{control}"' in page
         assert f'id="{control}" checked' not in page
+    assert re.search(r'id="opt-camera-detector"[^>]*\bdisabled\b', page)
+    assert re.search(r'id="opt-camera-detector"[^>]*\baria-describedby="opt-camera-gate-note"', page)
+    for prof_id in ("yolox_nano", "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320"):
+        assert f'value="{prof_id}"' in page
     assert re.search(r'id="opt-camera-gate"[^>]*\bdisabled\b', page)
     assert re.search(r'id="opt-camera-gate"[^>]*\bmin="0\.01"[^>]*\bstep="0\.01"', page)
     assert re.search(r'id="opt-camera-gate"[^>]*\baria-describedby="opt-camera-gate-note"', page)
@@ -656,9 +662,9 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     ):
         assert req_reason in all_gate_reasons, req_reason
 
-    # Built site file count stays strictly at 78 files (PY_MODULES == 16; +3 audit ES modules)
+    # Built site file count stays strictly at 79 files (PY_MODULES == 16; +data/colab-benchmarks.json)
     built_files = [p for p in site.rglob("*") if p.is_file()]
-    assert len(built_files) == 78
+    assert len(built_files) == 79
 
     # Zero host path leaks or internal Wave jargon in any generated audit example JSON
     for name in (
@@ -815,7 +821,7 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
         "replay.html": [('aria-label', "Replay ticks table")],
         "scenario.html": [('aria-label', "Scenario events table")],
         "audit.html": [],
-        "camera.html": [],
+        "camera.html": [('aria-labelledby', "colab-benchmarks-title")],
     }
     built_html_pages = sorted(p.name for p in site.glob("*.html"))
     assert set(built_html_pages) == set(PAGES) == set(expected_table_regions)
@@ -830,7 +836,7 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
             assert 'tabindex="0"' in wrap, f"{page}: missing tabindex='0' on {wrap}"
             assert 'role="region"' in wrap, f"{page}: missing role='region' on {wrap}"
             assert f'{attr_name}="{expected_val}"' in wrap, f"{page}: missing {attr_name}='{expected_val}' on {wrap}"
-    assert total_static_table_wraps == 8
+    assert total_static_table_wraps == 9
 
     # 4. CSS tokens & contrast/focus rules in style.css and scenario.css (exact parity across dark blocks)
     style_css = (site / "assets" / "style.css").read_text(encoding="utf-8")
@@ -898,3 +904,55 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
     assert "var(--link)" in scenario_css
     assert "var(--btn-primary-bg)" in scenario_css
     assert "var(--btn-primary-ink)" in scenario_css
+
+
+def test_colab_benchmarks_data_and_camera_showcase_section(site):
+    bench_path = site / "data" / "colab-benchmarks.json"
+    assert bench_path.is_file()
+    raw = bench_path.read_text(encoding="utf-8")
+    assert "/workspace" not in raw and "/tmp" not in raw and "/home/" not in raw
+    assert "Wave " not in raw
+
+    data = json.loads(raw)
+    assert data == colab_benchmarks_data()
+    assert data["schema"] == "follow-me-site-colab-benchmarks/1"
+    assert data["synthetic_research_only"] is True
+    assert data["flight_ready"] is False
+    assert data["owner_review_performed"] is False
+    assert data["dataset"]["photo_count"] == 500
+    assert data["dataset"]["person_count_all"] == 1950
+    assert len(data["dataset"]["manifest_sha256"]) == 64
+
+    models = data["detector_models"]
+    assert [m["id"] for m in models] == [
+        "yolox_nano_fp32",
+        "yolox_nano_int8_dyn",
+        "yolox_tiny_fp32",
+        "yolox_tiny_int8_dyn",
+        "yolox_s_fp32",
+        "ssdlite320_mobilenet_v3_large_fp32",
+    ]
+    assert [m["profile_id"] for m in models] == [
+        "yolox_nano", None, "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320",
+    ]
+    for m in models:
+        assert m["license"] in ("Apache-2.0", "BSD-3-Clause")
+        assert m["size_basis"] in ("onnx_file_bytes", "fp32_param_bytes")
+    assert models[-1]["size_basis"] == "fp32_param_bytes"
+
+    mc = data["wind_mc_summary"]
+    assert mc["episodes"] == 50_000
+    assert mc["total_episodes"] == 150_000
+    assert mc["parity_max_abs_diff_clamped_ticks"] == 0
+    assert mc["parity_max_abs_diff_max_hd_m"] <= 1e-3
+    assert len(mc["wind_bins"]) == 4
+
+    camera_html = (site / "camera.html").read_text(encoding="utf-8")
+    assert 'id="colab-benchmarks-section"' in camera_html
+    assert '<h2 id="colab-benchmarks-title">Offline permissive-licence detector comparison</h2>' in camera_html
+    assert 'id="colab-detector-table"' in camera_html
+    assert "flight_ready: false" in camera_html
+    assert "docs/colab-benchmarks.md" in camera_html
+    camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
+    assert "data/colab-benchmarks.json" in camera_js
+    assert "innerHTML" not in camera_js

@@ -5,6 +5,7 @@
 import { clear, fetchJSON, fixed, h, ImportRace, initPage, makeTooltip, MODES, modeInfo, niceMax, percent, signed, sourceInfo, svg } from "./common.js";
 
 import {
+  WHOLE_FRAME_ONLY_DETECTORS,
   buildSimOptions,
   formatRecordingCommand,
   replayFileKind,
@@ -34,8 +35,10 @@ const els = {
   simOptions: $("sim-options"),
   optFollow: $("opt-follow-filtered"),
   optCamera: $("opt-camera"),
+  optCameraDetector: $("opt-camera-detector"),
   optCameraCrop: $("opt-camera-crop"),
   optGate: $("opt-camera-gate"),
+  optCameraGateNote: $("opt-camera-gate-note"),
   optBle: $("opt-ble"),
   optTof: $("opt-tof"),
   optNoiseM: $("opt-noise-m"),
@@ -205,6 +208,7 @@ function readSimOptions() {
   return buildSimOptions({
     followFiltered: els.optFollow.checked,
     camera: els.optCamera.checked,
+    cameraDetector: els.optCameraDetector ? els.optCameraDetector.value : "",
     cameraCrop: els.optCameraCrop.checked,
     cameraGateText: numberText(els.optGate),
     ble: els.optBle.checked,
@@ -231,15 +235,28 @@ function syncSimOptionsAvailability() {
 
 function syncCameraOptions() {
   const on = state.python && els.optCamera.checked;
-  els.optCameraCrop.disabled = !on;
-  if (!on) els.optCameraCrop.checked = false;
+  if (els.optCameraDetector) {
+    els.optCameraDetector.disabled = !on;
+    if (!on) els.optCameraDetector.value = "";
+  }
+  const detector = els.optCameraDetector ? els.optCameraDetector.value : "";
+  const wholeOnly = WHOLE_FRAME_ONLY_DETECTORS.has(detector);
+  const cropAllowed = on && !wholeOnly;
+  els.optCameraCrop.disabled = !cropAllowed;
+  if (!cropAllowed) els.optCameraCrop.checked = false;
   els.optGate.disabled = !on;
   if (!on) els.optGate.value = "";
+  if (els.optCameraGateNote) {
+    els.optCameraGateNote.textContent = wholeOnly
+      ? `${detector} only has a whole-frame recall curve from the offline benchmark, so crop is disabled for this profile. Camera gate applies while Simulated camera is checked (at least 0.01 m, or empty for no gate).`
+      : "Detector profile, crop, and camera gate apply only when Simulated camera is checked (gate at least 0.01 m, or empty for no gate; whole-frame profiles disable crop).";
+  }
 }
 
 function resetSimOptions() {
   for (const box of [els.optFollow, els.optCamera, els.optCameraCrop, els.optBle, els.optTof]) box.checked = false;
   for (const field of [els.optGate, els.optNoiseM, els.optBiasEast, els.optBiasNorth]) field.value = "";
+  if (els.optCameraDetector) els.optCameraDetector.value = "";
   els.simOptions.open = false;
   syncSimOptionsAvailability();
 }
@@ -634,6 +651,14 @@ function commandRows(command) {
   });
 }
 
+const DETECTOR_LABELS = {
+  yolox_nano: "YOLOX-Nano",
+  yolox_tiny: "YOLOX-Tiny FP32",
+  yolox_tiny_int8: "YOLOX-Tiny INT8",
+  yolox_s: "YOLOX-S 640",
+  ssdlite320: "SSDLite320",
+};
+
 // Pills for the opt-in simulation settings a trace was made with. Imported traces are
 // untrusted, so only booleans and finite numbers are read, and text goes in as text.
 function settingBadges(settings) {
@@ -644,6 +669,10 @@ function settingBadges(settings) {
   if (Number.isFinite(gate) && gate > 0) out.push(`Camera gate ≤ ${fixed(gate, 2)} m`);
   if (settings.camera != null && settings.camera.simulated === true) {
     out.push(settings.camera.crop === true ? "Simulated camera (crop)" : "Simulated camera");
+    const det = settings.camera.detector;
+    if (typeof det === "string" && Object.hasOwn(DETECTOR_LABELS, det)) {
+      out.push(`Detector: ${DETECTOR_LABELS[det]}`);
+    }
   }
   const range = settings.range_sensor;
   if (range && (range.ble === true || range.tof === true)) {
@@ -1136,6 +1165,7 @@ function wire() {
   els.download.addEventListener("click", downloadTrace);
   els.forget.addEventListener("click", forgetFiles);
   els.optCamera.addEventListener("change", syncCameraOptions);
+  if (els.optCameraDetector) els.optCameraDetector.addEventListener("change", syncCameraOptions);
   syncCameraOptions();
   els.file.addEventListener("change", () => {
     if (els.file.files && els.file.files.length) openAny([...els.file.files]);

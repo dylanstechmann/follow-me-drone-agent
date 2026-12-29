@@ -25,7 +25,7 @@ import sys
 
 import pytest
 
-from follow_me import website
+from follow_me import sim, website
 
 ROOT = Path(__file__).resolve().parents[1]
 COLAB_DIR = ROOT / "tools" / "colab"
@@ -266,3 +266,66 @@ def test_colab_detector_bakeoff_scorecard_schema_and_permissive_licences() -> No
         for b in cbins:
             assert b["crop_recall"] == round(b["crop_found"] / b["crop_total"], 4)
         assert models[key]["crop_zoom_035"]["overall_crop_recall"] > models[key]["whole_frame"]["0.35"]["overall_all_recall"]
+
+
+def test_sim_detector_profiles_exact_bin_parity_with_colab_bakeoff() -> None:
+    """Verify every profile in ``sim.DETECTOR_PROFILES`` matches the Colab JSON bin-for-bin."""
+    data = json.loads(BAKEOFF_JSON_PATH.read_text(encoding="utf-8"))
+    models = data["models"]
+    expected_midpoints = (4.0, 10.0, 14.0, 20.0, 28.0, 40.0, 56.0, 80.0, 112.0, 160.0)
+    profile_to_json = {
+        "yolox_nano": "yolox_nano_fp32",
+        "yolox_tiny": "yolox_tiny_fp32",
+        "yolox_tiny_int8": "yolox_tiny_int8_dyn",
+        "yolox_s": "yolox_s_fp32",
+        "ssdlite320": "ssdlite320_mobilenet_v3_large_fp32",
+    }
+    assert set(sim.DETECTOR_PROFILES.keys()) == set(profile_to_json.keys())
+
+    # Mapping must be immutable at runtime.
+    with pytest.raises(TypeError):
+        sim.DETECTOR_PROFILES["bogus"] = None  # type: ignore[index]
+
+    for profile_id, json_key in profile_to_json.items():
+        prof = sim.DETECTOR_PROFILES[profile_id]
+        entry = models[json_key]
+        assert prof.name == profile_id
+        assert prof.license == entry["license"]
+        assert prof.license in PERMISSIVE_LICENSES
+        assert prof.input_px == entry["input_size"]
+        expected_recall = tuple(
+            (mid, b["all_recall"])
+            for mid, b in zip(expected_midpoints, entry["whole_frame"]["0.35"]["bins"])
+        )
+        assert prof.recall == expected_recall, f"{profile_id} whole-frame recall curve mismatch"
+        if "crop_zoom_035" in entry:
+            expected_crop = tuple(
+                (mid, b["crop_recall"])
+                for mid, b in zip(expected_midpoints, entry["crop_zoom_035"]["bins"])
+            )
+            assert prof.crop_recall == expected_crop, f"{profile_id} crop_recall curve mismatch"
+        else:
+            assert prof.crop_recall is None
+
+
+def test_opt_in_metric_altitude_hold_eliminates_all_worst50_altitude_breaches(mcs) -> None:
+    """Prove ``altitude_hold_gain_per_m=0.60`` reduces worst-50 altitude breaches from 14/50 to 0/50."""
+    data = json.loads(MC_JSON_PATH.read_text(encoding="utf-8"))
+    worst = data["worst_stdlib_replays"]
+    min_alt = data["config"]["envelope"]["min_altitude_m"]
+    max_alt = data["config"]["envelope"]["max_altitude_m"]
+
+    baseline_breaches = 0
+    held_breaches = 0
+    for row in worst:
+        seed = int(row["seed"])
+        if row["min_altitude_m"] < min_alt - 1e-6 or row["max_altitude_m"] > max_alt + 1e-6:
+            baseline_breaches += 1
+        held = mcs.replay_seed_stdlib(seed, altitude_hold_gain_per_m=0.60)
+        if held["min_altitude_m"] < min_alt - 1e-6 or held["max_altitude_m"] > max_alt + 1e-6:
+            held_breaches += 1
+        assert held["min_altitude_m"] >= min_alt - 1e-6, f"seed={seed} min_alt={held['min_altitude_m']}"
+        assert held["max_altitude_m"] <= max_alt + 1e-6, f"seed={seed} max_alt={held['max_altitude_m']}"
+
+    assert baseline_breaches == 14
+    assert held_breaches == 0

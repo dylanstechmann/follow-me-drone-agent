@@ -14,7 +14,9 @@ be replayed. It does not stand in for the SITL gate in docs/build-plan.md.
 import math
 import random
 import statistics
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from follow_me.companion import offset_estimate
 from follow_me.context import Conditions
@@ -75,6 +77,94 @@ CROP_TIMES = 3.0  # a crop's side, in the expected rider's heights
 CROP_MIN = 160.0 / 480.0  # and at least 160 pixels of a 480-pixel frame, as a share of its height
 
 
+@dataclass(frozen=True)
+class DetectorProfile:
+    """Measured permissive-licence person-detector recall profile (COCO val2017, score >= 0.35).
+
+    Height-bin midpoints are in 416-equivalent pixels so all models share one distance scale
+    (`INPUT_FRAME_PX = 312.0` for a 4:3 frame). Verified bin-by-bin against
+    `docs/benchmarks/colab-detector-bakeoff.json` in `tests/test_colab_benchmarks.py`.
+    """
+
+    name: str
+    label: str
+    license: str
+    input_px: int
+    recall: tuple[tuple[float, float], ...]
+    crop_recall: tuple[tuple[float, float], ...] | None
+
+
+# Exact recall curves from docs/benchmarks/colab-detector-bakeoff.json (COCO val2017,
+# seed=2026, 500 photos, 1,950 people, score >= 0.35). Excludes yolox_nano_int8_dyn
+# (collapsed to 0.15% recall under naive dynamic QUInt8 quantization).
+DETECTOR_PROFILES: Mapping[str, DetectorProfile] = MappingProxyType({
+    "yolox_nano": DetectorProfile(
+        name="yolox_nano",
+        label="YOLOX-Nano (Apache-2.0, Colab)",
+        license="Apache-2.0",
+        input_px=416,
+        recall=(
+            (4.0, 0.0), (10.0, 0.0115), (14.0, 0.0508), (20.0, 0.1202), (28.0, 0.3053),
+            (40.0, 0.4589), (56.0, 0.6564), (80.0, 0.6778), (112.0, 0.8303), (160.0, 0.8994),
+        ),
+        crop_recall=(
+            (4.0, 0.1905), (10.0, 0.5287), (14.0, 0.4661), (20.0, 0.5902), (28.0, 0.6565),
+            (40.0, 0.7013), (56.0, 0.7423), (80.0, 0.7852), (112.0, 0.8424), (160.0, 0.8793),
+        ),
+    ),
+    "yolox_tiny": DetectorProfile(
+        name="yolox_tiny",
+        label="YOLOX-Tiny FP32 (Apache-2.0)",
+        license="Apache-2.0",
+        input_px=416,
+        recall=(
+            (4.0, 0.0095), (10.0, 0.0345), (14.0, 0.1186), (20.0, 0.2186), (28.0, 0.4351),
+            (40.0, 0.5801), (56.0, 0.7117), (80.0, 0.7778), (112.0, 0.8848), (160.0, 0.9396),
+        ),
+        crop_recall=(
+            (4.0, 0.2286), (10.0, 0.5402), (14.0, 0.5085), (20.0, 0.6284), (28.0, 0.7099),
+            (40.0, 0.7532), (56.0, 0.7914), (80.0, 0.8556), (112.0, 0.903), (160.0, 0.9235),
+        ),
+    ),
+    "yolox_tiny_int8": DetectorProfile(
+        name="yolox_tiny_int8",
+        label="YOLOX-Tiny INT8 (Apache-2.0, whole-frame)",
+        license="Apache-2.0",
+        input_px=416,
+        recall=(
+            (4.0, 0.0095), (10.0, 0.023), (14.0, 0.1102), (20.0, 0.1858), (28.0, 0.4046),
+            (40.0, 0.5541), (56.0, 0.7117), (80.0, 0.7778), (112.0, 0.897), (160.0, 0.9396),
+        ),
+        crop_recall=None,
+    ),
+    "yolox_s": DetectorProfile(
+        name="yolox_s",
+        label="YOLOX-S 640 (Apache-2.0)",
+        license="Apache-2.0",
+        input_px=640,
+        recall=(
+            (4.0, 0.019), (10.0, 0.2184), (14.0, 0.2797), (20.0, 0.4699), (28.0, 0.6718),
+            (40.0, 0.7403), (56.0, 0.8098), (80.0, 0.8519), (112.0, 0.903), (160.0, 0.9316),
+        ),
+        crop_recall=(
+            (4.0, 0.2571), (10.0, 0.4828), (14.0, 0.4915), (20.0, 0.6393), (28.0, 0.7405),
+            (40.0, 0.7619), (56.0, 0.816), (80.0, 0.8667), (112.0, 0.9273), (160.0, 0.9095),
+        ),
+    ),
+    "ssdlite320": DetectorProfile(
+        name="ssdlite320",
+        label="SSDLite320 (BSD-3-Clause, whole-frame)",
+        license="BSD-3-Clause",
+        input_px=320,
+        recall=(
+            (4.0, 0.0), (10.0, 0.0), (14.0, 0.0085), (20.0, 0.0109), (28.0, 0.0),
+            (40.0, 0.0606), (56.0, 0.1779), (80.0, 0.5407), (112.0, 0.7758), (160.0, 0.9195),
+        ),
+        crop_recall=None,
+    ),
+})
+
+
 def recall_at(height_px: float, curve: tuple = MEASURED_RECALL) -> float:
     """The share of people found at a height on screen, between the curve's points."""
     if height_px <= curve[0][0]:
@@ -114,8 +204,11 @@ class Camera:
     seed: int = 1
     false_positive_rate: float = 0.0
     false_positive_offset_m: tuple[float, float] = (6.0, 6.0)
+    detector_profile: str | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.crop, bool):
+            raise ValueError("crop must be a boolean")
         if (
             isinstance(self.false_positive_rate, bool)
             or not math.isfinite(self.false_positive_rate)
@@ -125,6 +218,37 @@ class Camera:
         ox, oy = self.false_positive_offset_m
         if not (math.isfinite(ox) and math.isfinite(oy)):
             raise ValueError("false_positive_offset_m must be finite")
+        if self.detector_profile is not None:
+            if type(self.detector_profile) is not str or self.detector_profile not in DETECTOR_PROFILES:
+                raise ValueError(
+                    f"unknown detector_profile {self.detector_profile!r}; "
+                    f"expected one of {', '.join(sorted(DETECTOR_PROFILES))}"
+                )
+            if self.crop and DETECTOR_PROFILES[self.detector_profile].crop_recall is None:
+                raise ValueError(
+                    f"detector profile {self.detector_profile!r} has no measured crop_recall curve"
+                )
+
+    @classmethod
+    def for_profile(cls, name: str, *, crop: bool = False, **kwargs) -> "Camera":
+        """Construct a Camera using one of the measured permissive-licence DETECTOR_PROFILES."""
+        if type(name) is not str or name not in DETECTOR_PROFILES:
+            raise ValueError(
+                f"unknown detector profile {name!r}; "
+                f"expected one of {', '.join(sorted(DETECTOR_PROFILES))}"
+            )
+        if not isinstance(crop, bool):
+            raise ValueError("crop must be a boolean")
+        profile = DETECTOR_PROFILES[name]
+        if crop and profile.crop_recall is None:
+            raise ValueError(f"detector profile {name!r} has no measured crop_recall curve")
+        return cls(
+            recall=profile.recall,
+            crop_recall=profile.crop_recall if profile.crop_recall is not None else profile.recall,
+            crop=crop,
+            detector_profile=name,
+            **kwargs,
+        )
 
 
 @dataclass(frozen=True)
@@ -565,9 +689,11 @@ def trace_track(
         "max_yaw_rate_dps": limits.max_yaw_rate_dps,
     })
     if camera is not None:  # opt-in only, so default traces keep their exact keys
-        cam_settings: dict[str, bool] = {"simulated": True}
+        cam_settings: dict[str, bool | str] = {"simulated": True}
         if camera.crop:
             cam_settings["crop"] = True
+        if camera.detector_profile is not None:
+            cam_settings["detector"] = camera.detector_profile
         settings["camera"] = cam_settings
     if range_sensor is not None:
         settings["range_sensor"] = {
