@@ -416,7 +416,7 @@ def test_replay_page_offers_collapsed_off_by_default_simulation_options(site):
     assert re.search(r'id="opt-camera-gate"[^>]*\bdisabled\b', page)
     assert re.search(r'id="opt-camera-gate"[^>]*\bmin="0\.01"[^>]*\bstep="0\.01"', page)
     assert re.search(r'id="opt-camera-gate"[^>]*\baria-describedby="opt-camera-gate-note"', page)
-    assert 'id="opt-camera-gate-note"' in page
+    assert re.search(r'id="opt-camera-gate-note"[^>]*\baria-live="polite"[^>]*\baria-atomic="true"', page)
     assert 'id="sim-options-python-note"' in page
     assert "Applies to every GPX recording you open until you change or forget it." in page
     assert "Synthetic only" in page and "No hardware; nothing has flown." in page
@@ -430,7 +430,11 @@ def test_replay_page_offers_collapsed_off_by_default_simulation_options(site):
     assert "fixed(gate, 2)" in replay_js
     assert 'class: "settings-badges", role: "group"' in replay_js
     open_rec_start = replay_js.index("async function openRecording(")
-    assert replay_js.index("readSimOptions()", open_rec_start) < replay_js.index("importRace.begin()", open_rec_start)
+    idx_read = replay_js.index("readSimOptions()", open_rec_start)
+    idx_begin = replay_js.index("importRace.begin()", open_rec_start)
+    idx_nopy = replay_js.index("if (!state.python)", open_rec_start)
+    idx_opterr = replay_js.index("if (optionError)", open_rec_start)
+    assert idx_read < idx_begin < idx_nopy < idx_opterr
     assert "syncSimOptionsAvailability()" in replay_js
 
 
@@ -662,9 +666,9 @@ def test_audit_examples_and_page_are_deterministic_geo_free_and_dom_safe(site):
     ):
         assert req_reason in all_gate_reasons, req_reason
 
-    # Built site file count stays strictly at 79 files (PY_MODULES == 16; +data/colab-benchmarks.json)
+    # Built site file count stays strictly at 80 files (PY_MODULES == 16; +data/colab-benchmarks.json +assets/detector-profiles.js)
     built_files = [p for p in site.rglob("*") if p.is_file()]
-    assert len(built_files) == 79
+    assert len(built_files) == 80
 
     # Zero host path leaks or internal Wave jargon in any generated audit example JSON
     for name in (
@@ -985,3 +989,59 @@ def test_colab_benchmarks_data_missing_files_and_fail_closed_flags(tmp_path):
     assert combined["owner_review_performed"] is False
     assert combined["flight_ready"] is False
     assert combined["synthetic_research_only"] is True
+
+
+def test_detector_profiles_python_to_js_and_html_parity(site):
+    from follow_me.sim import DETECTOR_PROFILES
+
+    py_profiles = list(DETECTOR_PROFILES.keys())
+    py_whole_only = [k for k, prof in DETECTOR_PROFILES.items() if prof.crop_recall is None]
+
+    # 1. detector-profiles.js is the single zero-import DOM-free JS source of truth matching Python sim.DETECTOR_PROFILES.
+    dp_js = (site / "assets" / "detector-profiles.js").read_text(encoding="utf-8")
+    assert re.search(r"^\s*import\b|\bimport\s*\(", dp_js, re.M) is None
+    assert re.search(r"\b(window|document)\b", dp_js) is None
+    m_profs = re.search(r"export const DETECTOR_PROFILES = Object\.freeze\(\[(.*?)\]\);", dp_js, re.S)
+    assert m_profs is not None
+    js_profiles = re.findall(r'"([^"]+)"', m_profs.group(1))
+    assert js_profiles == py_profiles
+
+    m_whole = re.search(r"export const WHOLE_FRAME_ONLY_DETECTORS = Object\.freeze\(\[(.*?)\]\);", dp_js, re.S)
+    assert m_whole is not None
+    js_whole_only = re.findall(r'"([^"]+)"', m_whole.group(1))
+    assert js_whole_only == py_whole_only
+
+    m_labels = re.search(r"export const DETECTOR_LABELS = Object\.freeze\(\{(.*?)\}\);", dp_js, re.S)
+    assert m_labels is not None
+    js_label_keys = re.findall(r"([A-Za-z0-9_]+)\s*:", m_labels.group(1))
+    assert js_label_keys == py_profiles
+
+    # 2. replay-worker.js imports directly from DOM-free detector-profiles.js (never common.js or replay-files.js);
+    #    replay-files.js re-exports from detector-profiles.js; replay.js uses detectorLabel without duplicating literals.
+    rw_js = (site / "assets" / "replay-worker.js").read_text(encoding="utf-8")
+    assert 'from "./detector-profiles.js"' in rw_js
+    assert 'from "./replay-files.js"' not in rw_js
+    assert 'from "./common.js"' not in rw_js
+    assert "DETECTOR_PROFILES" in rw_js and "WHOLE_FRAME_ONLY_DETECTORS" in rw_js
+    assert '"yolox_tiny_int8"' not in rw_js
+
+    rf_js = (site / "assets" / "replay-files.js").read_text(encoding="utf-8")
+    assert 'from "./detector-profiles.js"' in rf_js
+    assert "export const DETECTOR_PROFILES =" not in rf_js
+
+    replay_js = (site / "assets" / "replay.js").read_text(encoding="utf-8")
+    assert "detectorLabel" in replay_js
+    assert "const DETECTOR_LABELS =" not in replay_js
+
+    # 3. site/replay.html <select id="opt-camera-detector"> options match sim.DETECTOR_PROFILES in order.
+    replay_html = (site / "replay.html").read_text(encoding="utf-8")
+    m_select = re.search(r'<select id="opt-camera-detector"[^>]*>(.*?)</select>', replay_html, re.S)
+    assert m_select is not None
+    html_vals = [v for v in re.findall(r'<option value="([^"]*)">', m_select.group(1)) if v]
+    assert html_vals == py_profiles
+
+    # 4. camera.js derives benchmark footnote numbers from data/colab-benchmarks.json (no hardcoded metrics).
+    camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
+    for forbidden_literal in ("3.66 MB", "71.08%", "35.86 MB", "70.41%", "5.16 MB", "60.10%", "16.25 m", "0.15%"):
+        assert forbidden_literal not in camera_js
+    assert 'h("th", { scope: "row" }' in camera_js

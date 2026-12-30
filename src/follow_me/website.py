@@ -42,7 +42,7 @@ from follow_me import bom, parts
 from follow_me.blackbox_examples import audit_examples_data
 from follow_me.council import Council
 from follow_me.replay import trace
-from follow_me.sim import EXAMPLE_NOTE, Camera, example_track, trace_track
+from follow_me.sim import DETECTOR_PROFILES, EXAMPLE_NOTE, Camera, example_track, trace_track
 from follow_me.scenario import PRESET_IDS, preset_catalog, trace_scenario
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -296,6 +296,11 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
         ("yolox_s_fp32", "yolox_s"),
         ("ssdlite320_mobilenet_v3_large_fp32", "ssdlite320"),
     )
+    mapped_profiles = {pid for _, pid in model_specs if pid is not None}
+    if mapped_profiles != set(DETECTOR_PROFILES.keys()):
+        raise ValueError(
+            "colab_benchmarks_data model_specs must match sim.DETECTOR_PROFILES exactly"
+        )
     detector_models = []
     for key, profile_id in model_specs:
         entry = bakeoff["models"][key]

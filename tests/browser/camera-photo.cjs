@@ -209,11 +209,44 @@ const server = createServer(async (req, res) => {
       Boolean(document.querySelector("#marker svg rect")) &&
       document.querySelectorAll("#colab-detector-table tbody tr").length === 6,
     );
-    const benchText = await page.locator("#colab-benchmarks-section").textContent();
-    assert.match(benchText, /YOLOX-Nano/);
-    assert.match(benchText, /YOLOX-Tiny/);
-    assert.match(benchText, /SSDLite320/);
-    assert.match(benchText, /BSD-3-Clause/);
+    const benchRows = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("#colab-detector-table tbody tr")).map((tr) => {
+        const tds = Array.from(tr.querySelectorAll("td"));
+        const lastTd = tds[tds.length - 1];
+        return {
+          rowHeader: tr.querySelector("th[scope='row']")?.textContent?.trim() || "",
+          cells: tds.map((td) => td.textContent.trim()),
+          cropAriaHidden: lastTd?.querySelector('span[aria-hidden="true"]')?.textContent?.trim() || null,
+          cropSrText: lastTd?.querySelector(".visually-hidden")?.textContent?.trim() || null,
+        };
+      }),
+    );
+    assert.equal(benchRows.length, 6);
+    assert.ok(benchRows.every((r) => r.rowHeader.length > 0 && r.cells.length === 8), JSON.stringify(benchRows));
+    assert.ok(benchRows.every((r) => !r.rowHeader.includes(r.cells[0])), "row header must not repeat licence");
+    assert.ok(benchRows.some((r) => /YOLOX-Nano/i.test(r.rowHeader) && r.cells[0] === "Apache-2.0"));
+    assert.ok(benchRows.some((r) => /YOLOX-Tiny/i.test(r.rowHeader) && r.cells[0] === "Apache-2.0"));
+    assert.ok(benchRows.some((r) => /SSDLite320/i.test(r.rowHeader) && r.cells[0] === "BSD-3-Clause"));
+    // Verify ResizeObserver-driven scroll hint visibility and mobile overflow containment on populated table.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForFunction(() => document.querySelector("#colab-benchmarks-scroll-hint")?.hidden === false);
+    const mobileOverflow = await page.evaluate(() => ({
+      pageOverflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+      wrapOverflow: (() => {
+        const w = document.querySelector(".bench-table-wrap");
+        return w ? w.scrollWidth - w.clientWidth : 0;
+      })(),
+    }));
+    assert.equal(mobileOverflow.pageOverflow, 0, `mobile camera.html overflowed horizontally: ${mobileOverflow.pageOverflow}px`);
+    assert.ok(mobileOverflow.wrapOverflow > 0, "expected internal table-wrap horizontal scroll on 390px viewport");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForFunction(() => document.querySelector("#colab-benchmarks-scroll-hint")?.hidden === true);
+    const wholeOnlyRows = benchRows.filter((r) => r.cropAriaHidden === "—");
+    assert.equal(wholeOnlyRows.length, 3, "expected 3 whole-frame-only rows with accessible em-dash markup");
+    assert.ok(wholeOnlyRows.every((r) => /Not measured/i.test(r.cropSrText || "")));
+    const benchFootnoteText = await page.locator("#colab-benchmarks-footnote").textContent();
+    assert.match(benchFootnoteText, /71\.08%/);
+    assert.match(benchFootnoteText, /35\.86 MB/);
     assert.equal(await page.locator("#start").isDisabled(), false);
     assert.equal(await page.locator("#stop").isDisabled(), true);
     assert.equal(await page.locator("#photo").isDisabled(), false);
@@ -389,6 +422,101 @@ const server = createServer(async (req, res) => {
       fileBtnDisabledClass: true,
       fileBtnAriaDisabled: "true",
     });
+
+    // 7. Missing (404), bad-schema, and partial/custom dataset data/colab-benchmarks.json handling.
+    for (const [label, checkConsole, handler] of [
+      ["bad-schema", true, (route) => route.fulfill({ status: 200, contentType: "application/json", body: '{"schema":"wrong/0"}' })],
+      ["http-404", false, (route) => route.fulfill({ status: 404, contentType: "text/plain", body: "not found" })],
+    ]) {
+      const fbPage = await context.newPage();
+      const fbPageErrors = [];
+      const fbConsoleErrors = [];
+      let intercepted = 0;
+      fbPage.on("pageerror", (error) => fbPageErrors.push(error.message));
+      fbPage.on("console", (msg) => { if (msg.type() === "error") fbConsoleErrors.push(msg.text()); });
+      fbPage.on("websocket", (socket) => bad.push(["WebSocket", socket.url()]));
+      try {
+        await fbPage.route("**/data/colab-benchmarks.json", (route) => {
+          intercepted += 1;
+          return handler(route);
+        });
+        const [resp] = await Promise.all([
+          fbPage.waitForResponse((r) => r.url().endsWith("/data/colab-benchmarks.json")),
+          fbPage.goto(`${base}/camera.html`, { waitUntil: "networkidle" }),
+        ]);
+        assert.ok(resp, `${label}: expected benchmark JSON fetch response`);
+        await resp.finished();
+        await fbPage.waitForFunction(() =>
+          Boolean(document.querySelector("#marker svg rect")) &&
+          document.querySelector("#colab-detector-table")?.dataset.benchState === "fallback",
+        );
+        const fbState = await fbPage.evaluate(() => ({
+          rowCount: document.querySelectorAll("#colab-detector-table tbody tr").length,
+          text: document.querySelector("#colab-detector-table")?.textContent || "",
+          scrollHintHidden: Boolean(document.querySelector("#colab-benchmarks-scroll-hint")?.hidden),
+        }));
+        assert.equal(intercepted, 1, `${label}: route handler must fire once`);
+        assert.equal(fbState.rowCount, 1, `${label}: expected single fallback row`);
+        assert.match(fbState.text, /docs\/colab-benchmarks\.md/, `${label}: expected fallback docs link`);
+        assert.equal(fbState.scrollHintHidden, true, `${label}: fallback must keep scroll hint hidden`);
+        assert.deepEqual(fbPageErrors, [], `${label}: expected zero pageerror`);
+        if (checkConsole) assert.deepEqual(fbConsoleErrors, [], `${label}: expected zero console errors`);
+      } finally {
+        await fbPage.close();
+      }
+    }
+
+    // Partial custom JSON verifies dynamic #colab-benchmarks-note update and omitted Takeaway sentence.
+    const partialPage = await context.newPage();
+    const partialPageErrors = [];
+    const partialConsoleErrors = [];
+    let partialIntercepted = 0;
+    partialPage.on("pageerror", (error) => partialPageErrors.push(error.message));
+    partialPage.on("console", (msg) => { if (msg.type() === "error") partialConsoleErrors.push(msg.text()); });
+    partialPage.on("websocket", (socket) => bad.push(["WebSocket", socket.url()]));
+    try {
+      const partialJson = JSON.stringify({
+        schema: "follow-me-site-colab-benchmarks/1",
+        flight_ready: false,
+        dataset: { photo_count: 123, person_count_all: 456, eval_hfov_deg: 82 },
+        detector_models: [{
+          id: "yolox_nano_fp32",
+          profile_id: "yolox_nano",
+          display_name: "YOLOX-Nano (Apache-2.0, 0.91M)",
+          license: "Apache-2.0",
+          input_size: 416,
+          size_mb: 3.66,
+          size_basis: "onnx_file_bytes",
+          median_cpu_1t_ms: 25.0,
+          whole_recall_035: 0.5,
+          wrong_per_photo_035: 0.25,
+          max_dist_50pct_m: 11.0,
+          crop_recall_035: 0.7,
+        }],
+      });
+      await partialPage.route("**/data/colab-benchmarks.json", (route) => {
+        partialIntercepted += 1;
+        return route.fulfill({ status: 200, contentType: "application/json", body: partialJson });
+      });
+      await Promise.all([
+        partialPage.waitForResponse((r) => r.url().endsWith("/data/colab-benchmarks.json")),
+        partialPage.goto(`${base}/camera.html`),
+      ]);
+      await partialPage.waitForFunction(() => document.querySelectorAll("#colab-detector-table tbody tr").length === 1 && Boolean(document.querySelector("#colab-detector-table thead")));
+      assert.equal(partialIntercepted, 1);
+      const partialNote = await partialPage.locator("#colab-benchmarks-note").textContent();
+      assert.match(partialNote, /123 public COCO/);
+      assert.match(partialNote, /456 people/);
+      assert.match(partialNote, /82°/);
+      assert.match(await partialPage.locator("#colab-detector-table thead").textContent(), /50% range \(82°\)/);
+      const partialFoot = await partialPage.locator("#colab-benchmarks-footnote").textContent();
+      assert.equal(/Takeaway:/i.test(partialFoot), false, "partial models must omit hardcoded Takeaway sentence");
+      assert.match(partialFoot, /1 operational profiles/);
+      assert.deepEqual(partialPageErrors, []);
+      assert.deepEqual(partialConsoleErrors, []);
+    } finally {
+      await partialPage.close();
+    }
 
     assert.deepEqual(cameraWorkerEvents.filter((e) => e.startsWith("error:")), []);
     assert.deepEqual(followWorkerEvents.filter((e) => e.startsWith("error:")), []);

@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from follow_me.controller import Command, Detection, FollowController, _clamp
+from follow_me.controller import Command, Detection, FollowController, _clamp, altitude_hold_climb
 
 
 def test_centered_and_at_distance_gives_no_command():
@@ -189,3 +189,32 @@ def test_follow_controller_handles_huge_finite_python_int_inputs_without_overflo
     assert all(math.isfinite(v) for v in (cmd.yaw, cmd.forward, cmd.climb))
     cmd2 = FollowController(gain=10**308).update(Detection(10**200, 0.5, 0.35), forward_feed=10**308)
     assert all(math.isfinite(v) for v in (cmd2.yaw, cmd2.forward, cmd2.climb))
+
+
+def test_altitude_hold_climb_linear_clamped_overflow_and_validation():
+    # Unsaturated linear scaling and zero error.
+    climb, overflow = altitude_hold_climb(5.2, 5.0, 0.5, max_command=1.0)
+    assert climb == pytest.approx(0.1) and overflow is False
+    climb_down, overflow_down = altitude_hold_climb(4.6, 5.0, 0.5, max_command=1.0)
+    assert climb_down == pytest.approx(-0.2) and overflow_down is False
+    assert altitude_hold_climb(5.0, 5.0, 0.6, max_command=1.0) == (0.0, False)
+
+    # Symmetric saturation against custom max_command.
+    assert altitude_hold_climb(10.0, 5.0, 1.0, max_command=0.4) == (0.4, False)
+    assert altitude_hold_climb(2.0, 10.0, 1.0, max_command=0.4) == (-0.4, False)
+
+    # Product overflow and subtraction overflow both fail closed to (0.0, True).
+    assert altitude_hold_climb(10.0, 5.0, 1e308, max_command=0.4) == (0.0, True)
+    assert altitude_hold_climb(1e308, -1e308, 0.5, max_command=1.0) == (0.0, True)
+
+    # Reject non-finite, bool, string, or non-positive inputs across all parameters.
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False, 10**400, "1.0"):
+        with pytest.raises(ValueError, match="desired_altitude_m"):
+            altitude_hold_climb(bad, 5.0, 0.6)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="current_altitude_m"):
+            altitude_hold_climb(5.0, bad, 0.6)  # type: ignore[arg-type]
+    for bad_pos in (0.0, -0.1, float("nan"), float("inf"), float("-inf"), True, False, 10**400, "0.6"):
+        with pytest.raises(ValueError, match="gain_per_m"):
+            altitude_hold_climb(5.0, 3.0, bad_pos)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_command"):
+            altitude_hold_climb(5.0, 3.0, 0.6, max_command=bad_pos)  # type: ignore[arg-type]

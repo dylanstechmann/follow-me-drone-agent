@@ -167,9 +167,10 @@ const server = createServer(async (req, res) => {
     await page.locator("#opt-camera-detector").selectOption("yolox_tiny_int8");
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
     assert.equal(await page.locator("#opt-camera-crop").isChecked(), false);
-    assert.match(await page.locator("#opt-camera-gate-note").textContent(), /yolox_tiny_int8.*whole-frame/i);
+    assert.match(await page.locator("#opt-camera-gate-note").textContent(), /YOLOX-Tiny INT8.*whole-frame/i);
     await page.locator("#opt-camera-detector").selectOption("ssdlite320");
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
+    assert.match(await page.locator("#opt-camera-gate-note").textContent(), /SSDLite320.*whole-frame/i);
     await page.locator("#opt-camera-detector").selectOption("yolox_tiny");
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), false);
     await page.locator("#opt-camera-crop").check();
@@ -373,8 +374,54 @@ const server = createServer(async (req, res) => {
     for (const pill of ["Simulated camera (crop)", "Detector: YOLOX-Tiny FP32", "Synthetic BLE", "GNSS bias +15.0 E, +0.0 N m"]) {
       assert.ok(reimportedPills.includes(pill), `missing re-imported pill: ${pill} in ${reimportedPills}`);
     }
+
+    // Forward-compatible safe unknown detector ID in imported trace displays cleanly as Detector: <id>.
+    const futureTrace = structuredClone(downloadedTrace);
+    futureTrace.settings.camera.detector = "future_det_v2";
+    await upload("#file-input", `${marker}-future.trace.json`, JSON.stringify(futureTrace), "application/json");
+    await page.waitForFunction(() => document.querySelectorAll("#log-select option").length === 7, null, { timeout: 10000 });
+    const futurePills = await page.locator("#tick-panel .settings-badges .badge").allTextContents();
+    assert.ok(futurePills.includes("Detector: future_det_v2"), `missing forward-compatible detector badge: ${futurePills}`);
     await forget();
     assert.deepEqual(await optionState(), defaultOptions, "Forget after export/re-import must reset the options");
+
+    // In-flight worker cancellation on validation error: start a valid GPX worker run, then trigger a
+    // newer GPX selection with invalid gate ("0") while running; the older worker finishing must NOT
+    // overwrite the validation error or append a stale trace.
+    const finishedBeforeRace = workerEvents.filter((event) => event === "finished").length;
+    const errorsBeforeRace = workerEvents.filter((event) => event.startsWith("error:")).length;
+    await page.locator("#sim-options > summary").click();
+    await page.locator("#opt-camera").check();
+    await upload("#gpx-input", `${marker}-race-ok.gpx`, gpx, "application/gpx+xml");
+    await page.waitForFunction(() => document.querySelector("#log-note").textContent.includes("Simulating"), null, { timeout: 120000 });
+    assert.equal(
+      workerEvents.filter((event) => event === "finished").length,
+      finishedBeforeRace,
+      "prior worker run finished before the bad-gate cancellation race began",
+    );
+    await page.locator("#opt-camera-gate").fill("0");
+    await upload("#gpx-input", `${marker}-race-bad-gate.gpx`, gpx, "application/gpx+xml");
+    await page.waitForFunction(() => document.querySelector("#log-note").classList.contains("error"));
+    assert.match(await page.locator("#log-note").textContent(), /camera gate/i);
+    const raceDeadline = Date.now() + 120000;
+    while (
+      workerEvents.filter((event) => event === "finished").length < finishedBeforeRace + 1 &&
+      workerEvents.filter((event) => event.startsWith("error:")).length === errorsBeforeRace
+    ) {
+      if (Date.now() > raceDeadline) throw new Error("GPX worker did not finish during bad-gate race check");
+      await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+    }
+    assert.equal(
+      workerEvents.filter((event) => event.startsWith("error:")).length,
+      errorsBeforeRace,
+      `unexpected worker error during bad-gate race: ${workerEvents.filter((e) => e.startsWith("error:"))}`,
+    );
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    assert.equal(await page.locator("#log-note").evaluate((el) => el.classList.contains("error")), true);
+    assert.match(await page.locator("#log-note").textContent(), /camera gate/i);
+    assert.equal(await options.count(), 4, "stale in-flight worker completion must not add a trace over validation error");
+    await forget();
+    assert.deepEqual(await optionState(), defaultOptions, "Forget after race check must reset options");
     assert.deepEqual(bad, []);
     assert.deepEqual(pageErrors, []);
     const receipt = {

@@ -1,4 +1,19 @@
 import { sanitizeDownloadStem } from "./common.js";
+import {
+  DETECTOR_LABELS,
+  DETECTOR_PROFILES,
+  WHOLE_FRAME_ONLY_DETECTORS,
+  detectorLabel,
+  isWholeFrameOnlyDetector,
+} from "./detector-profiles.js";
+
+export {
+  DETECTOR_LABELS,
+  DETECTOR_PROFILES,
+  WHOLE_FRAME_ONLY_DETECTORS,
+  detectorLabel,
+  isWholeFrameOnlyDetector,
+};
 
 // Decide which local viewer handles the complete selection before reading any bytes.
 export function replayFileKind(files, recordingPicker = false) {
@@ -80,16 +95,8 @@ const GATE_TEXT = /^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const SIGNED_NUMBER_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const MAX_GNSS_NOISE_M = 100;
 const MAX_GNSS_BIAS_M = 500;
-export const DETECTOR_PROFILES = Object.freeze([
-  "yolox_nano", "yolox_tiny", "yolox_tiny_int8", "yolox_s", "ssdlite320",
-]);
 const DETECTOR_PROFILE_SET = new Set(DETECTOR_PROFILES);
-export const WHOLE_FRAME_ONLY_DETECTORS = Object.freeze(["yolox_tiny_int8", "ssdlite320"]);
-const WHOLE_FRAME_ONLY_DETECTOR_SET = new Set(WHOLE_FRAME_ONLY_DETECTORS);
-
-export function isWholeFrameOnlyDetector(name) {
-  return typeof name === "string" && WHOLE_FRAME_ONLY_DETECTOR_SET.has(name);
-}
+const SAFE_DETECTOR_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function parseBoundedSigned(raw, min, max, label) {
   const text = String(raw ?? "").trim();
@@ -119,8 +126,8 @@ export function buildSimOptions({
       if (!DETECTOR_PROFILE_SET.has(detector)) {
         return { options: null, error: "Unknown camera detector profile." };
       }
-      if (cameraCrop && WHOLE_FRAME_ONLY_DETECTOR_SET.has(detector)) {
-        return { options: null, error: `Crop is not available for ${detector} (whole-frame curve only).` };
+      if (cameraCrop && isWholeFrameOnlyDetector(detector)) {
+        return { options: null, error: `Crop is not available for ${detectorLabel(detector)} (whole-frame curve only).` };
       }
       options.camera_detector = detector;
     }
@@ -172,7 +179,7 @@ export function formatRecordingCommand(options = null) {
       if (validDetector) {
         flags.push("--camera-detector", options.camera_detector);
       }
-      if (options.camera_crop === true && !(validDetector && WHOLE_FRAME_ONLY_DETECTOR_SET.has(options.camera_detector))) {
+      if (options.camera_crop === true && !(validDetector && isWholeFrameOnlyDetector(options.camera_detector))) {
         flags.push("--camera-crop");
       }
     }
@@ -214,13 +221,14 @@ function settingsProblem(settings) {
   if (!plainObject(settings)) return "This trace's settings must be an object.";
   if (settings.camera != null) {
     const cam = settings.camera;
-    const badDetector = cam.detector !== undefined &&
-      (typeof cam.detector !== "string" || !DETECTOR_PROFILE_SET.has(cam.detector));
-    const badDetectorCrop = cam.crop === true && typeof cam.detector === "string" &&
-      WHOLE_FRAME_ONLY_DETECTOR_SET.has(cam.detector);
     if (!plainObject(cam) || typeof cam.simulated !== "boolean" ||
-        (cam.crop !== undefined && typeof cam.crop !== "boolean") ||
-        badDetector || badDetectorCrop) {
+        (cam.crop !== undefined && typeof cam.crop !== "boolean")) {
+      return "This trace has invalid camera settings.";
+    }
+    const badDetector = cam.detector !== undefined &&
+      (typeof cam.detector !== "string" || !SAFE_DETECTOR_ID.test(cam.detector));
+    const badDetectorCrop = cam.crop === true && isWholeFrameOnlyDetector(cam.detector);
+    if (badDetector || badDetectorCrop) {
       return "This trace has invalid camera settings.";
     }
   }

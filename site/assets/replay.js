@@ -6,6 +6,7 @@ import { clear, fetchJSON, fixed, h, ImportRace, initPage, makeTooltip, MODES, m
 
 import {
   buildSimOptions,
+  detectorLabel,
   formatRecordingCommand,
   isWholeFrameOnlyDetector,
   replayFileKind,
@@ -247,9 +248,13 @@ function syncCameraOptions() {
   els.optGate.disabled = !on;
   if (!on) els.optGate.value = "";
   if (els.optCameraGateNote) {
-    els.optCameraGateNote.textContent = wholeOnly
-      ? `${detector} only has a whole-frame recall curve from the offline benchmark, so crop is disabled for this profile. Camera gate applies while Simulated camera is checked (at least 0.01 m, or empty for no gate).`
+    const label = detectorLabel(detector);
+    const nextNote = wholeOnly
+      ? `${label} only has a whole-frame recall curve from the offline benchmark, so crop is disabled for this profile. Camera gate applies while Simulated camera is checked (at least 0.01 m, or empty for no gate).`
       : "Detector profile, crop, and camera gate apply only when Simulated camera is checked (gate at least 0.01 m, or empty for no gate; whole-frame profiles disable crop).";
+    if (els.optCameraGateNote.textContent !== nextNote) {
+      els.optCameraGateNote.textContent = nextNote;
+    }
   }
 }
 
@@ -263,6 +268,9 @@ function resetSimOptions() {
 
 async function openRecording(files) {
   const { options, error: optionError } = readSimOptions();
+  // Invalidate any in-flight worker job even if this newer selection fails validation
+  // or hits a Python-less build, so an older job cannot overwrite the error message.
+  const generation = importRace.begin();
   if (!state.python) {
     els.forget.hidden = false;
     showMessage(`This build of the site has no Python runtime. The command line gives the same trace: ${formatRecordingCommand(options)}`, true);
@@ -273,7 +281,6 @@ async function openRecording(files) {
     showMessage(optionError, true);
     return;
   }
-  const generation = importRace.begin();
   els.forget.hidden = false;
   const file = files[0];
   const name = files.map((f) => f.name).join(" and ");
@@ -651,14 +658,6 @@ function commandRows(command) {
   });
 }
 
-const DETECTOR_LABELS = {
-  yolox_nano: "YOLOX-Nano",
-  yolox_tiny: "YOLOX-Tiny FP32",
-  yolox_tiny_int8: "YOLOX-Tiny INT8",
-  yolox_s: "YOLOX-S 640",
-  ssdlite320: "SSDLite320",
-};
-
 // Pills for the opt-in simulation settings a trace was made with. Imported traces are
 // untrusted, so only booleans and finite numbers are read, and text goes in as text.
 function settingBadges(settings) {
@@ -670,8 +669,8 @@ function settingBadges(settings) {
   if (settings.camera != null && settings.camera.simulated === true) {
     out.push(settings.camera.crop === true ? "Simulated camera (crop)" : "Simulated camera");
     const det = settings.camera.detector;
-    if (typeof det === "string" && Object.hasOwn(DETECTOR_LABELS, det)) {
-      out.push(`Detector: ${DETECTOR_LABELS[det]}`);
+    if (typeof det === "string" && det.length > 0) {
+      out.push(`Detector: ${detectorLabel(det)}`);
     }
   }
   const range = settings.range_sensor;

@@ -203,6 +203,10 @@ test("serializeWorkerOptions validates camera_crop, noise_m, seed, and gnss_bias
 
 test("serializeWorkerOptions validates camera_detector allowlist, camera/crop compatibility, and single-read TOCTOU", () => {
   assert.deepEqual(
+    JSON.parse(serializeWorkerOptions({ camera: true, camera_detector: "yolox_nano", camera_crop: true })),
+    { camera: true, camera_crop: true, camera_detector: "yolox_nano" },
+  );
+  assert.deepEqual(
     JSON.parse(serializeWorkerOptions({ camera: true, camera_detector: "yolox_tiny", camera_crop: true })),
     { camera: true, camera_crop: true, camera_detector: "yolox_tiny" },
   );

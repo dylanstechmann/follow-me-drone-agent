@@ -158,21 +158,40 @@ const server = createServer(async (req, res) => {
     assert.ok(afterRowClick.status.includes(rowTarget.label));
     assert.ok(afterRowClick.detailTitle.length > 0);
 
-    // 3b. Clicking 'Changes Pass N' base link inside #pass-detail focuses #pass-detail region.
+    // 3b. Clicking 'Changes Pass N' base link inside #pass-detail switches pass and focuses #pass-detail region.
+    const beforeBaseLinkPass = await page.locator("#pass-select").inputValue();
     await page.locator("#pass-detail a").first().click();
     const afterBaseLink = await page.evaluate(() => ({
+      selectedPass: document.querySelector("#pass-select")?.value || "",
       focusedDetail: document.activeElement === document.querySelector("#pass-detail"),
       role: document.querySelector("#pass-detail")?.getAttribute("role"),
       labelledBy: document.querySelector("#pass-detail")?.getAttribute("aria-labelledby"),
     }));
-    assert.deepEqual(afterBaseLink, {
-      focusedDetail: true,
-      role: "region",
-      labelledBy: "pass-detail-title",
-    });
+    assert.ok(afterBaseLink.selectedPass.length > 0, "base link click must select a valid pass");
+    assert.notEqual(
+      afterBaseLink.selectedPass,
+      beforeBaseLinkPass,
+      `clicking 'Changes Pass N' must switch #pass-select away from ${beforeBaseLinkPass}`,
+    );
+    assert.deepEqual(
+      { focusedDetail: afterBaseLink.focusedDetail, role: afterBaseLink.role, labelledBy: afterBaseLink.labelledBy },
+      { focusedDetail: true, role: "region", labelledBy: "pass-detail-title" },
+    );
 
-    // 4. #drone-slider updates #drone-out, #drone-kpis, and #pass-detail.
+    // 4. Hovering #drone-chart opens tooltip; moving #drone-slider hides it (renderDrones tip.hide)
+    //    and updates #drone-out, #drone-kpis, and #pass-detail.
+    const hitRect = page.locator("#drone-chart rect").last();
+    await hitRect.scrollIntoViewIfNeeded();
+    const box = await hitRect.boundingBox();
+    assert.ok(box && box.width > 100 && box.height > 50, "expected interactive #drone-chart hit rect");
+    await page.mouse.move(box.x + 4, box.y + box.height / 2);
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip")?.hidden),
+      false,
+      "hovering #drone-chart before slider input must open tooltip",
+    );
     const beforeDroneOut = await page.locator("#drone-out").textContent();
+    const beforePassDetail = await page.locator("#pass-detail").textContent();
     await page.evaluate(() => {
       const slider = document.querySelector("#drone-slider");
       slider.value = slider.max;
@@ -181,13 +200,23 @@ const server = createServer(async (req, res) => {
     const maxDroneOut = await page.locator("#drone-out").textContent();
     assert.notEqual(maxDroneOut, beforeDroneOut, "moving #drone-slider to max must update #drone-out");
     assert.ok((await page.locator("#drone-kpis").textContent()).includes(maxDroneOut));
+    assert.notEqual(
+      await page.locator("#pass-detail").textContent(),
+      beforePassDetail,
+      "moving #drone-slider must re-render #pass-detail for the selected drone count",
+    );
+    assert.equal(
+      await page.evaluate(() => document.querySelector("#floating-tooltip")?.hidden),
+      true,
+      "moving #drone-slider must hide an open #drone-chart tooltip via renderDrones()",
+    );
 
     // 5. #drone-chart pointermove shows role="tooltip", pointerleave hides it, and click selects count without orphaning the tooltip.
-    const hitRect = page.locator("#drone-chart rect").last();
     await hitRect.scrollIntoViewIfNeeded();
-    const box = await hitRect.boundingBox();
-    assert.ok(box && box.width > 100 && box.height > 50, "expected interactive #drone-chart hit rect");
-    await page.mouse.move(box.x + 4, box.y + box.height / 2);
+    const boxStep5 = await hitRect.boundingBox();
+    assert.ok(boxStep5 && boxStep5.width > 100 && boxStep5.height > 50, "expected refreshed #drone-chart hit rect in step 5");
+    await page.mouse.move(1, 1);
+    await page.mouse.move(boxStep5.x + 4, boxStep5.y + boxStep5.height / 2);
     const tipVisible = await page.evaluate(() => {
       const tip = document.querySelector("#floating-tooltip");
       return { hidden: tip?.hidden, role: tip?.getAttribute("role"), text: tip?.textContent || "" };
@@ -197,9 +226,9 @@ const server = createServer(async (req, res) => {
     assert.match(tipVisible.text, /drone/);
     await page.mouse.move(1, 1);
     assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), true, "leaving #drone-chart must hide tooltip");
-    await page.mouse.move(box.x + 4, box.y + box.height / 2);
+    await page.mouse.move(boxStep5.x + 4, boxStep5.y + boxStep5.height / 2);
     assert.equal(await page.evaluate(() => document.querySelector("#floating-tooltip").hidden), false, "re-entering #drone-chart must show tooltip");
-    await page.mouse.click(box.x + 4, box.y + box.height / 2);
+    await page.mouse.click(boxStep5.x + 4, boxStep5.y + boxStep5.height / 2);
     const afterChartClickOut = await page.locator("#drone-out").textContent();
     assert.equal(afterChartClickOut, "1", "clicking left side of #drone-chart must select 1 drone");
     assert.equal(await page.locator("#drone-slider").inputValue(), "0");
@@ -246,11 +275,33 @@ const server = createServer(async (req, res) => {
     const fallbackAfterMalformedHash = await page.locator("#pass-select").inputValue();
     assert.equal(fallbackAfterMalformedHash, initial.selectedPass, "malformed percent-encoded hash on cold load must fall back to default pass");
 
-    // Same-document hashchange recovery from malformed hash back to valid pass5_made_tag.
-    await page.evaluate(() => { location.hash = "#%E0%A4%A"; });
-    assert.equal(await page.locator("#pass-select").inputValue(), initial.selectedPass);
-    await page.evaluate(() => { location.hash = "#pass5_made_tag"; });
+    // Same-document hashchange with bounded timeout + distinct-hash guard:
+    // start on #pass5_made_tag, fire real hashchange to malformed #%E0%A4%A (must not throw or corrupt selection),
+    // then fire real hashchange to another valid pass.
+    const setHashAndWait = async (targetHash) => {
+      const curHash = await page.evaluate(() => location.hash);
+      assert.notEqual(curHash, targetHash, `expected location.hash (${curHash}) to differ from ${targetHash}`);
+      await page.evaluate((nextHash) => new Promise((resolveDone, rejectDone) => {
+        const timer = setTimeout(() => rejectDone(new Error(`hashchange timeout waiting for ${nextHash}`)), 5000);
+        window.addEventListener("hashchange", () => {
+          clearTimeout(timer);
+          resolveDone();
+        }, { once: true });
+        location.hash = nextHash;
+      }), targetHash);
+    };
+    await setHashAndWait("#pass5_made_tag");
     await page.waitForFunction(() => document.querySelector("#pass-select")?.value === "pass5_made_tag");
+    await setHashAndWait("#%E0%A4%A");
+    assert.equal(
+      await page.locator("#pass-select").inputValue(),
+      "pass5_made_tag",
+      "same-document malformed hashchange must keep current valid pass without throwing",
+    );
+    const altPassId = passOptions.find((o) => o.value !== "pass5_made_tag")?.value;
+    assert.ok(altPassId, "expected another valid pass for same-document hashchange recovery");
+    await setHashAndWait(`#${altPassId}`);
+    await page.waitForFunction((nextId) => document.querySelector("#pass-select")?.value === nextId, altPassId);
 
     // 8. Light & dark themes at 1280x900 and 390x844 -> 0 px horizontal overflow + accessible regions.
     const layoutChecks = [];
@@ -304,5 +355,8 @@ const server = createServer(async (req, res) => {
   }
 })().catch((err) => {
   console.error(err);
+  if (pageErrors.length) console.error("pageErrors:", JSON.stringify(pageErrors));
+  if (consoleErrors.length) console.error("consoleErrors:", JSON.stringify(consoleErrors));
+  if (badRequests.length) console.error("badRequests:", JSON.stringify(badRequests));
   process.exitCode = 1;
 });

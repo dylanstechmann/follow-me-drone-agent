@@ -4982,7 +4982,7 @@ def test_simulate_3d_wind_altitude_hold_outranked_by_supervisor_clamps_and_manua
     assert min(t.drone.altitude_m for t in ticks_floor) >= 3.0 - 1e-6
     assert any("altitude_floor" in t.safe.reasons for t in ticks_floor)
 
-    # Extreme finite gain causing float overflow in product fails closed to climb_cmd = 0.0 rather than raising.
+    # Extreme finite gain causing float overflow in product fails closed to climb_cmd = 0.0 and flags overflow.
     ticks_overflow = simulate_3d_wind(
         fixes[:3],
         start=DroneState3D(east=0.0, north=-5.0, altitude_m=5.0, heading_deg=0.0),
@@ -4990,3 +4990,23 @@ def test_simulate_3d_wind_altitude_hold_outranked_by_supervisor_clamps_and_manua
         altitude_hold_gain_per_m=1e308,
     )
     assert ticks_overflow[0].raw_command.climb == 0.0
+    assert ticks_overflow[0].altitude_hold_active is True
+    assert ticks_overflow[0].altitude_hold_overflow is True
+
+    # Metric altitude hold respects council.controller.max_command and records altitude_hold_active accurately.
+    from follow_me.controller import FollowController
+
+    capped_council = Council(controller=FollowController(max_command=0.35))
+    ticks_capped = simulate_3d_wind(
+        fixes[:3],
+        council=capped_council,
+        start=DroneState3D(east=0.0, north=-5.0, altitude_m=5.0, heading_deg=0.0),
+        target_altitude_offset_m=10.0,
+        altitude_hold_gain_per_m=2.0,
+    )
+    assert ticks_capped[0].raw_command.climb == pytest.approx(0.35)
+    assert ticks_capped[0].altitude_hold_active is True
+    assert ticks_capped[0].altitude_hold_overflow is False
+
+    ticks_default = simulate_3d_wind(fixes[:3])
+    assert all(not t.altitude_hold_active and not t.altitude_hold_overflow for t in ticks_default)

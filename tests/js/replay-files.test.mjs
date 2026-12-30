@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  DETECTOR_LABELS,
   DETECTOR_PROFILES,
   WHOLE_FRAME_ONLY_DETECTORS,
   buildSimOptions,
+  detectorLabel,
   formatRecordingCommand,
   isWholeFrameOnlyDetector,
   replayFileKind,
@@ -389,8 +391,15 @@ test("traceProblem validates optional settings.camera, settings.gnss_noise, and 
 test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDetector profiles", () => {
   assert.equal(Object.isFrozen(DETECTOR_PROFILES), true);
   assert.equal(Object.isFrozen(WHOLE_FRAME_ONLY_DETECTORS), true);
+  assert.equal(Object.isFrozen(DETECTOR_LABELS), true);
+  assert.deepEqual(Object.keys(DETECTOR_LABELS), [...DETECTOR_PROFILES]);
+  assert.equal(detectorLabel("yolox_tiny_int8"), "YOLOX-Tiny INT8");
+  assert.equal(detectorLabel("future_det_v2"), "future_det_v2");
+  assert.equal(detectorLabel("constructor"), "constructor");
+  assert.equal(detectorLabel(null), "");
   assert.equal(isWholeFrameOnlyDetector("yolox_tiny_int8"), true);
   assert.equal(isWholeFrameOnlyDetector("ssdlite320"), true);
+  assert.equal(isWholeFrameOnlyDetector("yolox_nano"), false);
   assert.equal(isWholeFrameOnlyDetector("yolox_tiny"), false);
   assert.equal(isWholeFrameOnlyDetector("__proto__"), false);
   assert.equal(isWholeFrameOnlyDetector(null), false);
@@ -399,7 +408,11 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
   assert.deepEqual(buildSimOptions({ camera: false, cameraDetector: "yolox_tiny" }), { options: null, error: null });
   assert.deepEqual(buildSimOptions({ camera: true, cameraDetector: "" }), { options: { camera: true }, error: null });
 
-  // Valid profiles with and without crop.
+  // Valid profiles (including yolox_nano) with and without crop.
+  assert.deepEqual(buildSimOptions({ camera: true, cameraDetector: "yolox_nano", cameraCrop: true }), {
+    options: { camera: true, camera_detector: "yolox_nano", camera_crop: true },
+    error: null,
+  });
   assert.deepEqual(buildSimOptions({ camera: true, cameraDetector: "yolox_tiny", cameraCrop: true }), {
     options: { camera: true, camera_detector: "yolox_tiny", camera_crop: true },
     error: null,
@@ -416,14 +429,19 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
   // Unknown profile and whole-frame-only + crop rejected cleanly.
   assert.match(buildSimOptions({ camera: true, cameraDetector: "yolov8n" }).error, /detector profile/i);
   assert.equal(buildSimOptions({ camera: true, cameraDetector: "yolov8n" }).options, null);
-  for (const wholeOnly of ["yolox_tiny_int8", "ssdlite320"]) {
+  for (const [wholeOnly, label] of [["yolox_tiny_int8", "YOLOX-Tiny INT8"], ["ssdlite320", "SSDLite320"]]) {
     const res = buildSimOptions({ camera: true, cameraDetector: wholeOnly, cameraCrop: true });
     assert.equal(res.options, null, wholeOnly);
     assert.match(res.error, /Crop is not available/i, wholeOnly);
+    assert.ok(res.error.includes(label), `${wholeOnly} error must use human label ${label}: ${res.error}`);
   }
 
   // formatRecordingCommand emits --camera-detector only when valid & camera=true,
   // and never emits --camera-crop alongside a whole-frame-only profile.
+  assert.equal(
+    formatRecordingCommand({ camera: true, camera_detector: "yolox_nano", camera_crop: true }),
+    "PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector yolox_nano --camera-crop RECORDING.gpx > recording.trace.json",
+  );
   assert.equal(
     formatRecordingCommand({ camera: true, camera_detector: "yolox_tiny", camera_crop: true }),
     "PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector yolox_tiny --camera-crop RECORDING.gpx > recording.trace.json",
@@ -444,12 +462,17 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
     "PYTHONPATH=src python3 -m follow_me.recording --json --camera RECORDING.gpx > recording.trace.json",
   );
 
-  // traceProblem validates settings.camera.detector allowlist and crop compatibility.
+  // traceProblem accepts known profiles and forward-compatible safe detector IDs for display,
+  // while rejecting malformed detector strings/types and whole-frame-only + crop combinations.
+  assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "yolox_nano", crop: true } } })), null);
   assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "yolox_s", crop: true } } })), null);
   assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "yolox_tiny_int8" } } })), null);
+  assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "future_det_v2" } } })), null);
   for (const badCam of [
     { simulated: true, detector: "" },
-    { simulated: true, detector: "yolov8n" },
+    { simulated: true, detector: "bad space" },
+    { simulated: true, detector: "../evil" },
+    { simulated: true, detector: "x".repeat(65) },
     { simulated: true, detector: 42 },
     { simulated: true, detector: "yolox_tiny_int8", crop: true },
     { simulated: true, detector: "ssdlite320", crop: true },

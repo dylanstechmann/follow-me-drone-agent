@@ -226,6 +226,7 @@ def replay_seed_stdlib(
     clamped_ticks = 0
     clamp_reason_counts: dict[str, int] = {}
     envelope_breach_ticks = 0
+    alt_hold_overflow_ticks = 0
     for tk in ticks:
         re, rn = true_rider_en(spec, tk.t)
         hd = math.hypot(re - tk.drone.east, rn - tk.drone.north)
@@ -234,6 +235,8 @@ def replay_seed_stdlib(
         alts.append(tk.drone.altitude_m)
         home_d = math.hypot(tk.drone.east, tk.drone.north)
         home_dists.append(home_d)
+        if tk.altitude_hold_overflow:
+            alt_hold_overflow_ticks += 1
         if tk.safe.clamped:
             clamped_ticks += 1
             for r in tk.safe.reasons:
@@ -255,7 +258,7 @@ def replay_seed_stdlib(
         if t - fixes[fix_idx].t > DEFAULT_FIX_MAX_AGE_S + 1e-9:
             dropout_ticks += 1
 
-    return {
+    summary: dict[str, object] = {
         "seed": seed,
         "peak_wind_mps": round(spec.peak_wind_mps, 4),
         "drop_duration_s": spec.drop_duration_s,
@@ -276,3 +279,7 @@ def replay_seed_stdlib(
         "total_ticks": len(ticks),
         "clamp_reasons": dict(sorted(clamp_reason_counts.items())),
     }
+    if altitude_hold_gain_per_m is not None:
+        summary["altitude_hold_gain_per_m"] = float(altitude_hold_gain_per_m)
+        summary["altitude_hold_overflow_ticks"] = alt_hold_overflow_ticks
+    return summary

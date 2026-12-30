@@ -18,7 +18,7 @@ import follow_me.safety_audit as _safety_audit
 import follow_me.safety_geometry as _safety_geometry
 from follow_me.companion import offset_estimate
 from follow_me.context import Conditions
-from follow_me.controller import Command, Detection
+from follow_me.controller import Command, Detection, altitude_hold_climb
 from follow_me.council import Council
 from follow_me.fusion import Reading
 from follow_me.motion import Pose
@@ -193,6 +193,8 @@ class Sim3DTick:
     wind_enu: tuple[float, float, float]
     horizontal_distance_m: float
     altitude_error_m: float
+    altitude_hold_active: bool = False
+    altitude_hold_overflow: bool = False
 
 
 def _rider_en_at(fixes: list[RiderFix], i: int, t: float) -> tuple[float, float]:
@@ -279,11 +281,18 @@ def simulate_3d_wind(
 
         result = council.tick(readings, Conditions(), now=t, pose=drone.pose)
 
+        alt_hold_active = altitude_hold_gain_per_m is not None
+        alt_hold_overflow = False
         if altitude_hold_gain_per_m is not None:
             # Opt-in metric altitude hold (baro/AGL loop) independent of horizontal range
-            # and GNSS dropout state; supervisor clamps and manual_kill still outrank it.
-            alt_err_cmd = float(altitude_hold_gain_per_m) * (desired_alt - drone.altitude_m)
-            climb_cmd = max(-1.0, min(1.0, alt_err_cmd)) if math.isfinite(alt_err_cmd) else 0.0
+            # and GNSS dropout state; respects controller.max_command and is still outranked
+            # by supervisor clamps and manual_kill.
+            climb_cmd, alt_hold_overflow = altitude_hold_climb(
+                desired_alt,
+                drone.altitude_m,
+                altitude_hold_gain_per_m,
+                max_command=council.controller.max_command,
+            )
         else:
             # Compute climb command through FollowController's vertical framing law when tracking.
             climb_cmd = result.command.climb
@@ -324,6 +333,8 @@ def simulate_3d_wind(
                 wind_enu=wind_enu,
                 horizontal_distance_m=horiz_dist,
                 altitude_error_m=alt_err,
+                altitude_hold_active=alt_hold_active,
+                altitude_hold_overflow=alt_hold_overflow,
             )
         )
 

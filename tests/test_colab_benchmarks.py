@@ -322,10 +322,65 @@ def test_opt_in_metric_altitude_hold_eliminates_all_worst50_altitude_breaches(mc
         if row["min_altitude_m"] < min_alt - 1e-6 or row["max_altitude_m"] > max_alt + 1e-6:
             baseline_breaches += 1
         held = mcs.replay_seed_stdlib(seed, altitude_hold_gain_per_m=0.60)
+        assert held["altitude_hold_gain_per_m"] == 0.60
+        assert held["altitude_hold_overflow_ticks"] == 0
         if held["min_altitude_m"] < min_alt - 1e-6 or held["max_altitude_m"] > max_alt + 1e-6:
             held_breaches += 1
         assert held["min_altitude_m"] >= min_alt - 1e-6, f"seed={seed} min_alt={held['min_altitude_m']}"
         assert held["max_altitude_m"] <= max_alt + 1e-6, f"seed={seed} max_alt={held['max_altitude_m']}"
 
+    baseline_one = mcs.replay_seed_stdlib(int(worst[0]["seed"]))
+    assert "altitude_hold_gain_per_m" not in baseline_one
+    assert "altitude_hold_overflow_ticks" not in baseline_one
+    overflow_one = mcs.replay_seed_stdlib(int(worst[0]["seed"]), altitude_hold_gain_per_m=1e308)
+    assert overflow_one["altitude_hold_overflow_ticks"] > 0
     assert baseline_breaches == 14
     assert held_breaches == 0
+
+
+def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs) -> None:
+    """When torch is available, verify vectorized altitude-hold validation, overflow telemetry, and stdlib parity."""
+    torch = pytest.importorskip("torch")
+    mod_name = "_follow_me_test_colab_wind_dropout_mc"
+    spec = importlib.util.spec_from_file_location(mod_name, WIND_MC_PATH)
+    assert spec is not None and spec.loader is not None
+    wmc = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = wmc
+    try:
+        spec.loader.exec_module(wmc)
+        arrays = wmc._build_batch_arrays(0, 4)
+        dev = torch.device("cpu")
+
+        for bad_gain in (0.0, -0.5, float("nan"), float("inf"), float("-inf"), True, False, 10**400, "0.6"):
+            with pytest.raises(ValueError, match="altitude_hold_gain_per_m"):
+                wmc.run_vectorized_batch(arrays, dev, altitude_hold_gain_per_m=bad_gain)
+
+        base_vec = wmc.run_vectorized_batch(arrays, dev)
+        assert "altitude_hold_overflow_ticks" not in base_vec
+
+        held_vec = wmc.run_vectorized_batch(arrays, dev, altitude_hold_gain_per_m=0.60)
+        assert "altitude_hold_overflow_ticks" in held_vec
+        for i in range(4):
+            ref = mcs.replay_seed_stdlib(i, altitude_hold_gain_per_m=0.60)
+            assert int(held_vec["altitude_hold_overflow_ticks"][i]) == ref["altitude_hold_overflow_ticks"]
+            assert abs(float(held_vec["max_horiz_dist_m"][i]) - ref["max_horiz_dist_m"]) <= 1e-3
+            assert abs(float(held_vec["max_alt_err_m"][i]) - ref["max_alt_err_m"]) <= 1e-3
+            assert abs(float(held_vec["min_altitude_m"][i]) - ref["min_altitude_m"]) <= 1e-3
+            assert abs(float(held_vec["max_altitude_m"][i]) - ref["max_altitude_m"]) <= 1e-3
+            assert int(held_vec["clamped_ticks"][i]) == ref["clamped_ticks"]
+            assert int(held_vec["envelope_breach_ticks"][i]) == ref["envelope_breach_ticks"]
+
+        ov_vec = wmc.run_vectorized_batch(arrays, dev, altitude_hold_gain_per_m=1e308)
+        assert int(ov_vec["altitude_hold_overflow_ticks"].sum()) > 0
+        for i in range(4):
+            ref_ov = mcs.replay_seed_stdlib(i, altitude_hold_gain_per_m=1e308)
+            assert int(ov_vec["altitude_hold_overflow_ticks"][i]) == ref_ov["altitude_hold_overflow_ticks"]
+            assert math.isfinite(float(ov_vec["max_alt_err_m"][i]))
+            assert math.isfinite(float(ov_vec["min_altitude_m"][i]))
+            assert math.isfinite(float(ov_vec["max_altitude_m"][i]))
+            assert abs(float(ov_vec["max_alt_err_m"][i]) - ref_ov["max_alt_err_m"]) <= 1e-3
+            assert abs(float(ov_vec["min_altitude_m"][i]) - ref_ov["min_altitude_m"]) <= 1e-3
+            assert abs(float(ov_vec["max_altitude_m"][i]) - ref_ov["max_altitude_m"]) <= 1e-3
+            assert int(ov_vec["clamped_ticks"][i]) == ref_ov["clamped_ticks"]
+    finally:
+        sys.modules.pop(mod_name, None)
