@@ -6,7 +6,9 @@ import { clear, fetchJSON, fixed, h, ImportRace, initPage, makeTooltip, MODES, m
 
 import {
   buildSimOptions,
+  detectorLabel,
   formatRecordingCommand,
+  isWholeFrameOnlyDetector,
   replayFileKind,
   traceDownloadName,
   traceProblem,
@@ -34,8 +36,10 @@ const els = {
   simOptions: $("sim-options"),
   optFollow: $("opt-follow-filtered"),
   optCamera: $("opt-camera"),
+  optCameraDetector: $("opt-camera-detector"),
   optCameraCrop: $("opt-camera-crop"),
   optGate: $("opt-camera-gate"),
+  optCameraGateNote: $("opt-camera-gate-note"),
   optBle: $("opt-ble"),
   optTof: $("opt-tof"),
   optNoiseM: $("opt-noise-m"),
@@ -205,6 +209,7 @@ function readSimOptions() {
   return buildSimOptions({
     followFiltered: els.optFollow.checked,
     camera: els.optCamera.checked,
+    cameraDetector: els.optCameraDetector ? els.optCameraDetector.value : "",
     cameraCrop: els.optCameraCrop.checked,
     cameraGateText: numberText(els.optGate),
     ble: els.optBle.checked,
@@ -231,21 +236,41 @@ function syncSimOptionsAvailability() {
 
 function syncCameraOptions() {
   const on = state.python && els.optCamera.checked;
-  els.optCameraCrop.disabled = !on;
-  if (!on) els.optCameraCrop.checked = false;
+  if (els.optCameraDetector) {
+    els.optCameraDetector.disabled = !on;
+    if (!on) els.optCameraDetector.value = "";
+  }
+  const detector = els.optCameraDetector ? els.optCameraDetector.value : "";
+  const wholeOnly = isWholeFrameOnlyDetector(detector);
+  const cropAllowed = on && !wholeOnly;
+  els.optCameraCrop.disabled = !cropAllowed;
+  if (!cropAllowed) els.optCameraCrop.checked = false;
   els.optGate.disabled = !on;
   if (!on) els.optGate.value = "";
+  if (els.optCameraGateNote) {
+    const label = detectorLabel(detector);
+    const nextNote = wholeOnly
+      ? `${label} only has a whole-frame recall curve from the offline benchmark, so crop is disabled for this profile. Camera gate applies while Simulated camera is checked (at least 0.01 m, or empty for no gate).`
+      : "Detector profile, crop, and camera gate apply only when Simulated camera is checked (gate at least 0.01 m, or empty for no gate; whole-frame profiles disable crop).";
+    if (els.optCameraGateNote.textContent !== nextNote) {
+      els.optCameraGateNote.textContent = nextNote;
+    }
+  }
 }
 
 function resetSimOptions() {
   for (const box of [els.optFollow, els.optCamera, els.optCameraCrop, els.optBle, els.optTof]) box.checked = false;
   for (const field of [els.optGate, els.optNoiseM, els.optBiasEast, els.optBiasNorth]) field.value = "";
+  if (els.optCameraDetector) els.optCameraDetector.value = "";
   els.simOptions.open = false;
   syncSimOptionsAvailability();
 }
 
 async function openRecording(files) {
   const { options, error: optionError } = readSimOptions();
+  // Invalidate any in-flight worker job even if this newer selection fails validation
+  // or hits a Python-less build, so an older job cannot overwrite the error message.
+  const generation = importRace.begin();
   if (!state.python) {
     els.forget.hidden = false;
     showMessage(`This build of the site has no Python runtime. The command line gives the same trace: ${formatRecordingCommand(options)}`, true);
@@ -256,7 +281,6 @@ async function openRecording(files) {
     showMessage(optionError, true);
     return;
   }
-  const generation = importRace.begin();
   els.forget.hidden = false;
   const file = files[0];
   const name = files.map((f) => f.name).join(" and ");
@@ -644,6 +668,10 @@ function settingBadges(settings) {
   if (Number.isFinite(gate) && gate > 0) out.push(`Camera gate ≤ ${fixed(gate, 2)} m`);
   if (settings.camera != null && settings.camera.simulated === true) {
     out.push(settings.camera.crop === true ? "Simulated camera (crop)" : "Simulated camera");
+    const det = settings.camera.detector;
+    if (typeof det === "string" && det.length > 0) {
+      out.push(`Detector: ${detectorLabel(det)}`);
+    }
   }
   const range = settings.range_sensor;
   if (range && (range.ble === true || range.tof === true)) {
@@ -1136,6 +1164,7 @@ function wire() {
   els.download.addEventListener("click", downloadTrace);
   els.forget.addEventListener("click", forgetFiles);
   els.optCamera.addEventListener("change", syncCameraOptions);
+  if (els.optCameraDetector) els.optCameraDetector.addEventListener("change", syncCameraOptions);
   syncCameraOptions();
   els.file.addEventListener("change", () => {
     if (els.file.files && els.file.files.length) openAny([...els.file.files]);

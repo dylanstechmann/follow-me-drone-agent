@@ -169,6 +169,7 @@ function renderDetail() {
 // ---- the drone-count chart -------------------------------------------------
 
 function renderDrones() {
+  tip.hide();
   const counts = state.data.drone_counts;
   const pass = state.pass;
   const i = state.drones;
@@ -313,6 +314,7 @@ function renderDependency() {
 // ---- state -------------------------------------------------------------------
 
 function render() {
+  tip.hide();
   renderPassChart();
   renderDetail();
   renderDrones();

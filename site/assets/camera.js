@@ -10,6 +10,10 @@ const $ = (id) => document.getElementById(id);
 const els = {
   start: $("start"), stop: $("stop"), photo: $("photo"), fov: $("fov"), status: $("status"),
   view: $("view"), caption: $("caption"), panel: $("panel"), marker: $("marker"), print: $("print-marker"),
+  benchTable: $("colab-detector-table"),
+  benchNote: $("colab-benchmarks-note"),
+  benchScrollHint: $("colab-benchmarks-scroll-hint"),
+  benchFootnote: $("colab-benchmarks-footnote"),
 };
 const frame = document.createElement("canvas"); // the frame being worked on, never shown as is
 const square = document.createElement("canvas"); // the detector's letterboxed input
@@ -381,10 +385,146 @@ function wire() {
   });
 }
 
+let benchResizeObserver = null;
+
+function syncBenchScrollHint() {
+  if (!els.benchScrollHint || !els.benchTable) return;
+  const wrap = els.benchTable.closest(".bench-table-wrap");
+  const populated = els.benchTable.classList.contains("bench-table-ready");
+  if (!wrap || !populated) {
+    els.benchScrollHint.hidden = true;
+    return;
+  }
+  els.benchScrollHint.hidden = !(wrap.scrollWidth > wrap.clientWidth + 1);
+}
+
+function shortBenchModelName(m) {
+  const raw = String(m.display_name || m.id || "");
+  const lic = String(m.license || "");
+  if (!lic) return raw;
+  return raw
+    .replace(`(${lic}, `, "(")
+    .replace(`, ${lic})`, ")")
+    .replace(` (${lic})`, "");
+}
+
+function renderColabBenchmarks(data) {
+  if (!els.benchTable) return false;
+  const models = Array.isArray(data?.detector_models) ? data.detector_models : [];
+  if (data?.schema !== "follow-me-site-colab-benchmarks/1" || !models.length) {
+    els.benchTable.dataset.benchState = "fallback";
+    syncBenchScrollHint();
+    return false;
+  }
+  const ds = data.dataset || {};
+  const hfovText = Number.isFinite(ds.eval_hfov_deg) ? `${fixed(ds.eval_hfov_deg, 0)}°` : "70°";
+  if (els.benchNote && Number.isFinite(ds.photo_count) && Number.isFinite(ds.person_count_all)) {
+    const photos = Number(ds.photo_count).toLocaleString("en-US");
+    const people = Number(ds.person_count_all).toLocaleString("en-US");
+    clear(els.benchNote).append(
+      "Pre-flight research only (",
+      h("code", {}, `flight_ready: ${String(Boolean(data.flight_ready))}`),
+      `): ${models.length} Apache-2.0 / BSD-3-Clause models evaluated offline on ${photos} public COCO `,
+      h("code", {}, "val2017"),
+      ` photos (`,
+      h("code", {}, "seed=2026"),
+      `, ${people} people, `,
+      h("code", {}, "score >= 0.35"),
+      ", ",
+      h("code", {}, hfovText),
+      " camera height bins). Not aerial rider footage, and timings are single-thread Colab x86 CPU — not Raspberry Pi or Pixel bench numbers. No AGPL/GPL models are included.",
+    );
+  }
+  const head = h("thead", {}, h("tr", {},
+    h("th", { scope: "col" }, "Model"),
+    h("th", { scope: "col" }, "Licence"),
+    h("th", { scope: "col", class: "num" }, "Input"),
+    h("th", { scope: "col", class: "num" }, "Size (MB)*"),
+    h("th", { scope: "col", class: "num" }, "1T CPU (ms)"),
+    h("th", { scope: "col", class: "num" }, "Whole @ 0.35"),
+    h("th", { scope: "col", class: "num" }, "Wrong / photo"),
+    h("th", { scope: "col", class: "num" }, `50% range (${hfovText})`),
+    h("th", { scope: "col", class: "num" }, "Crop @ 0.35"),
+  ));
+  const body = h("tbody", {}, models.map((m) => {
+    const sizeText = `${fixed(m.size_mb, 2)}${m.size_basis === "fp32_param_bytes" ? "*" : ""}`;
+    const cropCell = m.crop_recall_035 == null
+      ? h("td", { class: "num" },
+          h("span", { "aria-hidden": "true" }, "—"),
+          h("span", { class: "visually-hidden" }, "Not measured (whole-frame only)"),
+        )
+      : h("td", { class: "num" }, `${fixed(m.crop_recall_035 * 100, 2)}%`);
+    return h("tr", {},
+      h("th", { scope: "row" }, shortBenchModelName(m)),
+      h("td", {}, String(m.license || "")),
+      h("td", { class: "num" }, `${fixed(m.input_size, 0)} px`),
+      h("td", { class: "num" }, sizeText),
+      h("td", { class: "num" }, fixed(m.median_cpu_1t_ms, 1)),
+      h("td", { class: "num" }, `${fixed(m.whole_recall_035 * 100, 2)}%`),
+      h("td", { class: "num" }, fixed(m.wrong_per_photo_035, 3)),
+      h("td", { class: "num" }, `${fixed(m.max_dist_50pct_m, 2)} m`),
+      cropCell,
+    );
+  }));
+  clear(els.benchTable).append(head, body);
+  els.benchTable.classList.add("bench-table-ready");
+  els.benchTable.dataset.benchState = "loaded";
+  syncBenchScrollHint();
+  const benchWrap = els.benchTable.closest(".bench-table-wrap");
+  if (benchWrap && typeof ResizeObserver === "function" && !benchResizeObserver) {
+    benchResizeObserver = new ResizeObserver(syncBenchScrollHint);
+    benchResizeObserver.observe(benchWrap);
+  }
+  if (els.benchFootnote) {
+    const byId = Object.fromEntries(models.map((m) => [m.id, m]));
+    const nano = byId.yolox_nano_fp32;
+    const nanoInt8 = byId.yolox_nano_int8_dyn;
+    const tiny = byId.yolox_tiny_fp32;
+    const tinyInt8 = byId.yolox_tiny_int8_dyn;
+    const yoloxS = byId.yolox_s_fp32;
+    const operationalCount = models.filter((m) => Boolean(m.profile_id)).length;
+    const parts = [
+      "*Size basis: YOLOX rows report on-disk .onnx file size; SSDLite320 reports raw FP32 parameter bytes (omitting BatchNorm buffers and archive overhead). \"—\" = not measured (whole-frame curve only). ",
+    ];
+    if (nano && nanoInt8 && tiny && tinyInt8 && yoloxS && tinyInt8.size_mb > 0 && nano.crop_recall_035 != null) {
+      const shrink = fixed(tiny.size_mb / tinyInt8.size_mb, 1);
+      parts.push(
+        `Takeaway: 3× crop-zoom on YOLOX-Nano (${fixed(nano.size_mb, 2)} MB, ${fixed(nano.crop_recall_035 * 100, 2)}% crop recall) ` +
+        `outperforms whole-frame YOLOX-S ${fixed(yoloxS.input_size, 0)} (${fixed(yoloxS.size_mb, 2)} MB, ${fixed(yoloxS.whole_recall_035 * 100, 2)}%); ` +
+        `YOLOX-Tiny dynamic INT8 shrinks ${shrink}× to ${fixed(tinyInt8.size_mb, 2)} MB while keeping ` +
+        `${fixed(tinyInt8.whole_recall_035 * 100, 2)}% whole-frame recall (${fixed(tinyInt8.max_dist_50pct_m, 2)} m), ` +
+        `whereas naive dynamic INT8 collapses YOLOX-Nano to ${fixed(nanoInt8.whole_recall_035 * 100, 2)}%. `,
+      );
+    }
+    parts.push(
+      `You can compare the ${operationalCount} operational profiles in `,
+      h("a", { href: "replay.html" }, "the Replay viewer"),
+      " (GPX simulation options) or read the full scorecard in ",
+      h("a", { href: "https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/colab-benchmarks.md" }, "docs/colab-benchmarks.md"),
+      ".",
+    );
+    clear(els.benchFootnote).append(...parts);
+  }
+  return true;
+}
+
+async function loadColabBenchmarks() {
+  if (!els.benchTable) return;
+  try {
+    const data = await fetchJSON("data/colab-benchmarks.json");
+    renderColabBenchmarks(data);
+  } catch {
+    // Keep the static fallback table row and docs link without raising errors.
+    els.benchTable.dataset.benchState = "fallback";
+    syncBenchScrollHint();
+  }
+}
+
 async function main() {
   initPage();
   wire();
   showMarker();
+  const benchmarksTask = loadColabBenchmarks();
   try {
     const build = await fetchJSON("data/build.json");
     if (!build.camera) {
@@ -402,6 +542,7 @@ async function main() {
   } catch (error) {
     // The page still offers the marker without build information.
   }
+  await benchmarksTask;
 }
 
 main();

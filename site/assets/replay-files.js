@@ -1,4 +1,19 @@
 import { sanitizeDownloadStem } from "./common.js";
+import {
+  DETECTOR_LABELS,
+  DETECTOR_PROFILES,
+  WHOLE_FRAME_ONLY_DETECTORS,
+  detectorLabel,
+  isWholeFrameOnlyDetector,
+} from "./detector-profiles.js";
+
+export {
+  DETECTOR_LABELS,
+  DETECTOR_PROFILES,
+  WHOLE_FRAME_ONLY_DETECTORS,
+  detectorLabel,
+  isWholeFrameOnlyDetector,
+};
 
 // Decide which local viewer handles the complete selection before reading any bytes.
 export function replayFileKind(files, recordingPicker = false) {
@@ -80,6 +95,8 @@ const GATE_TEXT = /^[+]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const SIGNED_NUMBER_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const MAX_GNSS_NOISE_M = 100;
 const MAX_GNSS_BIAS_M = 500;
+const DETECTOR_PROFILE_SET = new Set(DETECTOR_PROFILES);
+const SAFE_DETECTOR_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function parseBoundedSigned(raw, min, max, label) {
   const text = String(raw ?? "").trim();
@@ -95,15 +112,25 @@ function parseBoundedSigned(raw, min, max, label) {
 }
 
 // Turn the Simulation options controls into run_gpx keyword options (or say why not).
-// Camera crop and the close-approach gate only count while the simulated camera is on.
+// Detector profile, camera crop, and the close-approach gate only count while the simulated camera is on.
 export function buildSimOptions({
-  followFiltered, camera, cameraCrop, cameraGateText, ble, tof,
+  followFiltered, camera, cameraDetector = "", cameraCrop, cameraGateText, ble, tof,
   noiseMText, biasEastText, biasNorthText,
 } = {}) {
   const options = {};
   if (followFiltered) options.follow_filtered = true;
   if (camera) {
     options.camera = true;
+    const detector = String(cameraDetector ?? "").trim();
+    if (detector) {
+      if (!DETECTOR_PROFILE_SET.has(detector)) {
+        return { options: null, error: "Unknown camera detector profile." };
+      }
+      if (cameraCrop && isWholeFrameOnlyDetector(detector)) {
+        return { options: null, error: `Crop is not available for ${detectorLabel(detector)} (whole-frame curve only).` };
+      }
+      options.camera_detector = detector;
+    }
     if (cameraCrop) options.camera_crop = true;
     const text = String(cameraGateText ?? "").trim();
     if (text) {
@@ -148,7 +175,13 @@ export function formatRecordingCommand(options = null) {
     if (options.follow_filtered === true) flags.push("--follow-filtered");
     if (options.camera === true) {
       flags.push("--camera");
-      if (options.camera_crop === true) flags.push("--camera-crop");
+      const validDetector = typeof options.camera_detector === "string" && DETECTOR_PROFILE_SET.has(options.camera_detector);
+      if (validDetector) {
+        flags.push("--camera-detector", options.camera_detector);
+      }
+      if (options.camera_crop === true && !(validDetector && isWholeFrameOnlyDetector(options.camera_detector))) {
+        flags.push("--camera-crop");
+      }
     }
     if (typeof options.close_approach_camera_gate_m === "number" &&
         Number.isFinite(options.close_approach_camera_gate_m) &&
@@ -187,8 +220,15 @@ export function formatRecordingCommand(options = null) {
 function settingsProblem(settings) {
   if (!plainObject(settings)) return "This trace's settings must be an object.";
   if (settings.camera != null) {
-    if (!plainObject(settings.camera) || typeof settings.camera.simulated !== "boolean" ||
-        (settings.camera.crop !== undefined && typeof settings.camera.crop !== "boolean")) {
+    const cam = settings.camera;
+    if (!plainObject(cam) || typeof cam.simulated !== "boolean" ||
+        (cam.crop !== undefined && typeof cam.crop !== "boolean")) {
+      return "This trace has invalid camera settings.";
+    }
+    const badDetector = cam.detector !== undefined &&
+      (typeof cam.detector !== "string" || !SAFE_DETECTOR_ID.test(cam.detector));
+    const badDetectorCrop = cam.crop === true && isWholeFrameOnlyDetector(cam.detector);
+    if (badDetector || badDetectorCrop) {
       return "This trace has invalid camera settings.";
     }
   }

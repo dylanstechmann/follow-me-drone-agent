@@ -42,7 +42,7 @@ from follow_me import bom, parts
 from follow_me.blackbox_examples import audit_examples_data
 from follow_me.council import Council
 from follow_me.replay import trace
-from follow_me.sim import EXAMPLE_NOTE, Camera, example_track, trace_track
+from follow_me.sim import DETECTOR_PROFILES, EXAMPLE_NOTE, Camera, example_track, trace_track
 from follow_me.scenario import PRESET_IDS, preset_catalog, trace_scenario
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -277,6 +277,106 @@ def _load_readiness(root: Path) -> dict | None:
     if not path.is_file():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
+    """Compact read-only summary of offline permissive-licence detector & wind/dropout MC benchmarks."""
+    bakeoff_path = root / "docs" / "benchmarks" / "colab-detector-bakeoff.json"
+    mc_path = root / "docs" / "benchmarks" / "colab-wind-dropout-mc.json"
+    if not (bakeoff_path.is_file() and mc_path.is_file()):
+        return None
+    bakeoff = json.loads(bakeoff_path.read_text(encoding="utf-8"))
+    mc = json.loads(mc_path.read_text(encoding="utf-8"))
+
+    model_specs = (
+        ("yolox_nano_fp32", "yolox_nano"),
+        ("yolox_nano_int8_dyn", None),
+        ("yolox_tiny_fp32", "yolox_tiny"),
+        ("yolox_tiny_int8_dyn", "yolox_tiny_int8"),
+        ("yolox_s_fp32", "yolox_s"),
+        ("ssdlite320_mobilenet_v3_large_fp32", "ssdlite320"),
+    )
+    mapped_profiles = {pid for _, pid in model_specs if pid is not None}
+    if mapped_profiles != set(DETECTOR_PROFILES.keys()):
+        raise ValueError(
+            "colab_benchmarks_data model_specs must match sim.DETECTOR_PROFILES exactly"
+        )
+    detector_models = []
+    for key, profile_id in model_specs:
+        entry = bakeoff["models"][key]
+        if "model_bytes" in entry:
+            size_bytes = entry["model_bytes"]
+            size_basis = "onnx_file_bytes"
+        else:
+            size_bytes = entry["model_bytes_fp32_params"]
+            size_basis = "fp32_param_bytes"
+        wf035 = entry["whole_frame"]["0.35"]
+        crop035 = entry.get("crop_zoom_035")
+        detector_models.append({
+            "id": key,
+            "profile_id": profile_id,
+            "display_name": entry["display_name"],
+            "license": entry["license"],
+            "precision": entry["precision"],
+            "input_size": entry["input_size"],
+            "size_mb": round(size_bytes / 1_000_000, 2),
+            "size_basis": size_basis,
+            "median_cpu_1t_ms": entry["median_cpu_1t_ms"],
+            "whole_recall_035": wf035["overall_all_recall"],
+            "wrong_per_photo_035": wf035["wrong_per_photo"],
+            "max_dist_50pct_m": wf035["max_distance_50pct_recall_m"],
+            "crop_recall_035": crop035["overall_crop_recall"] if crop035 is not None else None,
+        })
+
+    ds = bakeoff["dataset"]
+    parity = mc["stdlib_parity_audit"]
+    base_summary = mc["baseline_summary"]
+    wind_bins = [
+        {
+            "peak_wind_bin_mps": row["peak_wind_bin_mps"],
+            "episodes": row["episodes"],
+            "median_max_horiz_dist_m": row["median_max_horiz_dist_m"],
+            "p95_max_horiz_dist_m": row["p95_max_horiz_dist_m"],
+            "mean_clamped_ticks": row["mean_clamped_ticks"],
+            "any_envelope_breach_pct": row["any_envelope_breach_pct"],
+        }
+        for row in mc["wind_regime_breakdown"]
+    ]
+
+    return {
+        "schema": "follow-me-site-colab-benchmarks/1",
+        "synthetic_research_only": bool(bakeoff["synthetic_research_only"] or mc["synthetic_research_only"]),
+        "flight_ready": bool(bakeoff["flight_ready"] and mc["flight_ready"]),
+        "owner_review_performed": bool(bakeoff["owner_review_performed"] and mc["owner_review_performed"]),
+        "disclaimer": (
+            "Offline pre-flight research benchmarks (agent-run; owner review pending). "
+            "Detector recall comes from public COCO val2017 photos (Apache-2.0 / BSD-3-Clause models only) "
+            "timed on Colab x86 CPU — not aerial footage and not Raspberry Pi or Pixel bench numbers. "
+            "Wind/dropout Monte Carlo uses simplified 3D point-mass kinematics, not flight validation. "
+            "Nothing has flown and nothing here authorizes flight."
+        ),
+        "dataset": {
+            "source": ds["source"],
+            "photo_count": ds["photo_count"],
+            "person_count_all": ds["person_count_all"],
+            "person_count_clear_ge10kp": ds["person_count_clear_ge10kp"],
+            "manifest_sha256": ds["manifest_sha256"],
+            "eval_reference_input_px": ds["eval_reference_input_px"],
+            "eval_hfov_deg": ds["eval_hfov_deg"],
+        },
+        "detector_models": detector_models,
+        "wind_mc_summary": {
+            "episodes": mc["config"]["episodes"],
+            "total_episodes": mc["config"]["total_episodes"],
+            "parity_sample_count": parity["sample_count"],
+            "parity_max_abs_diff_max_hd_m": parity["max_abs_diff_max_hd_m"],
+            "parity_max_abs_diff_clamped_ticks": parity["max_abs_diff_clamped_ticks"],
+            "baseline_any_clamp_pct": base_summary["any_clamp_pct"],
+            "baseline_any_envelope_breach_pct": base_summary["any_envelope_breach_pct"],
+            "baseline_close_approach_lt_2m_pct": base_summary["close_approach_lt_2m_pct"],
+            "wind_bins": wind_bins,
+        },
+    }
 
 
 def spc_summary_data(root: Path = ROOT) -> dict | None:
@@ -596,6 +696,9 @@ def build(
     spc_payload = spc_summary_data(root)
     if spc_payload is not None:
         _write_json(out / "data" / "spc_summary.json", spc_payload)
+    colab_payload = colab_benchmarks_data(root)
+    if colab_payload is not None:
+        _write_json(out / "data" / "colab-benchmarks.json", colab_payload)
     _write_json(out / "data" / "costs.json", costs_data(root))
     _write_json(out / "data" / "replay-example.json", replay_data(root))
     _write_json(out / "data" / "sim-example.json", sim_example_data())

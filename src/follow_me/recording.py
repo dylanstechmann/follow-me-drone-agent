@@ -35,7 +35,7 @@ from pathlib import Path
 
 from follow_me.council import Council
 from follow_me.geo import enu_offset_m
-from follow_me.sim import Camera, RangeSensor, RiderFix, trace_track
+from follow_me.sim import DETECTOR_PROFILES, Camera, RangeSensor, RiderFix, trace_track
 
 MAX_CHARS = 50_000_000
 MAX_SPAN_M = 200_000.0  # beyond this the flat-earth offsets are not trusted
@@ -314,6 +314,7 @@ def run_gpx(
     close_approach_camera_gate_m: float | None = None,
     camera: bool = False,
     camera_crop: bool = False,
+    camera_detector: str | None = None,
     range_sensor: dict | None = None,
     noise_m: float = 0.0,
     seed: int = 0,
@@ -328,14 +329,15 @@ def run_gpx(
     The keyword options are opt-in and off by default, and the default trace is the
     same as without them. `follow_filtered` and `close_approach_camera_gate_m` are the
     council's options. `camera=True` adds the simulated camera (and `camera_crop=True`
-    turns on cropping around the council's expected rider position; without `camera`, a
-    gate holds the drone back whenever it is inside the gate distance). `range_sensor`
-    is an object like {"ble": true, "tof": false}: synthetic range readings made from
-    the true distance, which only inflate the estimate's uncertainty; optional
-    `ble_noise_db` and `tof_noise_m` must be finite numbers in [0, 100]. `noise_m`
-    (in [0, 100], drawn with `seed`) and `gnss_bias_en` (each in [-500, 500] m) add
-    synthetic phone-GNSS disturbance relative to the true track. All options are checked
-    as untrusted input.
+    turns on cropping around the council's expected rider position; optional
+    `camera_detector` selects a measured permissive-licence recall profile from
+    `sim.DETECTOR_PROFILES`; without `camera`, a gate holds the drone back whenever it
+    is inside the gate distance). `range_sensor` is an object like
+    {"ble": true, "tof": false}: synthetic range readings made from the true distance,
+    which only inflate the estimate's uncertainty; optional `ble_noise_db` and
+    `tof_noise_m` must be finite numbers in [0, 100]. `noise_m` (in [0, 100], drawn
+    with `seed`) and `gnss_bias_en` (each in [-500, 500] m) add synthetic phone-GNSS
+    disturbance relative to the true track. All options are checked as untrusted input.
     """
     if not _plain_number(dt) or not (MIN_DT_S <= dt <= MAX_DT_S):
         raise ValueError(f"dt must be a finite number between {MIN_DT_S:g} and {MAX_DT_S:g}")
@@ -345,6 +347,17 @@ def run_gpx(
         raise ValueError("camera_crop must be a boolean")
     if camera_crop and not camera:
         raise ValueError("camera_crop requires camera=True")
+    if camera_detector is not None:
+        if type(camera_detector) is not str or camera_detector not in DETECTOR_PROFILES:
+            raise ValueError(
+                f"camera_detector must be one of {', '.join(sorted(DETECTOR_PROFILES))}"
+            )
+        if not camera:
+            raise ValueError("camera_detector requires camera=True")
+        if camera_crop and DETECTOR_PROFILES[camera_detector].crop_recall is None:
+            raise ValueError(
+                f"camera_crop is not supported for detector profile {camera_detector!r}"
+            )
     gate = close_approach_camera_gate_m
     if gate is not None and not (_plain_number(gate) and gate > 0):
         raise ValueError("close_approach_camera_gate_m must be a finite number above zero")
@@ -363,9 +376,16 @@ def run_gpx(
         rec, other = read_gpx_pair(text, second)
     if rec.fixes[-1].t - rec.fixes[0].t > MAX_DURATION_S:
         raise ValueError("the recording is longer than 2 hours: trim it or split it")
+    cam_obj = None
+    if camera:
+        cam_obj = (
+            Camera.for_profile(camera_detector, crop=camera_crop)
+            if camera_detector is not None
+            else Camera(crop=camera_crop)
+        )
     trace = trace_track(
         rec.fixes, council, dt=float(dt), note=NOTE, second=other.fixes if other else None,
-        camera=Camera(crop=camera_crop) if camera else None, range_sensor=sensor,
+        camera=cam_obj, range_sensor=sensor,
         gnss_bias_en=bias, noise_m=float(noise_m), seed=seed,
     )
     trace["recording"] = _recording_info(rec)
@@ -408,7 +428,13 @@ def summary_lines(trace: dict) -> list[str]:
         opt_parts.append(f"camera_gate={gate:g} m")
     cam = settings.get("camera")
     if isinstance(cam, dict) and cam.get("simulated") is True:
-        opt_parts.append("camera (crop)" if cam.get("crop") is True else "camera")
+        detector = cam.get("detector")
+        cam_details: list[str] = []
+        if isinstance(detector, str) and detector:
+            cam_details.append(detector)
+        if cam.get("crop") is True:
+            cam_details.append("crop")
+        opt_parts.append(f"camera ({', '.join(cam_details)})" if cam_details else "camera")
     rs = settings.get("range_sensor")
     if isinstance(rs, dict) and (rs.get("ble") or rs.get("tof")):
         sensors = "+".join(name for name in ("ble", "tof") if rs.get(name))
@@ -478,6 +504,12 @@ def _build_parser() -> _RecordingParser:
     parser.add_argument("--dt", type=float, default=0.5, help="simulation tick length in seconds (0.1 to 10)")
     parser.add_argument("--follow-filtered", action="store_true", help="steer from the Kalman-filtered position")
     parser.add_argument("--camera", action="store_true", help="enable the simulated camera")
+    parser.add_argument(
+        "--camera-detector",
+        choices=sorted(DETECTOR_PROFILES),
+        default=None,
+        help="measured permissive-licence detector recall profile (requires --camera)",
+    )
     parser.add_argument("--camera-crop", action="store_true", help="crop around the expected rider (requires --camera)")
     parser.add_argument("--camera-gate", type=float, default=None, help="require camera confirmation inside this distance (m)")
     parser.add_argument("--ble", action="store_true", help="enable synthetic BLE range consistency check")
@@ -499,6 +531,16 @@ def main(argv: list[str]) -> int:
         ns = parser.parse_args(_bind_numeric_option_values(list(argv[1:])))
         if ns.camera_crop and not ns.camera:
             parser.error("--camera-crop requires --camera")
+        if ns.camera_detector is not None and not ns.camera:
+            parser.error("--camera-detector requires --camera")
+        if (
+            ns.camera_crop
+            and ns.camera_detector is not None
+            and DETECTOR_PROFILES[ns.camera_detector].crop_recall is None
+        ):
+            parser.error(
+                f"--camera-crop is not supported with --camera-detector {ns.camera_detector}"
+            )
         if ns.ble_noise_db is not None and not ns.ble:
             parser.error("--ble-noise-db requires --ble")
         if ns.tof_noise_m is not None and not ns.tof:
@@ -539,6 +581,7 @@ def main(argv: list[str]) -> int:
             close_approach_camera_gate_m=ns.camera_gate,
             camera=ns.camera,
             camera_crop=ns.camera_crop,
+            camera_detector=ns.camera_detector,
             range_sensor=range_sensor,
             noise_m=ns.noise_m,
             seed=0 if ns.seed is None else ns.seed,

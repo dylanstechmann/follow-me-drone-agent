@@ -714,7 +714,9 @@ body.dragging .drop-hint { border-color: var(--accent); }
 .spc-disclaimer { max-width: none; margin-bottom: 14px; }
 .spc-kpis { margin-bottom: 16px; }
 .spc-subhead { margin: 18px 0 6px; }
-.spc-table-wrap {
+.spc-table-wrap,
+.bench-table-wrap {
+  position: relative;
   overflow: auto;
   max-inline-size: 100%;
   border: 1px solid var(--grid);
@@ -722,14 +724,18 @@ body.dragging .drop-hint { border-color: var(--accent); }
   background: var(--surface);
 }
 .spc-table-scroll { max-block-size: min(420px, 65vh); }
-.spc-table {
+.spc-table,
+table.bench-table.bench-table-ready {
   border-collapse: separate;
   border-spacing: 0;
-  min-width: 640px;
 }
+.spc-table { min-width: 640px; }
 .spc-table th,
-.spc-table td { padding: 6px 10px; }
-.spc-table thead th {
+.spc-table td,
+table.bench-table.bench-table-ready th,
+table.bench-table.bench-table-ready td { padding: 6px 10px; }
+.spc-table thead th,
+table.bench-table.bench-table-ready thead th {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
@@ -737,12 +743,14 @@ body.dragging .drop-hint { border-color: var(--accent); }
   border-bottom: 1px solid var(--axis);
   white-space: nowrap;
 }
-.spc-table thead th:first-child {
+.spc-table thead th:first-child,
+table.bench-table.bench-table-ready thead th:first-child {
   inset-inline-start: 0;
   z-index: 3;
   border-inline-end: 1px solid var(--grid);
 }
-.spc-table tbody th {
+.spc-table tbody th,
+table.bench-table.bench-table-ready tbody th {
   position: sticky;
   inset-inline-start: 0;
   z-index: 1;
@@ -753,7 +761,9 @@ body.dragging .drop-hint { border-color: var(--accent); }
   white-space: nowrap;
 }
 .spc-table tbody tr:last-child th,
-.spc-table tbody tr:last-child td { border-bottom: 0; }
+.spc-table tbody tr:last-child td,
+table.bench-table tbody tr:last-child th,
+table.bench-table tbody tr:last-child td { border-bottom: 0; }
 .spc-pill {
   display: inline-block;
   padding: 1px 8px;
@@ -777,6 +787,15 @@ body.dragging .drop-hint { border-color: var(--accent); }
 .camera-card canvas { width: 100%; height: auto; display: block; border-radius: 8px; background: var(--page); min-height: 120px; }
 .camera-card figcaption { margin-top: 8px; }
 .marker svg { width: 100%; max-width: 240px; height: auto; display: block; margin: 0 auto 12px; border: 1px solid var(--border); }
+.bench-scroll-hint { margin: 0 0 6px; }
+table.bench-table.bench-table-ready { min-width: 720px; }
+table.bench-table.bench-table-ready th,
+table.bench-table.bench-table-ready td { white-space: nowrap; }
+table.bench-table.bench-table-ready td { position: relative; }
+table.bench-table.bench-table-ready tbody th { text-align: left; }
+@media (max-width: 780px) {
+  table.bench-table.bench-table-ready tbody th { white-space: normal; min-width: 130px; max-width: 150px; }
+}
 @media print {
   body.printing-marker * { visibility: hidden; }
   body.printing-marker #marker, body.printing-marker #marker * { visibility: visible; }
@@ -788,12 +807,22 @@ body.dragging .drop-hint { border-color: var(--accent); }
 .sim-options { margin-top: 12px; max-width: 100%; }
 .sim-options-grid { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; min-width: 0; }
 .sim-options-grid label { display: inline-flex; align-items: center; gap: 8px; font-size: 0.9rem; color: var(--ink-2); max-width: 100%; min-width: 0; flex-wrap: wrap; }
+.sim-options-grid label:has(:disabled) { opacity: 0.55; cursor: not-allowed; }
 .sim-options-grid input[type="number"] {
   width: 6rem; max-width: 100%; font: inherit; font-size: 0.9rem; color: var(--ink);
   background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px; padding: 4px 8px;
 }
+.sim-options-grid select {
+  min-width: 0; max-width: 100%;
+}
 .sim-options-grid input[type="number"]:disabled,
-.sim-options-grid input[type="checkbox"]:disabled { opacity: 0.65; }
+.sim-options-grid input[type="checkbox"]:disabled,
+.sim-options-grid select:disabled { cursor: not-allowed; }
+@supports not selector(:has(*)) {
+  .sim-options-grid input[type="number"]:disabled,
+  .sim-options-grid input[type="checkbox"]:disabled,
+  .sim-options-grid select:disabled { opacity: 0.65; }
+}
 .sim-options p { margin: 6px 0 0; max-width: 100%; overflow-wrap: anywhere; }
 .settings-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .settings-badges .badge { white-space: normal; overflow-wrap: anywhere; }

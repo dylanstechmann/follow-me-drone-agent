@@ -4899,3 +4899,114 @@ def test_default_wind_supervisor_parity_with_safety_supervisor() -> None:
     assert "geofence_radius" in all_reasons
     assert "altitude_ceiling" in all_reasons
     assert "manual_kill_latched" in all_reasons
+
+
+@pytest.mark.parametrize(
+    "bad_gain",
+    [0.0, -0.5, float("nan"), float("inf"), float("-inf"), True, False, 10**400, "0.6"],
+)
+def test_simulate_3d_wind_rejects_invalid_altitude_hold_gain(bad_gain):
+    fixes = [RiderFix(0.0, 0.0, 0.0, 1.0), RiderFix(1.0, 0.0, 2.0, 1.0)]
+    with pytest.raises(ValueError, match="altitude_hold_gain_per_m"):
+        simulate_3d_wind(fixes, altitude_hold_gain_per_m=bad_gain)  # type: ignore[arg-type]
+
+
+def test_simulate_3d_wind_opt_in_metric_altitude_hold_preserves_default_and_holds_during_dropout_and_long_range():
+    # Rider starts 80 m away and experiences a 12 s GNSS dropout under downdraft and updraft gusts.
+    fixes = [RiderFix(0.0, 0.0, 80.0, 2.0), RiderFix(15.0, 0.0, 110.0, 2.0), RiderFix(20.0, 0.0, 120.0, 2.0)]
+    downdraft = WindProfile(up_mps=-0.4, gust_up_mps=-1.2, gust_start_s=2.0, gust_end_s=12.0)
+    updraft = WindProfile(up_mps=0.4, gust_up_mps=1.2, gust_start_s=2.0, gust_end_s=12.0)
+    env = SafetyEnvelope(max_radius_m=200.0, min_altitude_m=2.0, max_altitude_m=20.0)
+    start = DroneState3D(east=0.0, north=0.0, altitude_m=3.0, heading_deg=0.0)
+
+    # Default (altitude_hold_gain_per_m=None) is bit-for-bit identical to omitting the keyword.
+    default_omitted = simulate_3d_wind(fixes, supervisor=SafetySupervisor(env), wind=downdraft, start=start)
+    default_explicit_none = simulate_3d_wind(
+        fixes, supervisor=SafetySupervisor(env), wind=downdraft, start=start, altitude_hold_gain_per_m=None
+    )
+    assert default_omitted == default_explicit_none
+    assert min(t.drone.altitude_m for t in default_omitted) < 2.0  # angular loop loses altitude during dropout
+
+    # Opt-in metric altitude hold keeps altitude tightly bounded under both downdraft and updraft
+    # even during the 12 s GNSS dropout and at 80+ m horizontal range.
+    held_down = simulate_3d_wind(
+        fixes,
+        supervisor=SafetySupervisor(env),
+        wind=downdraft,
+        start=start,
+        target_altitude_offset_m=3.0,
+        altitude_hold_gain_per_m=0.60,
+    )
+    assert min(t.drone.altitude_m for t in held_down) >= 2.0
+    assert max(abs(t.altitude_error_m) for t in held_down) < 1.0
+
+    held_up = simulate_3d_wind(
+        fixes,
+        supervisor=SafetySupervisor(env),
+        wind=updraft,
+        start=start,
+        target_altitude_offset_m=3.0,
+        altitude_hold_gain_per_m=0.60,
+    )
+    assert max(t.drone.altitude_m for t in held_up) <= 20.0
+    assert max(abs(t.altitude_error_m) for t in held_up) < 1.0
+
+
+def test_simulate_3d_wind_altitude_hold_outranked_by_supervisor_clamps_and_manual_kill():
+    fixes = [RiderFix(float(i), 0.0, 2.0 * i, 1.0) for i in range(15)]
+    # Ceiling clamp: target 12 m exceeds max_altitude_m=8.0 m.
+    sup_ceil = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0, min_altitude_m=2.0, max_altitude_m=8.0))
+    ticks_ceil = simulate_3d_wind(
+        fixes,
+        supervisor=sup_ceil,
+        start=DroneState3D(east=0.0, north=-5.0, altitude_m=5.0, heading_deg=0.0),
+        target_altitude_offset_m=12.0,
+        altitude_hold_gain_per_m=0.60,
+        kill_at_s=10.0,
+    )
+    assert max(t.drone.altitude_m for t in ticks_ceil) <= 8.0 + 1e-6
+    assert any("altitude_ceiling" in t.safe.reasons for t in ticks_ceil)
+    after_kill = [t for t in ticks_ceil if t.t >= 10.0]
+    assert after_kill
+    assert all(t.safe.kill_latched and t.safe.command == Command(0.0, 0.0, 0.0) for t in after_kill)
+
+    # Floor clamp: target 1.0 m sits below min_altitude_m=3.0 m -> supervisor clamps descent at 3.0 m.
+    sup_floor = SafetySupervisor(SafetyEnvelope(max_radius_m=100.0, min_altitude_m=3.0, max_altitude_m=20.0))
+    ticks_floor = simulate_3d_wind(
+        fixes,
+        supervisor=sup_floor,
+        start=DroneState3D(east=0.0, north=-5.0, altitude_m=5.0, heading_deg=0.0),
+        target_altitude_offset_m=1.0,
+        altitude_hold_gain_per_m=0.60,
+    )
+    assert min(t.drone.altitude_m for t in ticks_floor) >= 3.0 - 1e-6
+    assert any("altitude_floor" in t.safe.reasons for t in ticks_floor)
+
+    # Extreme finite gain causing float overflow in product fails closed to climb_cmd = 0.0 and flags overflow.
+    ticks_overflow = simulate_3d_wind(
+        fixes[:3],
+        start=DroneState3D(east=0.0, north=-5.0, altitude_m=5.0, heading_deg=0.0),
+        target_altitude_offset_m=10.0,
+        altitude_hold_gain_per_m=1e308,
+    )
+    assert ticks_overflow[0].raw_command.climb == 0.0
+    assert ticks_overflow[0].altitude_hold_active is True
+    assert ticks_overflow[0].altitude_hold_overflow is True
+
+    # Metric altitude hold respects council.controller.max_command and records altitude_hold_active accurately.
+    from follow_me.controller import FollowController
+
+    capped_council = Council(controller=FollowController(max_command=0.35))
+    ticks_capped = simulate_3d_wind(
+        fixes[:3],
+        council=capped_council,
+        start=DroneState3D(east=0.0, north=-5.0, altitude_m=5.0, heading_deg=0.0),
+        target_altitude_offset_m=10.0,
+        altitude_hold_gain_per_m=2.0,
+    )
+    assert ticks_capped[0].raw_command.climb == pytest.approx(0.35)
+    assert ticks_capped[0].altitude_hold_active is True
+    assert ticks_capped[0].altitude_hold_overflow is False
+
+    ticks_default = simulate_3d_wind(fixes[:3])
+    assert all(not t.altitude_hold_active and not t.altitude_hold_overflow for t in ticks_default)

@@ -201,6 +201,52 @@ test("serializeWorkerOptions validates camera_crop, noise_m, seed, and gnss_bias
   assert.equal(toJsonCalled, 0);
 });
 
+test("serializeWorkerOptions validates camera_detector allowlist, camera/crop compatibility, and single-read TOCTOU", () => {
+  assert.deepEqual(
+    JSON.parse(serializeWorkerOptions({ camera: true, camera_detector: "yolox_nano", camera_crop: true })),
+    { camera: true, camera_crop: true, camera_detector: "yolox_nano" },
+  );
+  assert.deepEqual(
+    JSON.parse(serializeWorkerOptions({ camera: true, camera_detector: "yolox_tiny", camera_crop: true })),
+    { camera: true, camera_crop: true, camera_detector: "yolox_tiny" },
+  );
+  assert.deepEqual(
+    JSON.parse(serializeWorkerOptions({ camera: true, camera_detector: "yolox_tiny_int8" })),
+    { camera: true, camera_detector: "yolox_tiny_int8" },
+  );
+  assert.deepEqual(
+    JSON.parse(serializeWorkerOptions({ camera: true, camera_detector: "ssdlite320", camera_crop: false })),
+    { camera: true, camera_crop: false, camera_detector: "ssdlite320" },
+  );
+
+  for (const bad of [
+    { camera_detector: "yolox_tiny" },
+    { camera: false, camera_detector: "yolox_tiny" },
+    { camera: true, camera_detector: "" },
+    { camera: true, camera_detector: "yolov8n" },
+    { camera: true, camera_detector: 123 },
+    { camera: true, camera_detector: true },
+    { camera: true, camera_detector: "yolox_tiny_int8", camera_crop: true },
+    { camera: true, camera_detector: "ssdlite320", camera_crop: true },
+  ]) {
+    assert.throws(() => serializeWorkerOptions(bad), /Simulation options/i, JSON.stringify(bad));
+  }
+
+  let detReads = 0;
+  const shiftingDetector = {
+    camera: true,
+    get camera_detector() {
+      detReads += 1;
+      return detReads === 1 ? "yolox_s" : "bogus";
+    },
+  };
+  assert.deepEqual(JSON.parse(serializeWorkerOptions(shiftingDetector)), {
+    camera: true,
+    camera_detector: "yolox_s",
+  });
+  assert.equal(detReads, 1);
+});
+
 function makeMockPyodide({ throwOnRun = null, throwOnMissingDelete = false } = {}) {
   const store = new Map();
   const deleted = [];

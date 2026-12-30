@@ -25,7 +25,7 @@ import sys
 
 import pytest
 
-from follow_me import website
+from follow_me import sim, website
 
 ROOT = Path(__file__).resolve().parents[1]
 COLAB_DIR = ROOT / "tools" / "colab"
@@ -266,3 +266,121 @@ def test_colab_detector_bakeoff_scorecard_schema_and_permissive_licences() -> No
         for b in cbins:
             assert b["crop_recall"] == round(b["crop_found"] / b["crop_total"], 4)
         assert models[key]["crop_zoom_035"]["overall_crop_recall"] > models[key]["whole_frame"]["0.35"]["overall_all_recall"]
+
+
+def test_sim_detector_profiles_exact_bin_parity_with_colab_bakeoff() -> None:
+    """Verify every profile in ``sim.DETECTOR_PROFILES`` matches the Colab JSON bin-for-bin."""
+    data = json.loads(BAKEOFF_JSON_PATH.read_text(encoding="utf-8"))
+    models = data["models"]
+    expected_midpoints = (4.0, 10.0, 14.0, 20.0, 28.0, 40.0, 56.0, 80.0, 112.0, 160.0)
+    profile_to_json = {
+        "yolox_nano": "yolox_nano_fp32",
+        "yolox_tiny": "yolox_tiny_fp32",
+        "yolox_tiny_int8": "yolox_tiny_int8_dyn",
+        "yolox_s": "yolox_s_fp32",
+        "ssdlite320": "ssdlite320_mobilenet_v3_large_fp32",
+    }
+    assert set(sim.DETECTOR_PROFILES.keys()) == set(profile_to_json.keys())
+
+    # Mapping must be immutable at runtime.
+    with pytest.raises(TypeError):
+        sim.DETECTOR_PROFILES["bogus"] = None  # type: ignore[index]
+
+    for profile_id, json_key in profile_to_json.items():
+        prof = sim.DETECTOR_PROFILES[profile_id]
+        entry = models[json_key]
+        assert prof.name == profile_id
+        assert prof.license == entry["license"]
+        assert prof.license in PERMISSIVE_LICENSES
+        assert prof.input_px == entry["input_size"]
+        expected_recall = tuple(
+            (mid, b["all_recall"])
+            for mid, b in zip(expected_midpoints, entry["whole_frame"]["0.35"]["bins"])
+        )
+        assert prof.recall == expected_recall, f"{profile_id} whole-frame recall curve mismatch"
+        if "crop_zoom_035" in entry:
+            expected_crop = tuple(
+                (mid, b["crop_recall"])
+                for mid, b in zip(expected_midpoints, entry["crop_zoom_035"]["bins"])
+            )
+            assert prof.crop_recall == expected_crop, f"{profile_id} crop_recall curve mismatch"
+        else:
+            assert prof.crop_recall is None
+
+
+def test_opt_in_metric_altitude_hold_eliminates_all_worst50_altitude_breaches(mcs) -> None:
+    """Prove ``altitude_hold_gain_per_m=0.60`` reduces worst-50 altitude breaches from 14/50 to 0/50."""
+    data = json.loads(MC_JSON_PATH.read_text(encoding="utf-8"))
+    worst = data["worst_stdlib_replays"]
+    min_alt = data["config"]["envelope"]["min_altitude_m"]
+    max_alt = data["config"]["envelope"]["max_altitude_m"]
+
+    baseline_breaches = 0
+    held_breaches = 0
+    for row in worst:
+        seed = int(row["seed"])
+        if row["min_altitude_m"] < min_alt - 1e-6 or row["max_altitude_m"] > max_alt + 1e-6:
+            baseline_breaches += 1
+        held = mcs.replay_seed_stdlib(seed, altitude_hold_gain_per_m=0.60)
+        assert held["altitude_hold_gain_per_m"] == 0.60
+        assert held["altitude_hold_overflow_ticks"] == 0
+        if held["min_altitude_m"] < min_alt - 1e-6 or held["max_altitude_m"] > max_alt + 1e-6:
+            held_breaches += 1
+        assert held["min_altitude_m"] >= min_alt - 1e-6, f"seed={seed} min_alt={held['min_altitude_m']}"
+        assert held["max_altitude_m"] <= max_alt + 1e-6, f"seed={seed} max_alt={held['max_altitude_m']}"
+
+    baseline_one = mcs.replay_seed_stdlib(int(worst[0]["seed"]))
+    assert "altitude_hold_gain_per_m" not in baseline_one
+    assert "altitude_hold_overflow_ticks" not in baseline_one
+    overflow_one = mcs.replay_seed_stdlib(int(worst[0]["seed"]), altitude_hold_gain_per_m=1e308)
+    assert overflow_one["altitude_hold_overflow_ticks"] > 0
+    assert baseline_breaches == 14
+    assert held_breaches == 0
+
+
+def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs) -> None:
+    """When torch is available, verify vectorized altitude-hold validation, overflow telemetry, and stdlib parity."""
+    torch = pytest.importorskip("torch")
+    mod_name = "_follow_me_test_colab_wind_dropout_mc"
+    spec = importlib.util.spec_from_file_location(mod_name, WIND_MC_PATH)
+    assert spec is not None and spec.loader is not None
+    wmc = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = wmc
+    try:
+        spec.loader.exec_module(wmc)
+        arrays = wmc._build_batch_arrays(0, 4)
+        dev = torch.device("cpu")
+
+        for bad_gain in (0.0, -0.5, float("nan"), float("inf"), float("-inf"), True, False, 10**400, "0.6"):
+            with pytest.raises(ValueError, match="altitude_hold_gain_per_m"):
+                wmc.run_vectorized_batch(arrays, dev, altitude_hold_gain_per_m=bad_gain)
+
+        base_vec = wmc.run_vectorized_batch(arrays, dev)
+        assert "altitude_hold_overflow_ticks" not in base_vec
+
+        held_vec = wmc.run_vectorized_batch(arrays, dev, altitude_hold_gain_per_m=0.60)
+        assert "altitude_hold_overflow_ticks" in held_vec
+        for i in range(4):
+            ref = mcs.replay_seed_stdlib(i, altitude_hold_gain_per_m=0.60)
+            assert int(held_vec["altitude_hold_overflow_ticks"][i]) == ref["altitude_hold_overflow_ticks"]
+            assert abs(float(held_vec["max_horiz_dist_m"][i]) - ref["max_horiz_dist_m"]) <= 1e-3
+            assert abs(float(held_vec["max_alt_err_m"][i]) - ref["max_alt_err_m"]) <= 1e-3
+            assert abs(float(held_vec["min_altitude_m"][i]) - ref["min_altitude_m"]) <= 1e-3
+            assert abs(float(held_vec["max_altitude_m"][i]) - ref["max_altitude_m"]) <= 1e-3
+            assert int(held_vec["clamped_ticks"][i]) == ref["clamped_ticks"]
+            assert int(held_vec["envelope_breach_ticks"][i]) == ref["envelope_breach_ticks"]
+
+        ov_vec = wmc.run_vectorized_batch(arrays, dev, altitude_hold_gain_per_m=1e308)
+        assert int(ov_vec["altitude_hold_overflow_ticks"].sum()) > 0
+        for i in range(4):
+            ref_ov = mcs.replay_seed_stdlib(i, altitude_hold_gain_per_m=1e308)
+            assert int(ov_vec["altitude_hold_overflow_ticks"][i]) == ref_ov["altitude_hold_overflow_ticks"]
+            assert math.isfinite(float(ov_vec["max_alt_err_m"][i]))
+            assert math.isfinite(float(ov_vec["min_altitude_m"][i]))
+            assert math.isfinite(float(ov_vec["max_altitude_m"][i]))
+            assert abs(float(ov_vec["max_alt_err_m"][i]) - ref_ov["max_alt_err_m"]) <= 1e-3
+            assert abs(float(ov_vec["min_altitude_m"][i]) - ref_ov["min_altitude_m"]) <= 1e-3
+            assert abs(float(ov_vec["max_altitude_m"][i]) - ref_ov["max_altitude_m"]) <= 1e-3
+            assert int(ov_vec["clamped_ticks"][i]) == ref_ov["clamped_ticks"]
+    finally:
+        sys.modules.pop(mod_name, None)

@@ -144,8 +144,21 @@ def run_vectorized_batch(
     min_alt_m: float = mcs.DEFAULT_MIN_ALT_M,
     max_alt_m: float = mcs.DEFAULT_MAX_ALT_M,
     feed_forward: bool = True,
+    altitude_hold_gain_per_m: float | None = None,
 ) -> dict[str, np.ndarray]:
     """Run exact float64 vectorized 3D wind/dropout rollouts matching ``simulate_3d_wind``."""
+    alt_hold_gain: float | None = None
+    if altitude_hold_gain_per_m is not None:
+        if isinstance(altitude_hold_gain_per_m, bool) or not isinstance(
+            altitude_hold_gain_per_m, (int, float)
+        ):
+            raise ValueError("altitude_hold_gain_per_m must be finite and positive")
+        try:
+            alt_hold_gain = float(altitude_hold_gain_per_m)
+        except OverflowError as exc:
+            raise ValueError("altitude_hold_gain_per_m must be finite and positive") from exc
+        if not math.isfinite(alt_hold_gain) or alt_hold_gain <= 0.0:
+            raise ValueError("altitude_hold_gain_per_m must be finite and positive")
     rider_e = torch.from_numpy(arrays["rider_e"]).to(device=device, dtype=torch.float64)
     rider_n = torch.from_numpy(arrays["rider_n"]).to(device=device, dtype=torch.float64)
     obs_e = torch.from_numpy(arrays["obs_e"]).to(device=device, dtype=torch.float64)
@@ -209,6 +222,9 @@ def run_vectorized_batch(
     clamped_ticks = torch.zeros(n, dtype=torch.int32, device=device)
     breach_ticks = torch.zeros(n, dtype=torch.int32, device=device)
     dropout_ticks = torch.zeros(n, dtype=torch.int32, device=device)
+    alt_hold_overflow_ticks = (
+        torch.zeros(n, dtype=torch.int32, device=device) if alt_hold_gain is not None else None
+    )
 
     acc2 = obs_acc * obs_acc
     zeros = torch.zeros(n, dtype=torch.float64, device=device)
@@ -331,11 +347,23 @@ def run_vectorized_batch(
         raw_yaw = torch.where(valid_k, torch.clamp(gain * yaw_err, -1.0, 1.0) * gain_scale, zeros)
         raw_fwd = torch.where(valid_k, torch.clamp(gain * dist_err + eff_feed, -1.0, 1.0) * gain_scale, zeros)
 
-        # Vertical framing loop matching safety_wind.simulate_3d_wind exactly
-        horiz_rng = torch.clamp(rng_r, min=1.0)
-        det_cy = torch.clamp(0.5 + torch.atan2(alt - desired_alt, horiz_rng) / vfov, 0.0, 1.0)
-        clb_err = _apply_deadband(det_cy - 0.5, deadband)
-        raw_clb = torch.where(valid_k, torch.clamp(-gain * clb_err, -1.0, 1.0) * gain_scale, zeros)
+        # Vertical loop matching safety_wind.simulate_3d_wind exactly (angular framing by default,
+        # or opt-in metric baro/AGL altitude hold when altitude_hold_gain_per_m is set).
+        if alt_hold_gain is not None:
+            alt_err_cmd = alt_hold_gain * (desired_alt - alt)
+            finite_alt_cmd = torch.isfinite(alt_err_cmd)
+            if alt_hold_overflow_ticks is not None:
+                alt_hold_overflow_ticks += (~finite_alt_cmd).to(torch.int32)
+            raw_clb = torch.where(
+                finite_alt_cmd,
+                torch.clamp(alt_err_cmd, -1.0, 1.0),
+                zeros,
+            )
+        else:
+            horiz_rng = torch.clamp(rng_r, min=1.0)
+            det_cy = torch.clamp(0.5 + torch.atan2(alt - desired_alt, horiz_rng) / vfov, 0.0, 1.0)
+            clb_err = _apply_deadband(det_cy - 0.5, deadband)
+            raw_clb = torch.where(valid_k, torch.clamp(-gain * clb_err, -1.0, 1.0) * gain_scale, zeros)
 
         # Exact step-aware SafetyEnvelope horizontal circle clamp (safety_geometry._clamp_horizontal_geofence)
         dist_home = torch.hypot(de, dn)
@@ -400,7 +428,7 @@ def run_vectorized_batch(
         dn = dn + (safe_fwd * max_speed * torch.cos(step_rad) + wind_n[:, k]) * dt_s
         alt = torch.clamp(alt + (safe_clb * max_climb + wind_u[:, k]) * dt_s, min=0.0)
 
-    return {
+    result = {
         "max_horiz_dist_m": max_hd.cpu().numpy(),
         "mean_horiz_dist_m": (sum_hd / T).cpu().numpy(),
         "min_horiz_dist_m": min_hd.cpu().numpy(),
@@ -413,6 +441,9 @@ def run_vectorized_batch(
         "envelope_breach_ticks": breach_ticks.cpu().numpy(),
         "dropout_ticks": dropout_ticks.cpu().numpy(),
     }
+    if alt_hold_overflow_ticks is not None:
+        result["altitude_hold_overflow_ticks"] = alt_hold_overflow_ticks.cpu().numpy()
+    return result
 
 
 def _pct(arr: np.ndarray, q: float) -> float:

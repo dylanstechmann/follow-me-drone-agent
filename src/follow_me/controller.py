@@ -61,6 +61,35 @@ def _clamp(value: float, limit: float) -> float:
     return max(-lim, min(lim, float(value)))
 
 
+def altitude_hold_climb(
+    desired_altitude_m: float,
+    current_altitude_m: float,
+    gain_per_m: float,
+    *,
+    max_command: float = 1.0,
+) -> tuple[float, bool]:
+    """Compute a clamped metric altitude-hold climb command and an overflow flag.
+
+    Returns ``(climb_cmd, overflowed)``. Non-finite error or product overflow
+    fails closed to ``(0.0, True)`` instead of raising or emitting NaN/Inf.
+    """
+    if not _is_finite_number(desired_altitude_m):
+        raise ValueError("desired_altitude_m must be finite")
+    if not _is_finite_number(current_altitude_m):
+        raise ValueError("current_altitude_m must be finite")
+    if not _is_finite_number(gain_per_m) or gain_per_m <= 0.0:
+        raise ValueError("gain_per_m must be finite and positive")
+    if not _is_finite_number(max_command) or max_command <= 0.0:
+        raise ValueError("max_command must be finite and positive")
+    err = float(desired_altitude_m) - float(current_altitude_m)
+    if not math.isfinite(err):
+        return 0.0, True
+    raw = float(gain_per_m) * err
+    if not math.isfinite(raw):
+        return 0.0, True
+    return _clamp(raw, float(max_command)), False
+
+
 class FollowController:
     def __init__(
         self,
