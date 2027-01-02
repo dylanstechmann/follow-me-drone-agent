@@ -242,11 +242,15 @@ const server = createServer(async (req, res) => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.waitForFunction(() => document.querySelector("#colab-benchmarks-scroll-hint")?.hidden === true);
     const wholeOnlyRows = benchRows.filter((r) => r.cropAriaHidden === "—");
-    assert.equal(wholeOnlyRows.length, 3, "expected 3 whole-frame-only rows with accessible em-dash markup");
+    assert.equal(wholeOnlyRows.length, 2, "expected 2 whole-frame-only rows (YOLOX-Nano INT8 & SSDLite320) with accessible em-dash markup");
     assert.ok(wholeOnlyRows.every((r) => /Not measured/i.test(r.cropSrText || "")));
+    const tinyInt8Row = benchRows.find((r) => /YOLOX-Tiny.*INT8/i.test(r.rowHeader));
+    assert.ok(tinyInt8Row && tinyInt8Row.cells[7] === "76.05%", `expected YOLOX-Tiny INT8 3x crop recall 76.05%, got ${JSON.stringify(tinyInt8Row)}`);
     const benchFootnoteText = await page.locator("#colab-benchmarks-footnote").textContent();
     assert.match(benchFootnoteText, /71\.08%/);
+    assert.match(benchFootnoteText, /76\.05%/);
     assert.match(benchFootnoteText, /35\.86 MB/);
+    assert.match(benchFootnoteText, /Static QDQ INT8/i);
     assert.equal(await page.locator("#start").isDisabled(), false);
     assert.equal(await page.locator("#stop").isDisabled(), true);
     assert.equal(await page.locator("#photo").isDisabled(), false);
@@ -423,9 +427,11 @@ const server = createServer(async (req, res) => {
       fileBtnAriaDisabled: "true",
     });
 
-    // 7. Missing (404), bad-schema, and partial/custom dataset data/colab-benchmarks.json handling.
+    // 7. Missing (404), bad-schema, fail-closed safety-flag, and partial/custom dataset data/colab-benchmarks.json handling.
     for (const [label, checkConsole, handler] of [
       ["bad-schema", true, (route) => route.fulfill({ status: 200, contentType: "application/json", body: '{"schema":"wrong/0"}' })],
+      ["flight-ready-true", true, (route) => route.fulfill({ status: 200, contentType: "application/json", body: '{"schema":"follow-me-site-colab-benchmarks/1","flight_ready":true,"synthetic_research_only":true,"detector_models":[{"id":"x"}]}' })],
+      ["not-synthetic", true, (route) => route.fulfill({ status: 200, contentType: "application/json", body: '{"schema":"follow-me-site-colab-benchmarks/1","flight_ready":false,"synthetic_research_only":false,"detector_models":[{"id":"x"}]}' })],
       ["http-404", false, (route) => route.fulfill({ status: 404, contentType: "text/plain", body: "not found" })],
     ]) {
       const fbPage = await context.newPage();
@@ -477,8 +483,16 @@ const server = createServer(async (req, res) => {
     try {
       const partialJson = JSON.stringify({
         schema: "follow-me-site-colab-benchmarks/1",
+        synthetic_research_only: true,
         flight_ready: false,
         dataset: { photo_count: 123, person_count_all: 456, eval_hfov_deg: 82 },
+        quant_followup: {
+          calibration_disjoint_verified: false,
+          calibration_photo_count: 100,
+          yolox_nano_qdq_full_recall_035: 0.01,
+          yolox_nano_qdq_selective_recall_035: 0.02,
+          yolox_nano_qdq_selective_excluded_nodes: 21,
+        },
         detector_models: [{
           id: "yolox_nano_fp32",
           profile_id: "yolox_nano",
@@ -511,6 +525,7 @@ const server = createServer(async (req, res) => {
       assert.match(await partialPage.locator("#colab-detector-table thead").textContent(), /50% range \(82°\)/);
       const partialFoot = await partialPage.locator("#colab-benchmarks-footnote").textContent();
       assert.equal(/Takeaway:/i.test(partialFoot), false, "partial models must omit hardcoded Takeaway sentence");
+      assert.equal(/Static QDQ INT8 follow-up/i.test(partialFoot), false, "unverified QDQ disjoint flag must omit QDQ footnote");
       assert.match(partialFoot, /1 operational profiles/);
       assert.deepEqual(partialPageErrors, []);
       assert.deepEqual(partialConsoleErrors, []);

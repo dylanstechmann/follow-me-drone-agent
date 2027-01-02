@@ -596,10 +596,10 @@ def test_run_gpx_and_cli_support_camera_detector_profiles(tmp_path, capsys):
     assert tr_tiny["settings"]["camera"] == {"simulated": True, "crop": True, "detector": "yolox_tiny"}
     assert "camera (yolox_tiny, crop)" in "\n".join(summary_lines(tr_tiny))
 
-    # Named whole-frame detector without crop.
-    tr_int8 = run_gpx(text, camera=True, camera_detector="yolox_tiny_int8")
-    assert tr_int8["settings"]["camera"] == {"simulated": True, "detector": "yolox_tiny_int8"}
-    assert "camera (yolox_tiny_int8)" in "\n".join(summary_lines(tr_int8))
+    # Named quantized detector supports both whole-frame and 3x crop-zoom.
+    tr_int8 = run_gpx(text, camera=True, camera_detector="yolox_tiny_int8", camera_crop=True)
+    assert tr_int8["settings"]["camera"] == {"simulated": True, "crop": True, "detector": "yolox_tiny_int8"}
+    assert "camera (yolox_tiny_int8, crop)" in "\n".join(summary_lines(tr_int8))
 
     # CLI parity for --camera-detector + --camera-crop.
     rc = recording.main([
@@ -626,7 +626,6 @@ class _StrSub(str):
     ({"camera": True, "camera_detector": True}, "camera_detector must be one of"),
     ({"camera": True, "camera_detector": _StrSub("yolox_nano")}, "camera_detector must be one of"),
     ({"camera": False, "camera_detector": "yolox_tiny"}, "camera_detector requires camera=True"),
-    ({"camera": True, "camera_detector": "yolox_tiny_int8", "camera_crop": True}, "camera_crop is not supported"),
     ({"camera": True, "camera_detector": "ssdlite320", "camera_crop": True}, "camera_crop is not supported"),
 ])
 def test_run_gpx_rejects_invalid_camera_detector_combinations(kwargs, match):
@@ -636,7 +635,6 @@ def test_run_gpx_rejects_invalid_camera_detector_combinations(kwargs, match):
 
 @pytest.mark.parametrize("extra_args, err_match", [
     (["--camera-detector", "yolox_tiny"], "--camera-detector requires --camera"),
-    (["--camera", "--camera-detector", "yolox_tiny_int8", "--camera-crop"], "--camera-crop is not supported"),
     (["--camera", "--camera-detector", "ssdlite320", "--camera-crop"], "--camera-crop is not supported"),
     (["--camera", "--camera-detector", "unknown_model"], "invalid choice"),
 ])

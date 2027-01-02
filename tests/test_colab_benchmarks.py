@@ -17,11 +17,15 @@ Zero third-party dependencies (runs in default offline pytest). Verifies:
 from __future__ import annotations
 
 import ast
+import base64
+import hashlib
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import sys
+import urllib.request
 
 import pytest
 
@@ -33,7 +37,9 @@ MC_SCENARIOS_PATH = COLAB_DIR / "mc_scenarios.py"
 WIND_MC_PATH = COLAB_DIR / "wind_dropout_mc.py"
 BAKEOFF_PATH = COLAB_DIR / "detector_bakeoff.py"
 MC_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-wind-dropout-mc.json"
+ABLATION_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-altitude-corridor-mc.json"
 BAKEOFF_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-detector-bakeoff.json"
+QUANT_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-quant-followup.json"
 PERMISSIVE_LICENSES = frozenset({"Apache-2.0", "BSD-3-Clause", "MIT"})
 
 
@@ -271,6 +277,7 @@ def test_colab_detector_bakeoff_scorecard_schema_and_permissive_licences() -> No
 def test_sim_detector_profiles_exact_bin_parity_with_colab_bakeoff() -> None:
     """Verify every profile in ``sim.DETECTOR_PROFILES`` matches the Colab JSON bin-for-bin."""
     data = json.loads(BAKEOFF_JSON_PATH.read_text(encoding="utf-8"))
+    quant_models = json.loads(QUANT_JSON_PATH.read_text(encoding="utf-8"))["models"]
     models = data["models"]
     expected_midpoints = (4.0, 10.0, 14.0, 20.0, 28.0, 40.0, 56.0, 80.0, 112.0, 160.0)
     profile_to_json = {
@@ -298,14 +305,75 @@ def test_sim_detector_profiles_exact_bin_parity_with_colab_bakeoff() -> None:
             for mid, b in zip(expected_midpoints, entry["whole_frame"]["0.35"]["bins"])
         )
         assert prof.recall == expected_recall, f"{profile_id} whole-frame recall curve mismatch"
-        if "crop_zoom_035" in entry:
+        crop_entry = entry.get("crop_zoom_035")
+        if crop_entry is None and json_key in quant_models:
+            crop_entry = quant_models[json_key].get("crop_zoom_035")
+        if crop_entry is not None:
             expected_crop = tuple(
                 (mid, b["crop_recall"])
-                for mid, b in zip(expected_midpoints, entry["crop_zoom_035"]["bins"])
+                for mid, b in zip(expected_midpoints, crop_entry["bins"])
             )
             assert prof.crop_recall == expected_crop, f"{profile_id} crop_recall curve mismatch"
         else:
             assert prof.crop_recall is None
+
+
+def test_colab_quant_followup_scorecard_and_disjoint_calibration() -> None:
+    """Verify YOLOX-Tiny INT8 3x crop-zoom + disjoint 100-photo static QDQ YOLOX-Nano scorecard."""
+    assert QUANT_JSON_PATH.is_file(), f"Missing {QUANT_JSON_PATH}"
+    raw = QUANT_JSON_PATH.read_text(encoding="utf-8")
+    assert "/workspace/" not in raw and "/home/" not in raw
+    assert "@" not in raw
+    data = json.loads(raw)
+    bakeoff = json.loads(BAKEOFF_JSON_PATH.read_text(encoding="utf-8"))
+
+    assert data["schema"] == "follow-me-colab-quant-followup/1"
+    assert data["synthetic_research_only"] is True
+    assert data["flight_ready"] is False
+    assert data["owner_review_performed"] is False
+
+    ds = data["dataset"]
+    assert ds["photo_count"] == 500
+    assert ds["person_count_all"] == 1950
+    assert ds["person_count_clear_ge10kp"] == 755
+    assert ds["manifest_sha256"] == bakeoff["dataset"]["manifest_sha256"]
+    assert ds["calibration_photo_count"] == 100
+    assert ds["calibration_disjoint_verified"] is True
+    assert len(ds["calibration_manifest_sha256"]) == 64
+    assert ds["calibration_manifest_sha256"] != ds["manifest_sha256"]
+
+    models = data["models"]
+    assert set(models.keys()) == {
+        "yolox_tiny_int8_dyn",
+        "yolox_nano_int8_qdq_full",
+        "yolox_nano_int8_qdq_selective",
+    }
+    for name, entry in models.items():
+        assert entry["license"] in PERMISSIVE_LICENSES
+        assert "gpl" not in entry["license"].lower()
+        wf = entry["whole_frame"]
+        for th in ("0.25", "0.35", "0.50"):
+            bins = wf[th]["bins"]
+            assert len(bins) == 10
+            assert sum(b["all_total"] for b in bins) == 1950
+            for b in bins:
+                assert b["all_recall"] == round(b["all_found"] / b["all_total"], 4)
+
+    tiny_int8 = models["yolox_tiny_int8_dyn"]
+    # Exact reproducibility vs Wave 27 whole-frame YOLOX-Tiny INT8 curve:
+    assert tiny_int8["whole_frame"]["0.35"]["bins"] == bakeoff["models"]["yolox_tiny_int8_dyn"]["whole_frame"]["0.35"]["bins"]
+    assert "crop_zoom_035" in tiny_int8
+    cbins = tiny_int8["crop_zoom_035"]["bins"]
+    assert len(cbins) == 10 and sum(b["crop_total"] for b in cbins) == 1950
+    assert tiny_int8["crop_zoom_035"]["overall_crop_recall"] > tiny_int8["whole_frame"]["0.35"]["overall_all_recall"]
+    # 16-24 px bin exceeds 50% recall unlock threshold:
+    bin_16_24 = next(b for b in cbins if b["height_px_bin"] == "16-24")
+    assert bin_16_24["crop_recall"] >= 0.50
+
+    # Selective QDQ excluded depthwise + head nodes cleanly on disjoint calibration set:
+    assert models["yolox_nano_int8_qdq_full"]["excluded_node_count"] == 0
+    assert models["yolox_nano_int8_qdq_selective"]["excluded_node_count"] >= 9
+    assert models["yolox_nano_int8_qdq_selective"]["calibration_photo_count"] == 100
 
 
 def test_opt_in_metric_altitude_hold_eliminates_all_worst50_altitude_breaches(mcs) -> None:
@@ -338,7 +406,7 @@ def test_opt_in_metric_altitude_hold_eliminates_all_worst50_altitude_breaches(mc
     assert held_breaches == 0
 
 
-def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs) -> None:
+def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs, tmp_path: Path) -> None:
     """When torch is available, verify vectorized altitude-hold validation, overflow telemetry, and stdlib parity."""
     torch = pytest.importorskip("torch")
     mod_name = "_follow_me_test_colab_wind_dropout_mc"
@@ -382,5 +450,276 @@ def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs) -> 
             assert abs(float(ov_vec["min_altitude_m"][i]) - ref_ov["min_altitude_m"]) <= 1e-3
             assert abs(float(ov_vec["max_altitude_m"][i]) - ref_ov["max_altitude_m"]) <= 1e-3
             assert int(ov_vec["clamped_ticks"][i]) == ref_ov["clamped_ticks"]
+
+        # Vectorized convex corridor half-plane clamping + breach-subtype parity vs stdlib
+        hp = wmc._build_corridor_halfplanes(0, 4, 30.0)
+        for ah_gain in (None, 0.60):
+            corr_vec = wmc.run_vectorized_batch(
+                arrays, dev, altitude_hold_gain_per_m=ah_gain, corridor_halfplanes=hp
+            )
+            for i in range(4):
+                ref_c = mcs.replay_seed_stdlib(i, altitude_hold_gain_per_m=ah_gain, corridor_half_width_m=30.0)
+                assert abs(float(corr_vec["max_horiz_dist_m"][i]) - ref_c["max_horiz_dist_m"]) <= 1e-3
+                assert abs(float(corr_vec["max_alt_err_m"][i]) - ref_c["max_alt_err_m"]) <= 1e-3
+                for tk in (
+                    "clamped_ticks",
+                    "envelope_breach_ticks",
+                    "horizontal_breach_ticks",
+                    "altitude_breach_ticks",
+                    "ground_hit_ticks",
+                    "ceiling_breach_ticks",
+                ):
+                    assert int(corr_vec[tk][i]) == int(ref_c[tk]), (ah_gain, i, tk)
+
+        # Dynamic corridor width ablation runner & hardened _atomic_write_bytes
+        abl_out = tmp_path / "abl20.json"
+        wmc.run_altitude_corridor_ablation(
+            episodes=4, corridor_half_width_m=20.0, worst_k=2, out_path=abl_out
+        )
+        abl_doc = json.loads(abl_out.read_text(encoding="utf-8"))
+        assert any(r["id"] == "corridor_20m_alt_hold_060" for r in abl_doc["regimes"])
+        assert abl_doc["stdlib_parity_audit"]["max_abs_diff_breach_ticks"] == 0
+        sym_out = tmp_path / "sym.json"
+        sym_out.symlink_to(abl_out)
+        with pytest.raises(ValueError, match="symlink"):
+            wmc._atomic_write_bytes(sym_out, b"{}")
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_colab_altitude_corridor_mc_scorecard_and_exact_worst25_replay(mcs) -> None:
+    """Verify paired 50k×6 altitude-hold + ±30 m corridor ablation and verbatim worst-25 stdlib replays."""
+    assert ABLATION_JSON_PATH.is_file(), f"Missing {ABLATION_JSON_PATH}"
+    raw = ABLATION_JSON_PATH.read_text(encoding="utf-8")
+    assert "/workspace/" not in raw and "/home/" not in raw
+    assert "@" not in raw
+    data = json.loads(raw)
+
+    assert data["schema"] == "follow-me-colab-altitude-corridor-mc/1"
+    assert data["synthetic_research_only"] is True
+    assert data["flight_ready"] is False
+    assert data["owner_review_performed"] is False
+    assert data["config"]["episodes_per_regime"] == 50_000
+    assert data["config"]["total_episodes"] == 300_000
+    assert data["config"]["corridor_half_width_m"] == 30.0
+
+    regimes = data["regimes"]
+    expected_ids = [
+        "baseline_fixed_60m",
+        "fixed_60m_alt_hold_030",
+        "fixed_60m_alt_hold_060",
+        "fixed_60m_alt_hold_100",
+        "corridor_30m_no_alt_hold",
+        "corridor_30m_alt_hold_060",
+    ]
+    assert [r["id"] for r in regimes] == expected_ids
+    by_id = {r["id"]: r for r in regimes}
+    for r in regimes:
+        assert r["altitude_hold_overflow_episodes"] == 0
+        assert sum(b["episodes"] for b in r["wind_regime_breakdown"]) == 50_000
+        for k in (
+            "median_max_horiz_dist_m",
+            "p95_max_horiz_dist_m",
+            "max_alt_err_p95_m",
+            "any_envelope_breach_pct",
+            "horizontal_breach_pct",
+            "altitude_breach_pct",
+            "ground_hit_pct",
+            "ceiling_breach_pct",
+        ):
+            assert math.isfinite(r[k]) and r[k] >= 0.0
+
+    # Empirical monotonicity & physical gains across paired regimes:
+    assert by_id["baseline_fixed_60m"]["ground_hit_pct"] > 20.0
+    assert by_id["fixed_60m_alt_hold_030"]["ground_hit_pct"] == 0.0
+    assert by_id["fixed_60m_alt_hold_060"]["ground_hit_pct"] == 0.0
+    assert by_id["fixed_60m_alt_hold_100"]["altitude_breach_pct"] == 0.0
+    assert by_id["corridor_30m_alt_hold_060"]["horizontal_breach_pct"] < by_id["baseline_fixed_60m"]["horizontal_breach_pct"]
+    assert by_id["corridor_30m_alt_hold_060"]["any_envelope_breach_pct"] < by_id["baseline_fixed_60m"]["any_envelope_breach_pct"]
+    assert by_id["corridor_30m_alt_hold_060"]["ground_hit_pct"] == 0.0
+
+    parity = data["stdlib_parity_audit"]
+    assert parity["regime_id"] == "corridor_30m_alt_hold_060"
+    assert parity["sample_count"] == 25
+    assert len(parity["rows"]) == 25
+    assert parity["max_abs_diff_max_hd_m"] <= 1e-3
+    assert parity["max_abs_diff_clamped_ticks"] == 0
+    assert parity["max_abs_diff_breach_ticks"] == 0
+    for row in parity["rows"]:
+        assert row["abs_diff_max_hd_m"] <= 1e-3
+        assert row["vectorized_clamped_ticks"] == row["stdlib_clamped_ticks"]
+        assert row["vectorized_envelope_breach_ticks"] == row["stdlib_envelope_breach_ticks"]
+
+    worst = data["worst_corridor_alt_hold_replays"]
+    assert len(worst) == 25
+    assert [row["rank"] for row in worst] == list(range(1, 26))
+    assert len({row["seed"] for row in worst}) == 25
+    scores = [row["vectorized_stress_score"] for row in worst]
+    assert scores == sorted(scores, reverse=True)
+
+    # Replay ALL 25 worst corridor + alt-hold seeds verbatim through pure-stdlib simulate_3d_wind
+    for row in worst:
+        replayed = mcs.replay_seed_stdlib(
+            int(row["seed"]),
+            altitude_hold_gain_per_m=0.60,
+            corridor_half_width_m=30.0,
+        )
+        assert abs(row["vectorized_max_horiz_dist_m"] - row["max_horiz_dist_m"]) <= 1e-3
+        for key in (
+            "peak_wind_mps",
+            "drop_duration_s",
+            "accuracy_m",
+            "rider_speed_mps",
+            "turn_angle_deg",
+            "max_horiz_dist_m",
+            "mean_horiz_dist_m",
+            "min_horiz_dist_m",
+            "final_horiz_dist_m",
+            "max_alt_err_m",
+            "min_altitude_m",
+            "max_altitude_m",
+            "max_home_dist_m",
+            "clamped_ticks",
+            "envelope_breach_ticks",
+            "horizontal_breach_ticks",
+            "altitude_breach_ticks",
+            "ground_hit_ticks",
+            "ceiling_breach_ticks",
+            "corridor_vertex_count",
+            "corridor_max_radius_m",
+            "dropout_ticks",
+            "total_ticks",
+            "clamp_reasons",
+        ):
+            assert replayed[key] == row[key], (
+                f"seed={row['seed']} mismatch on {key}: expected {row[key]!r}, got {replayed[key]!r}"
+            )
+
+    # Pure-stdlib corridor replay with altitude_hold_gain_per_m=None also runs cleanly
+    corr_no_ah = mcs.replay_seed_stdlib(0, altitude_hold_gain_per_m=None, corridor_half_width_m=30.0)
+    assert corr_no_ah["corridor_vertex_count"] >= 4
+    assert "altitude_hold_gain_per_m" not in corr_no_ah
+
+
+def test_detector_bakeoff_security_and_disjoint_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline unit tests for detector_bakeoff pure-stdlib path, download, and disjointness guards."""
+    mod_name = "_detector_bakeoff_test"
+    spec = importlib.util.spec_from_file_location(mod_name, BAKEOFF_PATH)
+    assert spec is not None and spec.loader is not None
+    db = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = db
+    try:
+        spec.loader.exec_module(db)
+
+        data_dir = tmp_path / "data"
+        calib_dir = tmp_path / "calib"
+        (data_dir / "images").mkdir(parents=True)
+        (calib_dir / "images").mkdir(parents=True)
+        img_a = data_dir / "images" / "a.jpg"
+        img_b = calib_dir / "images" / "b.jpg"
+        img_a.write_bytes(b"img-a")
+        img_b.write_bytes(b"img-b")
+        outside = tmp_path / "outside.jpg"
+        outside.write_bytes(b"secret")
+
+        # _safe_manifest_file allows clean relative regular files and rejects traversal/abs/NUL/symlinks
+        assert db._safe_manifest_file(data_dir, "images/a.jpg") == img_a.resolve()
+        for bad_rel in ("../outside.jpg", "/etc/passwd", "images/a\x00.jpg", ""):
+            with pytest.raises(ValueError):
+                db._safe_manifest_file(data_dir, bad_rel)
+        sym_file = data_dir / "images" / "sym.jpg"
+        sym_file.symlink_to(img_a)
+        with pytest.raises(ValueError, match="symlink"):
+            db._safe_manifest_file(data_dir, "images/sym.jpg")
+        sym_dir = data_dir / "symdir"
+        sym_dir.symlink_to(data_dir / "images")
+        with pytest.raises(ValueError, match="symlink"):
+            db._safe_manifest_file(data_dir, "symdir/a.jpg")
+
+        # _resolve_disjoint_manifest_paths passes disjoint dirs and rejects basename & hardlink inode overlap
+        t_paths, c_paths = db._resolve_disjoint_manifest_paths(
+            data_dir, calib_dir, [{"file": "images/a.jpg"}], [{"file": "images/b.jpg"}]
+        )
+        assert len(t_paths) == 1 and len(c_paths) == 1
+        same_name = calib_dir / "images" / "a.jpg"
+        same_name.write_bytes(b"other")
+        with pytest.raises(RuntimeError, match="disjoint"):
+            db._resolve_disjoint_manifest_paths(
+                data_dir, calib_dir, [{"file": "images/a.jpg"}], [{"file": "images/a.jpg"}]
+            )
+        same_name.unlink()
+        hardlink = calib_dir / "images" / "alias.jpg"
+        os.link(img_a, hardlink)
+        with pytest.raises(RuntimeError, match="disjoint"):
+            db._resolve_disjoint_manifest_paths(
+                data_dir, calib_dir, [{"file": "images/a.jpg"}], [{"file": "images/alias.jpg"}]
+            )
+
+        # _HttpsOnlyRedirectHandler blocks non-HTTPS redirects
+        handler = db._HttpsOnlyRedirectHandler()
+        req = urllib.request.Request("https://example.com/a")
+        with pytest.raises(ValueError, match="non-HTTPS"):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://example.com/b")
+
+        # download_file: rejects non-HTTPS, symlink target, size overflow, hash mismatch, and leaks 0 .part files on open() error
+        dst = tmp_path / "weights" / "m.onnx"
+        with pytest.raises(ValueError, match="https://"):
+            db.download_file("http://example.com/m.onnx", dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        sym_dst = dst.parent / "sym.onnx"
+        sym_dst.symlink_to(outside)
+        with pytest.raises(ValueError, match="symlink"):
+            db.download_file("https://example.com/m.onnx", sym_dst)
+
+        class _BoomOpener:
+            def open(self, url, timeout=300):
+                raise OSError("network down")
+
+        monkeypatch.setattr(db.urllib.request, "build_opener", lambda *a, **kw: _BoomOpener())
+        with pytest.raises(OSError, match="network down"):
+            db.download_file("https://example.com/m.onnx", dst)
+        assert list(dst.parent.glob("*.part")) == []
+
+        payload = b"hello-onnx-bytes"
+        good_sha256 = hashlib.sha256(payload).hexdigest()
+        good_sha512 = base64.b64encode(hashlib.sha512(payload).digest()).decode("ascii")
+
+        class _FakeResp:
+            def __init__(self, data: bytes):
+                self._chunks = [data[:8], data[8:], b""]
+            def read(self, _n: int) -> bytes:
+                return self._chunks.pop(0)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _OkOpener:
+            def open(self, url, timeout=300):
+                return _FakeResp(payload)
+
+        monkeypatch.setattr(db.urllib.request, "build_opener", lambda *a, **kw: _OkOpener())
+        monkeypatch.setattr(db, "MAX_DOWNLOAD_BYTES", 10)
+        with pytest.raises(RuntimeError, match="exceeded"):
+            db.download_file("https://example.com/m.onnx", dst)
+        assert not dst.exists() and list(dst.parent.glob("*.part")) == []
+
+        monkeypatch.setattr(db, "MAX_DOWNLOAD_BYTES", 1024)
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            db.download_file("https://example.com/m.onnx", dst, expected_sha256="0" * 64)
+        assert not dst.exists() and list(dst.parent.glob("*.part")) == []
+
+        assert db.download_file(
+            "https://example.com/m.onnx", dst, expected_sha256=good_sha256, expected_sha512_b64=good_sha512
+        ) == dst
+        assert dst.read_bytes() == payload
+        with pytest.raises(RuntimeError, match="SHA-512 mismatch"):
+            db.download_file("https://example.com/m.onnx", dst, expected_sha512_b64="bad")
+
+        # _atomic_write_bytes rejects directories and symlinks
+        with pytest.raises(IsADirectoryError):
+            db._atomic_write_bytes(dst.parent, b"{}")
+        with pytest.raises(ValueError, match="symlink"):
+            db._atomic_write_bytes(sym_dst, b"{}")
     finally:
         sys.modules.pop(mod_name, None)

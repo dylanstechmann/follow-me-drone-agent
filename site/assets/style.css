@@ -788,6 +788,9 @@ table.bench-table tbody tr:last-child td { border-bottom: 0; }
 .camera-card figcaption { margin-top: 8px; }
 .marker svg { width: 100%; max-width: 240px; height: auto; display: block; margin: 0 auto 12px; border: 1px solid var(--border); }
 .bench-scroll-hint { margin: 0 0 6px; }
+#colab-wind-section p,
+#colab-wind-section code { overflow-wrap: anywhere; }
+.wind-subhead { margin: 16px 0 6px; font-size: 0.98rem; }
 table.bench-table.bench-table-ready { min-width: 720px; }
 table.bench-table.bench-table-ready th,
 table.bench-table.bench-table-ready td { white-space: nowrap; }

@@ -16,7 +16,7 @@ acyclic 4-module pure-stdlib stack (`safety_geometry` -> `safety_audit` & `safet
 - `follow_me.safety_supervisor` (this facade): `AutopilotAdapter` protocol,
   `SafetySupervisor` command filter & adapter stepper (importing directly from
   `sitl_wire` and `sitl_telemetry` with zero `sitl_bridge`/`sitl_transports` coupling),
-  and the 18-symbol `__all__` re-export surface backed by `_SafetySupervisorFacadeModule`.
+  and the 20-symbol `__all__` re-export surface backed by `_SafetySupervisorFacadeModule`.
 """
 
 from __future__ import annotations
@@ -46,6 +46,8 @@ from follow_me.safety_audit import (
 )
 from follow_me.safety_geometry import (
     SafetyEnvelope,
+    corridor_envelope,
+    corridor_polygon_en,
     point_in_polygon,
     segment_in_polygon,
     segment_outside_polygon,
@@ -84,6 +86,8 @@ __all__ = (
     "SafetySupervisor",
     "Sim3DTick",
     "WindProfile",
+    "corridor_envelope",
+    "corridor_polygon_en",
     "point_in_polygon",
     "segment_in_polygon",
     "segment_outside_polygon",

@@ -15,12 +15,14 @@ from dataclasses import asdict, dataclass
 
 from follow_me.controller import FollowController
 from follow_me.council import Council
-from follow_me.safety_geometry import SafetyEnvelope
+from follow_me.safety_geometry import SafetyEnvelope, corridor_envelope, point_in_polygon
 from follow_me.safety_supervisor import SafetySupervisor
 from follow_me.safety_wind import DroneState3D, Limits3D, WindProfile, simulate_3d_wind
 from follow_me.sim import RiderFix
 
 MC_SCHEMA = "follow-me-colab-wind-dropout-mc/1"
+ALTITUDE_CORRIDOR_SCHEMA = "follow-me-colab-altitude-corridor-mc/1"
+DEFAULT_CORRIDOR_HALF_WIDTH_M = 30.0
 DURATION_S = 30.0
 DT_S = 0.5
 NUM_TICKS = int(DURATION_S / DT_S) + 1  # 61 ticks (0.0..30.0 s)
@@ -135,6 +137,15 @@ def true_rider_en(spec: EpisodeSpec, t: float) -> tuple[float, float]:
     return east, north
 
 
+def planned_route_waypoints(spec: EpisodeSpec) -> tuple[tuple[float, float], ...]:
+    """Exact 3-vertex planned polyline ``[(0, 0), turn_pt, end_pt]`` for ``spec``."""
+    return (
+        true_rider_en(spec, 0.0),
+        true_rider_en(spec, spec.turn_time_s),
+        true_rider_en(spec, DURATION_S),
+    )
+
+
 def build_fixes(spec: EpisodeSpec) -> list[RiderFix]:
     """Build deterministic 1 Hz GNSS ``RiderFix`` stream with noise, latency, and dropout gap."""
     rng = random.Random((spec.seed * 2654435761 + 17) & 0xFFFFFFFF)
@@ -175,16 +186,26 @@ def replay_seed_stdlib(
     min_altitude_m: float = DEFAULT_MIN_ALT_M,
     max_altitude_m: float = DEFAULT_MAX_ALT_M,
     altitude_hold_gain_per_m: float | None = None,
+    corridor_half_width_m: float | None = None,
 ) -> dict[str, object]:
     """Replay ``seed`` deterministically through pure-stdlib ``simulate_3d_wind`` + ``SafetySupervisor``."""
     spec = sample_episode_spec(seed)
     fixes = build_fixes(spec)
-    envelope = SafetyEnvelope(
-        max_radius_m=max_radius_m,
-        min_altitude_m=min_altitude_m,
-        max_altitude_m=max_altitude_m,
-        home_en=(0.0, 0.0),
-    )
+    if corridor_half_width_m is not None:
+        envelope = corridor_envelope(
+            planned_route_waypoints(spec),
+            corridor_half_width_m,
+            min_altitude_m=min_altitude_m,
+            max_altitude_m=max_altitude_m,
+            home_en=(0.0, 0.0),
+        )
+    else:
+        envelope = SafetyEnvelope(
+            max_radius_m=max_radius_m,
+            min_altitude_m=min_altitude_m,
+            max_altitude_m=max_altitude_m,
+            home_en=(0.0, 0.0),
+        )
     supervisor = SafetySupervisor(envelope=envelope)
     council = Council(
         controller=FollowController(gain=gain),
@@ -226,7 +247,13 @@ def replay_seed_stdlib(
     clamped_ticks = 0
     clamp_reason_counts: dict[str, int] = {}
     envelope_breach_ticks = 0
+    alt_breach_ticks = 0
+    ground_hit_ticks = 0
+    ceiling_breach_ticks = 0
+    horiz_breach_ticks = 0
     alt_hold_overflow_ticks = 0
+    env_max_radius = envelope.max_radius_m
+    env_poly = envelope.polygon_en
     for tk in ticks:
         re, rn = true_rider_en(spec, tk.t)
         hd = math.hypot(re - tk.drone.east, rn - tk.drone.north)
@@ -241,11 +268,21 @@ def replay_seed_stdlib(
             clamped_ticks += 1
             for r in tk.safe.reasons:
                 clamp_reason_counts[r] = clamp_reason_counts.get(r, 0) + 1
-        if (
-            home_d > max_radius_m + 1e-6
-            or tk.drone.altitude_m < min_altitude_m - 1e-6
-            or tk.drone.altitude_m > max_altitude_m + 1e-6
-        ):
+        alt_floor_b = tk.drone.altitude_m < min_altitude_m - 1e-6
+        alt_ceil_b = tk.drone.altitude_m > max_altitude_m + 1e-6
+        if alt_floor_b or alt_ceil_b:
+            alt_breach_ticks += 1
+        if tk.drone.altitude_m <= 0.05:
+            ground_hit_ticks += 1
+        if alt_ceil_b:
+            ceiling_breach_ticks += 1
+        poly_outside = env_poly is not None and not point_in_polygon(
+            tk.drone.east, tk.drone.north, env_poly
+        )
+        horiz_b = home_d > env_max_radius + 1e-6 or poly_outside
+        if horiz_b:
+            horiz_breach_ticks += 1
+        if horiz_b or alt_floor_b or alt_ceil_b:
             envelope_breach_ticks += 1
 
     # Count ticks where GNSS fix age exceeded simulate_3d_wind's 2.0 s freshness gate.
@@ -282,4 +319,12 @@ def replay_seed_stdlib(
     if altitude_hold_gain_per_m is not None:
         summary["altitude_hold_gain_per_m"] = float(altitude_hold_gain_per_m)
         summary["altitude_hold_overflow_ticks"] = alt_hold_overflow_ticks
+    if corridor_half_width_m is not None:
+        summary["corridor_half_width_m"] = float(corridor_half_width_m)
+        summary["corridor_vertex_count"] = len(env_poly) if env_poly is not None else 0
+        summary["corridor_max_radius_m"] = round(env_max_radius, 4)
+        summary["horizontal_breach_ticks"] = horiz_breach_ticks
+        summary["altitude_breach_ticks"] = alt_breach_ticks
+        summary["ground_hit_ticks"] = ground_hit_ticks
+        summary["ceiling_breach_ticks"] = ceiling_breach_ticks
     return summary

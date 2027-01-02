@@ -51,6 +51,13 @@ const els = {
   distance: $("distance-chart"),
   world: $("world-plot"),
   worldLegend: $("world-legend"),
+  windTable: $("colab-wind-table"),
+  windNote: $("colab-wind-note"),
+  windScrollHint: $("colab-wind-scroll-hint"),
+  ablationTitle: $("colab-ablation-title"),
+  ablationTable: $("colab-ablation-table"),
+  ablationScrollHint: $("colab-ablation-scroll-hint"),
+  windFootnote: $("colab-wind-footnote"),
 };
 
 const tip = makeTooltip();
@@ -1197,9 +1204,265 @@ function wire() {
   });
 }
 
+// ---- offline wind & corridor benchmark showcase -------------------------
+
+const ABLATION_LABELS = Object.freeze({
+  baseline_fixed_60m: "Baseline (60 m)",
+  fixed_60m_alt_hold_030: "Alt hold 0.30 (60 m)",
+  fixed_60m_alt_hold_060: "Alt hold 0.60 (60 m)",
+  fixed_60m_alt_hold_100: "Alt hold 1.00 (60 m)",
+  corridor_30m_no_alt_hold: "±30 m corridor only",
+  corridor_30m_alt_hold_060: "±30 m corridor + 0.60",
+});
+
+let windResizeObserver = null;
+const observedWindWraps = new WeakSet();
+
+function syncSingleTableScrollHint(table, hint) {
+  if (!table || !hint) return;
+  const wrap = table.closest(".bench-table-wrap");
+  if (!wrap || table.dataset.benchState !== "loaded") {
+    hint.hidden = true;
+    return;
+  }
+  hint.hidden = !(wrap.scrollWidth > wrap.clientWidth + 1);
+}
+
+function syncWindScrollHints() {
+  syncSingleTableScrollHint(els.windTable, els.windScrollHint);
+  syncSingleTableScrollHint(els.ablationTable, els.ablationScrollHint);
+}
+
+function observeBenchWrap(table) {
+  const wrap = table ? table.closest(".bench-table-wrap") : null;
+  if (!wrap || typeof ResizeObserver !== "function" || observedWindWraps.has(wrap)) return;
+  if (!windResizeObserver) windResizeObserver = new ResizeObserver(syncWindScrollHints);
+  windResizeObserver.observe(wrap);
+  observedWindWraps.add(wrap);
+}
+
+function isValidWindBin(row) {
+  return Boolean(
+    row && typeof row === "object"
+    && typeof row.peak_wind_bin_mps === "string" && row.peak_wind_bin_mps
+    && Number.isFinite(row.episodes) && row.episodes >= 0
+    && Number.isFinite(row.median_max_horiz_dist_m)
+    && Number.isFinite(row.p95_max_horiz_dist_m)
+    && Number.isFinite(row.mean_clamped_ticks)
+    && Number.isFinite(row.any_envelope_breach_pct),
+  );
+}
+
+function isValidAblationRegime(row) {
+  return Boolean(
+    row && typeof row === "object"
+    && typeof row.id === "string" && row.id
+    && typeof row.envelope_kind === "string" && row.envelope_kind
+    && (row.altitude_hold_gain_per_m === null || Number.isFinite(row.altitude_hold_gain_per_m))
+    && Number.isFinite(row.max_alt_err_p95_m)
+    && Number.isFinite(row.horizontal_breach_pct)
+    && Number.isFinite(row.altitude_breach_pct)
+    && Number.isFinite(row.ground_hit_pct)
+    && Number.isFinite(row.any_envelope_breach_pct),
+  );
+}
+
+function formatEnvelopeKind(row) {
+  const kind = String(row.envelope_kind);
+  const circle = /^fixed_circle_(\d+(?:\.\d+)?)m$/.exec(kind);
+  if (circle) return `${circle[1]} m circle`;
+  const corridor = /^surveyed_corridor(?:_(\d+(?:\.\d+)?)m|_polygon)?$/.exec(kind);
+  if (corridor) {
+    const width = Number.isFinite(row.corridor_half_width_m)
+      ? fixed(row.corridor_half_width_m, 0)
+      : corridor[1];
+    return width ? `±${width} m corridor` : "Corridor";
+  }
+  return kind;
+}
+
+function formatAblationLabel(row) {
+  if (Object.hasOwn(ABLATION_LABELS, row.id)) return ABLATION_LABELS[row.id];
+  if (Number.isFinite(row.corridor_half_width_m)) {
+    const w = fixed(row.corridor_half_width_m, 0);
+    return row.altitude_hold_gain_per_m === null
+      ? `±${w} m corridor only`
+      : `±${w} m corridor + ${fixed(row.altitude_hold_gain_per_m, 2)}`;
+  }
+  return row.id;
+}
+
+function renderColabWindStudy(data) {
+  if (!els.windTable || !els.ablationTable) return false;
+  if (
+    !data || typeof data !== "object"
+    || data.schema !== "follow-me-site-colab-benchmarks/1"
+    || data.flight_ready !== false
+    || data.synthetic_research_only !== true
+  ) {
+    els.windTable.dataset.benchState = "fallback";
+    els.ablationTable.dataset.benchState = "fallback";
+    syncWindScrollHints();
+    return false;
+  }
+  const mc = data.wind_mc_summary;
+  const bins = mc && Array.isArray(mc.wind_bins) && mc.wind_bins.length && mc.wind_bins.every(isValidWindBin)
+    ? mc.wind_bins : null;
+  if (bins) {
+    const head = h("thead", {}, h("tr", {},
+      h("th", { scope: "col" }, "Peak wind (m/s)"),
+      h("th", { scope: "col", class: "num" }, "Episodes"),
+      h("th", { scope: "col", class: "num" }, "Median max dist"),
+      h("th", { scope: "col", class: "num" }, "p95 max dist"),
+      h("th", { scope: "col", class: "num" }, "Mean clamped ticks"),
+      h("th", { scope: "col", class: "num" }, "Any breach"),
+    ));
+    const body = h("tbody", {}, bins.map((row) => h("tr", {},
+      h("th", { scope: "row" }, `${row.peak_wind_bin_mps} m/s`),
+      h("td", { class: "num" }, Number(row.episodes).toLocaleString("en-US")),
+      h("td", { class: "num" }, `${fixed(row.median_max_horiz_dist_m, 1)} m`),
+      h("td", { class: "num" }, `${fixed(row.p95_max_horiz_dist_m, 1)} m`),
+      h("td", { class: "num" }, fixed(row.mean_clamped_ticks, 2)),
+      h("td", { class: "num" }, `${fixed(row.any_envelope_breach_pct, 2)}%`),
+    )));
+    clear(els.windTable).append(head, body);
+    els.windTable.classList.add("bench-table-ready");
+    els.windTable.dataset.benchState = "loaded";
+    observeBenchWrap(els.windTable);
+  } else {
+    els.windTable.dataset.benchState = "fallback";
+  }
+
+  const abl = data.altitude_corridor_ablation;
+  const regs = abl && Array.isArray(abl.regimes) && abl.regimes.length && abl.regimes.every(isValidAblationRegime)
+    ? abl.regimes : null;
+  if (regs) {
+    if (els.ablationTitle && Number.isFinite(abl.corridor_half_width_m)) {
+      els.ablationTitle.textContent = `Paired altitude-hold & ±${fixed(abl.corridor_half_width_m, 0)} m corridor ablation`;
+    }
+    const head = h("thead", {}, h("tr", {},
+      h("th", { scope: "col" }, "Regime"),
+      h("th", { scope: "col" }, "Envelope"),
+      h("th", { scope: "col", class: "num" }, "Alt hold"),
+      h("th", { scope: "col", class: "num" }, "p95 alt err"),
+      h("th", { scope: "col", class: "num" }, "Horiz breach"),
+      h("th", { scope: "col", class: "num" }, "Alt breach"),
+      h("th", { scope: "col", class: "num" }, "Ground hit"),
+      h("th", { scope: "col", class: "num" }, "Any breach"),
+    ));
+    const body = h("tbody", {}, regs.map((row) => {
+      const label = formatAblationLabel(row);
+      const holdCell = row.altitude_hold_gain_per_m === null
+        ? h("td", { class: "num" },
+            h("span", { "aria-hidden": "true" }, "—"),
+            h("span", { class: "visually-hidden" }, "Off"),
+          )
+        : h("td", { class: "num" }, `${fixed(row.altitude_hold_gain_per_m, 2)} /m`);
+      return h("tr", {},
+        h("th", { scope: "row" }, label),
+        h("td", {}, formatEnvelopeKind(row)),
+        holdCell,
+        h("td", { class: "num" }, `${fixed(row.max_alt_err_p95_m, 2)} m`),
+        h("td", { class: "num" }, `${fixed(row.horizontal_breach_pct, 2)}%`),
+        h("td", { class: "num" }, `${fixed(row.altitude_breach_pct, 2)}%`),
+        h("td", { class: "num" }, `${fixed(row.ground_hit_pct, 2)}%`),
+        h("td", { class: "num" }, `${fixed(row.any_envelope_breach_pct, 2)}%`),
+      );
+    }));
+    clear(els.ablationTable).append(head, body);
+    els.ablationTable.classList.add("bench-table-ready");
+    els.ablationTable.dataset.benchState = "loaded";
+    observeBenchWrap(els.ablationTable);
+  } else {
+    els.ablationTable.dataset.benchState = "fallback";
+  }
+
+  const perRegimeEps = (mc && Number.isFinite(mc.episodes))
+    ? mc.episodes
+    : (abl && Number.isFinite(abl.episodes_per_regime) ? abl.episodes_per_regime : null);
+  if (els.windNote && (bins || regs) && perRegimeEps !== null) {
+    const epText = Number(perRegimeEps).toLocaleString("en-US");
+    const totText = abl && Number.isFinite(abl.total_episodes)
+      ? `${Number(abl.total_episodes).toLocaleString("en-US")} ablation`
+      : `${Number(mc && Number.isFinite(mc.total_episodes) ? mc.total_episodes : perRegimeEps).toLocaleString("en-US")} total`;
+    clear(els.windNote).append(
+      "Pre-flight research only (",
+      h("code", {}, "flight_ready: false"),
+      `): ${epText} paired 3D wind and GNSS-dropout episodes per regime (${totText} episodes) cross-checked against pure-stdlib `,
+      h("code", {}, "simulate_3d_wind()"),
+      ". Simplified point-mass kinematics only — not PX4/ArduPilot aerodynamics and never authorizes flight.",
+    );
+  }
+
+  if (els.windFootnote && (bins || regs)) {
+    const parts = [];
+    if (regs) {
+      parts.push("Alt hold column shows proportional climb gain (/m); \"—\" = off (angular camera framing only). ");
+      const byId = Object.fromEntries(regs.map((r) => [r.id, r]));
+      const base = byId.baseline_fixed_60m;
+      const comb = byId.corridor_30m_alt_hold_060
+        || regs.find((r) => r.corridor_half_width_m != null && Number.isFinite(r.altitude_hold_gain_per_m));
+      if (base && comb && Number.isFinite(comb.altitude_hold_gain_per_m)) {
+        const dropPp = fixed(base.any_envelope_breach_pct - comb.any_envelope_breach_pct, 2);
+        parts.push(
+          `Takeaway: combining altitude-hold (${fixed(comb.altitude_hold_gain_per_m, 2)} /m) with a surveyed `,
+          `${formatEnvelopeKind(comb)} cuts total envelope breaches by ${dropPp} pp `,
+          `(${fixed(base.any_envelope_breach_pct, 2)}% → ${fixed(comb.any_envelope_breach_pct, 2)}%), `,
+          `horizontal breaches from ${fixed(base.horizontal_breach_pct, 2)}% to ${fixed(comb.horizontal_breach_pct, 2)}%, `,
+          `and ground hits from ${fixed(base.ground_hit_pct, 2)}% to ${fixed(comb.ground_hit_pct, 2)}%. `,
+        );
+      }
+      if (
+        Number.isFinite(abl.parity_sample_count)
+        && Number.isFinite(abl.parity_max_abs_diff_max_hd_m)
+        && Number.isFinite(abl.parity_max_abs_diff_clamped_ticks)
+      ) {
+        const breachClause = Number.isFinite(abl.parity_max_abs_diff_breach_ticks)
+          ? `, breach diff ${fixed(abl.parity_max_abs_diff_breach_ticks, 0)} ticks`
+          : "";
+        parts.push(
+          `Stdlib ${fixed(abl.parity_sample_count, 0)}-seed parity: max distance diff `,
+          `${fixed(abl.parity_max_abs_diff_max_hd_m, 5)} m, clamp diff ${fixed(abl.parity_max_abs_diff_clamped_ticks, 0)} ticks${breachClause}. `,
+        );
+      }
+    } else if (
+      mc
+      && Number.isFinite(mc.parity_sample_count)
+      && Number.isFinite(mc.parity_max_abs_diff_max_hd_m)
+      && Number.isFinite(mc.parity_max_abs_diff_clamped_ticks)
+    ) {
+      parts.push(
+        `Stdlib ${fixed(mc.parity_sample_count, 0)}-seed parity: max distance diff `,
+        `${fixed(mc.parity_max_abs_diff_max_hd_m, 5)} m, clamp diff ${fixed(mc.parity_max_abs_diff_clamped_ticks, 0)} ticks. `,
+      );
+    }
+    parts.push(
+      "Full protocol and corridor geometry live in ",
+      h("a", { href: "https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/colab-benchmarks.md" }, "docs/colab-benchmarks.md"),
+      ".",
+    );
+    clear(els.windFootnote).append(...parts);
+  }
+  syncWindScrollHints();
+  return Boolean(bins || regs);
+}
+
+async function loadColabWindStudy() {
+  if (!els.windTable && !els.ablationTable) return;
+  try {
+    const data = await fetchJSON("data/colab-benchmarks.json");
+    renderColabWindStudy(data);
+  } catch {
+    if (els.windTable) els.windTable.dataset.benchState = "fallback";
+    if (els.ablationTable) els.ablationTable.dataset.benchState = "fallback";
+    syncWindScrollHints();
+  }
+}
+
 async function main() {
   initPage();
   wire();
+  const windTask = loadColabWindStudy();
   const buildInfo = fetchJSON("data/build.json")
     .then((b) => Boolean(b && b.python))
     .catch(() => false);
@@ -1229,6 +1492,7 @@ async function main() {
       // The first example still works without these.
     }
   }
+  await windTask;
 }
 
 main();
