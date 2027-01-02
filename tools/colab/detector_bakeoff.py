@@ -9,7 +9,15 @@ open-licence detectors (Apache-2.0 / BSD-3-Clause; zero AGPL/GPL models per
 
 Photos and ONNX weights stay strictly on ephemeral Colab ``/content`` disk and
 are NEVER committed to git. Only the compact JSON recall-by-pixel-height
-scorecard is downloaded into ``docs/benchmarks/colab-detector-bakeoff.json``.
+scorecards are downloaded into ``docs/benchmarks/``.
+
+Usage:
+    python3 detector_bakeoff.py --data-dir /content/coco500 --weights-dir /content/weights --out colab-detector-bakeoff.json
+    python3 detector_bakeoff.py --data-dir /content/coco500 --calib-dir /content/calib100 --weights-dir /content/weights --quant-followup-out colab-quant-followup.json
+
+Note: ``--quant-followup-out`` requires the ``onnx`` Python package for selective
+depthwise/head node inspection and a disjoint ``--calib-dir`` containing
+``manifest.json`` (list of ``{"file": "images/<name>.jpg"}`` entries) and ``images/``.
 """
 
 from __future__ import annotations
@@ -24,23 +32,32 @@ import os
 import platform
 import statistics
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
-import numpy as np
-import onnxruntime as ort
-from onnxruntime.quantization import (
-    CalibrationDataReader,
-    CalibrationMethod,
-    QuantFormat,
-    QuantType,
-    quantize_dynamic,
-    quantize_static,
-)
-from PIL import Image
-import torch
-import torchvision
+try:
+    import numpy as np
+    import onnxruntime as ort
+    from onnxruntime.quantization import (
+        CalibrationDataReader,
+        CalibrationMethod,
+        QuantFormat,
+        QuantType,
+        quantize_dynamic,
+        quantize_static,
+    )
+    from PIL import Image
+    import torch
+    import torchvision
+except ImportError:  # Allow offline unit testing of pure-stdlib I/O and manifest guards without ML wheels.
+    np = None  # type: ignore[assignment]
+    ort = None  # type: ignore[assignment]
+    CalibrationDataReader = object  # type: ignore[assignment,misc]
+    CalibrationMethod = QuantFormat = QuantType = None  # type: ignore[assignment]
+    quantize_dynamic = quantize_static = None  # type: ignore[assignment]
+    Image = torch = torchvision = None  # type: ignore[assignment]
 
 BAKEOFF_SCHEMA = "follow-me-colab-detector-bakeoff/1"
 QUANT_FOLLOWUP_SCHEMA = "follow-me-colab-quant-followup/1"
@@ -112,36 +129,95 @@ def sha512_b64_file(path: Path) -> str:
     return base64.b64encode(h.digest()).decode("ascii")
 
 
-def download_file(url: str, dst: Path) -> Path:
+MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not isinstance(newurl, str) or not newurl.startswith("https://"):
+            raise ValueError(f"Refusing non-HTTPS redirect target: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_manifest_file(base_dir: Path, rel_path: object) -> Path:
+    """Resolve a manifest-relative image path strictly inside ``base_dir`` without symlinks or traversal."""
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise ValueError(f"Invalid manifest file path: {rel_path!r}")
+    p = Path(rel_path)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Manifest file path must be relative without '..': {rel_path!r}")
+    base_res = base_dir.resolve(strict=True)
+    cur = base_res
+    for part in p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Manifest file path traverses a symlink: {rel_path!r}")
+    resolved = cur.resolve(strict=True)
+    if not resolved.is_relative_to(base_res) or not resolved.is_file():
+        raise ValueError(f"Manifest file path escapes base_dir or is not a regular file: {rel_path!r}")
+    return resolved
+
+
+def download_file(
+    url: str,
+    dst: Path,
+    *,
+    expected_sha256: str | None = None,
+    expected_sha512_b64: str | None = None,
+) -> Path:
     if not url.startswith("https://"):
         raise ValueError(f"Only https:// URLs are permitted, got: {url!r}")
+    if dst.is_symlink():
+        raise ValueError(f"Refusing symlink destination: {dst}")
     if not dst.is_file():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.part")
+        opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+        tmp: Path | None = None
         try:
-            with urllib.request.urlopen(url, timeout=300) as r, tmp.open("wb") as f:
-                while True:
-                    buf = r.read(1 << 20)
-                    if not buf:
-                        break
-                    f.write(buf)
+            total = 0
+            with opener.open(url, timeout=300) as r:
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".part", dir=str(dst.parent))
+                tmp = Path(tmp_name)
+                with os.fdopen(fd, "wb") as f:
+                    while True:
+                        buf = r.read(1 << 20)
+                        if not buf:
+                            break
+                        total += len(buf)
+                        if total > MAX_DOWNLOAD_BYTES:
+                            raise RuntimeError(f"Download exceeded {MAX_DOWNLOAD_BYTES} bytes for {url}")
+                        f.write(buf)
+            if expected_sha512_b64 is not None and sha512_b64_file(tmp) != expected_sha512_b64:
+                raise RuntimeError(f"SHA-512 mismatch for downloaded {dst.name}")
+            if expected_sha256 is not None and sha256_file(tmp) != expected_sha256:
+                raise RuntimeError(f"SHA-256 mismatch for downloaded {dst.name}")
             os.replace(tmp, dst)
         except BaseException:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
+    else:
+        if expected_sha512_b64 is not None and sha512_b64_file(dst) != expected_sha512_b64:
+            raise RuntimeError(f"SHA-512 mismatch for cached {dst.name}")
+        if expected_sha256 is not None and sha256_file(dst) != expected_sha256:
+            raise RuntimeError(f"SHA-256 mismatch for cached {dst.name}")
     return dst
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     if path.exists() and path.is_dir():
-        raise IsADirectoryError(f"--out points to a directory: {path}")
+        raise IsADirectoryError(f"Output path points to a directory: {path}")
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink output path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.part")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=str(path.parent))
+    tmp = Path(tmp_name)
     try:
-        tmp.write_bytes(data)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -387,7 +463,7 @@ def benchmark_yolox(
     whole_preds: dict[str, list[list[float]]] = {}
     times_ms: list[float] = []
     for item in manifest:
-        with Image.open(data_dir / item["file"]) as im:
+        with Image.open(_safe_manifest_file(data_dir, item["file"])) as im:
             rgb = im.convert("RGB")
             tensor, scale = letterbox_bgr(rgb, size)
         t0 = time.perf_counter()
@@ -399,7 +475,7 @@ def benchmark_yolox(
     cpu_sess, _ = make_ort_session(model_path, use_cuda=False, threads=1)
     cpu_times_ms: list[float] = []
     for item in manifest[:latency_samples]:
-        with Image.open(data_dir / item["file"]) as im:
+        with Image.open(_safe_manifest_file(data_dir, item["file"])) as im:
             tensor, _ = letterbox_bgr(im.convert("RGB"), size)
         t0 = time.perf_counter()
         cpu_sess.run([out_name], {inp_name: tensor})
@@ -416,92 +492,108 @@ def benchmark_yolox(
     }
 
     if run_crop:
-        crop_preds: list[dict] = []
-        for item in manifest:
-            with Image.open(data_dir / item["file"]) as im:
-                rgb = im.convert("RGB")
-                iw, ih = rgb.size
-                for k, (x, y, w, h, _kp) in enumerate(item["people"]):
-                    side = min(max(CROP_TIMES * h, CROP_MIN), iw, ih)
-                    x0 = min(max(x + w / 2.0 - side / 2.0, 0.0), iw - side)
-                    y0 = min(max(y + h / 2.0 - side / 2.0, 0.0), ih - side)
-                    tensor, scale = letterbox_bgr(rgb, size, x0=x0, y0=y0, side=side)
-                    out = sess.run([out_name], {inp_name: tensor})[0]
-                    boxes = decode_yolox_person(out[0], gx, gy, strides, scale, x0=x0, y0=y0)
-                    crop_preds.append({"file": item["file"], "person": k, "boxes": boxes})
-        result["crop_zoom_035"] = score_crop_predictions(manifest, crop_preds, threshold=0.35)
+        result["crop_zoom_035"] = _eval_yolox_crop_zoom(
+            sess, inp_name, out_name, size, gx, gy, strides, manifest, data_dir
+        )
 
     return result
 
 
-@torch.no_grad()
+def _eval_yolox_crop_zoom(
+    sess: ort.InferenceSession,
+    inp_name: str,
+    out_name: str,
+    size: int,
+    gx: np.ndarray,
+    gy: np.ndarray,
+    strides: np.ndarray,
+    manifest: list[dict],
+    data_dir: Path,
+) -> dict[str, object]:
+    crop_preds: list[dict] = []
+    for item in manifest:
+        with Image.open(_safe_manifest_file(data_dir, item["file"])) as im:
+            rgb = im.convert("RGB")
+            iw, ih = rgb.size
+            for k, (x, y, w, h, _kp) in enumerate(item["people"]):
+                side = min(max(CROP_TIMES * h, CROP_MIN), iw, ih)
+                x0 = min(max(x + w / 2.0 - side / 2.0, 0.0), iw - side)
+                y0 = min(max(y + h / 2.0 - side / 2.0, 0.0), ih - side)
+                tensor, scale = letterbox_bgr(rgb, size, x0=x0, y0=y0, side=side)
+                out = sess.run([out_name], {inp_name: tensor})[0]
+                boxes = decode_yolox_person(out[0], gx, gy, strides, scale, x0=x0, y0=y0)
+                crop_preds.append({"file": item["file"], "person": k, "boxes": boxes})
+    return score_crop_predictions(manifest, crop_preds, threshold=0.35)
+
+
 def benchmark_ssdlite(manifest: list[dict], data_dir: Path, latency_samples: int = 40) -> dict[str, object]:
     """Benchmark torchvision ssdlite320_mobilenet_v3_large (BSD-3-Clause) on CUDA/CPU."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    weights = torchvision.models.detection.SSDLite320_MobileNet_V3_Large_Weights.DEFAULT
-    model = torchvision.models.detection.ssdlite320_mobilenet_v3_large(
-        weights=weights, box_score_thresh=MIN_KEEP_SCORE
-    ).to(device).eval()
+    with torch.no_grad():
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        weights = torchvision.models.detection.SSDLite320_MobileNet_V3_Large_Weights.DEFAULT
+        model = torchvision.models.detection.ssdlite320_mobilenet_v3_large(
+            weights=weights, box_score_thresh=MIN_KEEP_SCORE
+        ).to(device).eval()
 
-    # Warmup
-    dummy = [torch.zeros(3, 320, 320, device=device)]
-    model(dummy)
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-
-    whole_preds: dict[str, list[list[float]]] = {}
-    times_ms: list[float] = []
-    for item in manifest:
-        with Image.open(data_dir / item["file"]) as im:
-            rgb = im.convert("RGB")
-            arr = np.asarray(rgb, dtype=np.float32) / 255.0
-            t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1))).to(device)
+        # Warmup
+        dummy = [torch.zeros(3, 320, 320, device=device)]
+        model(dummy)
         if device.type == "cuda":
             torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        out = model([t_in])[0]
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
-        labels = out["labels"].cpu().numpy()
-        scores = out["scores"].cpu().numpy()
-        boxes = out["boxes"].cpu().numpy()
-        # COCO person label in torchvision detection is 1
-        mask = (labels == 1) & (scores >= MIN_KEEP_SCORE)
-        pboxes = []
-        for b, s in zip(boxes[mask], scores[mask]):
-            x1, y1, x2, y2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
-            pboxes.append([x1, y1, x2 - x1, y2 - y1, float(s)])
-        whole_preds[item["file"]] = pboxes
 
-    # 1-thread CPU latency sample
-    prev_threads = torch.get_num_threads()
-    cpu_times_ms: list[float] = []
-    try:
-        torch.set_num_threads(1)
-        model_cpu = model.to("cpu").eval()
-        for item in manifest[:latency_samples]:
-            with Image.open(data_dir / item["file"]) as im:
-                arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
-                t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1)))
+        whole_preds: dict[str, list[list[float]]] = {}
+        times_ms: list[float] = []
+        for item in manifest:
+            with Image.open(_safe_manifest_file(data_dir, item["file"])) as im:
+                rgb = im.convert("RGB")
+                arr = np.asarray(rgb, dtype=np.float32) / 255.0
+                t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1))).to(device)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
             t0 = time.perf_counter()
-            model_cpu([t_in])
-            cpu_times_ms.append((time.perf_counter() - t0) * 1000.0)
-    finally:
-        torch.set_num_threads(prev_threads)
+            out = model([t_in])[0]
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+            labels = out["labels"].cpu().numpy()
+            scores = out["scores"].cpu().numpy()
+            boxes = out["boxes"].cpu().numpy()
+            # COCO person label in torchvision detection is 1
+            mask = (labels == 1) & (scores >= MIN_KEEP_SCORE)
+            pboxes = []
+            for b, s in zip(boxes[mask], scores[mask]):
+                x1, y1, x2, y2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+                pboxes.append([x1, y1, x2 - x1, y2 - y1, float(s)])
+            whole_preds[item["file"]] = pboxes
 
-    param_bytes = sum(p.numel() * p.element_size() for p in model_cpu.parameters())
-    return {
-        "display_name": "SSDLite320-MobileNetV3-Large (BSD-3-Clause, 3.4M)",
-        "license": "BSD-3-Clause",
-        "params_m": round(sum(p.numel() for p in model_cpu.parameters()) / 1e6, 2),
-        "input_size": 320,
-        "model_bytes_fp32_params": param_bytes,
-        "inference_provider": f"torch-{device}",
-        "median_inference_ms": round(statistics.median(times_ms), 3),
-        "median_cpu_1t_ms": round(statistics.median(cpu_times_ms), 3),
-        "whole_frame": score_whole_predictions(manifest, whole_preds),
-    }
+        # 1-thread CPU latency sample
+        prev_threads = torch.get_num_threads()
+        cpu_times_ms: list[float] = []
+        try:
+            torch.set_num_threads(1)
+            model_cpu = model.to("cpu").eval()
+            for item in manifest[:latency_samples]:
+                with Image.open(_safe_manifest_file(data_dir, item["file"])) as im:
+                    arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+                    t_in = torch.from_numpy(np.transpose(arr, (2, 0, 1)))
+                t0 = time.perf_counter()
+                model_cpu([t_in])
+                cpu_times_ms.append((time.perf_counter() - t0) * 1000.0)
+        finally:
+            torch.set_num_threads(prev_threads)
+
+        param_bytes = sum(p.numel() * p.element_size() for p in model_cpu.parameters())
+        return {
+            "display_name": "SSDLite320-MobileNetV3-Large (BSD-3-Clause, 3.4M)",
+            "license": "BSD-3-Clause",
+            "params_m": round(sum(p.numel() for p in model_cpu.parameters()) / 1e6, 2),
+            "input_size": 320,
+            "model_bytes_fp32_params": param_bytes,
+            "inference_provider": f"torch-{device}",
+            "median_inference_ms": round(statistics.median(times_ms), 3),
+            "median_cpu_1t_ms": round(statistics.median(cpu_times_ms), 3),
+            "whole_frame": score_whole_predictions(manifest, whole_preds),
+        }
 
 
 class _YoloxCalibrationReader(CalibrationDataReader):
@@ -526,8 +618,8 @@ class _YoloxCalibrationReader(CalibrationDataReader):
         self._iter = iter(self._image_paths)
 
 
-def _yolox_head_and_depthwise_nodes(onnx_path: Path) -> tuple[list[str], list[str]]:
-    """Return (last_head_convs, all_depthwise_plus_head_convs) node names for selective QDQ tests."""
+def _yolox_head_and_depthwise_nodes(onnx_path: Path) -> list[str]:
+    """Return sorted depthwise + final 9 decode-head Conv node names for selective QDQ exclusion."""
     import onnx  # lazy: only needed for --quant-followup-out selective node exclusion
 
     model = onnx.load(str(onnx_path))
@@ -540,7 +632,47 @@ def _yolox_head_and_depthwise_nodes(onnx_path: Path) -> tuple[list[str], list[st
             if attr.name == "group" and attr.i > 1 and n.name:
                 dw_convs.append(n.name)
                 break
-    return head_convs, sorted(set(head_convs + dw_convs))
+    return sorted(set(head_convs + dw_convs))
+
+
+def _atomic_quantize_to(dst: Path, fn) -> Path:
+    if dst.is_symlink():
+        raise ValueError(f"Refusing symlink quantized model path: {dst}")
+    if dst.is_file():
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".part", dir=str(dst.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        fn(tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+def _resolve_disjoint_manifest_paths(
+    data_dir: Path,
+    calib_dir: Path,
+    manifest: list[dict],
+    calib_manifest: list[dict],
+) -> tuple[list[Path], list[Path]]:
+    test_paths = [_safe_manifest_file(data_dir, m["file"]) for m in manifest]
+    calib_paths = [_safe_manifest_file(calib_dir, m["file"]) for m in calib_manifest]
+    test_names = {p.name for p in test_paths}
+    calib_names = {p.name for p in calib_paths}
+    test_inodes = {(p.stat().st_dev, p.stat().st_ino) for p in test_paths}
+    calib_inodes = {(p.stat().st_dev, p.stat().st_ino) for p in calib_paths}
+    if (test_names & calib_names) or (test_inodes & calib_inodes):
+        raise RuntimeError(
+            "Calibration set must be disjoint from test set (overlapping filenames or file identities)"
+        )
+    return test_paths, calib_paths
 
 
 def run_quant_followup(
@@ -551,6 +683,8 @@ def run_quant_followup(
     out_path: Path,
 ) -> int:
     """Measure YOLOX-Tiny dynamic INT8 crop-zoom and disjoint-calibrated YOLOX-Nano static QDQ INT8."""
+    if ort is None or np is None or Image is None:
+        raise RuntimeError("run_quant_followup requires numpy, onnxruntime, and Pillow")
     t0 = time.perf_counter()
     manifest_path = data_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -564,12 +698,9 @@ def run_quant_followup(
     calib_manifest = json.loads(calib_manifest_path.read_text(encoding="utf-8"))
     if not isinstance(calib_manifest, list) or not calib_manifest:
         raise ValueError(f"Expected non-empty calibration manifest in {calib_manifest_path}")
-    test_files = {Path(m["file"]).name for m in manifest}
-    calib_files = {Path(m["file"]).name for m in calib_manifest}
-    overlap = test_files & calib_files
-    if overlap:
-        raise RuntimeError(f"Calibration set must be disjoint from test set ({len(overlap)} overlapping files)")
-    calib_paths = [calib_dir / m["file"] for m in calib_manifest]
+    _test_paths, calib_paths = _resolve_disjoint_manifest_paths(
+        data_dir, calib_dir, manifest, calib_manifest
+    )
     calib_manifest_sha256 = sha256_file(calib_manifest_path)
     print(
         f"[quant-followup] test={len(manifest)} photos ({total_people} people), "
@@ -580,18 +711,16 @@ def run_quant_followup(
 
     # 1. YOLOX-Tiny dynamic INT8 with 3x crop-zoom evaluation (closing Wave 27's missing crop column)
     tiny_spec = YOLOX_MODELS["yolox_tiny"]
-    tiny_onnx = download_file(tiny_spec["url"], weights_dir / "yolox_tiny.onnx")
-    if sha256_file(tiny_onnx) != tiny_spec["expected_sha256"]:
-        raise RuntimeError("SHA-256 mismatch for yolox_tiny.onnx")
-    tiny_int8 = weights_dir / "yolox_tiny_int8_dyn.onnx"
-    if not tiny_int8.is_file():
-        tmp = tiny_int8.with_name(f".{tiny_int8.name}.{os.getpid()}.part")
-        try:
-            quantize_dynamic(str(tiny_onnx), str(tmp), weight_type=QuantType.QUInt8)
-            os.replace(tmp, tiny_int8)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+    tiny_onnx = download_file(
+        tiny_spec["url"],
+        weights_dir / "yolox_tiny.onnx",
+        expected_sha256=tiny_spec["expected_sha256"],
+    )
+    tiny_tag = hashlib.sha256(f"{tiny_spec['expected_sha256']}:{ort.__version__}:QUInt8".encode()).hexdigest()[:12]
+    tiny_int8 = _atomic_quantize_to(
+        weights_dir / f"yolox_tiny_int8_dyn_{tiny_tag}.onnx",
+        lambda tmp: quantize_dynamic(str(tiny_onnx), str(tmp), weight_type=QuantType.QUInt8),
+    )
     print("[quant-followup] evaluating yolox_tiny_int8_dyn (whole + 3x crop-zoom)...")
     tiny_res = benchmark_yolox(
         tiny_int8, tiny_spec["input_size"], manifest, data_dir, run_crop=True, use_cuda=False
@@ -604,15 +733,16 @@ def run_quant_followup(
 
     # 2. YOLOX-Nano static calibrated QDQ INT8 (full + selective excluding depthwise & decode heads)
     nano_spec = YOLOX_MODELS["yolox_nano"]
-    nano_onnx = download_file(nano_spec["url"], weights_dir / "yolox_nano.onnx")
-    if sha512_b64_file(nano_onnx) != nano_spec["expected_sha512_b64"]:
-        raise RuntimeError("SHA-512 mismatch for yolox_nano.onnx")
-    if sha256_file(nano_onnx) != nano_spec["expected_sha256"]:
-        raise RuntimeError("SHA-256 mismatch for yolox_nano.onnx")
+    nano_onnx = download_file(
+        nano_spec["url"],
+        weights_dir / "yolox_nano.onnx",
+        expected_sha256=nano_spec["expected_sha256"],
+        expected_sha512_b64=nano_spec["expected_sha512_b64"],
+    )
 
     sess_probe, _ = make_ort_session(nano_onnx, use_cuda=False, threads=1)
     nano_inp_name = sess_probe.get_inputs()[0].name
-    head_convs, dw_plus_head_convs = _yolox_head_and_depthwise_nodes(nano_onnx)
+    dw_plus_head_convs = _yolox_head_and_depthwise_nodes(nano_onnx)
 
     qdq_variants = (
         (
@@ -627,43 +757,61 @@ def run_quant_followup(
         ),
     )
     for var_key, var_label, exclude_nodes in qdq_variants:
-        qdq_path = weights_dir / f"{var_key}.onnx"
-        if not qdq_path.is_file():
-            tmp = qdq_path.with_name(f".{qdq_path.name}.{os.getpid()}.part")
-            try:
-                reader = _YoloxCalibrationReader(nano_inp_name, calib_paths, nano_spec["input_size"])
-                quantize_static(
-                    model_input=str(nano_onnx),
-                    model_output=str(tmp),
-                    calibration_data_reader=reader,
-                    quant_format=QuantFormat.QDQ,
-                    activation_type=QuantType.QUInt8,
-                    weight_type=QuantType.QInt8,
-                    calibrate_method=CalibrationMethod.MinMax,
-                    nodes_to_exclude=exclude_nodes,
-                )
-                os.replace(tmp, qdq_path)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
+        cache_key = hashlib.sha256(
+            json.dumps(
+                [nano_spec["expected_sha256"], calib_manifest_sha256, exclude_nodes, ort.__version__]
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        qdq_path = _atomic_quantize_to(
+            weights_dir / f"{var_key}_{cache_key}.onnx",
+            lambda tmp, exc=exclude_nodes: quantize_static(
+                model_input=str(nano_onnx),
+                model_output=str(tmp),
+                calibration_data_reader=_YoloxCalibrationReader(
+                    nano_inp_name, calib_paths, nano_spec["input_size"]
+                ),
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                calibrate_method=CalibrationMethod.MinMax,
+                nodes_to_exclude=exc,
+            ),
+        )
         print(f"[quant-followup] evaluating {var_key} (excluded={len(exclude_nodes)} nodes)...")
-        # Run whole-frame first; also run 3x crop-zoom if whole-frame recall @ 0.35 >= 0.40
+        # Run whole-frame first; also run 3x crop-zoom (reusing open session) if whole-frame recall @ 0.35 >= 0.40
         probe_res = benchmark_yolox(
             qdq_path, nano_spec["input_size"], manifest, data_dir, run_crop=False, use_cuda=False
         )
         wf_rec = probe_res["whole_frame"]["0.35"]["overall_all_recall"]
         if wf_rec >= 0.40:
             print(f"[quant-followup] {var_key} whole_recall@0.35={wf_rec:.4f} >= 0.40 -> running 3x crop-zoom...")
-            full_res = benchmark_yolox(
-                qdq_path, nano_spec["input_size"], manifest, data_dir, run_crop=True, use_cuda=False
+            gx, gy, strides = make_yolox_grids(nano_spec["input_size"])
+            crop_sess, _ = make_ort_session(qdq_path, use_cuda=False, threads=min(8, os.cpu_count() or 4))
+            probe_res["crop_zoom_035"] = _eval_yolox_crop_zoom(
+                crop_sess,
+                crop_sess.get_inputs()[0].name,
+                crop_sess.get_outputs()[0].name,
+                nano_spec["input_size"],
+                gx,
+                gy,
+                strides,
+                manifest,
+                data_dir,
             )
-            probe_res["crop_zoom_035"] = full_res["crop_zoom_035"]
+        else:
+            probe_res["crop_zoom_skipped_reason"] = f"whole_frame recall@0.35 ({wf_rec:.4f}) < 0.40 threshold"
         probe_res["display_name"] = var_label
         probe_res["license"] = nano_spec["license"]
         probe_res["params_m"] = nano_spec["params_m"]
         probe_res["precision"] = "INT8_static_QDQ"
         probe_res["excluded_node_count"] = len(exclude_nodes)
         probe_res["calibration_photo_count"] = len(calib_paths)
+        probe_res["quantization_config"] = {
+            "quant_format": "QDQ",
+            "activation_type": "QUInt8",
+            "weight_type": "QInt8",
+            "calibrate_method": "MinMax",
+        }
         models_out[var_key] = probe_res
 
     payload = {
@@ -675,7 +823,7 @@ def run_quant_followup(
         "privacy_and_licence_note": (
             "Evaluated offline on public COCO val2017 photos (CC BY 4.0 annotations; Flickr images stayed on "
             "ephemeral Colab disk and are never committed). Strictly Apache-2.0 YOLOX models "
-            "(zero AGPL/GPL models per docs/camera.md). Static QDQ calibration uses a 100-photo "
+            f"(zero AGPL/GPL models per docs/camera.md). Static QDQ calibration uses a {len(calib_paths)}-photo "
             "disjoint COCO val2017 subset (zero test-set leakage). Never authorizes flight."
         ),
         "dataset": {
@@ -711,13 +859,15 @@ def run_quant_followup(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colab COCO val2017 permissive-licence detector bake-off.")
     parser.add_argument("--data-dir", type=Path, required=True, help="Prepared detector_recall folder (manifest.json + images/)")
-    parser.add_argument("--calib-dir", type=Path, default=None, help="Disjoint calibration folder for --quant-followup-out")
+    parser.add_argument("--calib-dir", type=Path, default=None, help="Disjoint calibration folder (manifest.json + images/, disjoint from --data-dir) for --quant-followup-out")
     parser.add_argument("--weights-dir", type=Path, required=True, help="Ephemeral weights cache dir")
     parser.add_argument("--out", type=Path, default=None, help="Compact JSON scorecard output path")
-    parser.add_argument("--quant-followup-out", type=Path, default=None, help="Compact JSON quantization & crop-zoom follow-up path")
+    parser.add_argument("--quant-followup-out", type=Path, default=None, help="Compact JSON quantization & crop-zoom follow-up path (requires --calib-dir and the 'onnx' package)")
     args = parser.parse_args()
     if args.out is None and args.quant_followup_out is None:
         parser.error("at least one of --out or --quant-followup-out is required")
+    if ort is None or torch is None or torchvision is None or np is None or Image is None:
+        raise RuntimeError("detector_bakeoff.py requires numpy, onnxruntime, Pillow, torch, and torchvision")
     if args.out is not None and args.out.exists() and args.out.is_dir():
         parser.error(f"--out points to an existing directory: {args.out}")
     if args.quant_followup_out is not None:
@@ -748,15 +898,12 @@ def main() -> int:
     models_out: dict[str, object] = {}
 
     for key, spec in YOLOX_MODELS.items():
-        onnx_path = download_file(spec["url"], args.weights_dir / f"{key}.onnx")
-        if spec["expected_sha512_b64"]:
-            got_512 = sha512_b64_file(onnx_path)
-            if got_512 != spec["expected_sha512_b64"]:
-                raise RuntimeError(f"SHA-512 mismatch for {key}: got {got_512}")
-        if spec.get("expected_sha256"):
-            got_256 = sha256_file(onnx_path)
-            if got_256 != spec["expected_sha256"]:
-                raise RuntimeError(f"SHA-256 mismatch for {key}: got {got_256}")
+        onnx_path = download_file(
+            spec["url"],
+            args.weights_dir / f"{key}.onnx",
+            expected_sha256=spec.get("expected_sha256"),
+            expected_sha512_b64=spec.get("expected_sha512_b64"),
+        )
         print(f"[bakeoff] running {key} FP32 (size={spec['input_size']}, crop={spec['run_crop']})...")
         fp32_res = benchmark_yolox(
             onnx_path, spec["input_size"], manifest, args.data_dir,
@@ -769,18 +916,11 @@ def main() -> int:
         models_out[f"{key}_fp32"] = fp32_res
 
         if spec["run_int8"]:
-            int8_path = args.weights_dir / f"{key}_int8_dyn.onnx"
-            if not int8_path.is_file():
-                tmp_int8 = int8_path.with_name(f".{int8_path.name}.{os.getpid()}.part")
-                try:
-                    quantize_dynamic(str(onnx_path), str(tmp_int8), weight_type=QuantType.QUInt8)
-                    os.replace(tmp_int8, int8_path)
-                except BaseException:
-                    try:
-                        tmp_int8.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise
+            tag = hashlib.sha256(f"{spec['expected_sha256']}:{ort.__version__}:QUInt8".encode()).hexdigest()[:12]
+            int8_path = _atomic_quantize_to(
+                args.weights_dir / f"{key}_int8_dyn_{tag}.onnx",
+                lambda tmp, src=onnx_path: quantize_dynamic(str(src), str(tmp), weight_type=QuantType.QUInt8),
+            )
             print(f"[bakeoff] running {key} dynamic INT8 (CPU)...")
             int8_res = benchmark_yolox(
                 int8_path, spec["input_size"], manifest, args.data_dir,

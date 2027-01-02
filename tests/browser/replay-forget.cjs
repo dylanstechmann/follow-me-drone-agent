@@ -162,6 +162,18 @@ const server = createServer(async (req, res) => {
     const windFootnote = await page.locator("#colab-wind-footnote").textContent();
     assert.match(windFootnote, /79\.59%/);
     assert.match(windFootnote, /40\.20%/);
+    assert.doesNotMatch(windFootnote, /NaN/);
+    assert.equal(await page.locator("#colab-wind-table").getAttribute("aria-labelledby"), "colab-wind-bins-title");
+    assert.equal(await page.locator("#colab-ablation-table").getAttribute("aria-labelledby"), "colab-ablation-title");
+    assert.equal(await page.locator('#colab-wind-table tbody th[scope="row"]').count(), 4);
+    assert.equal(await page.locator('#colab-ablation-table tbody th[scope="row"]').count(), 6);
+    const offCells = await page.evaluate(() =>
+      [...document.querySelectorAll("#colab-ablation-table tbody tr")].filter((tr) =>
+        tr.querySelector('td span[aria-hidden="true"]')?.textContent === "—" &&
+        tr.querySelector("td span.visually-hidden")?.textContent === "Off",
+      ).length,
+    );
+    assert.equal(offCells, 2, "expected 2 disabled altitude-hold rows with accessible Off markup");
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForFunction(() =>
       document.querySelector("#colab-wind-scroll-hint")?.hidden === false &&
@@ -170,6 +182,10 @@ const server = createServer(async (req, res) => {
     const replayMobileOverflow = await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth));
     assert.equal(replayMobileOverflow, 0, `mobile replay.html overflowed horizontally: ${replayMobileOverflow}px`);
     await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForFunction(() =>
+      document.querySelector("#colab-wind-scroll-hint")?.hidden === true &&
+      document.querySelector("#colab-ablation-scroll-hint")?.hidden === true,
+    );
     assert.equal(await page.locator("#download-trace").isDisabled(), false, "Download button must enable once a trace loads");
     assert.deepEqual(await optionState(), defaultOptions, "Simulation options must start collapsed and off");
     await page.locator("#sim-options > summary").click();
@@ -440,6 +456,109 @@ const server = createServer(async (req, res) => {
     assert.equal(await options.count(), 4, "stale in-flight worker completion must not add a trace over validation error");
     await forget();
     assert.deepEqual(await optionState(), defaultOptions, "Forget after race check must reset options");
+
+    // Verify fail-closed & partial-dataset fallback states for #colab-wind-section on a separate offline page.
+    const fbPage = await context.newPage();
+    fbPage.on("pageerror", (err) => pageErrors.push(err.message));
+    const checkBenchFallback = async (routeHandler, expectWindState, expectAblState) => {
+      await fbPage.route("**/data/colab-benchmarks.json", routeHandler);
+      try {
+        await fbPage.goto(`${base}/replay.html`);
+        await fbPage.waitForFunction(
+          ([ew, ea]) =>
+            document.querySelector("#colab-wind-table")?.dataset.benchState === ew &&
+            document.querySelector("#colab-ablation-table")?.dataset.benchState === ea,
+          [expectWindState, expectAblState],
+        );
+        const hints = await fbPage.evaluate(() => ({
+          wHint: document.querySelector("#colab-wind-scroll-hint")?.hidden,
+          aHint: document.querySelector("#colab-ablation-scroll-hint")?.hidden,
+          foot: document.querySelector("#colab-wind-footnote")?.textContent || "",
+        }));
+        if (expectWindState === "fallback") assert.equal(hints.wHint, true);
+        if (expectAblState === "fallback") assert.equal(hints.aHint, true);
+        assert.doesNotMatch(hints.foot, /NaN/);
+      } finally {
+        await fbPage.unroute("**/data/colab-benchmarks.json", routeHandler);
+      }
+    };
+    const fullBench = await page.evaluate(async () => (await fetch("data/colab-benchmarks.json")).json());
+    await checkBenchFallback((route) => route.fulfill({ status: 404, body: "missing" }), "fallback", "fallback");
+    await checkBenchFallback(
+      (route) => route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ...fullBench, flight_ready: true }),
+      }),
+      "fallback",
+      "fallback",
+    );
+    await checkBenchFallback(
+      (route) => route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ...fullBench, synthetic_research_only: false }),
+      }),
+      "fallback",
+      "fallback",
+    );
+    const partialBench = { ...fullBench };
+    delete partialBench.altitude_corridor_ablation;
+    await checkBenchFallback(
+      (route) => route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(partialBench),
+      }),
+      "loaded",
+      "fallback",
+    );
+    const ablOnly25 = {
+      ...fullBench,
+      altitude_corridor_ablation: {
+        ...fullBench.altitude_corridor_ablation,
+        corridor_half_width_m: 25,
+        regimes: fullBench.altitude_corridor_ablation.regimes.map((r) => (
+          r.corridor_half_width_m != null
+            ? {
+                ...r,
+                id: r.id.replace("30m", "25m"),
+                envelope_kind: r.envelope_kind.replace("30m", "25m"),
+                corridor_half_width_m: 25,
+              }
+            : r
+        )),
+      },
+    };
+    delete ablOnly25.wind_mc_summary;
+    const abl25Handler = (route) => route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(ablOnly25),
+    });
+    await fbPage.route("**/data/colab-benchmarks.json", abl25Handler);
+    try {
+      await fbPage.goto(`${base}/replay.html`, { waitUntil: "networkidle" });
+      await fbPage.waitForFunction(() =>
+        document.querySelector("#colab-wind-table")?.dataset.benchState === "fallback" &&
+        document.querySelector("#colab-ablation-table")?.dataset.benchState === "loaded",
+      );
+      const abl25State = await fbPage.evaluate(() => ({
+        title: document.querySelector("#colab-ablation-title")?.textContent || "",
+        note: document.querySelector("#colab-wind-note")?.textContent || "",
+        tableText: document.querySelector("#colab-ablation-table")?.textContent || "",
+        foot: document.querySelector("#colab-wind-footnote")?.textContent || "",
+      }));
+      assert.match(abl25State.title, /±25 m corridor ablation/);
+      assert.match(abl25State.tableText, /±25 m corridor \+ 0\.60/);
+      assert.match(abl25State.note, /50,000 paired 3D wind/);
+      assert.match(abl25State.foot, /±25 m corridor/);
+      assert.doesNotMatch(abl25State.note + abl25State.foot, /NaN/);
+    } finally {
+      await fbPage.unroute("**/data/colab-benchmarks.json", abl25Handler);
+    }
+    await fbPage.close();
+
     assert.deepEqual(bad, []);
     assert.deepEqual(pageErrors, []);
     const receipt = {

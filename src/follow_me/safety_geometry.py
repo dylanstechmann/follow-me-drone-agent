@@ -287,6 +287,39 @@ def _segments_intersect(
     )
 
 
+def _is_strictly_convex_simple(verts: tuple[tuple[float, float], ...]) -> bool:
+    """Fast O(V) certificate for strictly convex, non-self-intersecting polygons (winding ±1)."""
+    n = len(verts)
+    if n < 3:
+        return False
+    sign = 0
+    total_turn = 0.0
+    for i in range(n):
+        ax, ay = verts[i]
+        bx, by = verts[(i + 1) % n]
+        cx, cy = verts[(i + 2) % n]
+        ux, uy = bx - ax, by - ay
+        vx, vy = cx - bx, cy - by
+        lu = math.hypot(ux, uy)
+        lv = math.hypot(vx, vy)
+        if not (math.isfinite(lu) and math.isfinite(lv)) or lu <= _EDGE_TOL or lv <= _EDGE_TOL:
+            return False
+        cross = ux * vy - uy * vx
+        dot = ux * vx + uy * vy
+        if not (math.isfinite(cross) and math.isfinite(dot)):
+            return False
+        scale = lu * lv
+        if not math.isfinite(scale) or abs(cross) <= _EDGE_TOL * scale:
+            return False
+        cur = 1 if cross > 0.0 else -1
+        if sign == 0:
+            sign = cur
+        elif cur != sign:
+            return False
+        total_turn += math.atan2(cross, dot)
+    return abs(abs(total_turn) - 2.0 * math.pi) < 1e-3
+
+
 def _is_simple_polygon(polygon: tuple[tuple[float, float], ...]) -> bool:
     """Return True if polygon has non-zero edges, no 180-deg foldbacks, and no self-intersections."""
     n = len(polygon)
@@ -296,6 +329,8 @@ def _is_simple_polygon(polygon: tuple[tuple[float, float], ...]) -> bool:
         x2, y2 = verts[(i + 1) % n]
         if math.hypot(x2 - x1, y2 - y1) <= _EDGE_TOL:
             return False
+    if _is_strictly_convex_simple(verts):
+        return True
     for i in range(n):
         ax, ay = verts[i]
         bx, by = verts[(i + 1) % n]
@@ -794,7 +829,7 @@ def _prune_near_collinear_ccw(
             b = verts[i]
             c = verts[(i + 1) % n]
             if math.hypot(b[0] - a[0], b[1] - a[1]) <= _EDGE_TOL or (
-                _point_on_segment(b[0], b[1], a[0], a[1], c[0], c[1], tol=1e-9)
+                _point_on_segment(b[0], b[1], a[0], a[1], c[0], c[1], tol=_EDGE_TOL)
             ):
                 verts.pop(i)
                 changed = True
@@ -813,10 +848,33 @@ def _outer_tangent_corridor_ccw(
     """
     angles = [2.0 * math.pi * j / num_directions for j in range(num_directions)]
     normals = [(math.cos(a), math.sin(a)) for a in angles]
-    offsets = [
-        max(nx * px + ny * py for px, py in base_hull) + half_width_m
-        for nx, ny in normals
-    ]
+    m_hull = len(base_hull)
+    if m_hull <= 2:
+        offsets = [
+            max(nx * px + ny * py for px, py in base_hull) + half_width_m
+            for nx, ny in normals
+        ]
+    else:
+        # Rotating-calipers O(K + M) support computation over CCW convex base_hull.
+        # Advance using translation-invariant edge projections so far-from-origin hulls
+        # never stall prematurely on float64 cancellation of absolute dot products.
+        offsets = []
+        nx0, ny0 = normals[0]
+        idx = max(range(m_hull), key=lambda k: nx0 * base_hull[k][0] + ny0 * base_hull[k][1])
+        for nx, ny in normals:
+            steps = 0
+            while steps < m_hull:
+                nxt = (idx + 1) % m_hull
+                edge_proj = (
+                    nx * (base_hull[nxt][0] - base_hull[idx][0])
+                    + ny * (base_hull[nxt][1] - base_hull[idx][1])
+                )
+                if edge_proj >= 0.0:
+                    idx = nxt
+                    steps += 1
+                else:
+                    break
+            offsets.append(nx * base_hull[idx][0] + ny * base_hull[idx][1] + half_width_m)
     # Exact intersection of cyclic adjacent outward-normal half-planes (guaranteed bounded and CCW).
     # For general convex support functions, clip a bounding box by every half-plane via Sutherland-Hodgman.
     bound = max(abs(d) for d in offsets) * 2.0 + half_width_m * 4.0 + 10.0
@@ -855,28 +913,24 @@ def _outer_tangent_corridor_ccw(
     return _prune_near_collinear_ccw(_convex_hull_ccw(poly))
 
 
-def corridor_polygon_en(
+_CORRIDOR_MAX_WAYPOINTS = 10_000
+
+
+def _corridor_polygon_en_raw(
     waypoints: Sequence[tuple[float, float]],
     half_width_m: float,
     *,
     cap_segments: int = 8,
     max_vertices: int = _CORRIDOR_MAX_VERTICES,
 ) -> tuple[tuple[float, float], ...]:
-    """Build a guaranteed-simple convex surveyed-route corridor polygon around ``waypoints``.
-
-    Returns a CCW tuple of ``(east, north)`` vertices whose convex interior strictly contains
-    every point within Euclidean distance ``half_width_m`` of every segment of ``waypoints``
-    (including sharp hairpins, back-and-forth loops, and stationary single-waypoint inputs),
-    capped at ``max_vertices`` (default 256, compatible with ``blackbox --envelope-file`` and
-    ArduPilot ``MAV_MISSION_TYPE_FENCE``). To carve out interior no-fly zones inside a curved
-    corridor, pass ``exclusion_polygons_en`` to :func:`corridor_envelope` or :class:`SafetyEnvelope`.
-    """
     if isinstance(waypoints, (str, bytes, bytearray, memoryview)) or not isinstance(
         waypoints, Sequence
     ):
         raise ValueError("waypoints must be a non-empty sequence of (east, north) 2-tuples")
     if len(waypoints) < 1:
         raise ValueError("waypoints must contain at least 1 (east, north) 2-tuple")
+    if len(waypoints) > _CORRIDOR_MAX_WAYPOINTS:
+        raise ValueError(f"waypoints must contain at most {_CORRIDOR_MAX_WAYPOINTS} items")
     hw = _check_finite_positive(half_width_m, "half_width_m")
     if hw > _CORRIDOR_MAX_COORD:
         raise ValueError(f"half_width_m must be <= {_CORRIDOR_MAX_COORD:g}")
@@ -928,7 +982,31 @@ def corridor_polygon_en(
             poly = _outer_tangent_corridor_ccw(base_hull, hw, max_vertices)
     else:
         poly = _outer_tangent_corridor_ccw(base_hull, hw, max_vertices)
+    return poly
 
+
+def corridor_polygon_en(
+    waypoints: Sequence[tuple[float, float]],
+    half_width_m: float,
+    *,
+    cap_segments: int = 8,
+    max_vertices: int = _CORRIDOR_MAX_VERTICES,
+) -> tuple[tuple[float, float], ...]:
+    """Build a guaranteed-simple convex surveyed-route corridor polygon around ``waypoints``.
+
+    Returns a CCW tuple of ``(east, north)`` vertices whose convex interior strictly contains
+    every point within Euclidean distance ``half_width_m`` of every segment of ``waypoints``
+    (including sharp hairpins, back-and-forth loops, and stationary single-waypoint inputs),
+    capped at ``max_vertices`` (default 256, compatible with ``blackbox --envelope-file`` and
+    ArduPilot ``MAV_MISSION_TYPE_FENCE``). To carve out interior no-fly zones inside a curved
+    corridor, pass ``exclusion_polygons_en`` to :func:`corridor_envelope` or :class:`SafetyEnvelope`.
+    """
+    poly = _corridor_polygon_en_raw(
+        waypoints,
+        half_width_m,
+        cap_segments=cap_segments,
+        max_vertices=max_vertices,
+    )
     return _validate_polygon(poly, "corridor_polygon_en")
 
 
@@ -948,7 +1026,7 @@ def corridor_envelope(
     Sets ``max_radius_m`` to enclose every corridor vertex relative to ``home_en`` (defaulting to
     ``waypoints[0]``) plus a 1.0 m margin so the circular fence never clips the surveyed corridor.
     """
-    poly = corridor_polygon_en(
+    poly = _corridor_polygon_en_raw(
         waypoints,
         half_width_m,
         cap_segments=cap_segments,

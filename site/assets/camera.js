@@ -411,7 +411,12 @@ function shortBenchModelName(m) {
 function renderColabBenchmarks(data) {
   if (!els.benchTable) return false;
   const models = Array.isArray(data?.detector_models) ? data.detector_models : [];
-  if (data?.schema !== "follow-me-site-colab-benchmarks/1" || !models.length) {
+  if (
+    data?.schema !== "follow-me-site-colab-benchmarks/1"
+    || data?.flight_ready !== false
+    || data?.synthetic_research_only !== true
+    || !models.length
+  ) {
     els.benchTable.dataset.benchState = "fallback";
     syncBenchScrollHint();
     return false;
@@ -423,7 +428,7 @@ function renderColabBenchmarks(data) {
     const people = Number(ds.person_count_all).toLocaleString("en-US");
     clear(els.benchNote).append(
       "Pre-flight research only (",
-      h("code", {}, `flight_ready: ${String(Boolean(data.flight_ready))}`),
+      h("code", {}, "flight_ready: false"),
       `): ${models.length} Apache-2.0 / BSD-3-Clause models evaluated offline on ${photos} public COCO `,
       h("code", {}, "val2017"),
       ` photos (`,
@@ -502,6 +507,7 @@ function renderColabBenchmarks(data) {
     const qf = data.quant_followup;
     if (
       qf && typeof qf === "object"
+      && qf.calibration_disjoint_verified === true
       && Number.isFinite(qf.calibration_photo_count)
       && Number.isFinite(qf.yolox_nano_qdq_full_recall_035)
       && Number.isFinite(qf.yolox_nano_qdq_selective_recall_035)

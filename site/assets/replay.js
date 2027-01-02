@@ -54,6 +54,7 @@ const els = {
   windTable: $("colab-wind-table"),
   windNote: $("colab-wind-note"),
   windScrollHint: $("colab-wind-scroll-hint"),
+  ablationTitle: $("colab-ablation-title"),
   ablationTable: $("colab-ablation-table"),
   ablationScrollHint: $("colab-ablation-scroll-hint"),
   windFootnote: $("colab-wind-footnote"),
@@ -1215,6 +1216,7 @@ const ABLATION_LABELS = Object.freeze({
 });
 
 let windResizeObserver = null;
+const observedWindWraps = new WeakSet();
 
 function syncSingleTableScrollHint(table, hint) {
   if (!table || !hint) return;
@@ -1233,9 +1235,10 @@ function syncWindScrollHints() {
 
 function observeBenchWrap(table) {
   const wrap = table ? table.closest(".bench-table-wrap") : null;
-  if (!wrap || typeof ResizeObserver !== "function") return;
+  if (!wrap || typeof ResizeObserver !== "function" || observedWindWraps.has(wrap)) return;
   if (!windResizeObserver) windResizeObserver = new ResizeObserver(syncWindScrollHints);
   windResizeObserver.observe(wrap);
+  observedWindWraps.add(wrap);
 }
 
 function isValidWindBin(row) {
@@ -1278,9 +1281,25 @@ function formatEnvelopeKind(row) {
   return kind;
 }
 
+function formatAblationLabel(row) {
+  if (Object.hasOwn(ABLATION_LABELS, row.id)) return ABLATION_LABELS[row.id];
+  if (Number.isFinite(row.corridor_half_width_m)) {
+    const w = fixed(row.corridor_half_width_m, 0);
+    return row.altitude_hold_gain_per_m === null
+      ? `±${w} m corridor only`
+      : `±${w} m corridor + ${fixed(row.altitude_hold_gain_per_m, 2)}`;
+  }
+  return row.id;
+}
+
 function renderColabWindStudy(data) {
   if (!els.windTable || !els.ablationTable) return false;
-  if (!data || typeof data !== "object" || data.schema !== "follow-me-site-colab-benchmarks/1") {
+  if (
+    !data || typeof data !== "object"
+    || data.schema !== "follow-me-site-colab-benchmarks/1"
+    || data.flight_ready !== false
+    || data.synthetic_research_only !== true
+  ) {
     els.windTable.dataset.benchState = "fallback";
     els.ablationTable.dataset.benchState = "fallback";
     syncWindScrollHints();
@@ -1318,6 +1337,9 @@ function renderColabWindStudy(data) {
   const regs = abl && Array.isArray(abl.regimes) && abl.regimes.length && abl.regimes.every(isValidAblationRegime)
     ? abl.regimes : null;
   if (regs) {
+    if (els.ablationTitle && Number.isFinite(abl.corridor_half_width_m)) {
+      els.ablationTitle.textContent = `Paired altitude-hold & ±${fixed(abl.corridor_half_width_m, 0)} m corridor ablation`;
+    }
     const head = h("thead", {}, h("tr", {},
       h("th", { scope: "col" }, "Regime"),
       h("th", { scope: "col" }, "Envelope"),
@@ -1329,7 +1351,7 @@ function renderColabWindStudy(data) {
       h("th", { scope: "col", class: "num" }, "Any breach"),
     ));
     const body = h("tbody", {}, regs.map((row) => {
-      const label = Object.hasOwn(ABLATION_LABELS, row.id) ? ABLATION_LABELS[row.id] : row.id;
+      const label = formatAblationLabel(row);
       const holdCell = row.altitude_hold_gain_per_m === null
         ? h("td", { class: "num" },
             h("span", { "aria-hidden": "true" }, "—"),
@@ -1355,14 +1377,17 @@ function renderColabWindStudy(data) {
     els.ablationTable.dataset.benchState = "fallback";
   }
 
-  if (els.windNote && mc && Number.isFinite(mc.episodes)) {
-    const epText = Number(mc.episodes).toLocaleString("en-US");
+  const perRegimeEps = (mc && Number.isFinite(mc.episodes))
+    ? mc.episodes
+    : (abl && Number.isFinite(abl.episodes_per_regime) ? abl.episodes_per_regime : null);
+  if (els.windNote && (bins || regs) && perRegimeEps !== null) {
+    const epText = Number(perRegimeEps).toLocaleString("en-US");
     const totText = abl && Number.isFinite(abl.total_episodes)
       ? `${Number(abl.total_episodes).toLocaleString("en-US")} ablation`
-      : `${Number(mc.total_episodes || mc.episodes).toLocaleString("en-US")} total`;
+      : `${Number(mc && Number.isFinite(mc.total_episodes) ? mc.total_episodes : perRegimeEps).toLocaleString("en-US")} total`;
     clear(els.windNote).append(
       "Pre-flight research only (",
-      h("code", {}, `flight_ready: ${String(Boolean(data.flight_ready))}`),
+      h("code", {}, "flight_ready: false"),
       `): ${epText} paired 3D wind and GNSS-dropout episodes per regime (${totText} episodes) cross-checked against pure-stdlib `,
       h("code", {}, "simulate_3d_wind()"),
       ". Simplified point-mass kinematics only — not PX4/ArduPilot aerodynamics and never authorizes flight.",
@@ -1372,10 +1397,12 @@ function renderColabWindStudy(data) {
   if (els.windFootnote && (bins || regs)) {
     const parts = [];
     if (regs) {
+      parts.push("Alt hold column shows proportional climb gain (/m); \"—\" = off (angular camera framing only). ");
       const byId = Object.fromEntries(regs.map((r) => [r.id, r]));
       const base = byId.baseline_fixed_60m;
-      const comb = byId.corridor_30m_alt_hold_060;
-      if (base && comb) {
+      const comb = byId.corridor_30m_alt_hold_060
+        || regs.find((r) => r.corridor_half_width_m != null && Number.isFinite(r.altitude_hold_gain_per_m));
+      if (base && comb && Number.isFinite(comb.altitude_hold_gain_per_m)) {
         const dropPp = fixed(base.any_envelope_breach_pct - comb.any_envelope_breach_pct, 2);
         parts.push(
           `Takeaway: combining altitude-hold (${fixed(comb.altitude_hold_gain_per_m, 2)} /m) with a surveyed `,
@@ -1385,13 +1412,25 @@ function renderColabWindStudy(data) {
           `and ground hits from ${fixed(base.ground_hit_pct, 2)}% to ${fixed(comb.ground_hit_pct, 2)}%. `,
         );
       }
-      if (Number.isFinite(abl.parity_sample_count) && Number.isFinite(abl.parity_max_abs_diff_max_hd_m)) {
+      if (
+        Number.isFinite(abl.parity_sample_count)
+        && Number.isFinite(abl.parity_max_abs_diff_max_hd_m)
+        && Number.isFinite(abl.parity_max_abs_diff_clamped_ticks)
+      ) {
+        const breachClause = Number.isFinite(abl.parity_max_abs_diff_breach_ticks)
+          ? `, breach diff ${fixed(abl.parity_max_abs_diff_breach_ticks, 0)} ticks`
+          : "";
         parts.push(
           `Stdlib ${fixed(abl.parity_sample_count, 0)}-seed parity: max distance diff `,
-          `${fixed(abl.parity_max_abs_diff_max_hd_m, 5)} m, clamp diff ${fixed(abl.parity_max_abs_diff_clamped_ticks, 0)} ticks. `,
+          `${fixed(abl.parity_max_abs_diff_max_hd_m, 5)} m, clamp diff ${fixed(abl.parity_max_abs_diff_clamped_ticks, 0)} ticks${breachClause}. `,
         );
       }
-    } else if (mc && Number.isFinite(mc.parity_sample_count) && Number.isFinite(mc.parity_max_abs_diff_max_hd_m)) {
+    } else if (
+      mc
+      && Number.isFinite(mc.parity_sample_count)
+      && Number.isFinite(mc.parity_max_abs_diff_max_hd_m)
+      && Number.isFinite(mc.parity_max_abs_diff_clamped_ticks)
+    ) {
       parts.push(
         `Stdlib ${fixed(mc.parity_sample_count, 0)}-seed parity: max distance diff `,
         `${fixed(mc.parity_max_abs_diff_max_hd_m, 5)} m, clamp diff ${fixed(mc.parity_max_abs_diff_clamped_ticks, 0)} ticks. `,

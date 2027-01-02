@@ -89,7 +89,7 @@
       <p class="small muted" id="colab-benchmarks-note">Pre-flight research only (<code>flight_ready: false</code>): six Apache-2.0 / BSD-3-Clause models evaluated offline on 500 public COCO <code>val2017</code> photos (<code>seed=2026</code>, 1,950 people, <code>score &gt;= 0.35</code>, <code>70°</code> camera height bins). Not aerial rider footage, and timings are single-thread Colab x86 CPU — not Raspberry Pi or Pixel bench numbers. No AGPL/GPL models are included.</p>
       <p class="small muted bench-scroll-hint" id="colab-benchmarks-scroll-hint" hidden aria-hidden="true">Scroll sideways to view all columns.</p>
       <div class="table-wrap bench-table-wrap" tabindex="0" role="region" aria-labelledby="colab-benchmarks-title">
-        <table id="colab-detector-table" class="compact bench-table">
+        <table id="colab-detector-table" class="compact bench-table" aria-labelledby="colab-benchmarks-title">
           <tbody>
             <tr><td>Offline benchmark summary loads from <code>data/colab-benchmarks.json</code>. See <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/colab-benchmarks.md">docs/colab-benchmarks.md</a> for the full scorecard.</td></tr>
           </tbody>

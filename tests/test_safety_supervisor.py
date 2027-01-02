@@ -5050,19 +5050,52 @@ def test_corridor_polygon_en_and_corridor_envelope_geometry_and_integration(tmp_
                 for sign in (-1.0, 1.0):
                     assert point_in_polygon(mx + sign * hw * nx, my + sign * hw * ny, poly), label
 
-    # 2. Dense circular route (> 256 waypoints) cleanly bounds vertex count <= max_vertices while preserving buffer.
+        # Exterior points well outside r_outer must be excluded.
+        max_x = max(p[0] for p in poly)
+        assert not point_in_polygon(max_x + 5.0, wps[0][1], poly), label
+
+    # 2. Dense circular route (> 256 waypoints) cleanly bounds vertex count <= max_vertices while preserving buffer & exterior exclusion.
     dense_circle = [
         (50.0 * math.cos(2.0 * math.pi * k / 400), 50.0 * math.sin(2.0 * math.pi * k / 400))
         for k in range(400)
     ]
     dense_poly = corridor_polygon_en(dense_circle, 15.0, max_vertices=48)
-    assert 4 <= len(dense_poly) <= 48
+    assert 4 < len(dense_poly) <= 48
     assert sg._is_simple_polygon(dense_poly)
     for k in range(0, 400, 10):
         ang = 2.0 * math.pi * k / 400
         assert point_in_polygon(65.0 * math.cos(ang), 65.0 * math.sin(ang), dense_poly)
+        assert not point_in_polygon(66.5 * math.cos(ang), 66.5 * math.sin(ang), dense_poly)
 
-    # 3. corridor_envelope composes with SafetySupervisor, simulate_3d_wind, and blackbox --envelope-file.
+    # Confirm O(V) strictly-convex fast-path still rejects self-intersecting star pentagrams (winding=2).
+    pentagram = tuple(
+        (20.0 * math.cos(2.0 * math.pi * (2 * k % 5) / 5.0), 20.0 * math.sin(2.0 * math.pi * (2 * k % 5) / 5.0))
+        for k in range(5)
+    )
+    assert not sg._is_simple_polygon(pentagram)
+
+    # Confirm m_hull <= 2 branch and far-from-origin strictly-convex/elongated hulls never stall calipers.
+    pair_poly = corridor_polygon_en([(0.0, 0.0), (50.0, 0.0)], 10.0, cap_segments=8, max_vertices=8)
+    assert 4 <= len(pair_poly) <= 8 and sg._is_simple_polygon(pair_poly)
+    assert point_in_polygon(-9.5, 0.0, pair_poly) and point_in_polygon(59.5, 0.0, pair_poly)
+
+    ox, oy = 1e7, -1e7
+    far_wps = [(ox, oy), (ox + 1.0, oy - 1e-6), (ox + 1.0, oy + 5.0)]
+    for k in range(1, 61):
+        ang = math.pi * 0.55 + math.pi * 1.35 * (k / 61.0)
+        far_wps.append((ox - 3.0 + 4.0 * math.cos(ang), oy + 2.5 + 4.0 * math.sin(ang)))
+    far_poly = corridor_polygon_en(far_wps, 2.0, cap_segments=8, max_vertices=64)
+    assert len(far_poly) <= 64 and sg._is_simple_polygon(far_poly)
+    for wx, wy in far_wps:
+        assert point_in_polygon(wx, wy, far_poly), (wx, wy)
+
+    l_wps = [(500.0 + 2.0 * k, -300.0) for k in range(80)] + [(658.0, -300.0 + 2.0 * k) for k in range(1, 80)]
+    l_poly = corridor_polygon_en(l_wps, 12.0, cap_segments=8, max_vertices=32)
+    assert len(l_poly) <= 32 and sg._is_simple_polygon(l_poly)
+    for wx, wy in l_wps[::10]:
+        assert point_in_polygon(wx, wy, l_poly)
+
+    # 3. corridor_envelope composes with SafetySupervisor, simulate_3d_wind, default home_en, exclusions, and blackbox --envelope-file.
     long_fixes = [RiderFix(float(i), 0.0, 4.0 * i, 1.5) for i in range(31)]  # 120 m north ride
     wps = [(0.0, 0.0), (0.0, 120.0)]
     env = corridor_envelope(wps, 30.0, min_altitude_m=2.0, max_altitude_m=20.0, home_en=(0.0, 0.0))
@@ -5071,6 +5104,19 @@ def test_corridor_polygon_en_and_corridor_envelope_geometry_and_integration(tmp_
     assert env.inside_geofence(0.0, -5.0)
     assert env.inside_geofence(0.0, 120.0)
     assert not env.inside_geofence(45.0, 60.0)
+
+    # Default home_en=None anchors at waypoints[0] (non-origin) and exclusion_polygons_en carves interior no-fly zones.
+    no_fly = ((95.0, 220.0), (105.0, 220.0), (105.0, 230.0), (95.0, 230.0))
+    env_non_origin = corridor_envelope(
+        [(100.0, 200.0), (100.0, 260.0)],
+        25.0,
+        exclusion_polygons_en=(no_fly,),
+    )
+    assert env_non_origin.home_en == (100.0, 200.0)
+    assert env_non_origin.min_altitude_m == 1.5
+    assert env_non_origin.max_altitude_m == 30.0
+    assert env_non_origin.inside_geofence(100.0, 205.0)
+    assert not env_non_origin.inside_geofence(100.0, 225.0)
 
     ticks = simulate_3d_wind(
         long_fixes,
@@ -5107,6 +5153,8 @@ def test_corridor_polygon_en_and_corridor_envelope_geometry_and_integration(tmp_
     for bad_wps in ([], "abc", b"abc", [(0.0,)], [[0.0, 0.0]], [(float("nan"), 0.0)], [(1e101, 0.0)], [(True, 0.0)]):
         with pytest.raises(ValueError):
             corridor_polygon_en(bad_wps, 10.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at most"):
+        corridor_polygon_en([(0.0, 0.0)] * (sg._CORRIDOR_MAX_WAYPOINTS + 1), 10.0)
     for bad_hw in (0.0, -5.0, float("nan"), float("inf"), True, 1e101):
         with pytest.raises(ValueError):
             corridor_polygon_en([(0.0, 0.0)], bad_hw)  # type: ignore[arg-type]
@@ -5116,5 +5164,6 @@ def test_corridor_polygon_en_and_corridor_envelope_geometry_and_integration(tmp_
     for bad_maxv in (7, 257, False):
         with pytest.raises(ValueError):
             corridor_polygon_en([(0.0, 0.0)], 10.0, cap_segments=8, max_vertices=bad_maxv)  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        corridor_envelope([(0.0, 0.0)], 10.0, home_en=[0.0, 0.0])  # type: ignore[arg-type]
+    for bad_home in ([0.0, 0.0], (float("nan"), 0.0), (float("inf"), 0.0), (1e101, 0.0), (True, 0.0)):
+        with pytest.raises(ValueError):
+            corridor_envelope([(0.0, 0.0)], 10.0, home_en=bad_home)  # type: ignore[arg-type]

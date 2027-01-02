@@ -17,11 +17,15 @@ Zero third-party dependencies (runs in default offline pytest). Verifies:
 from __future__ import annotations
 
 import ast
+import base64
+import hashlib
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import sys
+import urllib.request
 
 import pytest
 
@@ -402,7 +406,7 @@ def test_opt_in_metric_altitude_hold_eliminates_all_worst50_altitude_breaches(mc
     assert held_breaches == 0
 
 
-def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs) -> None:
+def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs, tmp_path: Path) -> None:
     """When torch is available, verify vectorized altitude-hold validation, overflow telemetry, and stdlib parity."""
     torch = pytest.importorskip("torch")
     mod_name = "_follow_me_test_colab_wind_dropout_mc"
@@ -446,6 +450,39 @@ def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs) -> 
             assert abs(float(ov_vec["min_altitude_m"][i]) - ref_ov["min_altitude_m"]) <= 1e-3
             assert abs(float(ov_vec["max_altitude_m"][i]) - ref_ov["max_altitude_m"]) <= 1e-3
             assert int(ov_vec["clamped_ticks"][i]) == ref_ov["clamped_ticks"]
+
+        # Vectorized convex corridor half-plane clamping + breach-subtype parity vs stdlib
+        hp = wmc._build_corridor_halfplanes(0, 4, 30.0)
+        for ah_gain in (None, 0.60):
+            corr_vec = wmc.run_vectorized_batch(
+                arrays, dev, altitude_hold_gain_per_m=ah_gain, corridor_halfplanes=hp
+            )
+            for i in range(4):
+                ref_c = mcs.replay_seed_stdlib(i, altitude_hold_gain_per_m=ah_gain, corridor_half_width_m=30.0)
+                assert abs(float(corr_vec["max_horiz_dist_m"][i]) - ref_c["max_horiz_dist_m"]) <= 1e-3
+                assert abs(float(corr_vec["max_alt_err_m"][i]) - ref_c["max_alt_err_m"]) <= 1e-3
+                for tk in (
+                    "clamped_ticks",
+                    "envelope_breach_ticks",
+                    "horizontal_breach_ticks",
+                    "altitude_breach_ticks",
+                    "ground_hit_ticks",
+                    "ceiling_breach_ticks",
+                ):
+                    assert int(corr_vec[tk][i]) == int(ref_c[tk]), (ah_gain, i, tk)
+
+        # Dynamic corridor width ablation runner & hardened _atomic_write_bytes
+        abl_out = tmp_path / "abl20.json"
+        wmc.run_altitude_corridor_ablation(
+            episodes=4, corridor_half_width_m=20.0, worst_k=2, out_path=abl_out
+        )
+        abl_doc = json.loads(abl_out.read_text(encoding="utf-8"))
+        assert any(r["id"] == "corridor_20m_alt_hold_060" for r in abl_doc["regimes"])
+        assert abl_doc["stdlib_parity_audit"]["max_abs_diff_breach_ticks"] == 0
+        sym_out = tmp_path / "sym.json"
+        sym_out.symlink_to(abl_out)
+        with pytest.raises(ValueError, match="symlink"):
+            wmc._atomic_write_bytes(sym_out, b"{}")
     finally:
         sys.modules.pop(mod_name, None)
 
@@ -557,3 +594,132 @@ def test_colab_altitude_corridor_mc_scorecard_and_exact_worst25_replay(mcs) -> N
             assert replayed[key] == row[key], (
                 f"seed={row['seed']} mismatch on {key}: expected {row[key]!r}, got {replayed[key]!r}"
             )
+
+    # Pure-stdlib corridor replay with altitude_hold_gain_per_m=None also runs cleanly
+    corr_no_ah = mcs.replay_seed_stdlib(0, altitude_hold_gain_per_m=None, corridor_half_width_m=30.0)
+    assert corr_no_ah["corridor_vertex_count"] >= 4
+    assert "altitude_hold_gain_per_m" not in corr_no_ah
+
+
+def test_detector_bakeoff_security_and_disjoint_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline unit tests for detector_bakeoff pure-stdlib path, download, and disjointness guards."""
+    mod_name = "_detector_bakeoff_test"
+    spec = importlib.util.spec_from_file_location(mod_name, BAKEOFF_PATH)
+    assert spec is not None and spec.loader is not None
+    db = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = db
+    try:
+        spec.loader.exec_module(db)
+
+        data_dir = tmp_path / "data"
+        calib_dir = tmp_path / "calib"
+        (data_dir / "images").mkdir(parents=True)
+        (calib_dir / "images").mkdir(parents=True)
+        img_a = data_dir / "images" / "a.jpg"
+        img_b = calib_dir / "images" / "b.jpg"
+        img_a.write_bytes(b"img-a")
+        img_b.write_bytes(b"img-b")
+        outside = tmp_path / "outside.jpg"
+        outside.write_bytes(b"secret")
+
+        # _safe_manifest_file allows clean relative regular files and rejects traversal/abs/NUL/symlinks
+        assert db._safe_manifest_file(data_dir, "images/a.jpg") == img_a.resolve()
+        for bad_rel in ("../outside.jpg", "/etc/passwd", "images/a\x00.jpg", ""):
+            with pytest.raises(ValueError):
+                db._safe_manifest_file(data_dir, bad_rel)
+        sym_file = data_dir / "images" / "sym.jpg"
+        sym_file.symlink_to(img_a)
+        with pytest.raises(ValueError, match="symlink"):
+            db._safe_manifest_file(data_dir, "images/sym.jpg")
+        sym_dir = data_dir / "symdir"
+        sym_dir.symlink_to(data_dir / "images")
+        with pytest.raises(ValueError, match="symlink"):
+            db._safe_manifest_file(data_dir, "symdir/a.jpg")
+
+        # _resolve_disjoint_manifest_paths passes disjoint dirs and rejects basename & hardlink inode overlap
+        t_paths, c_paths = db._resolve_disjoint_manifest_paths(
+            data_dir, calib_dir, [{"file": "images/a.jpg"}], [{"file": "images/b.jpg"}]
+        )
+        assert len(t_paths) == 1 and len(c_paths) == 1
+        same_name = calib_dir / "images" / "a.jpg"
+        same_name.write_bytes(b"other")
+        with pytest.raises(RuntimeError, match="disjoint"):
+            db._resolve_disjoint_manifest_paths(
+                data_dir, calib_dir, [{"file": "images/a.jpg"}], [{"file": "images/a.jpg"}]
+            )
+        same_name.unlink()
+        hardlink = calib_dir / "images" / "alias.jpg"
+        os.link(img_a, hardlink)
+        with pytest.raises(RuntimeError, match="disjoint"):
+            db._resolve_disjoint_manifest_paths(
+                data_dir, calib_dir, [{"file": "images/a.jpg"}], [{"file": "images/alias.jpg"}]
+            )
+
+        # _HttpsOnlyRedirectHandler blocks non-HTTPS redirects
+        handler = db._HttpsOnlyRedirectHandler()
+        req = urllib.request.Request("https://example.com/a")
+        with pytest.raises(ValueError, match="non-HTTPS"):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://example.com/b")
+
+        # download_file: rejects non-HTTPS, symlink target, size overflow, hash mismatch, and leaks 0 .part files on open() error
+        dst = tmp_path / "weights" / "m.onnx"
+        with pytest.raises(ValueError, match="https://"):
+            db.download_file("http://example.com/m.onnx", dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        sym_dst = dst.parent / "sym.onnx"
+        sym_dst.symlink_to(outside)
+        with pytest.raises(ValueError, match="symlink"):
+            db.download_file("https://example.com/m.onnx", sym_dst)
+
+        class _BoomOpener:
+            def open(self, url, timeout=300):
+                raise OSError("network down")
+
+        monkeypatch.setattr(db.urllib.request, "build_opener", lambda *a, **kw: _BoomOpener())
+        with pytest.raises(OSError, match="network down"):
+            db.download_file("https://example.com/m.onnx", dst)
+        assert list(dst.parent.glob("*.part")) == []
+
+        payload = b"hello-onnx-bytes"
+        good_sha256 = hashlib.sha256(payload).hexdigest()
+        good_sha512 = base64.b64encode(hashlib.sha512(payload).digest()).decode("ascii")
+
+        class _FakeResp:
+            def __init__(self, data: bytes):
+                self._chunks = [data[:8], data[8:], b""]
+            def read(self, _n: int) -> bytes:
+                return self._chunks.pop(0)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _OkOpener:
+            def open(self, url, timeout=300):
+                return _FakeResp(payload)
+
+        monkeypatch.setattr(db.urllib.request, "build_opener", lambda *a, **kw: _OkOpener())
+        monkeypatch.setattr(db, "MAX_DOWNLOAD_BYTES", 10)
+        with pytest.raises(RuntimeError, match="exceeded"):
+            db.download_file("https://example.com/m.onnx", dst)
+        assert not dst.exists() and list(dst.parent.glob("*.part")) == []
+
+        monkeypatch.setattr(db, "MAX_DOWNLOAD_BYTES", 1024)
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            db.download_file("https://example.com/m.onnx", dst, expected_sha256="0" * 64)
+        assert not dst.exists() and list(dst.parent.glob("*.part")) == []
+
+        assert db.download_file(
+            "https://example.com/m.onnx", dst, expected_sha256=good_sha256, expected_sha512_b64=good_sha512
+        ) == dst
+        assert dst.read_bytes() == payload
+        with pytest.raises(RuntimeError, match="SHA-512 mismatch"):
+            db.download_file("https://example.com/m.onnx", dst, expected_sha512_b64="bad")
+
+        # _atomic_write_bytes rejects directories and symlinks
+        with pytest.raises(IsADirectoryError):
+            db._atomic_write_bytes(dst.parent, b"{}")
+        with pytest.raises(ValueError, match="symlink"):
+            db._atomic_write_bytes(sym_dst, b"{}")
+    finally:
+        sys.modules.pop(mod_name, None)

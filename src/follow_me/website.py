@@ -292,6 +292,25 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
     quant_path = root / "docs" / "benchmarks" / "colab-quant-followup.json"
     quant = json.loads(quant_path.read_text(encoding="utf-8")) if quant_path.is_file() else None
 
+    if bakeoff.get("schema") != "follow-me-colab-detector-bakeoff/1":
+        raise ValueError(f"Unexpected bakeoff schema: {bakeoff.get('schema')!r}")
+    if mc.get("schema") != "follow-me-colab-wind-dropout-mc/1":
+        raise ValueError(f"Unexpected wind MC schema: {mc.get('schema')!r}")
+    if ablation is not None:
+        if ablation.get("schema") != "follow-me-colab-altitude-corridor-mc/1":
+            raise ValueError(f"Unexpected ablation schema: {ablation.get('schema')!r}")
+        if ablation["config"]["seed_range"] != mc["config"]["seed_range"]:
+            raise ValueError("ablation seed_range must match wind MC seed_range")
+    if quant is not None:
+        if quant.get("schema") != "follow-me-colab-quant-followup/1":
+            raise ValueError(f"Unexpected quant followup schema: {quant.get('schema')!r}")
+        if quant["dataset"]["manifest_sha256"] != bakeoff["dataset"]["manifest_sha256"]:
+            raise ValueError("quant followup manifest_sha256 must match detector bakeoff manifest_sha256")
+        if type(quant["dataset"].get("calibration_disjoint_verified")) is not bool or (
+            quant["dataset"]["calibration_disjoint_verified"] is not True
+        ):
+            raise ValueError("quant followup calibration_disjoint_verified must be strictly True")
+
     model_specs = (
         ("yolox_nano_fp32", "yolox_nano"),
         ("yolox_nano_int8_dyn", None),
@@ -356,11 +375,21 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
     if quant is not None:
         sources.append(quant)
 
+    def _require_bool(src: dict, key: str) -> bool:
+        val = src.get(key)
+        if type(val) is not bool:
+            raise ValueError(f"Benchmark safety flag {key!r} must be a strict bool, got {type(val).__name__}")
+        return val
+
+    synth_flags = [_require_bool(s, "synthetic_research_only") for s in sources]
+    flight_flags = [_require_bool(s, "flight_ready") for s in sources]
+    review_flags = [_require_bool(s, "owner_review_performed") for s in sources]
+
     payload: dict = {
         "schema": "follow-me-site-colab-benchmarks/1",
-        "synthetic_research_only": any(bool(s["synthetic_research_only"]) for s in sources),
-        "flight_ready": all(bool(s["flight_ready"]) for s in sources),
-        "owner_review_performed": all(bool(s["owner_review_performed"]) for s in sources),
+        "synthetic_research_only": any(synth_flags),
+        "flight_ready": all(flight_flags),
+        "owner_review_performed": all(review_flags),
         "disclaimer": (
             "Offline pre-flight research benchmarks (agent-run; owner review pending). "
             "Detector recall comes from public COCO val2017 photos (Apache-2.0 / BSD-3-Clause models only) "
@@ -428,7 +457,7 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
         q_sel = quant["models"]["yolox_nano_int8_qdq_selective"]
         payload["quant_followup"] = {
             "calibration_photo_count": q_ds["calibration_photo_count"],
-            "calibration_disjoint_verified": bool(q_ds["calibration_disjoint_verified"]),
+            "calibration_disjoint_verified": q_ds["calibration_disjoint_verified"],
             "calibration_manifest_sha256": q_ds["calibration_manifest_sha256"],
             "yolox_tiny_int8_crop_recall_035": q_tiny["crop_zoom_035"]["overall_crop_recall"],
             "yolox_nano_qdq_full_recall_035": q_full["whole_frame"]["0.35"]["overall_all_recall"],

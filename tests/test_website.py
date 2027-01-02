@@ -1008,8 +1008,7 @@ def test_colab_benchmarks_data_missing_files_and_fail_closed_flags(tmp_path):
     (bench_dir / "colab-detector-bakeoff.json").write_text(json.dumps(bakeoff_src), encoding="utf-8")
     assert colab_benchmarks_data(tmp_path) is None
 
-    # Fail-closed aggregation: a single True owner_review_performed or flight_ready cannot promote the bundle,
-    # and a single True synthetic_research_only keeps the combined artifact synthetic-only.
+    # Fail-closed aggregation & partial-dataset behavior (bakeoff + mc only, omitting optional ablation/quant)
     bakeoff_mut = dict(bakeoff_src)
     bakeoff_mut["owner_review_performed"] = True
     bakeoff_mut["flight_ready"] = True
@@ -1022,6 +1021,58 @@ def test_colab_benchmarks_data_missing_files_and_fail_closed_flags(tmp_path):
     assert combined["owner_review_performed"] is False
     assert combined["flight_ready"] is False
     assert combined["synthetic_research_only"] is True
+    assert "altitude_corridor_ablation" not in combined
+    assert "quant_followup" not in combined
+    tiny_i8 = next(m for m in combined["detector_models"] if m["id"] == "yolox_tiny_int8_dyn")
+    assert tiny_i8["crop_recall_035"] is None
+
+    # Adding optional Wave 29 ablation & quant files keeps combined flags fail-closed even if bakeoff+mc are mutated
+    abl_src = json.loads((ROOT / "docs" / "benchmarks" / "colab-altitude-corridor-mc.json").read_text(encoding="utf-8"))
+    quant_src = json.loads((ROOT / "docs" / "benchmarks" / "colab-quant-followup.json").read_text(encoding="utf-8"))
+    mc_mut = dict(mc_src, owner_review_performed=True, flight_ready=True, synthetic_research_only=False)
+    (bench_dir / "colab-wind-dropout-mc.json").write_text(json.dumps(mc_mut), encoding="utf-8")
+    (bench_dir / "colab-altitude-corridor-mc.json").write_text(json.dumps(abl_src), encoding="utf-8")
+    (bench_dir / "colab-quant-followup.json").write_text(json.dumps(quant_src), encoding="utf-8")
+    combined_all = colab_benchmarks_data(tmp_path)
+    assert combined_all is not None
+    assert combined_all["owner_review_performed"] is False
+    assert combined_all["flight_ready"] is False
+    assert combined_all["synthetic_research_only"] is True
+    assert "altitude_corridor_ablation" in combined_all
+    assert "quant_followup" in combined_all
+    tiny_i8_all = next(m for m in combined_all["detector_models"] if m["id"] == "yolox_tiny_int8_dyn")
+    assert tiny_i8_all["crop_recall_035"] is not None
+
+    # Strict bool enforcement: string "false" must raise ValueError instead of coercing to True
+    bad_flag = dict(quant_src, flight_ready="false")
+    (bench_dir / "colab-quant-followup.json").write_text(json.dumps(bad_flag), encoding="utf-8")
+    with pytest.raises(ValueError, match="strict bool"):
+        colab_benchmarks_data(tmp_path)
+
+    # Manifest mismatch between quant follow-up and bakeoff fails closed
+    bad_manifest = dict(quant_src, dataset=dict(quant_src["dataset"], manifest_sha256="0" * 64))
+    (bench_dir / "colab-quant-followup.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest_sha256"):
+        colab_benchmarks_data(tmp_path)
+
+    # Disjoint calibration verification must be strict bool True
+    for bad_disjoint in (False, "true"):
+        bad_q = dict(quant_src, dataset=dict(quant_src["dataset"], calibration_disjoint_verified=bad_disjoint))
+        (bench_dir / "colab-quant-followup.json").write_text(json.dumps(bad_q), encoding="utf-8")
+        with pytest.raises(ValueError, match="calibration_disjoint_verified"):
+            colab_benchmarks_data(tmp_path)
+    (bench_dir / "colab-quant-followup.json").write_text(json.dumps(quant_src), encoding="utf-8")
+
+    # Paired seed_range mismatch and unexpected schema on ablation fail closed
+    bad_seeds = dict(abl_src, config=dict(abl_src["config"], seed_range=[0, 10]))
+    (bench_dir / "colab-altitude-corridor-mc.json").write_text(json.dumps(bad_seeds), encoding="utf-8")
+    with pytest.raises(ValueError, match="seed_range"):
+        colab_benchmarks_data(tmp_path)
+
+    bad_schema = dict(abl_src, schema="wrong/0")
+    (bench_dir / "colab-altitude-corridor-mc.json").write_text(json.dumps(bad_schema), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema"):
+        colab_benchmarks_data(tmp_path)
 
 
 def test_detector_profiles_python_to_js_and_html_parity(site):
