@@ -1,4 +1,4 @@
-# Colab Offline Benchmarks: Edge Detector Bake-Off & 150,000-Episode Wind/Dropout Monte Carlo
+# Colab Offline Benchmarks: Edge Detector Bake-Off, Quantization Follow-Up & Wind/Altitude-Hold/Corridor Monte Carlo
 
 > **Framing & Safety Boundary:** Personal hobby and learning project developed with AI assistance (`agent-run; owner review pending`). Every run below is strictly offline pre-flight simulation or public-dataset evaluation (`synthetic_research_only: true`, `flight_ready: false`, `owner_review_performed: false`). Nothing has flown, no real rides have been filmed, and `src/follow_me/` (`pyproject.toml` `dependencies = []`) stays 100% pure Python standard library. Public COCO `val2017` photos and downloaded ONNX weights stayed strictly on ephemeral Colab disk (deleted on session teardown) and are never committed to git. Do not follow, track, or record anyone who has not agreed to it; see [privacy-and-rules.md](privacy-and-rules.md) and [safety.md](safety.md).
 
@@ -20,11 +20,11 @@ Per [camera.md](camera.md), AGPL-3.0 / GPL-3.0 Ultralytics models (`YOLOv5`/`YOL
 | `yolox_nano_fp32` (current baseline) | Apache-2.0 | `416` | `3.66` | `24.9` | `53.79%` | `0.322` | `10.83 m` | `71.08%` |
 | `yolox_nano_int8_dyn` (naive dynamic QUInt8) | Apache-2.0 | `416` | `1.05` | `33.3` | `0.15%` | `0.000` | `0.00 m` | — |
 | `yolox_tiny_fp32` | Apache-2.0 | `416` | `20.22` | `84.8` | `60.92%` | `0.292` | `16.25 m` | `75.95%` |
-| **`yolox_tiny_int8_dyn`** (dynamic QUInt8) | Apache-2.0 | `416` | **`5.16`** | **`74.2`** | **`60.10%`** | `0.312` | **`16.25 m`** | — |
+| **`yolox_tiny_int8_dyn`** (dynamic QUInt8) | Apache-2.0 | `416` | **`5.16`** | **`74.2`** | **`60.10%`** | `0.312` | **`16.25 m`** | **`76.05%`**\* |
 | `yolox_s_fp32` (SBC / phone ceiling ref) | Apache-2.0 | `640` | `35.86` | `314.4` | `70.41%` | `0.356` | `21.66 m` | `76.36%` |
 | `ssdlite320_mobilenet_v3_large_fp32` | BSD-3-Clause | `320` | `13.76`\* | `58.6` | `39.85%` | `0.254` | `8.12 m` | — |
 
-\* *Size basis:* YOLOX rows report on-disk `.onnx` file size (`model_bytes`); `ssdlite320_mobilenet_v3_large_fp32` reports raw FP32 parameter memory (`model_bytes_fp32_params`, omitting BatchNorm buffers and serialized archive overhead).
+\* *Size & crop basis:* YOLOX rows report on-disk `.onnx` file size (`model_bytes`); `ssdlite320_mobilenet_v3_large_fp32` reports raw FP32 parameter memory (`model_bytes_fp32_params`, omitting BatchNorm buffers and serialized archive overhead). `yolox_tiny_int8_dyn` `3×` crop-zoom recall (`76.05%`) was measured in the Section 4 follow-up on the exact same `500`-photo manifest (`7448ca2a...`).
 
 ### Whole-Frame & Crop-Zoom Recall by `416`-Equivalent Person Height (`score >= 0.35`)
 
@@ -49,7 +49,7 @@ Percentages below are computed directly from exact `found / total` counts in [co
 3. **Quantization asymmetry between depthwise-separable Nano and standard-conv Tiny:** Naive ONNX dynamic QUInt8 **destroys `YOLOX-Nano`** (`53.79% → 0.15%` recall) and slows it down (`24.9 → 33.3 ms`), whereas **`YOLOX-Tiny` dynamic INT8** compresses **3.9× (`20.22 → 5.16 MB`)**, speeds up 1-thread CPU inference (`84.8 → 74.2 ms`), retains **`60.10%`** recall (vs `60.92%` FP32), and extends `>= 50%` whole-frame recall range from `10.83 m → 16.25 m`.
 4. **`SSDLite320-MobileNetV3-Large` underperforms at follow range:** At `320×320` input it drops to `0.0%–6.1%` recall across `16–48 px` (`10.8–32.5 m`), confirming `YOLOX-Nano` (browser/Pi Zero 2 W) and `YOLOX-Tiny` (INT8 or FP32 on stronger companion SBCs) remain the strongest Apache-2.0 candidates.
 5. **Limits:** COCO photos are ground-level Flickr images, not oblique aerial footage of a consenting pennyboarder; latency is Colab x86 CPU, not Raspberry Pi / Pixel 8a bench timing.
-6. **Runtime & static-site integration (Decision D57):** The five operational curves (`yolox_nano`, `yolox_tiny`, `yolox_tiny_int8`, `yolox_s`, `ssdlite320`) are exposed as immutable `sim.DETECTOR_PROFILES` (`Camera.for_profile()`, `--camera-detector`, Replay `#opt-camera-detector`), verified bin-for-bin against [colab-detector-bakeoff.json](benchmarks/colab-detector-bakeoff.json) in `tests/test_colab_benchmarks.py`, and all six configurations are rendered read-only on `site/camera.html` from build-generated `data/colab-benchmarks.json`.
+6. **Runtime & static-site integration (Decisions D57–D58):** The five operational curves (`yolox_nano`, `yolox_tiny`, `yolox_tiny_int8`, `yolox_s`, `ssdlite320`) are exposed as immutable `sim.DETECTOR_PROFILES` (`Camera.for_profile()`, `--camera-detector`, Replay `#opt-camera-detector`), verified bin-for-bin against [colab-detector-bakeoff.json](benchmarks/colab-detector-bakeoff.json) and [colab-quant-followup.json](benchmarks/colab-quant-followup.json) in `tests/test_colab_benchmarks.py` (with `yolox_tiny_int8` `crop_recall` unlocked in Decision D58 after Section 4 measured `76.05%` overall and `64.48%` at `16–24 px`), and all six configurations plus the Section 4 quantization follow-up are rendered read-only on `site/camera.html` from build-generated `data/colab-benchmarks.json`.
 
 ---
 
@@ -77,3 +77,73 @@ Percentages below are computed directly from exact `found / total` counts in [co
    - Holding `margin_sigmas = 3.0` fixed while raising `gain` from `1.0 → 3.0` tightens mean horizontal separation from `49.88 m → 39.19 m` (`p95 max`: `192.10 m → 165.41 m`) and reduces mean clamped ticks slightly (`14.471 → 12.751`, keeping the drone inside the `60 m` circle longer), while `< 2 m` close approaches rise modestly (`1.12% → 1.56%`).
    - Holding `gain = 2.0` fixed while raising `margin_sigmas` from `1.5 → 3.0` cuts `< 2 m` close approaches by **43.2% relative (`2.22% → 1.26%`)** and lifts `p05` minimum distance from `3.54 m → 5.00 m` for only `+3.15 m` mean separation (`39.95 m → 43.10 m`), confirming the safety-margin trade-off in [decisions.md](decisions.md) (D23).
 4. **Limits:** Simplified 3D point-mass kinematics only — not PX4/ArduPilot aerodynamics, propulsion thrust margin, or real wind turbulence; never authorizes flight.
+
+---
+
+## 3. Paired `300,000`-Episode Altitude-Hold & `±30 m` Surveyed-Corridor Monte Carlo Ablation (Decision D58)
+
+### Protocol & Convex Corridor Geofence Builders
+To quantify both levers surfaced by Section 2 (metric baro/AGL altitude-hold from Decision D57 and surveyed-route corridor envelopes replacing fixed home-centered circles), `src/follow_me/safety_geometry.py` (`1,277` LOC, SHA-256 `b047190b612ddfa7150c5304c6cacdaa13a4597b654d2bb552fcc7b63cb4551e`, re-exported by `safety_supervisor.py`) adds two pure-stdlib builders:
+- `corridor_polygon_en(waypoints_en, half_width_m, *, arc_segments=4)`: constructs a guaranteed-simple, strictly convex inclusion polygon via Andrew's monotone-chain convex hull over `arc_segments`-sampled rounded end-caps around all waypoints (failing closed on `bool`/non-finite/overflowing inputs, invalid half-widths, or fewer than 1 waypoint, and verified compatible with `SafetyEnvelope.inclusion_polygon_en`).
+- `corridor_envelope(waypoints_en, half_width_m, *, min_altitude_m=2.0, max_altitude_m=20.0, ...)`: wraps the corridor polygon directly in a `SafetyEnvelope` with `max_radius_m` expanded just beyond the farthest corridor vertex so horizontal clamping is owned by the surveyed corridor polygon.
+
+Using the exact same `50,000` paired seeds (`seed = 0..49,999`, `61` ticks each = `18,300,000` total ticks across `6` regimes = **`300,000` episodes**), [tools/colab/wind_dropout_mc.py](../tools/colab/wind_dropout_mc.py) (`1,036` LOC, SHA-256 `56f295933d000189c94bacbe4eee6b2e493ad7d8e9662899ea096770669fad30`, `--mode altitude-corridor`) and pure-stdlib [tools/colab/mc_scenarios.py](../tools/colab/mc_scenarios.py) (`330` LOC, SHA-256 `e6c6729c15b19cd36409e634ed3cd3753b34b4cbfb0df8d44b5e032ca74e1846`) compared six regimes in exact float64 PyTorch:
+- **Artifact:** [docs/benchmarks/colab-altitude-corridor-mc.json](benchmarks/colab-altitude-corridor-mc.json) (`49,729` bytes, SHA-256 `394882b5c64984b7af6a20313e1dd36ed0a67a739125cf3ed57073904dc9e199`, `generated_utc: 2026-12-30T04:49:22Z`).
+- **Environment:** Ephemeral Colab CPU High-RAM (`8` vCPU, Python `3.13.18`, `torch 2.14.1+cpu`, `numpy 2.4.6`, total wall-clock `42.253 s`: `34.074 s` tensor/corridor build + `7.464 s` ablation compute).
+- **25-seed stdlib parity (`corridor_30m_alt_hold_060`):** Across all 25 evenly spaced parity seeds (`0, 2000, ..., 48000`), vectorized float64 polygon ray-splitting + altitude-hold matches pure-stdlib `simulate_3d_wind()` + `corridor_envelope()` to **`max_abs_diff_max_hd_m = 0.000049 m`** (`median = 0.000027 m`), **`0` clamp-tick differences**, and **`0` breach-tick differences**. All 25 worst corridor+altitude-hold stress seeds are replayed offline through pure-stdlib `simulate_3d_wind()` inside [tests/test_colab_benchmarks.py](../tests/test_colab_benchmarks.py) (`559` LOC, SHA-256 `2a315c2b338c936be6573411cb098a9cae500936ec3678d90a90a42f02cca6ae`).
+
+### Paired `50,000`-Episode × `6`-Regime Ablation Scorecard (`seed = 0..49,999`)
+
+| Regime | Envelope | Alt Hold (`/m`) | `p95` Alt Err (`m`) | Horiz Breach (`%`) | Alt Breach (`%`) | Ground Hit (`%`) | Ceiling Breach (`%`) | Any Breach (`%`) | Median Max Horiz Dist (`m`) | Mean Clamped Ticks | `< 2 m` Close (`%`) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline_fixed_60m` | `60 m` circle | — | `9.1339` | `54.238%` | `55.812%` | `35.984%` | `0.050%` | `79.590%` | `71.99` | `13.286` | `1.468%` |
+| `fixed_60m_alt_hold_030` | `60 m` circle | `0.30` | `1.6978` | `54.238%` | `19.468%` | `0.000%` | `0.000%` | `63.056%` | `71.99` | `13.286` | `1.468%` |
+| `fixed_60m_alt_hold_060` | `60 m` circle | `0.60` | `0.8579` | `54.238%` | `0.210%` | `0.000%` | `0.000%` | `54.346%` | `71.99` | `13.286` | `1.468%` |
+| `fixed_60m_alt_hold_100` | `60 m` circle | `1.00` | `0.7384` | `54.238%` | `0.000%` | `0.000%` | `0.000%` | `54.238%` | `71.99` | `13.286` | `1.468%` |
+| `corridor_30m_no_alt_hold` | `±30 m` corridor | — | `9.1436` | `40.060%` | `55.724%` | `34.918%` | `0.050%` | `73.290%` | `63.18` | `10.679` | `1.244%` |
+| **`corridor_30m_alt_hold_060`** | **`±30 m` corridor** | **`0.60`** | **`0.8579`** | **`40.060%`** | **`0.210%`** | **`0.000%`** | **`0.000%`** | **`40.204%`** | **`63.18`** | **`10.679`** | **`1.244%`** |
+
+### Key Empirical Findings (Altitude-Hold & Corridor Ablation)
+1. **Metric altitude-hold completely eliminates ground hits and ceiling breaches across all `50,000` episodes:** Even at `kp = 0.30 / m`, `ground_hit` drops from **`35.984% → 0.000%`** and `ceiling_breach` from `0.050% → 0.000%`. At `kp = 0.60 / m`, `altitude_breach` drops from **`55.812% → 0.210%`** (`p95` altitude error `9.1339 → 0.8579 m`), and `kp = 1.00 / m` reaches **`0.000%`** altitude breach (`p95 = 0.7384 m`) without changing horizontal kinematics (`median_max_horiz_dist_m = 71.99 m`, `< 2 m` close approach `1.468%` unchanged).
+2. **Surveyed `±30 m` convex corridor geofencing cuts horizontal breaches and close approaches without loosening corridor width:** Replacing the fixed `60 m` home-centered circle with a surveyed `±30 m` route corridor cuts `horizontal_breach` by **`14.18 pp` (`54.238% → 40.060%`)**, lowers `median_max_horiz_dist_m` (`71.99 → 63.18 m`), reduces mean clamped ticks (`13.286 → 10.679`), and slightly reduces `< 2 m` close approaches (`1.468% → 1.244%`). Remaining horizontal breaches occur when super-authority gusts (`10–20 m/s`) exceed the `10 m/s` placeholder speed limit.
+3. **Combined `-39.39 pp` envelope-breach reduction & static-site visibility:** Combining `altitude_hold_gain_per_m = 0.60` with the surveyed `±30 m` corridor cuts total envelope breaches from **`79.590% → 40.204%` (`-39.39 pp`)**, horizontal breaches from `54.238% → 40.060%`, and ground hits from `35.984% → 0.000%`. Both the baseline wind breakdown and this 6-regime ablation table are rendered read-only (DOM-only, zero hardcoded literals) in `#colab-wind-section` on `site/replay.html` from build-generated `data/colab-benchmarks.json`.
+4. **Limits:** Simplified 3D point-mass kinematics and pre-known convex route hulls only — not PX4/ArduPilot aerodynamics, real barometer/lidar noise, dynamic obstacle avoidance, or permission to fly over roads, bystanders, or unapproved areas.
+
+---
+
+## 4. `YOLOX-Tiny INT8` `3×` Crop-Zoom & Disjoint 100-Photo Static QDQ `YOLOX-Nano` Follow-Up (Decision D58)
+
+### Protocol & Disjoint Calibration Guarantee
+Two targeted follow-up questions remained from Section 1: (a) whether dynamic INT8 `YOLOX-Tiny` (`5.16 MB`) retains strong recall under `3×` crop-zoom (allowing `crop_recall` to be unlocked in `sim.DETECTOR_PROFILES["yolox_tiny_int8"]` if `16–24 px` recall `>= 50%`), and (b) whether static QDQ INT8 calibration (full or selective FP32 exclusion of depthwise-separable & head layers) rescues `YOLOX-Nano` (`0.91M`) where naive dynamic QUInt8 collapsed (`0.15%`).
+
+- **Runner:** [tools/colab/detector_bakeoff.py](../tools/colab/detector_bakeoff.py) (`840` LOC, SHA-256 `e42aa2a4ee154e573491f6af7ae216e125bce3d52e2fa6302d33e36ac487b799`, `--mode quant-followup`).
+- **Artifact:** [docs/benchmarks/colab-quant-followup.json](benchmarks/colab-quant-followup.json) (`34,541` bytes, SHA-256 `a36851d7c1480f888e84725b2fe8f5280d1c6475646c612b572245ea00f1635c`, `generated_utc: 2027-01-02T01:30:44Z`, `210.99 s` on ephemeral 8-vCPU Colab CPU High-RAM, `onnxruntime 1.32.0`, strictly Apache-2.0 YOLOX models).
+- **Zero test-set leakage:** Evaluated on the exact same `500`-photo manifest (`7448ca2ad1d110022e17baa53f77c0f8328caa8053a3c571e3ce1f6b4badb98f`, `1,950` people); static QDQ calibration used a disjoint `100`-photo `COCO val2017` subset (`calibration_manifest_sha256: 5af9d8dba00a30b3dc07f2dea557e1007e9aaa870c4a950a5b0eff62a66d5299`, `calibration_disjoint_verified: true`).
+
+### Follow-Up Scorecard (`score >= 0.35`, `70°` `4:3` Camera)
+
+| Configuration | Licence | Size (MB) | Median 1T CPU (ms) | Excluded FP32 Nodes | Whole Recall @ 0.35 | Wrong / Photo | `3×` Crop-Zoom Recall @ 0.35 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **`yolox_tiny_int8_dyn`** (dynamic QUInt8) | Apache-2.0 | `5.16` | `70.9` | — | `60.10%` | `0.312` | **`76.05%`** |
+| `yolox_nano_int8_qdq_full` (static QDQ, 100 disjoint photos) | Apache-2.0 | `1.13` | `16.5` | `0` | `0.05%` | `0.000` | — |
+| `yolox_nano_int8_qdq_selective` (static QDQ, FP32 depthwise+head) | Apache-2.0 | `1.22` | `17.4` | `36` | `0.41%` | `0.002` | — |
+
+### `yolox_tiny_int8_dyn` `3×` Crop-Zoom Recall by `416`-Equivalent Height Bin (`score >= 0.35`)
+
+| Height Bin (`px`) | `70°` Dist (`m`) | People (`n`) | Found (`n`) | `yolox_tiny_int8_dyn` `3×` Crop Recall |
+| --- | --- | --- | --- | --- |
+| `< 8` | `> 65.0` | `105` | `19` | `18.10%` |
+| `8–12` | `43.3–65.0` | `87` | `44` | `50.57%` |
+| `12–16` | `32.5–43.3` | `118` | `59` | `50.00%` |
+| **`16–24`** | **`21.7–32.5`** | **`183`** | **`118`** | **`64.48%`** |
+| `24–32` | `16.2–21.7` | `131` | `97` | `74.05%` |
+| `32–48` | `10.8–16.2` | `231` | `175` | `75.76%` |
+| `48–64` | `8.1–10.8` | `163` | `130` | `79.75%` |
+| `64–96` | `5.4–8.1` | `270` | `231` | `85.56%` |
+| `96–128` | `4.1–5.4` | `165` | `152` | `92.12%` |
+| `128+` | `< 4.1` | `497` | `458` | `92.15%` |
+
+### Key Empirical Findings (Quantization Follow-Up)
+1. **`YOLOX-Tiny INT8` unlocks `3×` crop-zoom matching FP32 Tiny at `1/4` the model size:** `yolox_tiny_int8_dyn` (`5.16 MB`) achieves **`76.05%`** overall `3×` crop-zoom recall (matching FP32 `YOLOX-Tiny`'s `75.95%` at `20.22 MB`) and **`64.48%`** in the `16–24 px` (`21.7–32.5 m`) bin (`>= 50%` unlock criterion). Decision **D58** therefore populates `DETECTOR_PROFILES["yolox_tiny_int8"].crop_recall` in `src/follow_me/sim.py`, enables `--camera-crop` with `--camera-detector yolox_tiny_int8`, removes `"yolox_tiny_int8"` from `WHOLE_FRAME_ONLY_DETECTORS` in `site/assets/detector-profiles.js` (leaving only `ssdlite320` whole-frame-only), and surfaces `76.05%` directly in `site/camera.html`.
+2. **Honest negative finding — PTQ static QDQ does not rescue `YOLOX-Nano` without QAT:** Even with `100` disjoint calibration images (`MinMax` QDQ) and even when keeping all `36` depthwise-separable + head nodes in FP32, post-training INT8 quantization collapses `0.91M` `YOLOX-Nano` to **`0.05%`** (full QDQ) and **`0.41%`** (selective QDQ). Conclusion: keep `YOLOX-Nano` in FP32 (`3.66 MB`, `24.9 ms`, `71.08%` crop) for browser / low-RAM targets, or step up to `YOLOX-Tiny` dynamic INT8 (`5.16 MB`, `76.05%` crop) on stronger companion SBCs. Both findings are summarized in `site/camera.html`'s dynamic benchmark footnote from `data/colab-benchmarks.json`.
+3. **Limits:** Ground-level public COCO photos only (not oblique aerial rider footage); Colab x86 CPU timing only (not Raspberry Pi / Pixel 8a hardware benchmarks); QAT retraining is out of scope.

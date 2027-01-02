@@ -36,10 +36,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import mc_scenarios as mcs  # noqa: E402
+from follow_me.safety_geometry import corridor_envelope  # noqa: E402
 
 HEADING_SIGMA_RAD = math.radians(3.0)
 EDGE_TOL = 1e-9
 BREACH_TOL = 1e-6
+CORRIDOR_MAX_EDGES = 12
 
 
 def _describe_compute_device(device: torch.device) -> str:
@@ -124,6 +126,59 @@ def _build_batch_arrays(start_seed: int, count: int) -> dict[str, np.ndarray]:
     }
 
 
+def _build_corridor_halfplanes(
+    start_seed: int,
+    count: int,
+    half_width_m: float,
+    *,
+    min_alt_m: float = mcs.DEFAULT_MIN_ALT_M,
+    max_alt_m: float = mcs.DEFAULT_MAX_ALT_M,
+) -> dict[str, np.ndarray]:
+    """Precompute exact CCW outward-normal half-plane tensors for each episode's surveyed corridor."""
+    poly_nx = np.zeros((count, CORRIDOR_MAX_EDGES), dtype=np.float64)
+    poly_ny = np.zeros((count, CORRIDOR_MAX_EDGES), dtype=np.float64)
+    poly_d = np.full((count, CORRIDOR_MAX_EDGES), 1e12, dtype=np.float64)
+    poly_max_r = np.zeros(count, dtype=np.float64)
+    poly_verts = np.zeros(count, dtype=np.int32)
+    for i in range(count):
+        spec = mcs.sample_episode_spec(start_seed + i)
+        env = corridor_envelope(
+            mcs.planned_route_waypoints(spec),
+            half_width_m,
+            min_altitude_m=min_alt_m,
+            max_altitude_m=max_alt_m,
+            home_en=(0.0, 0.0),
+        )
+        poly = env.polygon_en
+        assert poly is not None
+        m = len(poly)
+        if m > CORRIDOR_MAX_EDGES:
+            raise RuntimeError(
+                f"Corridor polygon for seed {start_seed + i} has {m} edges > {CORRIDOR_MAX_EDGES}"
+            )
+        poly_verts[i] = m
+        poly_max_r[i] = env.max_radius_m
+        for j in range(m):
+            x1, y1 = poly[j]
+            x2, y2 = poly[(j + 1) % m]
+            dx = x2 - x1
+            dy = y2 - y1
+            length = math.hypot(dx, dy)
+            # CCW polygon: outward unit normal is (dy / length, -dx / length).
+            nx = dy / length
+            ny = -dx / length
+            poly_nx[i, j] = nx
+            poly_ny[i, j] = ny
+            poly_d[i, j] = nx * x1 + ny * y1
+    return {
+        "poly_nx": poly_nx,
+        "poly_ny": poly_ny,
+        "poly_d": poly_d,
+        "poly_max_r": poly_max_r,
+        "poly_verts": poly_verts,
+    }
+
+
 def _apply_deadband(err: torch.Tensor, deadband: float) -> torch.Tensor:
     abs_e = torch.abs(err)
     return torch.where(
@@ -145,6 +200,7 @@ def run_vectorized_batch(
     max_alt_m: float = mcs.DEFAULT_MAX_ALT_M,
     feed_forward: bool = True,
     altitude_hold_gain_per_m: float | None = None,
+    corridor_halfplanes: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     """Run exact float64 vectorized 3D wind/dropout rollouts matching ``simulate_3d_wind``."""
     alt_hold_gain: float | None = None
@@ -221,10 +277,23 @@ def run_vectorized_batch(
     max_home = torch.zeros(n, dtype=torch.float64, device=device)
     clamped_ticks = torch.zeros(n, dtype=torch.int32, device=device)
     breach_ticks = torch.zeros(n, dtype=torch.int32, device=device)
+    horiz_breach_ticks = torch.zeros(n, dtype=torch.int32, device=device)
+    alt_breach_ticks = torch.zeros(n, dtype=torch.int32, device=device)
+    ground_hit_ticks = torch.zeros(n, dtype=torch.int32, device=device)
+    ceiling_breach_ticks = torch.zeros(n, dtype=torch.int32, device=device)
     dropout_ticks = torch.zeros(n, dtype=torch.int32, device=device)
     alt_hold_overflow_ticks = (
         torch.zeros(n, dtype=torch.int32, device=device) if alt_hold_gain is not None else None
     )
+
+    if corridor_halfplanes is not None:
+        poly_nx = torch.from_numpy(corridor_halfplanes["poly_nx"]).to(device=device, dtype=torch.float64)
+        poly_ny = torch.from_numpy(corridor_halfplanes["poly_ny"]).to(device=device, dtype=torch.float64)
+        poly_d = torch.from_numpy(corridor_halfplanes["poly_d"]).to(device=device, dtype=torch.float64)
+        max_r_t = torch.from_numpy(corridor_halfplanes["poly_max_r"]).to(device=device, dtype=torch.float64)
+    else:
+        poly_nx = poly_ny = poly_d = None
+        max_r_t = torch.full((n,), max_radius_m, dtype=torch.float64, device=device)
 
     acc2 = obs_acc * obs_acc
     zeros = torch.zeros(n, dtype=torch.float64, device=device)
@@ -365,9 +434,9 @@ def run_vectorized_batch(
             clb_err = _apply_deadband(det_cy - 0.5, deadband)
             raw_clb = torch.where(valid_k, torch.clamp(-gain * clb_err, -1.0, 1.0) * gain_scale, zeros)
 
-        # Exact step-aware SafetyEnvelope horizontal circle clamp (safety_geometry._clamp_horizontal_geofence)
+        # Exact step-aware SafetyEnvelope horizontal circle + optional convex corridor polygon clamp
         dist_home = torch.hypot(de, dn)
-        outside_r = dist_home > max_radius_m + EDGE_TOL
+        outside_r = dist_home > max_r_t + EDGE_TOL
 
         next_hdg = (hdg + raw_yaw * max_yaw * dt_s) % 360.0
         next_rad = next_hdg * deg2rad
@@ -375,13 +444,13 @@ def run_vectorized_batch(
         ux = move_sign * torch.sin(next_rad)
         uy = move_sign * torch.cos(next_rad)
 
-        # _max_safe_circle_distance (normalized by max_radius_m matching safety_geometry.py)
-        dx_s = de / max_radius_m
-        dy_s = dn / max_radius_m
+        # _max_safe_circle_distance (normalized by max_r_t matching safety_geometry.py)
+        dx_s = de / max_r_t
+        dy_s = dn / max_r_t
         b_s = dx_s * ux + dy_s * uy
         c_s = dx_s * dx_s + dy_s * dy_s - 1.0
         disc_s = torch.clamp(b_s * b_s - c_s, min=0.0)
-        safe_r = torch.clamp((-b_s + torch.sqrt(disc_s)) * max_radius_m, min=0.0)
+        safe_r = torch.clamp((-b_s + torch.sqrt(disc_s)) * max_r_t, min=0.0)
 
         abs_fwd = torch.abs(raw_fwd)
         req_dist = abs_fwd * step_scale
@@ -393,6 +462,31 @@ def run_vectorized_batch(
             torch.where(inside_exceeds, torch.copysign(clamped_mag, raw_fwd), raw_fwd),
         )
         horiz_clamped = outside_r | inside_exceeds
+
+        if poly_nx is not None:
+            # Signed outward distance to each half-plane: <= EDGE_TOL means inside/on boundary.
+            signed_out = poly_nx * de.unsqueeze(1) + poly_ny * dn.unsqueeze(1) - poly_d
+            max_out = torch.amax(signed_out, dim=1)
+            outside_poly = max_out > EDGE_TOL
+            abs_fwd_p = torch.abs(safe_fwd)
+            req_dist_p = abs_fwd_p * step_scale
+            denom = poly_nx * ux.unsqueeze(1) + poly_ny * uy.unsqueeze(1)
+            gap = torch.clamp(-signed_out, min=0.0)
+            inf_t = torch.full_like(denom, float("inf"))
+            hit_t = torch.where(denom > 1e-12, gap / torch.where(denom > 1e-12, denom, torch.ones_like(denom)), inf_t)
+            safe_p = torch.minimum(req_dist_p, torch.amin(hit_t, dim=1))
+            poly_exceeds = (~outside_poly) & (safe_fwd != 0.0) & (safe_p < req_dist_p - EDGE_TOL)
+            clamped_mag_p = torch.where(
+                safe_p <= EDGE_TOL, zeros, torch.minimum(abs_fwd_p, safe_p / step_scale)
+            )
+            safe_fwd = torch.where(
+                outside_poly,
+                zeros,
+                torch.where(poly_exceeds, torch.copysign(clamped_mag_p, safe_fwd), safe_fwd),
+            )
+            horiz_clamped = horiz_clamped | outside_poly | poly_exceeds
+        else:
+            max_out = None
 
         # Exact step-aware SafetyEnvelope altitude bounds clamp (safety_geometry._clamp_altitude_bounds)
         ceil_at = (raw_clb > 0.0) & (alt >= max_alt_m - EDGE_TOL)
@@ -418,8 +512,18 @@ def run_vectorized_batch(
         min_alt_obs = torch.minimum(min_alt_obs, alt)
         max_alt_obs = torch.maximum(max_alt_obs, alt)
         max_home = torch.maximum(max_home, dist_home)
-        breach_k = (dist_home > max_radius_m + BREACH_TOL) | (alt < min_alt_m - BREACH_TOL) | (alt > max_alt_m + BREACH_TOL)
+        alt_floor_b = alt < min_alt_m - BREACH_TOL
+        alt_ceil_b = alt > max_alt_m + BREACH_TOL
+        alt_b = alt_floor_b | alt_ceil_b
+        horiz_b = dist_home > max_r_t + BREACH_TOL
+        if max_out is not None:
+            horiz_b = horiz_b | (max_out > EDGE_TOL)
+        breach_k = horiz_b | alt_b
         breach_ticks += breach_k.to(torch.int32)
+        horiz_breach_ticks += horiz_b.to(torch.int32)
+        alt_breach_ticks += alt_b.to(torch.int32)
+        ground_hit_ticks += (alt <= 0.05).to(torch.int32)
+        ceiling_breach_ticks += alt_ceil_b.to(torch.int32)
 
         # Advance 3D point-mass drone under filtered command + wind disturbance
         hdg = (hdg + raw_yaw * max_yaw * dt_s) % 360.0
@@ -439,6 +543,10 @@ def run_vectorized_batch(
         "max_home_dist_m": max_home.cpu().numpy(),
         "clamped_ticks": clamped_ticks.cpu().numpy(),
         "envelope_breach_ticks": breach_ticks.cpu().numpy(),
+        "horizontal_breach_ticks": horiz_breach_ticks.cpu().numpy(),
+        "altitude_breach_ticks": alt_breach_ticks.cpu().numpy(),
+        "ground_hit_ticks": ground_hit_ticks.cpu().numpy(),
+        "ceiling_breach_ticks": ceiling_breach_ticks.cpu().numpy(),
         "dropout_ticks": dropout_ticks.cpu().numpy(),
     }
     if alt_hold_overflow_ticks is not None:
@@ -450,21 +558,277 @@ def _pct(arr: np.ndarray, q: float) -> float:
     return round(float(np.percentile(arr, q)), 4)
 
 
+def _summarize_regime(
+    label: str,
+    res: dict[str, np.ndarray],
+    pw: np.ndarray,
+    *,
+    envelope_kind: str,
+    altitude_hold_gain_per_m: float | None,
+    corridor_half_width_m: float | None = None,
+) -> dict[str, object]:
+    wind_bins = [(0.0, 5.0, "0-5"), (5.0, 10.0, "5-10"), (10.0, 15.0, "10-15"), (15.0, 20.0001, "15-20")]
+    by_wind = []
+    for lo, hi, wlabel in wind_bins:
+        mask = (pw >= lo) & (pw < hi)
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            continue
+        by_wind.append({
+            "peak_wind_bin_mps": wlabel,
+            "episodes": cnt,
+            "median_max_horiz_dist_m": _pct(res["max_horiz_dist_m"][mask], 50),
+            "p95_max_horiz_dist_m": _pct(res["max_horiz_dist_m"][mask], 95),
+            "mean_clamped_ticks": round(float(np.mean(res["clamped_ticks"][mask])), 3),
+            "any_envelope_breach_pct": round(float(np.mean(res["envelope_breach_ticks"][mask] > 0) * 100.0), 3),
+            "horizontal_breach_pct": round(float(np.mean(res["horizontal_breach_ticks"][mask] > 0) * 100.0), 3),
+            "altitude_breach_pct": round(float(np.mean(res["altitude_breach_ticks"][mask] > 0) * 100.0), 3),
+        })
+    return {
+        "id": label,
+        "envelope_kind": envelope_kind,
+        "altitude_hold_gain_per_m": altitude_hold_gain_per_m,
+        "corridor_half_width_m": corridor_half_width_m,
+        "median_max_horiz_dist_m": _pct(res["max_horiz_dist_m"], 50),
+        "p95_max_horiz_dist_m": _pct(res["max_horiz_dist_m"], 95),
+        "p99_max_horiz_dist_m": _pct(res["max_horiz_dist_m"], 99),
+        "max_alt_err_p95_m": _pct(res["max_alt_err_m"], 95),
+        "max_alt_err_max_m": round(float(np.max(res["max_alt_err_m"])), 4),
+        "any_clamp_pct": round(float(np.mean(res["clamped_ticks"] > 0) * 100.0), 3),
+        "mean_clamped_ticks": round(float(np.mean(res["clamped_ticks"])), 3),
+        "any_envelope_breach_pct": round(float(np.mean(res["envelope_breach_ticks"] > 0) * 100.0), 3),
+        "horizontal_breach_pct": round(float(np.mean(res["horizontal_breach_ticks"] > 0) * 100.0), 3),
+        "altitude_breach_pct": round(float(np.mean(res["altitude_breach_ticks"] > 0) * 100.0), 3),
+        "ground_hit_pct": round(float(np.mean(res["ground_hit_ticks"] > 0) * 100.0), 3),
+        "ceiling_breach_pct": round(float(np.mean(res["ceiling_breach_ticks"] > 0) * 100.0), 3),
+        "close_approach_lt_2m_pct": round(float(np.mean(res["min_horiz_dist_m"] < 2.0) * 100.0), 3),
+        "altitude_hold_overflow_episodes": int(
+            np.sum(res["altitude_hold_overflow_ticks"] > 0)
+        ) if "altitude_hold_overflow_ticks" in res else 0,
+        "wind_regime_breakdown": by_wind,
+    }
+
+
+def run_altitude_corridor_ablation(
+    *,
+    episodes: int,
+    corridor_half_width_m: float,
+    worst_k: int,
+    out_path: Path,
+) -> int:
+    """Run paired 50,000-episode altitude-hold + surveyed-corridor ablation with 25-seed stdlib parity."""
+    t0 = time.perf_counter()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        torch.set_num_threads(os.cpu_count() or 4)
+    compute_label = _describe_compute_device(device)
+    print(
+        f"[ablation] device={device} ({compute_label}), episodes={episodes}, "
+        f"corridor_half_width_m={corridor_half_width_m}"
+    )
+
+    t_build = time.perf_counter()
+    arrays = _build_batch_arrays(0, episodes)
+    corridor_hp = _build_corridor_halfplanes(0, episodes, corridor_half_width_m)
+    build_s = time.perf_counter() - t_build
+    print(
+        f"[ablation] built {episodes} episode tensors + corridor halfplanes "
+        f"(verts min={int(np.min(corridor_hp['poly_verts']))} max={int(np.max(corridor_hp['poly_verts']))}) "
+        f"in {build_s:.2f}s"
+    )
+
+    pw = arrays["peak_wind"]
+    configs: list[tuple[str, str, float | None, float | None, dict[str, np.ndarray] | None]] = [
+        ("baseline_fixed_60m", "fixed_circle_60m", None, None, None),
+        ("fixed_60m_alt_hold_030", "fixed_circle_60m", 0.30, None, None),
+        ("fixed_60m_alt_hold_060", "fixed_circle_60m", 0.60, None, None),
+        ("fixed_60m_alt_hold_100", "fixed_circle_60m", 1.00, None, None),
+        ("corridor_30m_no_alt_hold", "surveyed_corridor_30m", None, corridor_half_width_m, corridor_hp),
+        ("corridor_30m_alt_hold_060", "surveyed_corridor_30m", 0.60, corridor_half_width_m, corridor_hp),
+    ]
+
+    t_run = time.perf_counter()
+    ablation_rows: list[dict[str, object]] = []
+    corridor_alt_res: dict[str, np.ndarray] | None = None
+    for cfg_id, env_kind, ah_gain, cw_m, hp in configs:
+        res = run_vectorized_batch(
+            arrays,
+            device,
+            altitude_hold_gain_per_m=ah_gain,
+            corridor_halfplanes=hp,
+        )
+        row = _summarize_regime(
+            cfg_id,
+            res,
+            pw,
+            envelope_kind=env_kind,
+            altitude_hold_gain_per_m=ah_gain,
+            corridor_half_width_m=cw_m,
+        )
+        ablation_rows.append(row)
+        print(
+            f"[ablation] {cfg_id}: breach={row['any_envelope_breach_pct']}% "
+            f"(horiz={row['horizontal_breach_pct']}%, alt={row['altitude_breach_pct']}%, "
+            f"ground={row['ground_hit_pct']}%, ceil={row['ceiling_breach_pct']}%) "
+            f"p50_hd={row['median_max_horiz_dist_m']}m"
+        )
+        if cfg_id == "corridor_30m_alt_hold_060":
+            corridor_alt_res = res
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    run_s = time.perf_counter() - t_run
+    assert corridor_alt_res is not None
+
+    # 25-seed parity audit on corridor_30m_alt_hold_060 vs pure-stdlib simulate_3d_wind + corridor_envelope
+    n_parity = min(25, episodes)
+    step = max(1, episodes // n_parity)
+    parity_seeds = [i * step for i in range(n_parity)]
+    parity_rows = []
+    max_hd_diff = 0.0
+    max_clamp_diff = 0
+    max_breach_diff = 0
+    for s in parity_seeds:
+        std = mcs.replay_seed_stdlib(
+            s,
+            altitude_hold_gain_per_m=0.60,
+            corridor_half_width_m=corridor_half_width_m,
+        )
+        hd_diff = abs(float(corridor_alt_res["max_horiz_dist_m"][s]) - float(std["max_horiz_dist_m"]))
+        clamp_diff = abs(int(corridor_alt_res["clamped_ticks"][s]) - int(std["clamped_ticks"]))
+        breach_diff = abs(
+            int(corridor_alt_res["envelope_breach_ticks"][s]) - int(std["envelope_breach_ticks"])
+        )
+        max_hd_diff = max(max_hd_diff, hd_diff)
+        max_clamp_diff = max(max_clamp_diff, clamp_diff)
+        max_breach_diff = max(max_breach_diff, breach_diff)
+        parity_rows.append({
+            "seed": s,
+            "vectorized_max_horiz_dist_m": round(float(corridor_alt_res["max_horiz_dist_m"][s]), 4),
+            "stdlib_max_horiz_dist_m": std["max_horiz_dist_m"],
+            "abs_diff_max_hd_m": round(hd_diff, 6),
+            "vectorized_clamped_ticks": int(corridor_alt_res["clamped_ticks"][s]),
+            "stdlib_clamped_ticks": int(std["clamped_ticks"]),
+            "vectorized_envelope_breach_ticks": int(corridor_alt_res["envelope_breach_ticks"][s]),
+            "stdlib_envelope_breach_ticks": int(std["envelope_breach_ticks"]),
+        })
+    print(
+        f"[ablation] {n_parity}-seed corridor+alt_hold parity: "
+        f"max_hd_diff={max_hd_diff:.6f}, max_clamp_diff={max_clamp_diff}, max_breach_diff={max_breach_diff}"
+    )
+    if max_hd_diff > 1e-3 or max_clamp_diff != 0 or max_breach_diff != 0:
+        raise RuntimeError(
+            f"Corridor+altitude-hold parity failure: max_hd_diff={max_hd_diff}, "
+            f"max_clamp_diff={max_clamp_diff}, max_breach_diff={max_breach_diff}"
+        )
+
+    # Worst-K stress seeds under corridor_30m_alt_hold_060 replayed verbatim in pure stdlib
+    stress_score = (
+        corridor_alt_res["max_horiz_dist_m"]
+        + 25.0 * (corridor_alt_res["envelope_breach_ticks"] > 0).astype(np.float64)
+        + 5.0 * corridor_alt_res["max_alt_err_m"]
+    )
+    worst_indices = np.argsort(-stress_score, kind="mergesort")[:worst_k].tolist()
+    worst_replays = []
+    for rank, idx in enumerate(worst_indices, start=1):
+        std = mcs.replay_seed_stdlib(
+            int(idx),
+            altitude_hold_gain_per_m=0.60,
+            corridor_half_width_m=corridor_half_width_m,
+        )
+        std["rank"] = rank
+        std["vectorized_stress_score"] = round(float(stress_score[idx]), 4)
+        std["vectorized_max_horiz_dist_m"] = round(float(corridor_alt_res["max_horiz_dist_m"][idx]), 4)
+        worst_replays.append(std)
+
+    payload = {
+        "schema": mcs.ALTITUDE_CORRIDOR_SCHEMA,
+        "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "synthetic_research_only": True,
+        "flight_ready": False,
+        "owner_review_performed": False,
+        "disclaimer": (
+            "Paired synthetic 3D point-mass altitude-hold and surveyed-corridor geofence ablation "
+            "run offline (agent-run; owner review pending). Simplified kinematics only — not "
+            "PX4/ArduPilot aerodynamics and never authorizes flight."
+        ),
+        "environment": {
+            "python": platform.python_version(),
+            "cpu_count": os.cpu_count() or 1,
+            "torch": torch.__version__,
+            "numpy": np.__version__,
+            "device": str(device),
+            "compute_hardware": compute_label,
+        },
+        "config": {
+            "episodes_per_regime": episodes,
+            "total_episodes": episodes * len(configs),
+            "seed_range": [0, episodes - 1],
+            "duration_s": mcs.DURATION_S,
+            "dt_s": mcs.DT_S,
+            "ticks_per_episode": mcs.NUM_TICKS,
+            "corridor_half_width_m": corridor_half_width_m,
+            "min_altitude_m": mcs.DEFAULT_MIN_ALT_M,
+            "max_altitude_m": mcs.DEFAULT_MAX_ALT_M,
+            "worst_k": worst_k,
+        },
+        "timings_s": {
+            "tensor_and_corridor_build_s": round(build_s, 3),
+            "ablation_compute_s": round(run_s, 3),
+            "total_wall_s": round(time.perf_counter() - t0, 3),
+        },
+        "regimes": ablation_rows,
+        "stdlib_parity_audit": {
+            "regime_id": "corridor_30m_alt_hold_060",
+            "sample_count": len(parity_rows),
+            "median_abs_diff_max_hd_m": round(float(np.median([r["abs_diff_max_hd_m"] for r in parity_rows])), 6),
+            "max_abs_diff_max_hd_m": round(max_hd_diff, 6),
+            "max_abs_diff_clamped_ticks": max_clamp_diff,
+            "max_abs_diff_breach_ticks": max_breach_diff,
+            "rows": parity_rows,
+        },
+        "worst_corridor_alt_hold_replays": worst_replays,
+    }
+    encoded = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+    _atomic_write_bytes(out_path, encoded)
+    digest = hashlib.sha256(encoded).hexdigest()
+    print(f"[ablation] wrote {out_path} ({len(encoded)} bytes, sha256={digest})")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colab 150,000-episode wind/dropout Monte Carlo sweep.")
     parser.add_argument("--episodes", type=int, default=50_000)
     parser.add_argument("--grid-episodes", type=int, default=5_000)
     parser.add_argument("--worst-k", type=int, default=50)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--corridor-half-width-m", type=float, default=mcs.DEFAULT_CORRIDOR_HALF_WIDTH_M)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--ablation-out", type=Path, default=None)
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be >= 1")
+    if args.out is None and args.ablation_out is None:
+        parser.error("at least one of --out or --ablation-out is required")
+    if args.out is not None and args.out.exists() and args.out.is_dir():
+        parser.error(f"--out points to an existing directory: {args.out}")
+    if args.ablation_out is not None and args.ablation_out.exists() and args.ablation_out.is_dir():
+        parser.error(f"--ablation-out points to an existing directory: {args.ablation_out}")
+    if args.ablation_out is not None:
+        if args.worst_k < 1 or args.worst_k > args.episodes:
+            parser.error("--worst-k must be in [1, --episodes]")
+        if not math.isfinite(args.corridor_half_width_m) or args.corridor_half_width_m <= 0.0:
+            parser.error("--corridor-half-width-m must be finite and positive")
+        rc = run_altitude_corridor_ablation(
+            episodes=args.episodes,
+            corridor_half_width_m=args.corridor_half_width_m,
+            worst_k=args.worst_k,
+            out_path=args.ablation_out,
+        )
+        if args.out is None or rc != 0:
+            return rc
     if args.grid_episodes < 1 or args.grid_episodes > args.episodes:
         parser.error("--grid-episodes must be in [1, --episodes]")
     if args.worst_k < 1 or args.worst_k > args.episodes:
         parser.error("--worst-k must be in [1, --episodes]")
-    if args.out.exists() and args.out.is_dir():
-        parser.error(f"--out points to an existing directory: {args.out}")
 
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

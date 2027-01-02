@@ -30,12 +30,20 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-from onnxruntime.quantization import QuantType, quantize_dynamic
+from onnxruntime.quantization import (
+    CalibrationDataReader,
+    CalibrationMethod,
+    QuantFormat,
+    QuantType,
+    quantize_dynamic,
+    quantize_static,
+)
 from PIL import Image
 import torch
 import torchvision
 
 BAKEOFF_SCHEMA = "follow-me-colab-detector-bakeoff/1"
+QUANT_FOLLOWUP_SCHEMA = "follow-me-colab-quant-followup/1"
 PAD = 114
 CROP_TIMES = 3.0
 CROP_MIN = 160.0
@@ -496,14 +504,235 @@ def benchmark_ssdlite(manifest: list[dict], data_dir: Path, latency_samples: int
     }
 
 
+class _YoloxCalibrationReader(CalibrationDataReader):
+    """Deterministic calibration reader over a disjoint COCO image list."""
+
+    def __init__(self, input_name: str, image_paths: list[Path], size: int) -> None:
+        self._input_name = input_name
+        self._image_paths = list(image_paths)
+        self._size = size
+        self._iter = iter(self._image_paths)
+
+    def get_next(self) -> dict[str, np.ndarray] | None:
+        try:
+            path = next(self._iter)
+        except StopIteration:
+            return None
+        with Image.open(path) as im:
+            tensor, _ = letterbox_bgr(im.convert("RGB"), self._size)
+        return {self._input_name: tensor}
+
+    def rewind(self) -> None:
+        self._iter = iter(self._image_paths)
+
+
+def _yolox_head_and_depthwise_nodes(onnx_path: Path) -> tuple[list[str], list[str]]:
+    """Return (last_head_convs, all_depthwise_plus_head_convs) node names for selective QDQ tests."""
+    import onnx  # lazy: only needed for --quant-followup-out selective node exclusion
+
+    model = onnx.load(str(onnx_path))
+    conv_nodes = [n for n in model.graph.node if n.op_type == "Conv"]
+    # Final 9 Conv nodes in Megvii YOLOX ONNX are the 3-scale (reg, obj, cls) output heads.
+    head_convs = [n.name for n in conv_nodes[-9:] if n.name]
+    dw_convs = []
+    for n in conv_nodes:
+        for attr in n.attribute:
+            if attr.name == "group" and attr.i > 1 and n.name:
+                dw_convs.append(n.name)
+                break
+    return head_convs, sorted(set(head_convs + dw_convs))
+
+
+def run_quant_followup(
+    *,
+    data_dir: Path,
+    calib_dir: Path,
+    weights_dir: Path,
+    out_path: Path,
+) -> int:
+    """Measure YOLOX-Tiny dynamic INT8 crop-zoom and disjoint-calibrated YOLOX-Nano static QDQ INT8."""
+    t0 = time.perf_counter()
+    manifest_path = data_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, list) or not manifest:
+        raise ValueError(f"Expected non-empty manifest list in {manifest_path}")
+    total_people = sum(len(m["people"]) for m in manifest)
+    clear_people = sum(sum(1 for p in m["people"] if p[4] >= CLEAR) for m in manifest)
+    manifest_sha256 = sha256_file(manifest_path)
+
+    calib_manifest_path = calib_dir / "manifest.json"
+    calib_manifest = json.loads(calib_manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(calib_manifest, list) or not calib_manifest:
+        raise ValueError(f"Expected non-empty calibration manifest in {calib_manifest_path}")
+    test_files = {Path(m["file"]).name for m in manifest}
+    calib_files = {Path(m["file"]).name for m in calib_manifest}
+    overlap = test_files & calib_files
+    if overlap:
+        raise RuntimeError(f"Calibration set must be disjoint from test set ({len(overlap)} overlapping files)")
+    calib_paths = [calib_dir / m["file"] for m in calib_manifest]
+    calib_manifest_sha256 = sha256_file(calib_manifest_path)
+    print(
+        f"[quant-followup] test={len(manifest)} photos ({total_people} people), "
+        f"disjoint calib={len(calib_paths)} photos"
+    )
+
+    models_out: dict[str, object] = {}
+
+    # 1. YOLOX-Tiny dynamic INT8 with 3x crop-zoom evaluation (closing Wave 27's missing crop column)
+    tiny_spec = YOLOX_MODELS["yolox_tiny"]
+    tiny_onnx = download_file(tiny_spec["url"], weights_dir / "yolox_tiny.onnx")
+    if sha256_file(tiny_onnx) != tiny_spec["expected_sha256"]:
+        raise RuntimeError("SHA-256 mismatch for yolox_tiny.onnx")
+    tiny_int8 = weights_dir / "yolox_tiny_int8_dyn.onnx"
+    if not tiny_int8.is_file():
+        tmp = tiny_int8.with_name(f".{tiny_int8.name}.{os.getpid()}.part")
+        try:
+            quantize_dynamic(str(tiny_onnx), str(tmp), weight_type=QuantType.QUInt8)
+            os.replace(tmp, tiny_int8)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    print("[quant-followup] evaluating yolox_tiny_int8_dyn (whole + 3x crop-zoom)...")
+    tiny_res = benchmark_yolox(
+        tiny_int8, tiny_spec["input_size"], manifest, data_dir, run_crop=True, use_cuda=False
+    )
+    tiny_res["display_name"] = f"{tiny_spec['display_name']} [ONNX Dynamic INT8]"
+    tiny_res["license"] = tiny_spec["license"]
+    tiny_res["params_m"] = tiny_spec["params_m"]
+    tiny_res["precision"] = "INT8_dynamic"
+    models_out["yolox_tiny_int8_dyn"] = tiny_res
+
+    # 2. YOLOX-Nano static calibrated QDQ INT8 (full + selective excluding depthwise & decode heads)
+    nano_spec = YOLOX_MODELS["yolox_nano"]
+    nano_onnx = download_file(nano_spec["url"], weights_dir / "yolox_nano.onnx")
+    if sha512_b64_file(nano_onnx) != nano_spec["expected_sha512_b64"]:
+        raise RuntimeError("SHA-512 mismatch for yolox_nano.onnx")
+    if sha256_file(nano_onnx) != nano_spec["expected_sha256"]:
+        raise RuntimeError("SHA-256 mismatch for yolox_nano.onnx")
+
+    sess_probe, _ = make_ort_session(nano_onnx, use_cuda=False, threads=1)
+    nano_inp_name = sess_probe.get_inputs()[0].name
+    head_convs, dw_plus_head_convs = _yolox_head_and_depthwise_nodes(nano_onnx)
+
+    qdq_variants = (
+        (
+            "yolox_nano_int8_qdq_full",
+            "YOLOX-Nano (Apache-2.0, 0.91M) [Static QDQ INT8 Full]",
+            [],
+        ),
+        (
+            "yolox_nano_int8_qdq_selective",
+            "YOLOX-Nano (Apache-2.0, 0.91M) [Static QDQ INT8, FP32 DW+Head]",
+            dw_plus_head_convs,
+        ),
+    )
+    for var_key, var_label, exclude_nodes in qdq_variants:
+        qdq_path = weights_dir / f"{var_key}.onnx"
+        if not qdq_path.is_file():
+            tmp = qdq_path.with_name(f".{qdq_path.name}.{os.getpid()}.part")
+            try:
+                reader = _YoloxCalibrationReader(nano_inp_name, calib_paths, nano_spec["input_size"])
+                quantize_static(
+                    model_input=str(nano_onnx),
+                    model_output=str(tmp),
+                    calibration_data_reader=reader,
+                    quant_format=QuantFormat.QDQ,
+                    activation_type=QuantType.QUInt8,
+                    weight_type=QuantType.QInt8,
+                    calibrate_method=CalibrationMethod.MinMax,
+                    nodes_to_exclude=exclude_nodes,
+                )
+                os.replace(tmp, qdq_path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        print(f"[quant-followup] evaluating {var_key} (excluded={len(exclude_nodes)} nodes)...")
+        # Run whole-frame first; also run 3x crop-zoom if whole-frame recall @ 0.35 >= 0.40
+        probe_res = benchmark_yolox(
+            qdq_path, nano_spec["input_size"], manifest, data_dir, run_crop=False, use_cuda=False
+        )
+        wf_rec = probe_res["whole_frame"]["0.35"]["overall_all_recall"]
+        if wf_rec >= 0.40:
+            print(f"[quant-followup] {var_key} whole_recall@0.35={wf_rec:.4f} >= 0.40 -> running 3x crop-zoom...")
+            full_res = benchmark_yolox(
+                qdq_path, nano_spec["input_size"], manifest, data_dir, run_crop=True, use_cuda=False
+            )
+            probe_res["crop_zoom_035"] = full_res["crop_zoom_035"]
+        probe_res["display_name"] = var_label
+        probe_res["license"] = nano_spec["license"]
+        probe_res["params_m"] = nano_spec["params_m"]
+        probe_res["precision"] = "INT8_static_QDQ"
+        probe_res["excluded_node_count"] = len(exclude_nodes)
+        probe_res["calibration_photo_count"] = len(calib_paths)
+        models_out[var_key] = probe_res
+
+    payload = {
+        "schema": QUANT_FOLLOWUP_SCHEMA,
+        "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "synthetic_research_only": True,
+        "flight_ready": False,
+        "owner_review_performed": False,
+        "privacy_and_licence_note": (
+            "Evaluated offline on public COCO val2017 photos (CC BY 4.0 annotations; Flickr images stayed on "
+            "ephemeral Colab disk and are never committed). Strictly Apache-2.0 YOLOX models "
+            "(zero AGPL/GPL models per docs/camera.md). Static QDQ calibration uses a 100-photo "
+            "disjoint COCO val2017 subset (zero test-set leakage). Never authorizes flight."
+        ),
+        "dataset": {
+            "source": "COCO val2017 person_keypoints_val2017.json (seed=2026 via tools/detector_recall.py)",
+            "photo_count": len(manifest),
+            "person_count_all": total_people,
+            "person_count_clear_ge10kp": clear_people,
+            "manifest_sha256": manifest_sha256,
+            "calibration_photo_count": len(calib_paths),
+            "calibration_manifest_sha256": calib_manifest_sha256,
+            "calibration_disjoint_verified": True,
+            "eval_reference_input_px": EVAL_INPUT_REF,
+            "eval_hfov_deg": HFOV_DEG,
+        },
+        "environment": {
+            "python": platform.python_version(),
+            "cpu_count": os.cpu_count() or 1,
+            "torch": torch.__version__,
+            "torchvision": torchvision.__version__,
+            "onnxruntime": ort.__version__,
+            "ort_providers": ort.get_available_providers(),
+            "gpu_name": _describe_host_device(),
+        },
+        "total_wall_s": round(time.perf_counter() - t0, 2),
+        "models": models_out,
+    }
+    encoded = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+    _atomic_write_bytes(out_path, encoded)
+    print(f"[quant-followup] wrote {out_path} ({len(encoded)} bytes, sha256={hashlib.sha256(encoded).hexdigest()})")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colab COCO val2017 permissive-licence detector bake-off.")
     parser.add_argument("--data-dir", type=Path, required=True, help="Prepared detector_recall folder (manifest.json + images/)")
+    parser.add_argument("--calib-dir", type=Path, default=None, help="Disjoint calibration folder for --quant-followup-out")
     parser.add_argument("--weights-dir", type=Path, required=True, help="Ephemeral weights cache dir")
-    parser.add_argument("--out", type=Path, required=True, help="Compact JSON scorecard output path")
+    parser.add_argument("--out", type=Path, default=None, help="Compact JSON scorecard output path")
+    parser.add_argument("--quant-followup-out", type=Path, default=None, help="Compact JSON quantization & crop-zoom follow-up path")
     args = parser.parse_args()
-    if args.out.exists() and args.out.is_dir():
+    if args.out is None and args.quant_followup_out is None:
+        parser.error("at least one of --out or --quant-followup-out is required")
+    if args.out is not None and args.out.exists() and args.out.is_dir():
         parser.error(f"--out points to an existing directory: {args.out}")
+    if args.quant_followup_out is not None:
+        if args.quant_followup_out.exists() and args.quant_followup_out.is_dir():
+            parser.error(f"--quant-followup-out points to an existing directory: {args.quant_followup_out}")
+        if args.calib_dir is None:
+            parser.error("--calib-dir is required when --quant-followup-out is specified")
+        rc = run_quant_followup(
+            data_dir=args.data_dir,
+            calib_dir=args.calib_dir,
+            weights_dir=args.weights_dir,
+            out_path=args.quant_followup_out,
+        )
+        if args.out is None or rc != 0:
+            return rc
 
     t0 = time.perf_counter()
     manifest_path = args.data_dir / "manifest.json"

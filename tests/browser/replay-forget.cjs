@@ -152,6 +152,24 @@ const server = createServer(async (req, res) => {
 
     await page.goto(`${base}/replay.html`);
     await ready();
+    // Verify offline wind + altitude-hold/corridor benchmark showcase loaded cleanly (4 wind rows + 6 ablation rows).
+    await page.waitForFunction(() =>
+      document.querySelectorAll("#colab-wind-table tbody tr").length === 4 &&
+      document.querySelectorAll("#colab-ablation-table tbody tr").length === 6 &&
+      document.querySelector("#colab-wind-table")?.dataset.benchState === "loaded" &&
+      document.querySelector("#colab-ablation-table")?.dataset.benchState === "loaded",
+    );
+    const windFootnote = await page.locator("#colab-wind-footnote").textContent();
+    assert.match(windFootnote, /79\.59%/);
+    assert.match(windFootnote, /40\.20%/);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForFunction(() =>
+      document.querySelector("#colab-wind-scroll-hint")?.hidden === false &&
+      document.querySelector("#colab-ablation-scroll-hint")?.hidden === false,
+    );
+    const replayMobileOverflow = await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth));
+    assert.equal(replayMobileOverflow, 0, `mobile replay.html overflowed horizontally: ${replayMobileOverflow}px`);
+    await page.setViewportSize({ width: 1280, height: 900 });
     assert.equal(await page.locator("#download-trace").isDisabled(), false, "Download button must enable once a trace loads");
     assert.deepEqual(await optionState(), defaultOptions, "Simulation options must start collapsed and off");
     await page.locator("#sim-options > summary").click();
@@ -163,13 +181,13 @@ const server = createServer(async (req, res) => {
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), false);
     assert.equal(await page.locator("#opt-camera-gate").isDisabled(), false);
     await page.locator("#opt-camera-crop").check();
-    // Selecting a whole-frame-only profile auto-unchecks and disables crop.
+    // YOLOX-Tiny INT8 now supports 3x crop-zoom; SSDLite320 remains whole-frame-only and disables crop.
     await page.locator("#opt-camera-detector").selectOption("yolox_tiny_int8");
-    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
-    assert.equal(await page.locator("#opt-camera-crop").isChecked(), false);
-    assert.match(await page.locator("#opt-camera-gate-note").textContent(), /YOLOX-Tiny INT8.*whole-frame/i);
+    assert.equal(await page.locator("#opt-camera-crop").isDisabled(), false);
+    assert.equal(await page.locator("#opt-camera-crop").isChecked(), true);
     await page.locator("#opt-camera-detector").selectOption("ssdlite320");
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), true);
+    assert.equal(await page.locator("#opt-camera-crop").isChecked(), false);
     assert.match(await page.locator("#opt-camera-gate-note").textContent(), /SSDLite320.*whole-frame/i);
     await page.locator("#opt-camera-detector").selectOption("yolox_tiny");
     assert.equal(await page.locator("#opt-camera-crop").isDisabled(), false);

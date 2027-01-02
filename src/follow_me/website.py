@@ -287,6 +287,10 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
         return None
     bakeoff = json.loads(bakeoff_path.read_text(encoding="utf-8"))
     mc = json.loads(mc_path.read_text(encoding="utf-8"))
+    ablation_path = root / "docs" / "benchmarks" / "colab-altitude-corridor-mc.json"
+    ablation = json.loads(ablation_path.read_text(encoding="utf-8")) if ablation_path.is_file() else None
+    quant_path = root / "docs" / "benchmarks" / "colab-quant-followup.json"
+    quant = json.loads(quant_path.read_text(encoding="utf-8")) if quant_path.is_file() else None
 
     model_specs = (
         ("yolox_nano_fp32", "yolox_nano"),
@@ -301,6 +305,7 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
         raise ValueError(
             "colab_benchmarks_data model_specs must match sim.DETECTOR_PROFILES exactly"
         )
+    quant_models = quant["models"] if quant is not None else {}
     detector_models = []
     for key, profile_id in model_specs:
         entry = bakeoff["models"][key]
@@ -312,6 +317,8 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
             size_basis = "fp32_param_bytes"
         wf035 = entry["whole_frame"]["0.35"]
         crop035 = entry.get("crop_zoom_035")
+        if crop035 is None and key in quant_models:
+            crop035 = quant_models[key].get("crop_zoom_035")
         detector_models.append({
             "id": key,
             "profile_id": profile_id,
@@ -343,11 +350,17 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
         for row in mc["wind_regime_breakdown"]
     ]
 
-    return {
+    sources = [bakeoff, mc]
+    if ablation is not None:
+        sources.append(ablation)
+    if quant is not None:
+        sources.append(quant)
+
+    payload: dict = {
         "schema": "follow-me-site-colab-benchmarks/1",
-        "synthetic_research_only": bool(bakeoff["synthetic_research_only"] or mc["synthetic_research_only"]),
-        "flight_ready": bool(bakeoff["flight_ready"] and mc["flight_ready"]),
-        "owner_review_performed": bool(bakeoff["owner_review_performed"] and mc["owner_review_performed"]),
+        "synthetic_research_only": any(bool(s["synthetic_research_only"]) for s in sources),
+        "flight_ready": all(bool(s["flight_ready"]) for s in sources),
+        "owner_review_performed": all(bool(s["owner_review_performed"]) for s in sources),
         "disclaimer": (
             "Offline pre-flight research benchmarks (agent-run; owner review pending). "
             "Detector recall comes from public COCO val2017 photos (Apache-2.0 / BSD-3-Clause models only) "
@@ -377,6 +390,55 @@ def colab_benchmarks_data(root: Path = ROOT) -> dict | None:
             "wind_bins": wind_bins,
         },
     }
+
+    if ablation is not None:
+        abl_parity = ablation["stdlib_parity_audit"]
+        payload["altitude_corridor_ablation"] = {
+            "episodes_per_regime": ablation["config"]["episodes_per_regime"],
+            "total_episodes": ablation["config"]["total_episodes"],
+            "corridor_half_width_m": ablation["config"]["corridor_half_width_m"],
+            "parity_regime_id": abl_parity["regime_id"],
+            "parity_sample_count": abl_parity["sample_count"],
+            "parity_max_abs_diff_max_hd_m": abl_parity["max_abs_diff_max_hd_m"],
+            "parity_max_abs_diff_clamped_ticks": abl_parity["max_abs_diff_clamped_ticks"],
+            "parity_max_abs_diff_breach_ticks": abl_parity["max_abs_diff_breach_ticks"],
+            "regimes": [
+                {
+                    "id": r["id"],
+                    "envelope_kind": r["envelope_kind"],
+                    "altitude_hold_gain_per_m": r["altitude_hold_gain_per_m"],
+                    "corridor_half_width_m": r["corridor_half_width_m"],
+                    "median_max_horiz_dist_m": r["median_max_horiz_dist_m"],
+                    "p95_max_horiz_dist_m": r["p95_max_horiz_dist_m"],
+                    "max_alt_err_p95_m": r["max_alt_err_p95_m"],
+                    "any_envelope_breach_pct": r["any_envelope_breach_pct"],
+                    "horizontal_breach_pct": r["horizontal_breach_pct"],
+                    "altitude_breach_pct": r["altitude_breach_pct"],
+                    "ground_hit_pct": r["ground_hit_pct"],
+                    "ceiling_breach_pct": r["ceiling_breach_pct"],
+                }
+                for r in ablation["regimes"]
+            ],
+        }
+
+    if quant is not None:
+        q_ds = quant["dataset"]
+        q_tiny = quant["models"]["yolox_tiny_int8_dyn"]
+        q_full = quant["models"]["yolox_nano_int8_qdq_full"]
+        q_sel = quant["models"]["yolox_nano_int8_qdq_selective"]
+        payload["quant_followup"] = {
+            "calibration_photo_count": q_ds["calibration_photo_count"],
+            "calibration_disjoint_verified": bool(q_ds["calibration_disjoint_verified"]),
+            "calibration_manifest_sha256": q_ds["calibration_manifest_sha256"],
+            "yolox_tiny_int8_crop_recall_035": q_tiny["crop_zoom_035"]["overall_crop_recall"],
+            "yolox_nano_qdq_full_recall_035": q_full["whole_frame"]["0.35"]["overall_all_recall"],
+            "yolox_nano_qdq_full_size_mb": round(q_full["model_bytes"] / 1_000_000, 2),
+            "yolox_nano_qdq_selective_recall_035": q_sel["whole_frame"]["0.35"]["overall_all_recall"],
+            "yolox_nano_qdq_selective_size_mb": round(q_sel["model_bytes"] / 1_000_000, 2),
+            "yolox_nano_qdq_selective_excluded_nodes": q_sel["excluded_node_count"],
+        }
+
+    return payload
 
 
 def spc_summary_data(root: Path = ROOT) -> dict | None:

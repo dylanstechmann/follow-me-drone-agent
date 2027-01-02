@@ -488,12 +488,30 @@ function renderColabBenchmarks(data) {
     ];
     if (nano && nanoInt8 && tiny && tinyInt8 && yoloxS && tinyInt8.size_mb > 0 && nano.crop_recall_035 != null) {
       const shrink = fixed(tiny.size_mb / tinyInt8.size_mb, 1);
+      const tinyCropClause = tinyInt8.crop_recall_035 != null
+        ? ` and ${fixed(tinyInt8.crop_recall_035 * 100, 2)}% 3× crop-zoom recall`
+        : "";
       parts.push(
         `Takeaway: 3× crop-zoom on YOLOX-Nano (${fixed(nano.size_mb, 2)} MB, ${fixed(nano.crop_recall_035 * 100, 2)}% crop recall) ` +
         `outperforms whole-frame YOLOX-S ${fixed(yoloxS.input_size, 0)} (${fixed(yoloxS.size_mb, 2)} MB, ${fixed(yoloxS.whole_recall_035 * 100, 2)}%); ` +
         `YOLOX-Tiny dynamic INT8 shrinks ${shrink}× to ${fixed(tinyInt8.size_mb, 2)} MB while keeping ` +
-        `${fixed(tinyInt8.whole_recall_035 * 100, 2)}% whole-frame recall (${fixed(tinyInt8.max_dist_50pct_m, 2)} m), ` +
+        `${fixed(tinyInt8.whole_recall_035 * 100, 2)}% whole-frame recall (${fixed(tinyInt8.max_dist_50pct_m, 2)} m)${tinyCropClause}, ` +
         `whereas naive dynamic INT8 collapses YOLOX-Nano to ${fixed(nanoInt8.whole_recall_035 * 100, 2)}%. `,
+      );
+    }
+    const qf = data.quant_followup;
+    if (
+      qf && typeof qf === "object"
+      && Number.isFinite(qf.calibration_photo_count)
+      && Number.isFinite(qf.yolox_nano_qdq_full_recall_035)
+      && Number.isFinite(qf.yolox_nano_qdq_selective_recall_035)
+      && Number.isFinite(qf.yolox_nano_qdq_selective_excluded_nodes)
+    ) {
+      parts.push(
+        `Static QDQ INT8 follow-up (${fixed(qf.calibration_photo_count, 0)} disjoint calibration photos): ` +
+        `YOLOX-Nano still collapses to ${fixed(qf.yolox_nano_qdq_full_recall_035 * 100, 2)}% full QDQ ` +
+        `and ${fixed(qf.yolox_nano_qdq_selective_recall_035 * 100, 2)}% selective QDQ ` +
+        `(${fixed(qf.yolox_nano_qdq_selective_excluded_nodes, 0)} FP32 depthwise+head nodes) — keep YOLOX-Nano FP32 or use YOLOX-Tiny INT8. `,
       );
     }
     parts.push(

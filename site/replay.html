@@ -54,7 +54,7 @@
               <option value="">Default (YOLOX-Nano baseline)</option>
               <option value="yolox_nano">YOLOX-Nano (Apache-2.0, Colab)</option>
               <option value="yolox_tiny">YOLOX-Tiny FP32 (Apache-2.0)</option>
-              <option value="yolox_tiny_int8">YOLOX-Tiny INT8 (Apache-2.0, whole-frame)</option>
+              <option value="yolox_tiny_int8">YOLOX-Tiny INT8 (Apache-2.0, Colab)</option>
               <option value="yolox_s">YOLOX-S 640 (Apache-2.0)</option>
               <option value="ssdlite320">SSDLite320 (BSD-3-Clause, whole-frame)</option>
             </select>
@@ -166,6 +166,30 @@
           <li><strong>The safety margin</strong> shows the controller the rider 2.5 sigmas closer than estimated, so the drone holds back further when it is unsure where the rider is.</li>
         </ul>
       </div>
+    </section>
+
+    <section class="card" id="colab-wind-section">
+      <h2 id="colab-wind-title">Offline 3D wind, dropout &amp; corridor Monte Carlo study</h2>
+      <p class="small muted" id="colab-wind-note">Pre-flight research only (<code>flight_ready: false</code>): offline 3D point-mass wind and GNSS-dropout Monte Carlo simulations (50,000 paired episodes per regime) cross-checked against pure-stdlib <code>simulate_3d_wind()</code>. Simplified kinematics only — not PX4/ArduPilot aerodynamics and never authorizes flight.</p>
+      <h3 class="wind-subhead" id="colab-wind-bins-title">Baseline wind-regime breakdown (fixed 60 m circle)</h3>
+      <p class="small muted bench-scroll-hint" id="colab-wind-scroll-hint" hidden aria-hidden="true">Scroll sideways to view all columns.</p>
+      <div class="table-wrap bench-table-wrap" tabindex="0" role="region" aria-labelledby="colab-wind-bins-title">
+        <table id="colab-wind-table" class="compact bench-table">
+          <tbody>
+            <tr><td>Offline wind Monte Carlo summary loads from <code>data/colab-benchmarks.json</code>. See <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/colab-benchmarks.md">docs/colab-benchmarks.md</a> for the full study.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3 class="wind-subhead" id="colab-ablation-title">Paired altitude-hold &amp; ±30 m corridor ablation</h3>
+      <p class="small muted bench-scroll-hint" id="colab-ablation-scroll-hint" hidden aria-hidden="true">Scroll sideways to view all columns.</p>
+      <div class="table-wrap bench-table-wrap" tabindex="0" role="region" aria-labelledby="colab-ablation-title">
+        <table id="colab-ablation-table" class="compact bench-table">
+          <tbody>
+            <tr><td>Offline altitude-hold and corridor ablation loads from <code>data/colab-benchmarks.json</code>. See <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/colab-benchmarks.md">docs/colab-benchmarks.md</a> for the full scorecard.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="small muted" id="colab-wind-footnote" style="margin-top: 10px">Full protocol, 25-seed stdlib parity audit, and corridor geometry details live in <a href="https://github.com/dylanstechmann/follow-me-drone-agent/blob/main/docs/colab-benchmarks.md">docs/colab-benchmarks.md</a>.</p>
     </section>
   </main>
 

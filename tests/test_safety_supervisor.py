@@ -4387,10 +4387,10 @@ def test_safety_supervisor_modular_acyclic_dag_and_reexports(
     assert safety_audit.__all__ == audit_all
     assert safety_wind.__all__ == wind_all
     assert sup_mod.__all__ == facade_all
-    assert len(geom_all) == 4
+    assert len(geom_all) == 6
     assert len(audit_all) == 7
     assert len(wind_all) == 5
-    assert len(facade_all) == 18
+    assert len(facade_all) == 20
     assert set(geom_all).isdisjoint(audit_all)
     assert set(geom_all).isdisjoint(wind_all)
     assert set(audit_all).isdisjoint(wind_all)
@@ -5010,3 +5010,111 @@ def test_simulate_3d_wind_altitude_hold_outranked_by_supervisor_clamps_and_manua
 
     ticks_default = simulate_3d_wind(fixes[:3])
     assert all(not t.altitude_hold_active and not t.altitude_hold_overflow for t in ticks_default)
+
+
+def test_corridor_polygon_en_and_corridor_envelope_geometry_and_integration(tmp_path):
+    """Decision D58: guaranteed-simple convex surveyed-route corridor geofence builder."""
+    import json
+    from follow_me import blackbox, safety_geometry as sg
+    from follow_me.safety_supervisor import corridor_envelope, corridor_polygon_en
+
+    assert corridor_polygon_en is sg.corridor_polygon_en
+    assert corridor_envelope is sg.corridor_envelope
+
+    # 1. Straight ride, sharp 175-deg hairpin, back-and-forth loop, and stationary single waypoint.
+    cases = [
+        ("stationary", [(10.0, -5.0)], 15.0),
+        ("straight", [(0.0, 0.0), (0.0, 120.0)], 20.0),
+        ("collinear", [(0.0, 0.0), (0.0, 40.0), (0.0, 80.0), (0.0, 120.0)], 12.0),
+        (
+            "hairpin_175deg",
+            [(0.0, 0.0), (0.0, 80.0), (80.0 * math.sin(math.radians(175.0)), 80.0 + 80.0 * math.cos(math.radians(175.0)))],
+            30.0,
+        ),
+        ("back_and_forth", [(0.0, 0.0), (50.0, 0.0), (0.0, 0.0), (25.0, 0.0)], 10.0),
+    ]
+    for label, wps, hw in cases:
+        poly = corridor_polygon_en(wps, hw)
+        assert 4 <= len(poly) <= 256, label
+        assert sg._is_simple_polygon(poly), label
+        # Every waypoint & segment + orthogonal +/-hw buffer points lie strictly inside.
+        for wp in wps:
+            assert point_in_polygon(wp[0], wp[1], poly), (label, wp)
+        for a, b in zip(wps, wps[1:]):
+            assert segment_in_polygon(a[0], a[1], b[0], b[1], poly), (label, a, b)
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            seg_len = math.hypot(dx, dy)
+            if seg_len > 1e-6:
+                nx, ny = -dy / seg_len, dx / seg_len
+                mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+                for sign in (-1.0, 1.0):
+                    assert point_in_polygon(mx + sign * hw * nx, my + sign * hw * ny, poly), label
+
+    # 2. Dense circular route (> 256 waypoints) cleanly bounds vertex count <= max_vertices while preserving buffer.
+    dense_circle = [
+        (50.0 * math.cos(2.0 * math.pi * k / 400), 50.0 * math.sin(2.0 * math.pi * k / 400))
+        for k in range(400)
+    ]
+    dense_poly = corridor_polygon_en(dense_circle, 15.0, max_vertices=48)
+    assert 4 <= len(dense_poly) <= 48
+    assert sg._is_simple_polygon(dense_poly)
+    for k in range(0, 400, 10):
+        ang = 2.0 * math.pi * k / 400
+        assert point_in_polygon(65.0 * math.cos(ang), 65.0 * math.sin(ang), dense_poly)
+
+    # 3. corridor_envelope composes with SafetySupervisor, simulate_3d_wind, and blackbox --envelope-file.
+    long_fixes = [RiderFix(float(i), 0.0, 4.0 * i, 1.5) for i in range(31)]  # 120 m north ride
+    wps = [(0.0, 0.0), (0.0, 120.0)]
+    env = corridor_envelope(wps, 30.0, min_altitude_m=2.0, max_altitude_m=20.0, home_en=(0.0, 0.0))
+    assert env.polygon_en is not None
+    assert env.max_radius_m > 150.0
+    assert env.inside_geofence(0.0, -5.0)
+    assert env.inside_geofence(0.0, 120.0)
+    assert not env.inside_geofence(45.0, 60.0)
+
+    ticks = simulate_3d_wind(
+        long_fixes,
+        supervisor=SafetySupervisor(envelope=env),
+        wind=WindProfile(east_mps=1.0, north_mps=0.5, up_mps=-0.2),
+        start=DroneState3D(east=0.0, north=-5.0, altitude_m=3.0, heading_deg=0.0),
+        altitude_hold_gain_per_m=0.60,
+    )
+    assert all(env.inside_geofence(t.drone.east, t.drone.north) for t in ticks)
+    assert all(2.0 <= t.drone.altitude_m <= 20.0 for t in ticks)
+    assert ticks[-1].drone.north > 90.0  # freely follows beyond old 60 m fixed circle
+
+    # Round-trip through blackbox.load_envelope_file() (follow-me-safety-envelope/1)
+    env_file = tmp_path / "corridor-envelope.json"
+    env_file.write_text(
+        json.dumps(
+            {
+                "schema": blackbox.ENVELOPE_SCHEMA,
+                "max_radius_m": env.max_radius_m,
+                "min_altitude_m": env.min_altitude_m,
+                "max_altitude_m": env.max_altitude_m,
+                "home_east_m": env.home_en[0],
+                "home_north_m": env.home_en[1],
+                "polygon_en": [list(pt) for pt in env.polygon_en],
+                "exclusion_polygons_en": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = blackbox.load_envelope_file(env_file)
+    assert loaded == env
+
+    # 4. Fail-closed input validation.
+    for bad_wps in ([], "abc", b"abc", [(0.0,)], [[0.0, 0.0]], [(float("nan"), 0.0)], [(1e101, 0.0)], [(True, 0.0)]):
+        with pytest.raises(ValueError):
+            corridor_polygon_en(bad_wps, 10.0)  # type: ignore[arg-type]
+    for bad_hw in (0.0, -5.0, float("nan"), float("inf"), True, 1e101):
+        with pytest.raises(ValueError):
+            corridor_polygon_en([(0.0, 0.0)], bad_hw)  # type: ignore[arg-type]
+    for bad_caps in (3, 33, True, 8.0):
+        with pytest.raises(ValueError):
+            corridor_polygon_en([(0.0, 0.0)], 10.0, cap_segments=bad_caps)  # type: ignore[arg-type]
+    for bad_maxv in (7, 257, False):
+        with pytest.raises(ValueError):
+            corridor_polygon_en([(0.0, 0.0)], 10.0, cap_segments=8, max_vertices=bad_maxv)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        corridor_envelope([(0.0, 0.0)], 10.0, home_en=[0.0, 0.0])  # type: ignore[arg-type]

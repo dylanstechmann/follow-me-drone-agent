@@ -571,11 +571,11 @@ def test_detector_profiles_and_camera_for_profile_behavior():
     tr_tiny = trace_track(fixes, camera=tiny_crop)
     assert tr_tiny["settings"]["camera"] == {"simulated": True, "crop": True, "detector": "yolox_tiny"}
 
-    int8_whole = Camera.for_profile("yolox_tiny_int8")
-    assert int8_whole.detector_profile == "yolox_tiny_int8"
-    assert int8_whole.crop is False
-    tr_int8 = trace_track(fixes, camera=int8_whole)
-    assert tr_int8["settings"]["camera"] == {"simulated": True, "detector": "yolox_tiny_int8"}
+    int8_crop = Camera.for_profile("yolox_tiny_int8", crop=True)
+    assert int8_crop.detector_profile == "yolox_tiny_int8"
+    assert int8_crop.crop is True
+    tr_int8 = trace_track(fixes, camera=int8_crop)
+    assert tr_int8["settings"]["camera"] == {"simulated": True, "crop": True, "detector": "yolox_tiny_int8"}
 
     # At 25 m standing separation (frozen drone), YOLOX-S 640 sees the rider far more often than SSDLite320.
     far_fixes = standing(0.0, 25.0, seconds=120.0)
@@ -612,7 +612,7 @@ def test_camera_for_profile_and_post_init_reject_invalid_profiles_and_unsupporte
         with pytest.raises(ValueError, match="crop must be a boolean"):
             Camera(crop=bad_crop)  # type: ignore[arg-type]
 
-    for whole_only in ("yolox_tiny_int8", "ssdlite320"):
+    for whole_only in ("ssdlite320",):
         with pytest.raises(ValueError, match="no measured crop_recall"):
             Camera.for_profile(whole_only, crop=True)
         with pytest.raises(ValueError, match="no measured crop_recall"):

@@ -242,11 +242,15 @@ const server = createServer(async (req, res) => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.waitForFunction(() => document.querySelector("#colab-benchmarks-scroll-hint")?.hidden === true);
     const wholeOnlyRows = benchRows.filter((r) => r.cropAriaHidden === "—");
-    assert.equal(wholeOnlyRows.length, 3, "expected 3 whole-frame-only rows with accessible em-dash markup");
+    assert.equal(wholeOnlyRows.length, 2, "expected 2 whole-frame-only rows (YOLOX-Nano INT8 & SSDLite320) with accessible em-dash markup");
     assert.ok(wholeOnlyRows.every((r) => /Not measured/i.test(r.cropSrText || "")));
+    const tinyInt8Row = benchRows.find((r) => /YOLOX-Tiny.*INT8/i.test(r.rowHeader));
+    assert.ok(tinyInt8Row && tinyInt8Row.cells[7] === "76.05%", `expected YOLOX-Tiny INT8 3x crop recall 76.05%, got ${JSON.stringify(tinyInt8Row)}`);
     const benchFootnoteText = await page.locator("#colab-benchmarks-footnote").textContent();
     assert.match(benchFootnoteText, /71\.08%/);
+    assert.match(benchFootnoteText, /76\.05%/);
     assert.match(benchFootnoteText, /35\.86 MB/);
+    assert.match(benchFootnoteText, /Static QDQ INT8/i);
     assert.equal(await page.locator("#start").isDisabled(), false);
     assert.equal(await page.locator("#stop").isDisabled(), true);
     assert.equal(await page.locator("#photo").isDisabled(), false);

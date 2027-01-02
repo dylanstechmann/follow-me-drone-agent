@@ -33,7 +33,9 @@ MC_SCENARIOS_PATH = COLAB_DIR / "mc_scenarios.py"
 WIND_MC_PATH = COLAB_DIR / "wind_dropout_mc.py"
 BAKEOFF_PATH = COLAB_DIR / "detector_bakeoff.py"
 MC_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-wind-dropout-mc.json"
+ABLATION_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-altitude-corridor-mc.json"
 BAKEOFF_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-detector-bakeoff.json"
+QUANT_JSON_PATH = ROOT / "docs" / "benchmarks" / "colab-quant-followup.json"
 PERMISSIVE_LICENSES = frozenset({"Apache-2.0", "BSD-3-Clause", "MIT"})
 
 
@@ -271,6 +273,7 @@ def test_colab_detector_bakeoff_scorecard_schema_and_permissive_licences() -> No
 def test_sim_detector_profiles_exact_bin_parity_with_colab_bakeoff() -> None:
     """Verify every profile in ``sim.DETECTOR_PROFILES`` matches the Colab JSON bin-for-bin."""
     data = json.loads(BAKEOFF_JSON_PATH.read_text(encoding="utf-8"))
+    quant_models = json.loads(QUANT_JSON_PATH.read_text(encoding="utf-8"))["models"]
     models = data["models"]
     expected_midpoints = (4.0, 10.0, 14.0, 20.0, 28.0, 40.0, 56.0, 80.0, 112.0, 160.0)
     profile_to_json = {
@@ -298,14 +301,75 @@ def test_sim_detector_profiles_exact_bin_parity_with_colab_bakeoff() -> None:
             for mid, b in zip(expected_midpoints, entry["whole_frame"]["0.35"]["bins"])
         )
         assert prof.recall == expected_recall, f"{profile_id} whole-frame recall curve mismatch"
-        if "crop_zoom_035" in entry:
+        crop_entry = entry.get("crop_zoom_035")
+        if crop_entry is None and json_key in quant_models:
+            crop_entry = quant_models[json_key].get("crop_zoom_035")
+        if crop_entry is not None:
             expected_crop = tuple(
                 (mid, b["crop_recall"])
-                for mid, b in zip(expected_midpoints, entry["crop_zoom_035"]["bins"])
+                for mid, b in zip(expected_midpoints, crop_entry["bins"])
             )
             assert prof.crop_recall == expected_crop, f"{profile_id} crop_recall curve mismatch"
         else:
             assert prof.crop_recall is None
+
+
+def test_colab_quant_followup_scorecard_and_disjoint_calibration() -> None:
+    """Verify YOLOX-Tiny INT8 3x crop-zoom + disjoint 100-photo static QDQ YOLOX-Nano scorecard."""
+    assert QUANT_JSON_PATH.is_file(), f"Missing {QUANT_JSON_PATH}"
+    raw = QUANT_JSON_PATH.read_text(encoding="utf-8")
+    assert "/workspace/" not in raw and "/home/" not in raw
+    assert "@" not in raw
+    data = json.loads(raw)
+    bakeoff = json.loads(BAKEOFF_JSON_PATH.read_text(encoding="utf-8"))
+
+    assert data["schema"] == "follow-me-colab-quant-followup/1"
+    assert data["synthetic_research_only"] is True
+    assert data["flight_ready"] is False
+    assert data["owner_review_performed"] is False
+
+    ds = data["dataset"]
+    assert ds["photo_count"] == 500
+    assert ds["person_count_all"] == 1950
+    assert ds["person_count_clear_ge10kp"] == 755
+    assert ds["manifest_sha256"] == bakeoff["dataset"]["manifest_sha256"]
+    assert ds["calibration_photo_count"] == 100
+    assert ds["calibration_disjoint_verified"] is True
+    assert len(ds["calibration_manifest_sha256"]) == 64
+    assert ds["calibration_manifest_sha256"] != ds["manifest_sha256"]
+
+    models = data["models"]
+    assert set(models.keys()) == {
+        "yolox_tiny_int8_dyn",
+        "yolox_nano_int8_qdq_full",
+        "yolox_nano_int8_qdq_selective",
+    }
+    for name, entry in models.items():
+        assert entry["license"] in PERMISSIVE_LICENSES
+        assert "gpl" not in entry["license"].lower()
+        wf = entry["whole_frame"]
+        for th in ("0.25", "0.35", "0.50"):
+            bins = wf[th]["bins"]
+            assert len(bins) == 10
+            assert sum(b["all_total"] for b in bins) == 1950
+            for b in bins:
+                assert b["all_recall"] == round(b["all_found"] / b["all_total"], 4)
+
+    tiny_int8 = models["yolox_tiny_int8_dyn"]
+    # Exact reproducibility vs Wave 27 whole-frame YOLOX-Tiny INT8 curve:
+    assert tiny_int8["whole_frame"]["0.35"]["bins"] == bakeoff["models"]["yolox_tiny_int8_dyn"]["whole_frame"]["0.35"]["bins"]
+    assert "crop_zoom_035" in tiny_int8
+    cbins = tiny_int8["crop_zoom_035"]["bins"]
+    assert len(cbins) == 10 and sum(b["crop_total"] for b in cbins) == 1950
+    assert tiny_int8["crop_zoom_035"]["overall_crop_recall"] > tiny_int8["whole_frame"]["0.35"]["overall_all_recall"]
+    # 16-24 px bin exceeds 50% recall unlock threshold:
+    bin_16_24 = next(b for b in cbins if b["height_px_bin"] == "16-24")
+    assert bin_16_24["crop_recall"] >= 0.50
+
+    # Selective QDQ excluded depthwise + head nodes cleanly on disjoint calibration set:
+    assert models["yolox_nano_int8_qdq_full"]["excluded_node_count"] == 0
+    assert models["yolox_nano_int8_qdq_selective"]["excluded_node_count"] >= 9
+    assert models["yolox_nano_int8_qdq_selective"]["calibration_photo_count"] == 100
 
 
 def test_opt_in_metric_altitude_hold_eliminates_all_worst50_altitude_breaches(mcs) -> None:
@@ -384,3 +448,112 @@ def test_wind_dropout_mc_vectorized_altitude_hold_parity_and_validation(mcs) -> 
             assert int(ov_vec["clamped_ticks"][i]) == ref_ov["clamped_ticks"]
     finally:
         sys.modules.pop(mod_name, None)
+
+
+def test_colab_altitude_corridor_mc_scorecard_and_exact_worst25_replay(mcs) -> None:
+    """Verify paired 50k×6 altitude-hold + ±30 m corridor ablation and verbatim worst-25 stdlib replays."""
+    assert ABLATION_JSON_PATH.is_file(), f"Missing {ABLATION_JSON_PATH}"
+    raw = ABLATION_JSON_PATH.read_text(encoding="utf-8")
+    assert "/workspace/" not in raw and "/home/" not in raw
+    assert "@" not in raw
+    data = json.loads(raw)
+
+    assert data["schema"] == "follow-me-colab-altitude-corridor-mc/1"
+    assert data["synthetic_research_only"] is True
+    assert data["flight_ready"] is False
+    assert data["owner_review_performed"] is False
+    assert data["config"]["episodes_per_regime"] == 50_000
+    assert data["config"]["total_episodes"] == 300_000
+    assert data["config"]["corridor_half_width_m"] == 30.0
+
+    regimes = data["regimes"]
+    expected_ids = [
+        "baseline_fixed_60m",
+        "fixed_60m_alt_hold_030",
+        "fixed_60m_alt_hold_060",
+        "fixed_60m_alt_hold_100",
+        "corridor_30m_no_alt_hold",
+        "corridor_30m_alt_hold_060",
+    ]
+    assert [r["id"] for r in regimes] == expected_ids
+    by_id = {r["id"]: r for r in regimes}
+    for r in regimes:
+        assert r["altitude_hold_overflow_episodes"] == 0
+        assert sum(b["episodes"] for b in r["wind_regime_breakdown"]) == 50_000
+        for k in (
+            "median_max_horiz_dist_m",
+            "p95_max_horiz_dist_m",
+            "max_alt_err_p95_m",
+            "any_envelope_breach_pct",
+            "horizontal_breach_pct",
+            "altitude_breach_pct",
+            "ground_hit_pct",
+            "ceiling_breach_pct",
+        ):
+            assert math.isfinite(r[k]) and r[k] >= 0.0
+
+    # Empirical monotonicity & physical gains across paired regimes:
+    assert by_id["baseline_fixed_60m"]["ground_hit_pct"] > 20.0
+    assert by_id["fixed_60m_alt_hold_030"]["ground_hit_pct"] == 0.0
+    assert by_id["fixed_60m_alt_hold_060"]["ground_hit_pct"] == 0.0
+    assert by_id["fixed_60m_alt_hold_100"]["altitude_breach_pct"] == 0.0
+    assert by_id["corridor_30m_alt_hold_060"]["horizontal_breach_pct"] < by_id["baseline_fixed_60m"]["horizontal_breach_pct"]
+    assert by_id["corridor_30m_alt_hold_060"]["any_envelope_breach_pct"] < by_id["baseline_fixed_60m"]["any_envelope_breach_pct"]
+    assert by_id["corridor_30m_alt_hold_060"]["ground_hit_pct"] == 0.0
+
+    parity = data["stdlib_parity_audit"]
+    assert parity["regime_id"] == "corridor_30m_alt_hold_060"
+    assert parity["sample_count"] == 25
+    assert len(parity["rows"]) == 25
+    assert parity["max_abs_diff_max_hd_m"] <= 1e-3
+    assert parity["max_abs_diff_clamped_ticks"] == 0
+    assert parity["max_abs_diff_breach_ticks"] == 0
+    for row in parity["rows"]:
+        assert row["abs_diff_max_hd_m"] <= 1e-3
+        assert row["vectorized_clamped_ticks"] == row["stdlib_clamped_ticks"]
+        assert row["vectorized_envelope_breach_ticks"] == row["stdlib_envelope_breach_ticks"]
+
+    worst = data["worst_corridor_alt_hold_replays"]
+    assert len(worst) == 25
+    assert [row["rank"] for row in worst] == list(range(1, 26))
+    assert len({row["seed"] for row in worst}) == 25
+    scores = [row["vectorized_stress_score"] for row in worst]
+    assert scores == sorted(scores, reverse=True)
+
+    # Replay ALL 25 worst corridor + alt-hold seeds verbatim through pure-stdlib simulate_3d_wind
+    for row in worst:
+        replayed = mcs.replay_seed_stdlib(
+            int(row["seed"]),
+            altitude_hold_gain_per_m=0.60,
+            corridor_half_width_m=30.0,
+        )
+        assert abs(row["vectorized_max_horiz_dist_m"] - row["max_horiz_dist_m"]) <= 1e-3
+        for key in (
+            "peak_wind_mps",
+            "drop_duration_s",
+            "accuracy_m",
+            "rider_speed_mps",
+            "turn_angle_deg",
+            "max_horiz_dist_m",
+            "mean_horiz_dist_m",
+            "min_horiz_dist_m",
+            "final_horiz_dist_m",
+            "max_alt_err_m",
+            "min_altitude_m",
+            "max_altitude_m",
+            "max_home_dist_m",
+            "clamped_ticks",
+            "envelope_breach_ticks",
+            "horizontal_breach_ticks",
+            "altitude_breach_ticks",
+            "ground_hit_ticks",
+            "ceiling_breach_ticks",
+            "corridor_vertex_count",
+            "corridor_max_radius_m",
+            "dropout_ticks",
+            "total_ticks",
+            "clamp_reasons",
+        ):
+            assert replayed[key] == row[key], (
+                f"seed={row['seed']} mismatch on {key}: expected {row[key]!r}, got {replayed[key]!r}"
+            )

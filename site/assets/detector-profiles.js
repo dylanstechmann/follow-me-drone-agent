@@ -8,7 +8,7 @@ export const DETECTOR_PROFILES = Object.freeze([
 ]);
 
 export const WHOLE_FRAME_ONLY_DETECTORS = Object.freeze([
-  "yolox_tiny_int8", "ssdlite320",
+  "ssdlite320",
 ]);
 
 export const DETECTOR_LABELS = Object.freeze({

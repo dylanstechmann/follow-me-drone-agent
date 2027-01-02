@@ -9,11 +9,14 @@ Zero imports from `follow_me.*`, `sitl_*`, `council`, or `sim`.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
 __all__ = (
     "SafetyEnvelope",
+    "corridor_envelope",
+    "corridor_polygon_en",
     "point_in_polygon",
     "segment_in_polygon",
     "segment_outside_polygon",
@@ -22,6 +25,10 @@ __all__ = (
 _EDGE_TOL: Final[float] = 1e-9
 _EPS: Final[float] = 1e-9
 DEFAULT_LOOKAHEAD_M: Final[float] = 0.5
+_CORRIDOR_MAX_COORD: Final[float] = 1e100
+_CORRIDOR_MIN_CAP_SEGMENTS: Final[int] = 4
+_CORRIDOR_MAX_CAP_SEGMENTS: Final[int] = 32
+_CORRIDOR_MAX_VERTICES: Final[int] = 256
 
 
 def _is_finite_number(value: object) -> bool:
@@ -747,6 +754,228 @@ class SafetyEnvelope:
             if _point_strictly_in_polygon(east_f, north_f, excl):
                 return False
         return True
+
+
+def _cross2d(
+    o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
+) -> float:
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+
+def _convex_hull_ccw(points: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Andrew's monotone-chain strictly convex CCW hull over finite 2D points."""
+    pts = sorted(set(points))
+    if len(pts) <= 1:
+        return list(pts)
+    lower: list[tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and _cross2d(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and _cross2d(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _prune_near_collinear_ccw(
+    hull: Sequence[tuple[float, float]],
+) -> tuple[tuple[float, float], ...]:
+    """Remove near-duplicate or collinear vertices from a CCW convex polygon without shrinking it."""
+    verts = list(hull)
+    changed = True
+    while changed and len(verts) > 3:
+        changed = False
+        n = len(verts)
+        for i in range(n):
+            a = verts[(i - 1) % n]
+            b = verts[i]
+            c = verts[(i + 1) % n]
+            if math.hypot(b[0] - a[0], b[1] - a[1]) <= _EDGE_TOL or (
+                _point_on_segment(b[0], b[1], a[0], a[1], c[0], c[1], tol=1e-9)
+            ):
+                verts.pop(i)
+                changed = True
+                break
+    return tuple(verts)
+
+
+def _outer_tangent_corridor_ccw(
+    base_hull: Sequence[tuple[float, float]],
+    half_width_m: float,
+    num_directions: int,
+) -> tuple[tuple[float, float], ...]:
+    """Intersect `num_directions` outer tangent half-planes {x : u_j · x <= max_p(u_j · p) + half_width_m}.
+
+    Strictly encloses the Euclidean `half_width_m`-buffer of `base_hull` with at most `num_directions` vertices.
+    """
+    angles = [2.0 * math.pi * j / num_directions for j in range(num_directions)]
+    normals = [(math.cos(a), math.sin(a)) for a in angles]
+    offsets = [
+        max(nx * px + ny * py for px, py in base_hull) + half_width_m
+        for nx, ny in normals
+    ]
+    # Exact intersection of cyclic adjacent outward-normal half-planes (guaranteed bounded and CCW).
+    # For general convex support functions, clip a bounding box by every half-plane via Sutherland-Hodgman.
+    bound = max(abs(d) for d in offsets) * 2.0 + half_width_m * 4.0 + 10.0
+    poly: list[tuple[float, float]] = [
+        (-bound, -bound),
+        (bound, -bound),
+        (bound, bound),
+        (-bound, bound),
+    ]
+    for (nx, ny), d in zip(normals, offsets):
+        if not poly:
+            break
+        out: list[tuple[float, float]] = []
+        n = len(poly)
+        for i in range(n):
+            a = poly[i]
+            b = poly[(i + 1) % n]
+            da = nx * a[0] + ny * a[1] - d
+            db = nx * b[0] + ny * b[1] - d
+            in_a = da <= 1e-12
+            in_b = db <= 1e-12
+            if in_a and in_b:
+                out.append(b)
+            elif in_a and not in_b:
+                denom = da - db
+                if denom != 0.0:
+                    t = da / denom
+                    out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+            elif not in_a and in_b:
+                denom = da - db
+                if denom != 0.0:
+                    t = da / denom
+                    out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+                out.append(b)
+        poly = out
+    return _prune_near_collinear_ccw(_convex_hull_ccw(poly))
+
+
+def corridor_polygon_en(
+    waypoints: Sequence[tuple[float, float]],
+    half_width_m: float,
+    *,
+    cap_segments: int = 8,
+    max_vertices: int = _CORRIDOR_MAX_VERTICES,
+) -> tuple[tuple[float, float], ...]:
+    """Build a guaranteed-simple convex surveyed-route corridor polygon around ``waypoints``.
+
+    Returns a CCW tuple of ``(east, north)`` vertices whose convex interior strictly contains
+    every point within Euclidean distance ``half_width_m`` of every segment of ``waypoints``
+    (including sharp hairpins, back-and-forth loops, and stationary single-waypoint inputs),
+    capped at ``max_vertices`` (default 256, compatible with ``blackbox --envelope-file`` and
+    ArduPilot ``MAV_MISSION_TYPE_FENCE``). To carve out interior no-fly zones inside a curved
+    corridor, pass ``exclusion_polygons_en`` to :func:`corridor_envelope` or :class:`SafetyEnvelope`.
+    """
+    if isinstance(waypoints, (str, bytes, bytearray, memoryview)) or not isinstance(
+        waypoints, Sequence
+    ):
+        raise ValueError("waypoints must be a non-empty sequence of (east, north) 2-tuples")
+    if len(waypoints) < 1:
+        raise ValueError("waypoints must contain at least 1 (east, north) 2-tuple")
+    hw = _check_finite_positive(half_width_m, "half_width_m")
+    if hw > _CORRIDOR_MAX_COORD:
+        raise ValueError(f"half_width_m must be <= {_CORRIDOR_MAX_COORD:g}")
+    if isinstance(cap_segments, bool) or not isinstance(cap_segments, int):
+        raise ValueError("cap_segments must be an integer")
+    if not (_CORRIDOR_MIN_CAP_SEGMENTS <= cap_segments <= _CORRIDOR_MAX_CAP_SEGMENTS):
+        raise ValueError(
+            f"cap_segments must be in [{_CORRIDOR_MIN_CAP_SEGMENTS}, {_CORRIDOR_MAX_CAP_SEGMENTS}]"
+        )
+    if isinstance(max_vertices, bool) or not isinstance(max_vertices, int):
+        raise ValueError("max_vertices must be an integer")
+    if not (cap_segments <= max_vertices <= _CORRIDOR_MAX_VERTICES):
+        raise ValueError(
+            f"max_vertices must be in [{cap_segments}, {_CORRIDOR_MAX_VERTICES}]"
+        )
+
+    pts: list[tuple[float, float]] = []
+    for idx, wp in enumerate(waypoints):
+        if not isinstance(wp, tuple) or len(wp) != 2:
+            raise ValueError(f"waypoints[{idx}] must be a 2-tuple (east, north)")
+        e = _check_finite(wp[0], f"waypoints[{idx}][0]")
+        n = _check_finite(wp[1], f"waypoints[{idx}][1]")
+        if abs(e) > _CORRIDOR_MAX_COORD or abs(n) > _CORRIDOR_MAX_COORD:
+            raise ValueError(
+                f"waypoints[{idx}] coordinates must have magnitude <= {_CORRIDOR_MAX_COORD:g}"
+            )
+        pts.append((e, n))
+
+    base_hull = _convex_hull_ccw(pts)
+    if not base_hull:
+        raise ValueError("waypoints produced empty convex hull")
+
+    # Exact Minkowski sum of base_hull with the circumscribed regular cap_segments-gon of
+    # radius hw / cos(pi / cap_segments). Its convex hull has at most len(base_hull) + cap_segments vertices.
+    if len(base_hull) + cap_segments <= max_vertices:
+        r_outer = hw / math.cos(math.pi / cap_segments)
+        cap_offsets = [
+            (
+                r_outer * math.cos(2.0 * math.pi * j / cap_segments),
+                r_outer * math.sin(2.0 * math.pi * j / cap_segments),
+            )
+            for j in range(cap_segments)
+        ]
+        stamped = [
+            (vx + ox, vy + oy) for vx, vy in base_hull for ox, oy in cap_offsets
+        ]
+        poly = _prune_near_collinear_ccw(_convex_hull_ccw(stamped))
+        if len(poly) > max_vertices:
+            poly = _outer_tangent_corridor_ccw(base_hull, hw, max_vertices)
+    else:
+        poly = _outer_tangent_corridor_ccw(base_hull, hw, max_vertices)
+
+    return _validate_polygon(poly, "corridor_polygon_en")
+
+
+def corridor_envelope(
+    waypoints: Sequence[tuple[float, float]],
+    half_width_m: float,
+    *,
+    min_altitude_m: float = 1.5,
+    max_altitude_m: float = 30.0,
+    home_en: tuple[float, float] | None = None,
+    exclusion_polygons_en: tuple[tuple[tuple[float, float], ...], ...] = (),
+    cap_segments: int = 8,
+    max_vertices: int = _CORRIDOR_MAX_VERTICES,
+) -> SafetyEnvelope:
+    """Build a fail-closed :class:`SafetyEnvelope` whose inclusion polygon encloses ``waypoints`` by ``half_width_m``.
+
+    Sets ``max_radius_m`` to enclose every corridor vertex relative to ``home_en`` (defaulting to
+    ``waypoints[0]``) plus a 1.0 m margin so the circular fence never clips the surveyed corridor.
+    """
+    poly = corridor_polygon_en(
+        waypoints,
+        half_width_m,
+        cap_segments=cap_segments,
+        max_vertices=max_vertices,
+    )
+    if home_en is None:
+        hx, hy = float(waypoints[0][0]), float(waypoints[0][1])
+    else:
+        if not isinstance(home_en, tuple) or len(home_en) != 2:
+            raise ValueError("home_en must be a 2-tuple (east, north)")
+        hx = _check_finite(home_en[0], "home_en[0]")
+        hy = _check_finite(home_en[1], "home_en[1]")
+        if abs(hx) > _CORRIDOR_MAX_COORD or abs(hy) > _CORRIDOR_MAX_COORD:
+            raise ValueError(
+                f"home_en coordinates must have magnitude <= {_CORRIDOR_MAX_COORD:g}"
+            )
+    max_r = max(math.hypot(vx - hx, vy - hy) for vx, vy in poly) + 1.0
+    if not math.isfinite(max_r) or max_r <= 0.0:
+        raise ValueError("corridor_envelope max_radius_m must be finite and positive")
+    return SafetyEnvelope(
+        max_radius_m=max_r,
+        min_altitude_m=min_altitude_m,
+        max_altitude_m=max_altitude_m,
+        polygon_en=poly,
+        home_en=(hx, hy),
+        exclusion_polygons_en=exclusion_polygons_en,
+    )
 
 
 def _clamp_horizontal_geofence(

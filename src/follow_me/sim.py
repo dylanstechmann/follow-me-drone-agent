@@ -128,14 +128,17 @@ DETECTOR_PROFILES: Mapping[str, DetectorProfile] = MappingProxyType({
     ),
     "yolox_tiny_int8": DetectorProfile(
         name="yolox_tiny_int8",
-        label="YOLOX-Tiny INT8 (Apache-2.0, whole-frame)",
+        label="YOLOX-Tiny INT8 (Apache-2.0)",
         license="Apache-2.0",
         input_px=416,
         recall=(
             (4.0, 0.0095), (10.0, 0.023), (14.0, 0.1102), (20.0, 0.1858), (28.0, 0.4046),
             (40.0, 0.5541), (56.0, 0.7117), (80.0, 0.7778), (112.0, 0.897), (160.0, 0.9396),
         ),
-        crop_recall=None,
+        crop_recall=(
+            (4.0, 0.181), (10.0, 0.5057), (14.0, 0.5), (20.0, 0.6448), (28.0, 0.7405),
+            (40.0, 0.7576), (56.0, 0.7975), (80.0, 0.8556), (112.0, 0.9212), (160.0, 0.9215),
+        ),
     ),
     "yolox_s": DetectorProfile(
         name="yolox_s",

@@ -822,7 +822,11 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
             ('aria-labelledby', "spc-regimes-caption"),
             ('aria-labelledby', "lip-trade-caption"),
         ],
-        "replay.html": [('aria-label', "Replay ticks table")],
+        "replay.html": [
+            ('aria-label', "Replay ticks table"),
+            ('aria-labelledby', "colab-wind-bins-title"),
+            ('aria-labelledby', "colab-ablation-title"),
+        ],
         "scenario.html": [('aria-label', "Scenario events table")],
         "audit.html": [],
         "camera.html": [('aria-labelledby', "colab-benchmarks-title")],
@@ -840,7 +844,7 @@ def test_site_wcag_aa_landmarks_live_regions_table_regions_and_css_tokens(site):
             assert 'tabindex="0"' in wrap, f"{page}: missing tabindex='0' on {wrap}"
             assert 'role="region"' in wrap, f"{page}: missing role='region' on {wrap}"
             assert f'{attr_name}="{expected_val}"' in wrap, f"{page}: missing {attr_name}='{expected_val}' on {wrap}"
-    assert total_static_table_wraps == 9
+    assert total_static_table_wraps == 11
 
     # 4. CSS tokens & contrast/focus rules in style.css and scenario.css (exact parity across dark blocks)
     style_css = (site / "assets" / "style.css").read_text(encoding="utf-8")
@@ -951,6 +955,22 @@ def test_colab_benchmarks_data_and_camera_showcase_section(site):
     assert mc["parity_max_abs_diff_max_hd_m"] <= 1e-3
     assert len(mc["wind_bins"]) == 4
 
+    abl = data["altitude_corridor_ablation"]
+    assert abl["episodes_per_regime"] == 50_000
+    assert abl["total_episodes"] == 300_000
+    assert abl["corridor_half_width_m"] == 30.0
+    assert abl["parity_sample_count"] == 25
+    assert abl["parity_max_abs_diff_max_hd_m"] <= 1e-3
+    assert abl["parity_max_abs_diff_clamped_ticks"] == 0
+    assert abl["parity_max_abs_diff_breach_ticks"] == 0
+    assert len(abl["regimes"]) == 6
+
+    qf = data["quant_followup"]
+    assert qf["calibration_photo_count"] == 100
+    assert qf["calibration_disjoint_verified"] is True
+    assert qf["yolox_tiny_int8_crop_recall_035"] == models[3]["crop_recall_035"]
+    assert models[3]["crop_recall_035"] is not None and models[3]["crop_recall_035"] > 0.7
+
     camera_html = (site / "camera.html").read_text(encoding="utf-8")
     assert 'id="colab-benchmarks-section"' in camera_html
     assert '<h2 id="colab-benchmarks-title">Offline permissive-licence detector comparison</h2>' in camera_html
@@ -960,6 +980,19 @@ def test_colab_benchmarks_data_and_camera_showcase_section(site):
     camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
     assert "data/colab-benchmarks.json" in camera_js
     assert "innerHTML" not in camera_js
+
+    replay_html = (site / "replay.html").read_text(encoding="utf-8")
+    assert 'id="colab-wind-section"' in replay_html
+    assert '<h2 id="colab-wind-title">Offline 3D wind, dropout &amp; corridor Monte Carlo study</h2>' in replay_html
+    assert 'id="colab-wind-table"' in replay_html
+    assert 'id="colab-ablation-table"' in replay_html
+    assert 'aria-labelledby="colab-wind-bins-title"' in replay_html
+    assert 'aria-labelledby="colab-ablation-title"' in replay_html
+    replay_js = (site / "assets" / "replay.js").read_text(encoding="utf-8")
+    assert "data/colab-benchmarks.json" in replay_js
+    assert "innerHTML" not in replay_js
+    for forbidden_wind_lit in ("79.59%", "40.20%", "35.98%", "54.24%"):
+        assert forbidden_wind_lit not in replay_js
 
 
 def test_colab_benchmarks_data_missing_files_and_fail_closed_flags(tmp_path):
@@ -1042,6 +1075,6 @@ def test_detector_profiles_python_to_js_and_html_parity(site):
 
     # 4. camera.js derives benchmark footnote numbers from data/colab-benchmarks.json (no hardcoded metrics).
     camera_js = (site / "assets" / "camera.js").read_text(encoding="utf-8")
-    for forbidden_literal in ("3.66 MB", "71.08%", "35.86 MB", "70.41%", "5.16 MB", "60.10%", "16.25 m", "0.15%"):
+    for forbidden_literal in ("3.66 MB", "71.08%", "35.86 MB", "70.41%", "5.16 MB", "60.10%", "76.05%", "16.25 m", "0.15%", "0.05%", "0.41%"):
         assert forbidden_literal not in camera_js
     assert 'h("th", { scope: "row" }' in camera_js

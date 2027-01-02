@@ -397,7 +397,7 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
   assert.equal(detectorLabel("future_det_v2"), "future_det_v2");
   assert.equal(detectorLabel("constructor"), "constructor");
   assert.equal(detectorLabel(null), "");
-  assert.equal(isWholeFrameOnlyDetector("yolox_tiny_int8"), true);
+  assert.equal(isWholeFrameOnlyDetector("yolox_tiny_int8"), false);
   assert.equal(isWholeFrameOnlyDetector("ssdlite320"), true);
   assert.equal(isWholeFrameOnlyDetector("yolox_nano"), false);
   assert.equal(isWholeFrameOnlyDetector("yolox_tiny"), false);
@@ -417,8 +417,8 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
     options: { camera: true, camera_detector: "yolox_tiny", camera_crop: true },
     error: null,
   });
-  assert.deepEqual(buildSimOptions({ camera: true, cameraDetector: "yolox_tiny_int8", cameraCrop: false }), {
-    options: { camera: true, camera_detector: "yolox_tiny_int8" },
+  assert.deepEqual(buildSimOptions({ camera: true, cameraDetector: "yolox_tiny_int8", cameraCrop: true }), {
+    options: { camera: true, camera_detector: "yolox_tiny_int8", camera_crop: true },
     error: null,
   });
   assert.deepEqual(buildSimOptions({ camera: true, cameraDetector: "ssdlite320" }), {
@@ -429,7 +429,7 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
   // Unknown profile and whole-frame-only + crop rejected cleanly.
   assert.match(buildSimOptions({ camera: true, cameraDetector: "yolov8n" }).error, /detector profile/i);
   assert.equal(buildSimOptions({ camera: true, cameraDetector: "yolov8n" }).options, null);
-  for (const [wholeOnly, label] of [["yolox_tiny_int8", "YOLOX-Tiny INT8"], ["ssdlite320", "SSDLite320"]]) {
+  for (const [wholeOnly, label] of [["ssdlite320", "SSDLite320"]]) {
     const res = buildSimOptions({ camera: true, cameraDetector: wholeOnly, cameraCrop: true });
     assert.equal(res.options, null, wholeOnly);
     assert.match(res.error, /Crop is not available/i, wholeOnly);
@@ -450,7 +450,11 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
     formatRecordingCommand({ camera: true, camera_detector: "ssdlite320" }),
     "PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector ssdlite320 RECORDING.gpx > recording.trace.json",
   );
-  for (const wholeOnly of ["yolox_tiny_int8", "ssdlite320"]) {
+  assert.equal(
+    formatRecordingCommand({ camera: true, camera_detector: "yolox_tiny_int8", camera_crop: true }),
+    "PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector yolox_tiny_int8 --camera-crop RECORDING.gpx > recording.trace.json",
+  );
+  for (const wholeOnly of ["ssdlite320"]) {
     assert.equal(
       formatRecordingCommand({ camera: true, camera_detector: wholeOnly, camera_crop: true }),
       `PYTHONPATH=src python3 -m follow_me.recording --json --camera --camera-detector ${wholeOnly} RECORDING.gpx > recording.trace.json`,
@@ -466,7 +470,7 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
   // while rejecting malformed detector strings/types and whole-frame-only + crop combinations.
   assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "yolox_nano", crop: true } } })), null);
   assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "yolox_s", crop: true } } })), null);
-  assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "yolox_tiny_int8" } } })), null);
+  assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "yolox_tiny_int8", crop: true } } })), null);
   assert.equal(traceProblem(simTrace({ settings: { camera: { simulated: true, detector: "future_det_v2" } } })), null);
   for (const badCam of [
     { simulated: true, detector: "" },
@@ -474,7 +478,6 @@ test("buildSimOptions, formatRecordingCommand, and traceProblem handle cameraDet
     { simulated: true, detector: "../evil" },
     { simulated: true, detector: "x".repeat(65) },
     { simulated: true, detector: 42 },
-    { simulated: true, detector: "yolox_tiny_int8", crop: true },
     { simulated: true, detector: "ssdlite320", crop: true },
   ]) {
     assert.match(traceProblem(simTrace({ settings: { camera: badCam } })), /camera settings/i, JSON.stringify(badCam));
